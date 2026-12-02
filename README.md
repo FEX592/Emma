@@ -239,7 +239,7 @@ Runtime settings include provider, model ID, endpoint, request timeout, and retr
 - `anthropic`: Anthropic Messages API.
 - `custom`: custom OpenAI-compatible endpoint.
 
-Google and NVIDIA are not supported providers and have no executable adapter. Do not configure or present them as available. Unsupported provider selections fail closed with `PROVIDER_UNSUPPORTED`. The implemented provider adapters are OpenAI Chat Completions, Anthropic Messages, and custom OpenAI-compatible endpoints.
+Google and NVIDIA are not supported providers and have no executable adapter. New unsupported provider selections are rejected. If a saved runtime setting from an older version selects a removed provider, startup resets that runtime configuration to the OpenAI defaults and records the recovery in diagnostics and audit history; task data and WhatsApp auth are not changed. The implemented provider adapters are OpenAI Chat Completions, Anthropic Messages, and custom OpenAI-compatible endpoints.
 
 Provider keys are stored in `$EMMA_HOME/.env` with restrictive permissions. The dashboard shows only configured/not-configured status and never returns a saved value. Do not paste a key into a task goal, workspace file, prompt, issue, screenshot, or log.
 
