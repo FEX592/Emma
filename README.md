@@ -1,6 +1,6 @@
 # EMMA
 
-EMMA is a local-first autonomous-agent control plane. The current repository provides a working bounded Node.js agent runtime, a browser dashboard, a persistent task store, a safe project workspace, and a simulator for the future WhatsApp gateway.
+EMMA is a local-first autonomous-agent control plane. The current repository provides a working bounded Node.js agent runtime, a browser dashboard, a persistent task store, a safe project workspace, and a WhatsApp gateway that can run the documented `plogme` live adapter or an explicit simulator.
 
 EMMA is designed around a larger hybrid architecture:
 
@@ -17,7 +17,7 @@ WhatsApp / local dashboard
    controlled workspace and workers
 ```
 
-The hybrid Rust core, authenticated IPC, supervisor, live WhatsApp transport, full identity enrollment, isolated generated-code workers, memory system, voice, and self-repair are not yet complete. The repository deliberately does not claim those features are production-ready.
+The hybrid Rust core, authenticated IPC, supervisor, full identity enrollment, isolated generated-code workers, memory system, voice, and self-repair are not yet complete. The live WhatsApp transport is implemented as an explicitly activated Node gateway, but the larger autonomous identity and supervision architecture is not yet production-ready.
 
 ## Current capabilities
 
@@ -33,15 +33,16 @@ The current build includes:
 - Output, file-size, and action-step limits.
 - Same-origin local dashboard protection and loopback-first binding.
 - Secret storage in a private `.env` file with `0600` permissions.
-- A simulator-backed pairing state machine for future gateway work.
+- A live `plogme@2.2.17` WhatsApp adapter with pairing-code authentication, auth persistence, reconnect handling, inbound text normalization, and outbound text dispatch.
+- A simulator-backed pairing state machine for deterministic tests and local development.
 - A versioned EMMA operating prompt loaded by the agent runtime.
 - A Baileys reference library under `sockets/bailey/`.
 
-## Important limitation
+## WhatsApp modes
 
-Real WhatsApp pairing is disabled. The current gateway is a simulator and cannot link, message, read, or control a WhatsApp account. No Baileys package is installed or pinned in this checkout. The files under `sockets/bailey/` are technical references only; they do not enable executable capabilities.
+The exact dependency documented by the supplied EMMA material is installed and pinned as `plogme@2.2.17`. The simulator remains the default when `EMMA_WHATSAPP_MODE` is unset. Set `EMMA_WHATSAPP_MODE=live` to load the real gateway, use the dashboard's phone-number pairing flow, receive inbound WhatsApp text messages, and dispatch validated outbound text responses.
 
-The project must not silently substitute an unreviewed WhatsApp package. Before a live adapter is admitted, the exact package version, dependency tree, lifecycle scripts, outbound hosts, account-side effects, auth persistence, reconnect behavior, exported types, and target-device behavior must be reviewed and tested.
+The live adapter owns the socket and auth files. It never returns the raw socket, auth state, QR data, or private keys to the agent, model, browser API, SQLite diagnostics, or logs. The review and exact integrity are recorded in [`docs/live-pairing-review.md`](docs/live-pairing-review.md) and [`config/accepted-library-behaviors.json`](config/accepted-library-behaviors.json). A changed package version requires a new review.
 
 ## Secrets: never expose or share them
 
@@ -55,7 +56,7 @@ EMMA follows these rules:
 - API responses expose only whether a key is configured. They never return the key.
 - Diagnostics, audit records, task traces, logs, prompts, and tool results must be redacted before storage or display.
 - Provider keys belong in `$EMMA_HOME/.env` or an approved external secret store, never in the repository or workspace.
-- Future WhatsApp auth state belongs only in the private `$EMMA_HOME/auth` directory. It must never be served to the browser or copied into SQLite diagnostics.
+- WhatsApp auth state belongs only in the private `$EMMA_HOME/auth` directory. It must never be served to the browser or copied into SQLite diagnostics.
 - EMMA must not send secrets to a model, generated worker, external website, or unapproved integration.
 - If a secret is accidentally exposed, revoke or rotate it immediately and remove the exposed copy from the affected system.
 
@@ -112,12 +113,21 @@ The default runtime directory is `~/.emma`. Change it before startup:
 EMMA_HOME="$HOME/.emma" EMMA_PORT=3001 ./run.sh
 ```
 
+To use the real documented WhatsApp adapter instead of the simulator, start with:
+
+```sh
+EMMA_WHATSAPP_MODE=live EMMA_HOME="$HOME/.emma" ./run.sh
+```
+
+Open the local dashboard, enter the phone number with country code and digits only, and select **Start live pairing**. Enter the returned code in WhatsApp on the phone. The code is a secret and must not be pasted into chat, prompts, logs, screenshots, or Git. Existing auth state is reused automatically; reset is an explicit logout/unlink operation.
+
 Supported runtime variables:
 
 - `EMMA_HOME`: private runtime directory; defaults to `~/.emma`.
 - `EMMA_PORT`: port from `1024` through `65535`; defaults to `3000`.
 - `EMMA_HOST`: bind host; defaults to `127.0.0.1`.
 - `EMMA_ALLOW_REMOTE=1`: explicitly permits non-loopback binding.
+- `EMMA_WHATSAPP_MODE=live`: enables the real `plogme@2.2.17` adapter. When unset, the simulator is used.
 
 Remote binding is not safe for public exposure. The dashboard has no authentication suitable for an untrusted network and should not be published without a separate authenticated and encrypted access layer.
 
@@ -131,15 +141,9 @@ Shows service health, gateway state, recent redacted diagnostics, and audit acti
 
 ### WhatsApp gateway
 
-Exercises the simulator lifecycle:
+In live mode, enter the WhatsApp phone number with country code and digits only, start pairing, and enter the displayed pairing code in WhatsApp on the phone. EMMA persists the session under `$EMMA_HOME/auth/baileys`, reconnects recoverable sessions, ignores history backfill for the inbound agent path, and exposes only normalized text and validated outbound operations across the gateway boundary.
 
-1. Start demo pairing.
-2. Complete demo pairing using the locally displayed `DEMO-...` code.
-3. Reconnect the simulated session.
-4. Simulate a transient disconnect or logout.
-5. Reset the simulated state with explicit confirmation.
-
-The displayed demo state is never evidence of a linked WhatsApp account.
+In simulator mode, the dashboard exercises fresh pairing, completion, reconnect, simulated disconnect, and reset without contacting WhatsApp. Simulator status is never evidence of a linked WhatsApp account.
 
 ### Agent workspace
 
@@ -247,7 +251,7 @@ The default runtime directory contains:
 $EMMA_HOME/
 ├── .env                 private provider values, mode 0600
 ├── data/emma.sqlite    settings, tasks, traces, diagnostics, audit
-├── auth/                reserved for future live socket credentials
+├── auth/                private plogme auth state; never commit or serve
 ├── logs/                reserved for private runtime logs
 └── workspace/           controlled project workspace
 ```
@@ -276,7 +280,7 @@ These controls do not provide OS-level isolation for arbitrary generated code. G
 emma/
 ├── apps/
 │   ├── agent/              bounded Node agent runtime
-│   ├── gateway/            pairing adapter and simulator
+│   ├── gateway/            live plogme adapter, pairing coordinator, simulator
 │   └── server/             HTTP control plane and persistence
 ├── config/
 │   ├── accepted-library-behaviors.json
@@ -305,7 +309,7 @@ The current suite covers:
 - Read-only workspace execution.
 - Approval-gated writes.
 - Provider-not-configured handling.
-- Pairing simulator transitions.
+- Pairing simulator transitions and live-adapter contract behavior.
 - Reconnect retry behavior.
 - Settings and environment validation.
 - Secret non-disclosure.
@@ -329,20 +333,18 @@ When adding an integration or capability:
 
 ## Roadmap
 
-The next major milestones are:
+The remaining major milestones are:
 
-1. Admit an exact reviewed Baileys dependency or document why the simulator remains the selected adapter.
-2. Implement the Node gateway capability boundary and authenticated local IPC contract.
-3. Add Rust core process ownership for agent orchestration and durable task state.
-4. Add trusted identity aliases for phone-number JIDs and LIDs.
-5. Add native Google and NVIDIA provider adapters.
-6. Add selective conversation history and memory scopes.
-7. Add isolated workers with host-appropriate resource and network restrictions.
-8. Add independent supervision, restart recovery, diagnostics, and controlled repair.
-9. Add voice and persona as capabilities and presentation layers.
+1. Add Rust core process ownership for agent orchestration and durable task state.
+2. Add trusted identity aliases for phone-number JIDs and LIDs.
+3. Add native Google and NVIDIA provider adapters.
+4. Add selective conversation history and memory scopes.
+5. Add isolated workers with host-appropriate resource and network restrictions.
+6. Add independent supervision, restart recovery, diagnostics, and controlled repair.
+7. Add voice and persona as capabilities and presentation layers.
 
 Each milestone must be tested and documented before it is described as complete.
 
 ## Project status
 
-EMMA is a functioning local autonomous-agent foundation, not yet a production WhatsApp agent. The repository intentionally favors inspectable boundaries and truthful degraded behavior over pretending that simulated pairing, undocumented socket methods, or model output are real authorization or connectivity.
+EMMA is a functioning local autonomous-agent foundation with a real, explicitly activated WhatsApp transport. The autonomous model loop, identity enrollment, and Rust/supervisor phases remain bounded or incomplete; the repository intentionally does not present simulator status, undocumented socket methods, or model output as authorization or connectivity.

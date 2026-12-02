@@ -1,0 +1,59 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { BaileysAdapter } from '../apps/gateway/baileys.mjs';
+
+class Events {
+  constructor() { this.handlers = new Map(); }
+  on(name, fn) { this.handlers.set(name, [...(this.handlers.get(name) || []), fn]); }
+  off(name, fn) { this.handlers.set(name, (this.handlers.get(name) || []).filter(x => x !== fn)); }
+  async emit(name, payload) { for (const fn of this.handlers.get(name) || []) await fn(payload); }
+}
+
+async function setup({ registered = false, onMessage = null } = {}) {
+  const home = await mkdtemp(join(tmpdir(), 'emma-baileys-'));
+  const events = new Events(); let socket; let saved = 0;
+  const adapter = new BaileysAdapter({
+    home,
+    onMessage,
+    authStateLoader: async () => ({ state: { creds: { registered }, keys: {} }, saveCreds: async () => { saved += 1; } }),
+    socketFactory: () => {
+      socket = { ev: events, requestPairingCode: async () => '1234-5678', sendMessage: async (jid, content) => ({ key: { id: 'outbound-1', remoteJid: jid }, content }), logout: async () => {} };
+      queueMicrotask(() => events.emit('connection.update', { qr: 'redacted-qr' }));
+      return socket;
+    }
+  });
+  return { adapter, home, events, get socket() { return socket; }, get saved() { return saved; } };
+}
+
+test('live adapter requests pairing code without exposing raw QR state', async t => {
+  const fixture = await setup(); t.after(() => rm(fixture.home, { recursive: true, force: true }));
+  await fixture.adapter.initialize();
+  const pairing = await fixture.adapter.startFreshPairing({ phoneNumber: '15551234567' });
+  assert.deepEqual(pairing, { code: '1234-5678', expiresAt: pairing.expiresAt, mode: 'baileys' });
+  assert.equal(fixture.adapter.pendingPairingState().phoneNumber, '15551234567');
+  assert.equal(fixture.adapter.pendingPairingState().qr, undefined);
+});
+
+test('live adapter persists creds updates and normalizes notify messages', async t => {
+  const received = []; const fixture = await setup({ onMessage: message => received.push(message) }); t.after(() => rm(fixture.home, { recursive: true, force: true }));
+  await fixture.adapter.initialize();
+  await fixture.adapter.startFreshPairing({ phoneNumber: '15551234567' });
+  await fixture.events.emit('creds.update', { noise: 'not persisted in test' });
+  await fixture.adapter.handleMessages({ type: 'append', messages: [{ key: { remoteJid: 'chat', id: 'history' }, message: { conversation: 'ignore' } }] });
+  await fixture.adapter.handleMessages({ type: 'notify', messages: [{ key: { remoteJid: 'chat', id: 'in-1', fromMe: false }, message: { conversation: 'hello EMMA' }, messageTimestamp: 123 }] });
+  assert.equal(fixture.saved, 1);
+  assert.deepEqual(received, [{ messageId: 'in-1', chatId: 'chat', senderJid: 'chat', text: 'hello EMMA', timestamp: 123, rawType: 'notify' }]);
+});
+
+test('live adapter sends only through validated text dispatch', async t => {
+  const fixture = await setup(); t.after(() => rm(fixture.home, { recursive: true, force: true }));
+  await fixture.adapter.initialize();
+  await fixture.adapter.connect();
+  fixture.adapter.status = 'paired';
+  assert.deepEqual(await fixture.adapter.sendText('chat', 'safe response'), { messageId: 'outbound-1', accepted: true });
+  await fixture.adapter.disconnect();
+  await assert.rejects(fixture.adapter.sendText('chat', 'too late'), { code: 'SESSION_NOT_PAIRED' });
+});

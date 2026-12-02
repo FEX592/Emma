@@ -2,11 +2,11 @@
 
 ## Current project state
 
-`@whiskeysockets/baileys` is not installed or pinned in this repository. The live adapter is therefore unavailable and the gateway remains a simulator.
+`plogme@2.2.17` is installed and pinned in this repository. The live adapter is available through `apps/gateway/baileys.mjs` when `EMMA_WHATSAPP_MODE=live`; simulator mode remains the default when unset.
 
 ## Reference snapshot
 
-The official GitHub README currently warns of breaking changes in 7.x and directs users to the Baileys wiki and migration guide. The official installation documentation requires Node.js 20 or later. EMMA itself requires Node.js 22.13 or later, which satisfies that baseline, but this does not establish adapter compatibility.
+The installed package is a fork with its own release surface. Its npm metadata requires Node.js 20 or later. EMMA itself requires Node.js 22.13 or later, which satisfies that baseline. The exact tarball exports and adapter behavior are recorded in `docs/live-pairing-review.md`.
 
 When admitting a version, record:
 
@@ -19,4 +19,4 @@ When admitting a version, record:
 - OSV/npm audit result;
 - adapter capability allowlist and review date.
 
-Sources: <https://baileys.wiki/installation>, <https://github.com/WhiskeySockets/Baileys/blob/master/README.md>, <https://migrate-latest.whiskey.so/>.
+Sources: <https://www.npmjs.com/package/plogme>, <https://registry.npmjs.org/plogme/-/plogme-2.2.17.tgz>, <https://baileys.wiki/installation>.

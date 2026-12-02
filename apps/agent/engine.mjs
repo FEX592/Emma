@@ -111,10 +111,12 @@ If the goal is already answered, emit final. If a workspace write is needed, fir
 
 export class AgentRuntime {
   constructor({ store, settings, workspace, provider = null, maxSteps = MAX_STEPS } = {}) { this.store = store; this.settings = settings; this.workspace = workspace; this.provider = provider || new OpenAIProvider({ settings }); this.maxSteps = Math.min(MAX_STEPS, Math.max(1, maxSteps)); this.running = new Map(); }
-  async createTask({ goal, actorId = 'local-owner', actorRole = 'owner', conversationId = 'local-dashboard' }) {
+  async createTask({ goal, actorId = 'local-owner', actorRole = 'owner', conversationId = 'local-dashboard', initialMessage = null }) {
     if (typeof goal !== 'string' || goal.trim().length < 2 || goal.length > 4000) throw new AgentError('TASK_INVALID', 'Goal must be between 2 and 4,000 characters.');
     await mkdir(this.workspace, { recursive: true, mode: 0o700 });
-    const task = this.store.createTask({ goal: goal.trim(), actorId, actorRole, conversationId }); this.run(task.id).catch(() => {}); return task;
+    const task = this.store.createTask({ goal: goal.trim(), actorId, actorRole, conversationId });
+    if (initialMessage?.role && typeof initialMessage.content === 'string') this.store.addTaskMessage({ taskId: task.id, role: initialMessage.role, content: initialMessage.content });
+    this.run(task.id).catch(() => {}); return task;
   }
   async run(taskId, { approvedPlanHash = null } = {}) {
     if (this.running.has(taskId)) return this.running.get(taskId);

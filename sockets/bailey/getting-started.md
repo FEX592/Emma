@@ -2,7 +2,7 @@
 
 ## Official baseline
 
-The official installation guide says the package is published as `@whiskeysockets/baileys` and requires Node.js 20 or later. The repository README shows an ESM import using `makeWASocket` and warns that the 7.x line contains breaking changes.
+The supplied EMMA material selects the npm package `plogme@2.2.17`, which is a Baileys fork with an ESM `makeWASocket` import and Node.js 20 or later requirement. Read the exact installed types and README before using fork-specific features.
 
 ## EMMA admission procedure
 
@@ -13,4 +13,4 @@ The official installation guide says the package is published as `@whiskeysocket
 5. Run connect-time tests for outbound hosts, account operations, auth persistence, and event shapes.
 6. Register only capabilities that pass the tests.
 
-Sources: <https://baileys.wiki/installation>, <https://github.com/WhiskeySockets/Baileys/blob/master/README.md>.
+Sources: <https://www.npmjs.com/package/plogme>, <https://baileys.wiki/installation>, <https://github.com/WhiskeySockets/Baileys/blob/master/README.md>.

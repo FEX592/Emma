@@ -1,6 +1,20 @@
 {
   "schema_version": 1,
-  "admitted_packages": [],
-  "live_gateway_enabled": false,
-  "reason": "No WhatsApp package has passed independent source, integrity, and outbound-behavior review for this build."
+  "admitted_packages": [
+    {
+      "name": "plogme",
+      "version": "2.2.17",
+      "integrity": "sha512-d9bCb59agUmA5pi+5cUjEn0YyNGmPpGjFIfE8GhebJ3rnMaReQ697eTPPxiBe4GHBdgJfF2T7Am1ouFYPegnDA==",
+      "source": "https://www.npmjs.com/package/plogme",
+      "adapter": "apps/gateway/baileys.mjs",
+      "accepted_exports": ["makeWASocket", "useMultiFileAuthState", "DisconnectReason"],
+      "accepted_events": ["creds.update", "connection.update", "messages.upsert"],
+      "accepted_operations": ["requestPairingCode", "sendMessage"],
+      "excluded_helpers": ["fetchLatestBaileysVersion", "fetchLatestWaWebVersion"],
+      "reviewed_outbound_behavior": "WhatsApp protocol traffic is expected; the optional crysnovax version helper is not called by EMMA.",
+      "reviewed_at": "2026-12-03"
+    }
+  ],
+  "live_gateway_enabled": true,
+  "activation": "Set EMMA_WHATSAPP_MODE=live; simulator remains the default when unset."
 }

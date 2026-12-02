@@ -2,7 +2,8 @@ import { createServer as httpCreateServer } from 'node:http';
 import { readFile, stat } from 'node:fs/promises';
 import { extname, resolve, sep } from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { PairingCoordinator, PairingError } from '../gateway/pairing.mjs';
+import { PairingCoordinator, PairingError, SimulatorAdapter } from '../gateway/pairing.mjs';
+import { BaileysAdapter } from '../gateway/baileys.mjs';
 import { Store } from './lib/store.mjs';
 import { redact, safeError, newSessionSecret, cookieValue, constantTimeEqual } from './lib/security.mjs';
 import { DEFAULT_SETTINGS, validateSettings } from './lib/settings.mjs';
@@ -43,12 +44,34 @@ export async function createApp({ home, publicDir = resolve('public'), host = '1
   if (remote && !allowRemote) throw new Error('Non-loopback bind refused. Set EMMA_ALLOW_REMOTE=1 only behind trusted authentication and TLS.');
   const actualHome = home || process.env.EMMA_HOME || resolve(process.env.HOME || '.', '.emma');
   const store = providedStore || await new Store(resolve(actualHome, 'data', 'emma.sqlite')).open();
-  const pairing = new PairingCoordinator({ store, adapter });
+  let agent;
+  const handleInbound = async message => {
+    if (!agent || !selectedAdapter?.sendText) return;
+    const task = await agent.createTask({ goal: message.text, actorId: `whatsapp:${message.senderJid}`, actorRole: 'unknown-user', conversationId: message.chatId, initialMessage: { role: 'user', content: message.text } });
+    const deadline = Date.now() + 120_000;
+    while (Date.now() < deadline) {
+      const current = store.getTask(task.id);
+      if (current?.status === 'completed') { await selectedAdapter.sendText(message.chatId, current.result); return; }
+      if (['failed', 'waiting_for_approval'].includes(current?.status)) return;
+      await new Promise(resolveSleep => setTimeout(resolveSleep, 250));
+    }
+    store.diagnostic({ level: 'warn', code: 'WHATSAPP_AGENT_TIMEOUT', summary: 'An inbound WhatsApp task exceeded the response wait limit.', correlationId: task.id });
+  };
+  const onGatewayState = snapshot => {
+    if (!snapshot?.state || !['unpaired', 'reconnecting', 'paired', 'logged_out', 'failed'].includes(snapshot.state)) return;
+    store.setPairing({ state: snapshot.state, mode: snapshot.adapter, sessionHint: snapshot.state === 'paired' ? 'Live WhatsApp session connected.' : null, lastErrorCode: snapshot.lastErrorCode || null });
+  };
+  const selectedAdapter = adapter || (process.env.EMMA_WHATSAPP_MODE === 'live' ? new BaileysAdapter({ home: actualHome, onMessage: message => handleInbound(message), onState: onGatewayState }) : new SimulatorAdapter());
+  if (selectedAdapter.liveIntegration && selectedAdapter.onMessage !== undefined) selectedAdapter.onMessage = message => handleInbound(message);
+  if (selectedAdapter.liveIntegration && selectedAdapter.onState !== undefined) selectedAdapter.onState = onGatewayState;
+  if (selectedAdapter.initialize) await selectedAdapter.initialize();
+  if (selectedAdapter.liveIntegration && selectedAdapter.state?.().state === 'paired' && store.getPairing().state === 'unpaired') store.setPairing({ state: 'paired', mode: selectedAdapter.kind, sessionHint: 'Saved WhatsApp session loaded.' });
+  const pairing = new PairingCoordinator({ store, adapter: selectedAdapter });
   const localSession = newSessionSecret();
   const envFile = resolve(actualHome, '.env');
   const configuredSettings = store.getSettings();
   let settings = configuredSettings.runtime ? validateSettings(configuredSettings.runtime) : { ...DEFAULT_SETTINGS };
-  const agent = new AgentRuntime({ store, settings, workspace: resolve(actualHome, 'workspace') });
+  agent = new AgentRuntime({ store, settings, workspace: resolve(actualHome, 'workspace') });
   const server = httpCreateServer(async (req, res) => {
     const correlationId = randomUUID();
     try {
@@ -64,8 +87,8 @@ export async function createApp({ home, publicDir = resolve('public'), host = '1
         const cookie = cookieValue(req.headers.cookie, 'emma.local');
         if (!constantTimeEqual(cookie, localSession)) return send(res, 403, { error: { code: 'LOCAL_SESSION_REQUIRED', summary: 'Open the dashboard first.' } });
       }
-      if (req.method === 'GET' && url.pathname === '/api/health') return send(res, 200, { ok: true, service: 'emma-control-plane', version: '0.1.0', storage: 'sqlite', pairingAdapter: pairing.adapter.kind, liveIntegration: false, host, port, remoteBindWarning: remote });
-      if (isApi && req.method === 'GET' && url.pathname === '/api/status') return send(res, 200, { service: 'healthy', pairing: pairing.state(), settingsUpdatedAt: store.getSetting('runtimeUpdatedAt') || null, capabilities: [{ id: 'whatsapp.pair', availability: 'simulator-only', effects: ['session-state-demo'] }, { id: 'agent.tasks', availability: 'local-provider-dependent', effects: ['workspace-read', 'workspace-write-with-approval'] }, { id: 'provider.configure', availability: 'settings-only' }], warnings: [pairing.adapter.kind === 'simulator' ? 'Demo mode: no WhatsApp session or account is connected.' : 'Live adapter is not verified.', remote ? 'Remote bind is enabled; do not expose this server publicly.' : null].filter(Boolean) });
+      if (req.method === 'GET' && url.pathname === '/api/health') return send(res, 200, { ok: true, service: 'emma-control-plane', version: '0.1.0', storage: 'sqlite', pairingAdapter: pairing.adapter.kind, liveIntegration: Boolean(pairing.adapter.liveIntegration), host, port, remoteBindWarning: remote });
+      if (isApi && req.method === 'GET' && url.pathname === '/api/status') return send(res, 200, { service: 'healthy', pairing: pairing.state(), settingsUpdatedAt: store.getSetting('runtimeUpdatedAt') || null, capabilities: [{ id: 'whatsapp.pair', availability: pairing.adapter.liveIntegration ? 'live' : 'simulator-only', effects: pairing.adapter.liveIntegration ? ['whatsapp-account-link', 'whatsapp-messaging'] : ['session-state-demo'] }, { id: 'agent.tasks', availability: 'local-provider-dependent', effects: ['workspace-read', 'workspace-write-with-approval'] }, { id: 'provider.configure', availability: 'settings-only' }], warnings: [pairing.adapter.liveIntegration ? 'Live mode: WhatsApp auth state stays on this machine and is never returned by the API.' : 'Demo mode: no WhatsApp session or account is connected.', remote ? 'Remote bind is enabled; do not expose this server publicly.' : null].filter(Boolean) });
       if (isApi && req.method === 'GET' && url.pathname === '/api/agent/tasks') return send(res, 200, { tasks: store.listTasks() });
       if (isApi && req.method === 'POST' && url.pathname === '/api/agent/tasks') {
         const body = await bodyJson(req); const task = await agent.createTask({ goal: body.goal, actorId: body.actorId || 'local-owner', actorRole: body.actorRole || 'owner', conversationId: body.conversationId || 'local-dashboard' });
@@ -80,10 +103,11 @@ export async function createApp({ home, publicDir = resolve('public'), host = '1
       if (isApi && req.method === 'POST' && approveMatch) {
         const body = await bodyJson(req); const task = await agent.approve(approveMatch[1], String(body.planHash || '')); return send(res, 202, { task });
       }
-      if (isApi && req.method === 'GET' && url.pathname === '/api/pairing') return send(res, 200, { ...pairing.state(), pairing: pairing.pendingDemoPairing() });
+      if (isApi && req.method === 'GET' && url.pathname === '/api/pairing') return send(res, 200, { ...pairing.state(), pairing: pairing.pendingPairingState() });
       if (isApi && req.method === 'POST' && url.pathname === '/api/pairing/start') {
-        const result = await pairing.startFresh();
-        store.audit({ action: 'pairing.demo.start', correlationId, details: { mode: 'simulator' } });
+        const body = await bodyJson(req);
+        const result = await pairing.startFresh({ phoneNumber: String(body.phoneNumber || '').replace(/\D/g, '') });
+        store.audit({ action: pairing.adapter.liveIntegration ? 'pairing.live.start' : 'pairing.demo.start', correlationId, details: { mode: pairing.adapter.kind } });
         return send(res, 200, result);
       }
       if (isApi && req.method === 'POST' && url.pathname === '/api/pairing/complete-demo') {
@@ -95,7 +119,7 @@ export async function createApp({ home, publicDir = resolve('public'), host = '1
       }
       if (isApi && req.method === 'POST' && url.pathname === '/api/pairing/reconnect') {
         const state = await pairing.reconnect();
-        store.audit({ action: 'pairing.demo.reconnect', correlationId, details: { mode: 'simulator' } });
+        store.audit({ action: 'pairing.reconnect', correlationId, details: { mode: pairing.adapter.kind } });
         return send(res, 200, state);
       }
       if (isApi && req.method === 'POST' && url.pathname === '/api/pairing/simulate-disconnect') {
@@ -108,7 +132,7 @@ export async function createApp({ home, publicDir = resolve('public'), host = '1
         const body = await bodyJson(req);
         if (body.confirm !== 'RESET SESSION') return send(res, 400, { error: { code: 'RESET_CONFIRMATION_REQUIRED', summary: 'Confirm by sending exactly “RESET SESSION”.' } });
         const state = await pairing.reset();
-        store.audit({ action: 'pairing.reset', correlationId, details: { mode: 'simulator' } });
+        store.audit({ action: 'pairing.reset', correlationId, details: { mode: pairing.adapter.kind } });
         return send(res, 200, state);
       }
       if (isApi && req.method === 'GET' && url.pathname === '/api/settings') return send(res, 200, settings);

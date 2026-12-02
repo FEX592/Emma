@@ -4,6 +4,6 @@ This directory is EMMA's reference library for socket integrations. It contains 
 
 ## Current status
 
-Baileys is documented under `sockets/bailey/`. This checkout does **not** currently install or pin `@whiskeysockets/baileys`, so no live Baileys operation is advertised as available. The references below are a compatibility baseline sourced from the official Baileys documentation and repository, checked 2026-12-02. Before enabling an adapter, pin an exact package version, inspect its lockfile and dependency lifecycle, compare the installed exports/types with these references, and run the gateway admission tests.
+Baileys is documented under `sockets/bailey/`. This checkout installs and pins `plogme@2.2.17`, the fork selected by the supplied EMMA material. The references below are a compatibility baseline assembled from upstream Baileys documentation, the plogme npm tarball, and installed exports/types. The live adapter is enabled only with `EMMA_WHATSAPP_MODE=live`; simulator mode remains the default for tests.
 
 Read `bailey/version-compatibility.md` first. Then read only the operation-specific document needed for a task. Documentation never authorizes an operation by itself.
