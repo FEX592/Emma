@@ -101,16 +101,24 @@ If WSL is not installed, run this in **Windows PowerShell as Administrator**, th
 wsl --install -d Ubuntu
 ```
 
-Open the installed Ubuntu distribution and run the native Linux commands above inside the WSL terminal. Keep the repository and EMMA runtime inside the Linux filesystem, such as `~/emma` and `~/.emma`, rather than under `/mnt/c`, for better filesystem and permission behavior:
+Open the installed Ubuntu distribution and run this complete block inside the WSL terminal. It installs Git, Node.js, Corepack, and the pinned pnpm version; no separate Windows Node.js installation is required:
 
 ```sh
-mkdir -p "$HOME/src"
-cd "$HOME/src"
-git clone https://github.com/FEX592/Emma.git emma
-cd emma
+sudo apt update
+sudo apt install -y git curl ca-certificates build-essential
+curl -fsSL https://raw.githubusercontent.com/nvm-sh/nvm/v0.40.3/install.sh | bash
+source "$HOME/.nvm/nvm.sh"
+nvm install 22.13.0
+nvm alias default 22.13.0
+nvm use 22.13.0
+corepack enable
+corepack prepare pnpm@11.25.0 --activate
+git --version
+node --version
+pnpm --version
 ```
 
-If WSL is already installed, confirm that the distribution is using WSL 2 from PowerShell with `wsl -l -v`. Convert it if necessary with `wsl --set-version Ubuntu 2`, replacing `Ubuntu` with the exact distribution name shown on your machine.
+The final commands must report Git successfully, Node.js `v22.13.0` or newer, and pnpm `11.25.0`. Keep the repository and EMMA runtime inside the Linux filesystem, such as `~/emma` and `~/.emma`, rather than under `/mnt/c`, for better filesystem and permission behavior. If WSL is already installed, confirm that the distribution is using WSL 2 from PowerShell with `wsl -l -v`; convert it if necessary with `wsl --set-version Ubuntu 2`, replacing `Ubuntu` with the exact distribution name shown on your machine.
 
 ### Install prerequisites in Termux with `proot-distro`
 
@@ -124,16 +132,24 @@ proot-distro install ubuntu
 proot-distro login ubuntu
 ```
 
-After entering the Ubuntu shell, run the native Linux prerequisite commands above. Then clone EMMA into the Linux home directory, not Termux's shared storage:
+After entering the Ubuntu shell, run this complete block. It installs Git, Node.js, Corepack, and the pinned pnpm version inside Ubuntu; do not install Node.js or pnpm only in the outer Termux shell:
 
 ```sh
-mkdir -p "$HOME/src"
-cd "$HOME/src"
-git clone https://github.com/FEX592/Emma.git emma
-cd emma
+apt update
+apt install -y git curl ca-certificates build-essential
+curl -fsSL https://raw.githubusercontent.com/nvm-sh/nvm/v0.40.3/install.sh | bash
+source "$HOME/.nvm/nvm.sh"
+nvm install 22.13.0
+nvm alias default 22.13.0
+nvm use 22.13.0
+corepack enable
+corepack prepare pnpm@11.25.0 --activate
+git --version
+node --version
+pnpm --version
 ```
 
-If `sudo` is unavailable inside the proot distribution, omit `sudo`; the default proot login is usually already root. Keep the terminal session open while EMMA is running. Android may suspend or kill Termux in the background, so use a device power-management exemption if you need the gateway to remain connected. Pairing and reconnect behavior still depend on the phone and the Android host staying online.
+The final commands must report Git successfully, Node.js `v22.13.0` or newer, and pnpm `11.25.0`. Clone EMMA into the Linux home directory, not Termux's shared storage. Keep the terminal session open while EMMA is running. Android may suspend or kill Termux in the background, so use a device power-management exemption if you need the gateway to remain connected. Pairing and reconnect behavior still depend on the phone and the Android host staying online.
 
 Clone and start:
 
