@@ -73,6 +73,68 @@ Requirements:
 - Corepack or pnpm 11.25.0.
 - A configured provider key for live model tasks.
 
+### Install prerequisites on native Linux
+
+The system package version of Node.js is often too old for EMMA. The following example uses `nvm` so the required Node.js version is isolated to your user account. Run it in your normal terminal, not as `root`:
+
+```sh
+sudo apt update
+sudo apt install -y git curl ca-certificates build-essential
+curl -fsSL https://raw.githubusercontent.com/nvm-sh/nvm/v0.40.3/install.sh | bash
+source "$HOME/.nvm/nvm.sh"
+nvm install 22.13.0
+nvm alias default 22.13.0
+nvm use 22.13.0
+corepack enable
+corepack prepare pnpm@11.25.0 --activate
+node --version
+pnpm --version
+```
+
+The final commands must report Node.js `v22.13.0` or newer and pnpm `11.25.0`. If `nvm` or `pnpm` is not found after opening a new terminal, run `source "$HOME/.nvm/nvm.sh"` once or start a new shell. On Fedora, Arch, Alpine, or another distribution, install the equivalent `git`, `curl`, certificate, and compiler packages with that distribution's package manager, then use the same `nvm` and Corepack commands.
+
+### Install prerequisites on WSL 2
+
+If WSL is not installed, run this in **Windows PowerShell as Administrator**, then restart Windows when prompted:
+
+```powershell
+wsl --install -d Ubuntu
+```
+
+Open the installed Ubuntu distribution and run the native Linux commands above inside the WSL terminal. Keep the repository and EMMA runtime inside the Linux filesystem, such as `~/emma` and `~/.emma`, rather than under `/mnt/c`, for better filesystem and permission behavior:
+
+```sh
+mkdir -p "$HOME/src"
+cd "$HOME/src"
+git clone https://github.com/FEX592/Emma.git emma
+cd emma
+```
+
+If WSL is already installed, confirm that the distribution is using WSL 2 from PowerShell with `wsl -l -v`. Convert it if necessary with `wsl --set-version Ubuntu 2`, replacing `Ubuntu` with the exact distribution name shown on your machine.
+
+### Install prerequisites in Termux with `proot-distro`
+
+Do not install or run EMMA directly in the outer Termux environment. Install a supported Linux distribution and run EMMA inside it. In Termux:
+
+```sh
+pkg update
+pkg upgrade -y
+pkg install -y proot-distro
+proot-distro install ubuntu
+proot-distro login ubuntu
+```
+
+After entering the Ubuntu shell, run the native Linux prerequisite commands above. Then clone EMMA into the Linux home directory, not Termux's shared storage:
+
+```sh
+mkdir -p "$HOME/src"
+cd "$HOME/src"
+git clone https://github.com/FEX592/Emma.git emma
+cd emma
+```
+
+If `sudo` is unavailable inside the proot distribution, omit `sudo`; the default proot login is usually already root. Keep the terminal session open while EMMA is running. Android may suspend or kill Termux in the background, so use a device power-management exemption if you need the gateway to remain connected. Pairing and reconnect behavior still depend on the phone and the Android host staying online.
+
 Clone and start:
 
 ```sh
