@@ -5,9 +5,18 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createApp } from '../apps/server/server.mjs';
 
+class LiveAdapterFixture {
+  kind='baileys'; liveIntegration=true;
+  async initialize() { return {state:'unpaired'}; }
+  async startFreshPairing() { return {code:'ABCD1234',expiresAt:new Date(Date.now()+60_000).toISOString(),mode:this.kind}; }
+  pendingPairingState() { return null; }
+  async reconnect() { return {sessionHint:'WhatsApp session reconnected.'}; }
+  async disconnect() {}
+}
+
 async function serve(t) {
   const home=await mkdtemp(join(tmpdir(),'emma-api-'));
-  const app=await createApp({home,host:'127.0.0.1',port:0});
+  const app=await createApp({home,host:'127.0.0.1',port:0,adapter:new LiveAdapterFixture()});
   await new Promise(resolve=>app.server.listen(0,'127.0.0.1',resolve));
   const port=app.server.address().port; const base=`http://127.0.0.1:${port}`;
   const page=await fetch(base); const cookie=page.headers.get('set-cookie').split(';')[0];
@@ -25,16 +34,12 @@ test('health is readable; dashboard data requires local session; cross-origin ch
   assert.equal(response.status,403);
 });
 
-test('pairing API completes demo flow and reset requires exact confirmation',async t=>{
+test('pairing API uses live adapter and reset requires exact confirmation',async t=>{
   const {call}=await serve(t);
-  const start=await call('/api/pairing/start',{method:'POST',body:{}}); assert.equal(start.status,200);
-  const pairing=await start.json(); assert.equal(pairing.pairing.mode,'simulator');
+  const start=await call('/api/pairing/start',{method:'POST',body:{phoneNumber:'15551234567'}}); assert.equal(start.status,200);
+  const pairing=await start.json(); assert.equal(pairing.pairing.mode,'baileys');
   const refreshed=await call('/api/pairing');
   assert.equal((await refreshed.json()).pairing.code,pairing.pairing.code);
-  const wrongCode=await call('/api/pairing/complete-demo',{method:'POST',body:{code:'WRONG-CODE'}}); assert.equal(wrongCode.status,400);
-  assert.equal((await wrongCode.json()).error.code,'PAIRING_CODE_INVALID');
-  const complete=await call('/api/pairing/complete-demo',{method:'POST',body:{code:pairing.pairing.code}}); assert.equal(complete.status,200);
-  assert.equal((await complete.json()).state,'paired');
   const badReset=await call('/api/pairing',{method:'DELETE',body:{confirm:'yes'}}); assert.equal(badReset.status,400);
   const goodReset=await call('/api/pairing',{method:'DELETE',body:{confirm:'RESET SESSION'}}); assert.equal(goodReset.status,200);
   assert.equal((await goodReset.json()).state,'unpaired');
@@ -42,7 +47,7 @@ test('pairing API completes demo flow and reset requires exact confirmation',asy
 
 test('provider key can be saved and removed without returning its value',async t=>{
   const {call}=await serve(t);
-  const testValue='integration-demo-secret-value-123456';
+  const testValue='integration-secret-value-123456';
   const response=await call('/api/env/OPENAI_API_KEY',{method:'PUT',body:{value:testValue}});
   assert.equal(response.status,200);
   const result=await response.json();

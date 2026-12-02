@@ -12,7 +12,7 @@ function messageText(message) {
 
 export class BaileysAdapter {
   constructor({ home, onMessage = null, onState = null, logger = undefined, socketFactory = makeWASocket, authStateLoader = useMultiFileAuthState } = {}) {
-    this.kind = 'baileys'; this.liveIntegration = true; this.home = resolve(home); this.authDir = resolve(this.home, 'auth', 'baileys'); this.onMessage = onMessage; this.onState = onState; this.logger = logger; this.socketFactory = socketFactory; this.authStateLoader = authStateLoader; this.sock = null; this.authState = null; this.saveCreds = null; this.status = 'unpaired'; this.lastErrorCode = null; this.pendingPairing = null; this.connecting = null; this.reconnectTimer = null; this.stopped = false;
+    this.kind = 'baileys'; this.liveIntegration = true; this.home = resolve(home); this.authDir = resolve(this.home, 'auth', 'baileys'); this.onMessage = onMessage; this.onState = onState; this.logger = logger; this.socketFactory = socketFactory; this.authStateLoader = authStateLoader; this.sock = null; this.authState = null; this.saveCreds = null; this.status = 'unpaired'; this.lastErrorCode = null; this.pendingPairing = null; this.connecting = null; this.reconnectTimer = null; this.connectionWaiters = new Set(); this.stopped = false;
   }
 
   async initialize() {
@@ -42,13 +42,29 @@ export class BaileysAdapter {
     if (qr && this.pendingPairing && !this.pendingPairing.code && this.pendingPairing.phoneNumber) {
       try { this.pendingPairing.code = await this.sock.requestPairingCode(this.pendingPairing.phoneNumber); this.pendingPairing.expiresAt = new Date(Date.now() + 120_000).toISOString(); } catch (error) { this.lastErrorCode = 'PAIRING_CODE_REQUEST_FAILED'; this.status = 'failed'; }
     }
-    if (connection === 'open') { this.status = 'paired'; this.lastErrorCode = null; if (this.pendingPairing) this.pendingPairing = null; }
+    if (connection === 'open') { this.status = 'paired'; this.lastErrorCode = null; if (this.pendingPairing) this.pendingPairing = null; this.settleConnectionWaiters(null, this.state()); }
     if (connection === 'close') {
+      if (this.stopped) { this.status = this.authState?.creds?.registered ? 'reconnecting' : 'unpaired'; this.emitState(); return; }
       const code = statusCode(lastDisconnect?.error); this.lastErrorCode = code === DisconnectReason.loggedOut ? 'LOGGED_OUT' : `BAILEYS_${code || 'CONNECTION_CLOSED'}`;
       if (code === DisconnectReason.loggedOut || code === DisconnectReason.connectionReplaced || code === DisconnectReason.forbidden) this.status = 'logged_out';
       else { this.status = 'reconnecting'; if (!this.stopped && TRANSIENT_CODES.has(code)) this.scheduleReconnect(); else this.status = 'failed'; }
+      this.settleConnectionWaiters(Object.assign(new Error('WhatsApp connection closed before becoming ready.'), { code: this.lastErrorCode, retryable: this.status === 'reconnecting' }));
     }
     if (connection === 'open' || connection === 'close') this.emitState();
+  }
+
+  settleConnectionWaiters(error, state = null) {
+    for (const waiter of this.connectionWaiters) { clearTimeout(waiter.timer); error ? waiter.reject(error) : waiter.resolve(state); }
+    this.connectionWaiters.clear();
+  }
+
+  waitForConnection(timeoutMs = 30_000) {
+    if (this.status === 'paired') return Promise.resolve(this.state());
+    return new Promise((resolve, reject) => {
+      const waiter = { resolve, reject, timer: null };
+      waiter.timer = setTimeout(() => { this.connectionWaiters.delete(waiter); reject(Object.assign(new Error('Timed out waiting for WhatsApp to reconnect.'), { code: 'NETWORK_TIMEOUT', retryable: true })); }, timeoutMs);
+      this.connectionWaiters.add(waiter);
+    });
   }
 
   scheduleReconnect() { clearTimeout(this.reconnectTimer); this.reconnectTimer = setTimeout(() => { this.reconnectTimer = null; this.connect().catch(() => {}); }, 1000); }
@@ -70,9 +86,10 @@ export class BaileysAdapter {
     return { code: this.pendingPairing.code, expiresAt: this.pendingPairing.expiresAt, mode: 'baileys' };
   }
 
-  pendingPairingState() { return this.pendingPairing && Date.parse(this.pendingPairing.expiresAt) > Date.now() ? { ...this.pendingPairing } : null; }
+  pendingPairingState() { return this.pendingPairing && Date.parse(this.pendingPairing.expiresAt) > Date.now() ? { code: this.pendingPairing.code, expiresAt: this.pendingPairing.expiresAt, mode: this.kind } : null; }
   async completePairing() { return { sessionHint: 'Waiting for the phone to confirm the Baileys pairing code.' }; }
-  async reconnect() { await this.connect(); return { sessionHint: 'Baileys session reconnected.' }; }
+  async reconnect() { this.stopped = false; await this.connect(); await this.waitForConnection(); return { sessionHint: 'WhatsApp session reconnected.' }; }
   async sendText(jid, text) { if (!this.sock || this.status !== 'paired') throw Object.assign(new Error('Baileys session is not connected.'), { code: 'SESSION_NOT_PAIRED' }); const result = await this.sock.sendMessage(jid, { text }); return { messageId: result?.key?.id || null, accepted: true }; }
-  async disconnect() { this.stopped = true; clearTimeout(this.reconnectTimer); this.reconnectTimer = null; if (this.sock) { try { await this.sock.logout(); } catch {} } this.sock = null; await rm(this.authDir, { recursive: true, force: true }); await mkdir(this.authDir, { recursive: true, mode: 0o700 }); await chmod(this.authDir, 0o700).catch(() => {}); this.authState = null; this.saveCreds = null; this.pendingPairing = null; this.status = 'logged_out'; }
+  async shutdown() { this.stopped = true; clearTimeout(this.reconnectTimer); this.reconnectTimer = null; this.settleConnectionWaiters(Object.assign(new Error('The EMMA process is shutting down.'), { code: 'SHUTTING_DOWN' })); const socket = this.sock; this.sock = null; if (socket) { try { socket.end(); } catch {} } this.status = this.authState?.creds?.registered ? 'reconnecting' : 'unpaired'; }
+  async disconnect() { this.stopped = true; clearTimeout(this.reconnectTimer); this.reconnectTimer = null; this.settleConnectionWaiters(Object.assign(new Error('WhatsApp session was reset.'), { code: 'LOGGED_OUT' })); if (this.sock) { try { await this.sock.logout(); } catch {} } this.sock = null; await rm(this.authDir, { recursive: true, force: true }); await mkdir(this.authDir, { recursive: true, mode: 0o700 }); await chmod(this.authDir, 0o700).catch(() => {}); this.authState = null; this.saveCreds = null; this.pendingPairing = null; this.status = 'logged_out'; }
 }

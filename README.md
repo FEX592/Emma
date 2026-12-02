@@ -1,6 +1,6 @@
 # EMMA
 
-EMMA is a local-first autonomous-agent control plane. The current repository provides a working bounded Node.js agent runtime, a browser dashboard, a persistent task store, a safe project workspace, and a WhatsApp gateway that can run the documented `plogme` live adapter or an explicit simulator.
+EMMA is a local-first autonomous-agent control plane. The current repository provides a working bounded Node.js agent runtime, a browser dashboard, a persistent task store, a safe project workspace, and a WhatsApp gateway that requires the documented `plogme` live adapter at runtime.
 
 EMMA is designed around a larger hybrid architecture:
 
@@ -17,7 +17,7 @@ WhatsApp / local dashboard
    controlled workspace and workers
 ```
 
-The hybrid Rust core, authenticated IPC, supervisor, full identity enrollment, isolated generated-code workers, memory system, voice, and self-repair are not yet complete. The live WhatsApp transport is implemented as an explicitly activated Node gateway, but the larger autonomous identity and supervision architecture is not yet production-ready.
+The hybrid Rust core, authenticated IPC, supervisor, full identity enrollment, isolated generated-code workers, memory system, voice, and self-repair are not yet complete. The live WhatsApp transport is implemented in the Node gateway and required at runtime; the larger autonomous identity and supervision architecture is not yet production-ready.
 
 ## Current capabilities
 
@@ -34,13 +34,12 @@ The current build includes:
 - Same-origin local dashboard protection and loopback-first binding.
 - Secret storage in a private `.env` file with `0600` permissions.
 - A live `plogme@2.2.17` WhatsApp adapter with pairing-code authentication, auth persistence, reconnect handling, inbound text normalization, and outbound text dispatch.
-- A simulator-backed pairing state machine for deterministic tests and local development.
 - A versioned EMMA operating prompt loaded by the agent runtime.
 - A Baileys reference library under `sockets/bailey/`.
 
-## WhatsApp modes
+## WhatsApp runtime
 
-The exact dependency documented by the supplied EMMA material is installed and pinned as `plogme@2.2.17`. The simulator remains the default when `EMMA_WHATSAPP_MODE` is unset. Set `EMMA_WHATSAPP_MODE=live` to load the real gateway, use the dashboard's phone-number pairing flow, receive inbound WhatsApp text messages, and dispatch validated outbound text responses.
+The exact dependency documented by the supplied EMMA material is installed and pinned as `plogme@2.2.17`. The live gateway is a required runtime dependency: EMMA uses the dashboard's phone-number pairing flow, receives inbound WhatsApp text messages, and dispatches validated outbound text responses. Mocked adapters may be used for deterministic tests; those tests do not establish account-side connectivity.
 
 The live adapter owns the socket and auth files. It never returns the raw socket, auth state, QR data, or private keys to the agent, model, browser API, SQLite diagnostics, or logs. The review and exact integrity are recorded in [`docs/live-pairing-review.md`](docs/live-pairing-review.md) and [`config/accepted-library-behaviors.json`](config/accepted-library-behaviors.json). A changed package version requires a new review.
 
@@ -70,7 +69,7 @@ Requirements:
 
 - Node.js 22.13.0 or newer.
 - Git.
-- Corepack or pnpm 11.25.0.
+- pnpm 11.25.0 (installed directly with npm).
 - A configured provider key for live model tasks.
 
 ### Install prerequisites on native Linux
@@ -100,7 +99,7 @@ If WSL is not installed, run this in **Windows PowerShell as Administrator**, th
 wsl --install -d Ubuntu
 ```
 
-Open the installed Ubuntu distribution and run this complete block inside the WSL terminal. It installs Git, Node.js, Corepack, and the pinned pnpm version; no separate Windows Node.js installation is required:
+Open the installed Ubuntu distribution and run this complete block inside the WSL terminal. It installs Git, Node.js, and the pinned pnpm version; no separate Windows Node.js installation is required:
 
 ```sh
 sudo apt update
@@ -188,10 +187,10 @@ The default runtime directory is `~/.emma`. Change it before startup:
 EMMA_HOME="$HOME/.emma" EMMA_PORT=3001 ./run.sh
 ```
 
-To use the real documented WhatsApp adapter instead of the simulator, start with:
+Start EMMA (the live WhatsApp adapter is always used):
 
 ```sh
-EMMA_WHATSAPP_MODE=live EMMA_HOME="$HOME/.emma" ./run.sh
+EMMA_HOME="$HOME/.emma" ./run.sh
 ```
 
 Open the local dashboard, enter the phone number with country code and digits only, and select **Start live pairing**. Enter the returned code in WhatsApp on the phone. The code is a secret and must not be pasted into chat, prompts, logs, screenshots, or Git. Existing auth state is reused automatically; reset is an explicit logout/unlink operation.
@@ -202,7 +201,7 @@ Supported runtime variables:
 - `EMMA_PORT`: port from `1024` through `65535`; defaults to `3000`.
 - `EMMA_HOST`: bind host; defaults to `127.0.0.1`.
 - `EMMA_ALLOW_REMOTE=1`: explicitly permits non-loopback binding.
-- `EMMA_WHATSAPP_MODE=live`: enables the real `plogme@2.2.17` adapter. When unset, the simulator is used.
+- The live `plogme@2.2.17` adapter is required; there is no runtime mode switch.
 
 Remote binding is not safe for public exposure. The dashboard has no authentication suitable for an untrusted network and should not be published without a separate authenticated and encrypted access layer.
 
@@ -216,9 +215,9 @@ Shows service health, gateway state, recent redacted diagnostics, and audit acti
 
 ### WhatsApp gateway
 
-In live mode, enter the WhatsApp phone number with country code and digits only, start pairing, and enter the displayed pairing code in WhatsApp on the phone. EMMA persists the session under `$EMMA_HOME/auth/baileys`, reconnects recoverable sessions, ignores history backfill for the inbound agent path, and exposes only normalized text and validated outbound operations across the gateway boundary.
+Enter the WhatsApp phone number with country code and digits only, start pairing, and enter the displayed pairing code in WhatsApp on the phone. EMMA persists the session under `$EMMA_HOME/auth/baileys`, reconnects recoverable sessions, ignores history backfill for the inbound agent path, and exposes only normalized text and validated outbound operations across the gateway boundary.
 
-In simulator mode, the dashboard exercises fresh pairing, completion, reconnect, simulated disconnect, and reset without contacting WhatsApp. Simulator status is never evidence of a linked WhatsApp account.
+The adapter must confirm a linked session before EMMA reports WhatsApp connectivity. Automated tests use mocked adapter behavior where account credentials or live WhatsApp access are unavailable.
 
 ### Agent workspace
 
@@ -234,13 +233,13 @@ Tasks that require a workspace write pause at `waiting_for_approval`. The approv
 
 ### Runtime settings and provider keys
 
-Runtime settings include provider, model ID, endpoint, request timeout, retry limit, and voice toggle metadata. The currently executable provider adapters are:
+Runtime settings include provider, model ID, endpoint, request timeout, and retry limit. Voice is not an implemented capability. The currently executable provider adapters are:
 
 - `openai`: OpenAI Chat Completions with typed proposal tool calling.
 - `anthropic`: Anthropic Messages API.
 - `custom`: custom OpenAI-compatible endpoint.
 
-Google and NVIDIA are accepted as configuration metadata for roadmap compatibility, but their native adapters are not implemented. Agent tasks fail closed with `PROVIDER_UNSUPPORTED` rather than routing them through the wrong API.
+Google and NVIDIA are not supported providers and have no executable adapter. Do not configure or present them as available. Unsupported provider selections fail closed with `PROVIDER_UNSUPPORTED`. The implemented provider adapters are OpenAI Chat Completions, Anthropic Messages, and custom OpenAI-compatible endpoints.
 
 Provider keys are stored in `$EMMA_HOME/.env` with restrictive permissions. The dashboard shows only configured/not-configured status and never returns a saved value. Do not paste a key into a task goal, workspace file, prompt, issue, screenshot, or log.
 
@@ -355,7 +354,7 @@ These controls do not provide OS-level isolation for arbitrary generated code. G
 emma/
 ├── apps/
 │   ├── agent/              bounded Node agent runtime
-│   ├── gateway/            live plogme adapter, pairing coordinator, simulator
+│   ├── gateway/            required live plogme adapter and pairing coordinator
 │   └── server/             HTTP control plane and persistence
 ├── config/
 │   ├── accepted-library-behaviors.json
@@ -378,13 +377,13 @@ Run the full suite:
 pnpm test
 ```
 
-The current suite covers:
+The current suite covers (live adapter tests use mocks where live account access is unavailable):
 
 - Agent proposal validation.
 - Read-only workspace execution.
 - Approval-gated writes.
 - Provider-not-configured handling.
-- Pairing simulator transitions and live-adapter contract behavior.
+- Pairing lifecycle and live-adapter behavior using mocked adapter dependencies where live account access is unavailable.
 - Reconnect retry behavior.
 - Settings and environment validation.
 - Secret non-disclosure.
@@ -422,4 +421,4 @@ Each milestone must be tested and documented before it is described as complete.
 
 ## Project status
 
-EMMA is a functioning local autonomous-agent foundation with a real, explicitly activated WhatsApp transport. The autonomous model loop, identity enrollment, and Rust/supervisor phases remain bounded or incomplete; the repository intentionally does not present simulator status, undocumented socket methods, or model output as authorization or connectivity.
+EMMA is a functioning local autonomous-agent foundation with a real WhatsApp transport required at runtime. The Node agent and live WhatsApp integration are a bounded local slice, not a production-complete autonomous system. Rust/IPC, trusted identity enrollment, OS-level isolation, supervision, durable memory, and voice remain incomplete. Mocked adapter tests are not runtime functionality.

@@ -20,7 +20,7 @@ async function setup({ registered = false, onMessage = null } = {}) {
     onMessage,
     authStateLoader: async () => ({ state: { creds: { registered }, keys: {} }, saveCreds: async () => { saved += 1; } }),
     socketFactory: () => {
-      socket = { ev: events, requestPairingCode: async () => '1234-5678', sendMessage: async (jid, content) => ({ key: { id: 'outbound-1', remoteJid: jid }, content }), logout: async () => {} };
+      socket = { ev: events, requestPairingCode: async () => '1234-5678', sendMessage: async (jid, content) => ({ key: { id: 'outbound-1', remoteJid: jid }, content }), logout: async () => {}, end() { this.ended = true; } };
       queueMicrotask(() => events.emit('connection.update', { qr: 'redacted-qr' }));
       return socket;
     }
@@ -33,8 +33,28 @@ test('live adapter requests pairing code without exposing raw QR state', async t
   await fixture.adapter.initialize();
   const pairing = await fixture.adapter.startFreshPairing({ phoneNumber: '15551234567' });
   assert.deepEqual(pairing, { code: '1234-5678', expiresAt: pairing.expiresAt, mode: 'baileys' });
-  assert.equal(fixture.adapter.pendingPairingState().phoneNumber, '15551234567');
+  assert.equal(fixture.adapter.pendingPairingState().phoneNumber, undefined);
   assert.equal(fixture.adapter.pendingPairingState().qr, undefined);
+});
+
+test('live reconnect does not report connected until the socket confirms open', async t => {
+  const fixture = await setup({ registered: true }); t.after(() => rm(fixture.home, { recursive: true, force: true }));
+  await fixture.adapter.initialize();
+  const reconnect = fixture.adapter.reconnect();
+  await new Promise(resolve => setTimeout(resolve, 0));
+  assert.equal(fixture.adapter.state().state, 'reconnecting');
+  await fixture.events.emit('connection.update', { connection: 'open' });
+  assert.equal((await reconnect).sessionHint, 'WhatsApp session reconnected.');
+  assert.equal(fixture.adapter.state().state, 'paired');
+});
+
+test('graceful shutdown closes the socket without logging out or removing credentials', async t => {
+  const fixture = await setup({ registered: true }); t.after(() => rm(fixture.home, { recursive: true, force: true }));
+  await fixture.adapter.initialize();
+  await fixture.adapter.shutdown();
+  assert.equal(fixture.socket.ended, true);
+  assert.equal(fixture.adapter.state().registered, true);
+  assert.equal(fixture.adapter.state().state, 'reconnecting');
 });
 
 test('live adapter persists creds updates and normalizes notify messages', async t => {

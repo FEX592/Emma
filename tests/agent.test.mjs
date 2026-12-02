@@ -12,7 +12,7 @@ async function setup() {
   return { home, store };
 }
 
-const settings = { provider: 'custom', model: 'test-model', endpoint: 'http://127.0.0.1:1', requestTimeoutMs: 1000, maxRetries: 0, voiceEnabled: false };
+const settings = { provider: 'custom', model: 'test-model', endpoint: 'http://127.0.0.1:1', requestTimeoutMs: 1000, maxRetries: 0 };
 
 test('proposal validation rejects malformed or unknown tool output', () => {
   assert.throws(() => validateProposal({ type: 'tool_call', tool: 'shell', arguments: {} }, 't', 's'), { code: 'CAPABILITY_UNSUPPORTED' });

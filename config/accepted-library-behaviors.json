@@ -16,5 +16,5 @@
     }
   ],
   "live_gateway_enabled": true,
-  "activation": "Set EMMA_WHATSAPP_MODE=live; simulator remains the default when unset."
+  "activation": "The live plogme adapter is required at runtime; test mocks are not runtime alternatives."
 }

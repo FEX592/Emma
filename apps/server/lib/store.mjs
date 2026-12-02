@@ -74,7 +74,7 @@ export class Store {
         created_at TEXT NOT NULL
       );
       INSERT OR IGNORE INTO pairing_state(singleton,state,mode,updated_at,session_hint,last_error_code)
-      VALUES (1,'unpaired','simulator',datetime('now'),'No session is paired.',NULL);
+      VALUES (1,'unpaired','baileys',datetime('now'),'No WhatsApp session is paired.',NULL);
     `);
     await chmod(this.dbPath, 0o600).catch(() => {});
     return this;
@@ -100,7 +100,7 @@ export class Store {
     return this.db.prepare('SELECT state,mode,updated_at AS updatedAt,session_hint AS sessionHint,last_error_code AS lastErrorCode FROM pairing_state WHERE singleton=1').get();
   }
 
-  setPairing({ state, mode = 'simulator', sessionHint = null, lastErrorCode = null }) {
+  setPairing({ state, mode = 'baileys', sessionHint = null, lastErrorCode = null }) {
     this.db.prepare(`UPDATE pairing_state SET state=?,mode=?,updated_at=?,session_hint=?,last_error_code=? WHERE singleton=1`)
       .run(state, mode, new Date().toISOString(), sessionHint ? redact(sessionHint) : null, lastErrorCode);
   }

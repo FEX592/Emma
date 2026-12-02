@@ -19,35 +19,31 @@ function updatePairing(pairing) {
   state.status = pairing;
   const current = pairing.state || 'unpaired';
   const pill = $('#state-pill'); pill.textContent = labels[current] || current.toUpperCase(); pill.className = `state-pill ${current}`;
-  const live = Boolean(pairing.liveIntegration);
-  $('#pair-state-label').textContent = current === 'paired' ? (live ? 'WhatsApp session active' : 'Demo session active') : current.replaceAll('_',' ').replace(/^./, x => x.toUpperCase());
-  $('#pair-title').textContent = ({unpaired:live?'No linked WhatsApp session':'No linked session', pairing:live?'WhatsApp pairing in progress':'Pairing demo in progress', paired:live?'WhatsApp session is paired':'Demo session is paired', reconnecting:live?'Reconnecting WhatsApp session':'Reconnecting demo session', logged_out:live?'WhatsApp session logged out':'Demo session logged out', failed:'Pairing needs attention'})[current] || 'Gateway status';
-  $('#pair-copy').textContent = current === 'paired' ? (pairing.sessionHint || (live ? 'The live WhatsApp session is connected.' : 'Simulator only. This is not a WhatsApp connection.')) : current === 'pairing' ? (live ? 'Enter the displayed code in WhatsApp on the phone. The code is shown only in this local dashboard.' : 'Use the button below to finish the demo. No code is sent to or accepted by WhatsApp.') : current === 'reconnecting' ? (live ? 'The gateway is reconnecting with saved credentials.' : 'The simulator is exercising its reconnect path. No credentials are read or modified.') : current === 'logged_out' ? (live ? 'The WhatsApp session has ended. Start a fresh pairing when ready.' : 'The demo session has ended. Begin a new demo pairing when ready.') : current === 'failed' ? `The last attempt failed (${pairing.lastErrorCode || 'UNKNOWN'}). Check diagnostics, then retry.` : (live ? 'Link EMMA to a WhatsApp account with a phone number and pairing code.' : 'Start a demo flow to exercise pairing lifecycle behavior. This does not connect to WhatsApp.');
+  $('#pair-state-label').textContent = current === 'paired' ? 'WhatsApp session active' : current.replaceAll('_',' ').replace(/^./, x => x.toUpperCase());
+  $('#pair-title').textContent = ({unpaired:'No linked WhatsApp session', pairing:'WhatsApp pairing in progress', paired:'WhatsApp session is connected', reconnecting:'Reconnecting WhatsApp session', logged_out:'WhatsApp session logged out', failed:'Pairing needs attention'})[current] || 'Gateway status';
+  $('#pair-copy').textContent = current === 'paired' ? (pairing.sessionHint || 'The live WhatsApp session is connected.') : current === 'pairing' ? 'Enter the displayed code in WhatsApp on the phone. The code is shown only in this local dashboard.' : current === 'reconnecting' ? 'The gateway is reconnecting with saved credentials.' : current === 'logged_out' ? 'The WhatsApp session has ended. Start a fresh pairing when ready.' : current === 'failed' ? `The last attempt failed (${pairing.lastErrorCode || 'UNKNOWN'}). Check diagnostics, then retry.` : 'Link EMMA to a WhatsApp account with a phone number and pairing code.';
   $('#pair-beacon').className = `beacon ${current === 'paired' ? 'healthy' : ['failed','logged_out'].includes(current) ? 'error' : ''}`;
   $('#service-beacon').className = `beacon ${current === 'failed' ? 'error' : 'healthy'}`;
-  $('#session-status').textContent = (labels[current] || current).replace(' · DEMO','');
+  $('#session-status').textContent = labels[current] || current.toUpperCase();
   $('#session-updated').textContent = pairing.updatedAt ? new Date(pairing.updatedAt).toLocaleString() : '—';
-  $('#detail-adapter').textContent = pairing.adapter || 'simulator';
-  $('#detail-live').textContent = live ? 'Enabled' : 'Demo only';
-  $('#detail-live').className = live ? '' : 'unavailable';
+  $('#detail-adapter').textContent = pairing.adapter || 'baileys';
+  $('#detail-live').textContent = 'Enabled';
+  $('#detail-live').className = '';
   $('#detail-updated').textContent = pairing.updatedAt ? new Date(pairing.updatedAt).toLocaleTimeString() : '—';
   $('#pair-start').hidden = !['unpaired','logged_out','failed'].includes(current);
-  $('#phone-number-wrap').hidden = !live || !['unpaired','logged_out','failed'].includes(current);
-  $('#pair-start').textContent = live ? 'Start live pairing →' : 'Start demo pairing →';
+  $('#phone-number-wrap').hidden = !['unpaired','logged_out','failed'].includes(current);
   $('#pair-reconnect').hidden = current !== 'paired';
-  $('#pair-complete').hidden = live || current !== 'pairing' || !state.code;
   $('#pair-reset').hidden = current === 'unpaired';
-  $('#sim-controls').hidden = live || current !== 'paired';
   $('#pair-code-wrap').hidden = current !== 'pairing' || !state.code;
   $('#pair-code').textContent = state.code || '';
   if (state.expiresAt) $('#pair-expiry').textContent = `expires ${new Date(state.expiresAt).toLocaleTimeString()}`;
-  $('#gateway-status').textContent = (pairing.adapter || 'simulator').toUpperCase();
+  $('#gateway-status').textContent = (pairing.adapter || 'baileys').toUpperCase();
   $('#host-label').textContent = location.hostname || '127.0.0.1';
 }
 async function refreshStatus() {
   try {
     const [health, pairing] = await Promise.all([api('/api/health'), api('/api/pairing')]);
-    $('#service-status').textContent = 'Healthy'; $('#gateway-sub').textContent = health.liveIntegration ? 'Live adapter verified' : 'Live adapter disabled';
+    $('#service-status').textContent = 'Healthy'; $('#gateway-sub').textContent = health.liveIntegration ? 'WhatsApp adapter active' : 'WhatsApp adapter unavailable';
     if (health.remoteBindWarning) $('#alert-stack').innerHTML = '<div class="alert">Remote bind is enabled. Do not expose this control plane publicly without authentication and TLS.</div>';
     state.code = pairing.pairing?.code || null;
     state.expiresAt = pairing.pairing?.expiresAt || null;
@@ -59,7 +55,6 @@ async function refreshSettings() {
     const data = await api('/api/settings');
     const form = $('#settings-form');
     for (const key of ['provider','model','endpoint','requestTimeoutMs','maxRetries']) form.elements[key].value = data[key];
-    form.elements.voiceEnabled.checked = Boolean(data.voiceEnabled);
     $('#model-status').textContent = data.provider.toUpperCase(); $('#model-sub').textContent = `${data.model} · settings only`;
   } catch (error) { say(error.message, true); }
 }
@@ -119,13 +114,10 @@ async function refreshAgentTasks() {
   } catch (error) { say(error.message, true); }
 }
 async function withAction(fn) { if (state.busy) return; setBusy(true); try { await fn(); await Promise.all([refreshStatus(),refreshDiagnostics()]); } catch (error) { say(error.message, true); } finally { setBusy(false); } }
-$('#pair-start').addEventListener('click', () => withAction(async () => { const phoneNumber = $('#phone-number')?.value.replace(/\D/g,'') || ''; const result=await api('/api/pairing/start',{method:'POST',body:JSON.stringify({phoneNumber})}); state.code=result.pairing.code; state.expiresAt=result.pairing.expiresAt; updatePairing(result); say(result.liveIntegration ? 'Pairing code created. Enter it in WhatsApp on the phone.' : 'Demo code created. It cannot pair a WhatsApp device.'); }));
-$('#pair-complete').addEventListener('click', () => withAction(async () => { await api('/api/pairing/complete-demo',{method:'POST',body:JSON.stringify({code:state.code})}); state.code=null; state.expiresAt=null; say('Demo session marked paired.'); }));
+$('#pair-start').addEventListener('click', () => withAction(async () => { const phoneNumber = $('#phone-number')?.value.replace(/\D/g,'') || ''; const result=await api('/api/pairing/start',{method:'POST',body:JSON.stringify({phoneNumber})}); state.code=result.pairing.code; state.expiresAt=result.pairing.expiresAt; updatePairing(result); say('Pairing code created. Enter it in WhatsApp on the phone.'); }));
 $('#pair-reconnect').addEventListener('click', () => withAction(async () => { await api('/api/pairing/reconnect',{method:'POST',body:'{}'}); say('Reconnect requested.'); }));
-$('#sim-disconnect').addEventListener('click', () => withAction(async () => { await api('/api/pairing/simulate-disconnect',{method:'POST',body:JSON.stringify({kind:'temporary'})}); say('Transient reconnect path completed.'); }));
-$('#sim-logout').addEventListener('click', () => withAction(async () => { await api('/api/pairing/simulate-disconnect',{method:'POST',body:JSON.stringify({kind:'logout'})}); say('Demo session logged out.'); }));
-$('#pair-reset').addEventListener('click', () => { if (!window.confirm('Reset the session? In live mode this logs out and unlinks the WhatsApp device.')) return; withAction(async () => { await api('/api/pairing',{method:'DELETE',body:JSON.stringify({confirm:'RESET SESSION'})}); state.code=null; state.expiresAt=null; say('Session reset.'); }); });
-$('#settings-form').addEventListener('submit', event => { event.preventDefault(); withAction(async () => { const f=event.currentTarget; const payload={provider:f.elements.provider.value,model:f.elements.model.value.trim(),endpoint:f.elements.endpoint.value.trim(),requestTimeoutMs:Number(f.elements.requestTimeoutMs.value),maxRetries:Number(f.elements.maxRetries.value),voiceEnabled:f.elements.voiceEnabled.checked}; await api('/api/settings',{method:'PUT',body:JSON.stringify(payload)}); $('#settings-message').textContent='Saved locally.'; await refreshSettings(); say('Settings saved.'); }); });
+$('#pair-reset').addEventListener('click', () => { if (!window.confirm('Reset the session? This logs out and unlinks the WhatsApp device.')) return; withAction(async () => { await api('/api/pairing',{method:'DELETE',body:JSON.stringify({confirm:'RESET SESSION'})}); state.code=null; state.expiresAt=null; say('Session reset.'); }); });
+$('#settings-form').addEventListener('submit', event => { event.preventDefault(); withAction(async () => { const f=event.currentTarget; const payload={provider:f.elements.provider.value,model:f.elements.model.value.trim(),endpoint:f.elements.endpoint.value.trim(),requestTimeoutMs:Number(f.elements.requestTimeoutMs.value),maxRetries:Number(f.elements.maxRetries.value)}; await api('/api/settings',{method:'PUT',body:JSON.stringify(payload)}); $('#settings-message').textContent='Saved locally.'; await refreshSettings(); say('Settings saved.'); }); });
 $('#secret-form').addEventListener('submit', event => { event.preventDefault(); withAction(async () => { const f=event.currentTarget; await api(`/api/env/${encodeURIComponent(f.elements.name.value)}`,{method:'PUT',body:JSON.stringify({value:f.elements.value.value})}); f.elements.value.value=''; $('#secret-message').textContent='Saved. The value is not returned.'; await refreshSecrets(); say('Key stored locally.'); }); });
 $('#refresh-button').addEventListener('click', () => Promise.all([refreshStatus(),refreshSettings(),refreshSecrets(),refreshDiagnostics()]));
 $('#diagnostics-refresh').addEventListener('click', refreshDiagnostics);

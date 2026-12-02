@@ -4,51 +4,47 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Store } from '../apps/server/lib/store.mjs';
-import { PairingCoordinator, PairingError, withTransientRetry } from '../apps/gateway/pairing.mjs';
+import { PairingCoordinator, withTransientRetry } from '../apps/gateway/pairing.mjs';
+
+class LiveAdapterFixture {
+  kind = 'baileys';
+  liveIntegration = true;
+  async startFreshPairing() { return { code: 'ABCD1234', expiresAt: new Date(Date.now() + 60_000).toISOString(), mode: this.kind }; }
+  async reconnect() { return { sessionHint: 'WhatsApp session reconnected.' }; }
+  async disconnect() {}
+}
 
 async function setup() {
   const home = await mkdtemp(join(tmpdir(), 'emma-pair-'));
   const store = await new Store(join(home,'data','emma.sqlite')).open();
-  return { home, store, pairing: new PairingCoordinator({store}) };
+  const adapter = new LiveAdapterFixture();
+  return { home, store, adapter, pairing: new PairingCoordinator({store, adapter}) };
 }
 
-test('fresh pairing completes only through explicit simulator completion', async t => {
+test('live pairing starts through the configured adapter and has no synthetic completion path', async t => {
   const { home, store, pairing } = await setup(); t.after(async () => { store.close(); await rm(home,{recursive:true,force:true}); });
   assert.equal(pairing.state().state,'unpaired');
-  const started = await pairing.startFresh();
+  const started = await pairing.startFresh({ phoneNumber:'15551234567' });
   assert.equal(started.state,'pairing');
-  assert.match(started.pairing.code,/^DEMO-/);
-  assert.equal(started.pairing.mode,'simulator');
+  assert.equal(started.pairing.code,'ABCD1234');
+  assert.equal(started.pairing.mode,'baileys');
   await assert.rejects(pairing.startFresh(), { code:'PAIRING_STATE_CONFLICT' });
-  const paired = await pairing.completeDemo(started.pairing.code);
-  assert.equal(paired.state,'paired');
-  assert.match(paired.sessionHint,/no WhatsApp account is connected/i);
-});
-
-test('paired demo session reconnects and can explicitly logout/reset', async t => {
-  const { home, store, pairing } = await setup(); t.after(async () => { store.close(); await rm(home,{recursive:true,force:true}); });
-  const started = await pairing.startFresh();
-  await pairing.completeDemo(started.pairing.code);
+  store.setPairing({state:'paired',mode:'baileys',sessionHint:'WhatsApp confirmed the connection.',lastErrorCode:null});
   assert.equal((await pairing.reconnect()).state,'paired');
-  assert.equal((await pairing.simulateDisconnect('logout')).state,'logged_out');
   assert.equal((await pairing.reset()).state,'unpaired');
 });
 
-test('startup recovery marks interrupted pairing for operator review', async t => {
-  const { home, store } = await setup(); t.after(async () => { store.close(); await rm(home,{recursive:true,force:true}); });
-  store.setPairing({state:'pairing',mode:'simulator',sessionHint:'stale QR',lastErrorCode:null});
-  const recovered = new PairingCoordinator({store});
+test('startup recovery marks interrupted live operations for operator review', async t => {
+  const { home, store, adapter } = await setup(); t.after(async () => { store.close(); await rm(home,{recursive:true,force:true}); });
+  store.setPairing({state:'pairing',mode:'baileys',sessionHint:'stale pairing code',lastErrorCode:null});
+  const recovered = new PairingCoordinator({store,adapter});
   assert.equal(recovered.state().state,'failed');
   assert.equal(recovered.state().lastErrorCode,'INTERRUPTED_OPERATION');
 });
 
-test('expired/incorrect code fails without changing to paired', async t => {
-  const { home, store, pairing } = await setup(); t.after(async () => { store.close(); await rm(home,{recursive:true,force:true}); });
-  await pairing.startFresh();
-  await assert.rejects(pairing.completeDemo('NOT-THE-CODE'), PairingError);
-  pairing.demoPairing.expiresAt=new Date(Date.now()-1000).toISOString();
-  await assert.rejects(pairing.completeDemo('NOT-THE-CODE'), { code:'PAIRING_EXPIRED' });
-  assert.equal(pairing.state().state,'pairing');
+test('coordinator refuses to start without a live WhatsApp adapter', async t => {
+  const { home, store } = await setup(); t.after(async () => { store.close(); await rm(home,{recursive:true,force:true}); });
+  assert.throws(() => new PairingCoordinator({store,adapter:{kind:'missing',liveIntegration:false}}), /live WhatsApp adapter is required/);
 });
 
 test('illegal state transitions are rejected', async t => {

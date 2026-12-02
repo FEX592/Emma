@@ -11,7 +11,8 @@ test('settings accept valid provider metadata and reject invalid/credentialed UR
   assert.deepEqual(validateSettings({ ...DEFAULT_SETTINGS, model:'model-v1' }).model,'model-v1');
   assert.throws(() => validateSettings({ ...DEFAULT_SETTINGS, maxRetries:9 }), /Retry count/);
   assert.throws(() => validateSettings({ ...DEFAULT_SETTINGS, endpoint:'https://user:pass@example.org/v1' }), /no credentials/);
-  assert.throws(() => validateSettings({ ...DEFAULT_SETTINGS, provider:'unknown' }), /supported provider/);
+  assert.throws(() => validateSettings({ ...DEFAULT_SETTINGS, provider:'unknown' }), /implemented provider/);
+  assert.throws(() => validateSettings({ ...DEFAULT_SETTINGS, provider:'google' }), /implemented provider/);
 });
 
 test('redaction strips keys, bearer tokens, pairing codes and returns safe retry metadata', () => {
@@ -26,7 +27,7 @@ test('secret write and removal are allowlisted, masked by status, and private on
   const home = await mkdtemp(join(tmpdir(),'emma-env-')); const file=join(home,'.env');
   const original = process.env.OPENAI_API_KEY;
   t.after(async () => { if (original === undefined) delete process.env.OPENAI_API_KEY; else process.env.OPENAI_API_KEY = original; await rm(home,{recursive:true,force:true}); });
-  const secret='demo "quoted" slash\\value';
+  const secret='test "quoted" slash\\value';
   await setSecret(file,'OPENAI_API_KEY',secret);
   const contents=await readFile(file,'utf8');
   assert.match(contents,/OPENAI_API_KEY/);

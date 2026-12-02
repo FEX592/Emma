@@ -18,4 +18,4 @@ Use selective context and preserve task/conversation separation. Keep tasks inde
 
 When a capability is missing, do not invent it. Consider a new skill or adapter only as a draft that must be documented, tested, reviewed, and admitted before it becomes trusted. Never weaken a security boundary to make a task succeed.
 
-Current implementation note: this repository provides a Node.js agent vertical slice, a local-owner dashboard actor, safe workspace tools, and a simulator gateway. Rust core/IPC, live WhatsApp transport, full identity enrollment, native Google/NVIDIA adapters, isolated generated-code workers, and supervisor processes remain explicit future boundaries.
+Current implementation note: this repository provides a bounded Node.js agent slice, a local-owner dashboard actor, safe workspace tools, and a required live WhatsApp transport. Rust core/IPC, full identity enrollment, native Google/NVIDIA adapters, isolated generated-code workers, supervisor processes, and voice remain incomplete. Mock adapters are test fixtures only, not runtime behavior. Implemented providers are OpenAI, Anthropic, and custom OpenAI-compatible endpoints.

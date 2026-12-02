@@ -1,6 +1,6 @@
 # Baileys reference index
 
-Baileys is a TypeScript/JavaScript WebSocket library for interacting with WhatsApp Web. EMMA must treat it as an external, versioned dependency. The installed runtime package is **plogme@2.2.17**. The live adapter is selected explicitly with `EMMA_WHATSAPP_MODE=live`; simulator mode remains the default when unset.
+Baileys is a TypeScript/JavaScript WebSocket library for interacting with WhatsApp Web. EMMA must treat it as an external, versioned dependency. The installed runtime package is **plogme@2.2.17**. The live adapter is required at runtime; mocks may be used only in tests and do not establish live connectivity.
 
 ## Reference map
 

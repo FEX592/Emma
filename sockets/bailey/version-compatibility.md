@@ -2,7 +2,7 @@
 
 ## Current project state
 
-`plogme@2.2.17` is installed and pinned in this repository. The live adapter is available through `apps/gateway/baileys.mjs` when `EMMA_WHATSAPP_MODE=live`; simulator mode remains the default when unset.
+`plogme@2.2.17` is installed and pinned in this repository. The live adapter is required at runtime through `apps/gateway/baileys.mjs`; mocks are restricted to tests.
 
 ## Reference snapshot
 

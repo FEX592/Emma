@@ -4,6 +4,6 @@ This directory is EMMA's reference library for socket integrations. It contains 
 
 ## Current status
 
-Baileys is documented under `sockets/bailey/`. This checkout installs and pins `plogme@2.2.17`, the fork selected by the supplied EMMA material. The references below are a compatibility baseline assembled from upstream Baileys documentation, the plogme npm tarball, and installed exports/types. The live adapter is enabled only with `EMMA_WHATSAPP_MODE=live`; simulator mode remains the default for tests.
+Baileys is documented under `sockets/bailey/`. This checkout installs and pins `plogme@2.2.17`, the fork selected by the supplied EMMA material. The references below are a compatibility baseline assembled from upstream Baileys documentation, the plogme npm tarball, and installed exports/types. The live adapter is required at runtime. Deterministic test cases may inject mocks; these mocks are not runtime functionality.
 
 Read `bailey/version-compatibility.md` first. Then read only the operation-specific document needed for a task. Documentation never authorizes an operation by itself.

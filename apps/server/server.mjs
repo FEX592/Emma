@@ -2,7 +2,7 @@ import { createServer as httpCreateServer } from 'node:http';
 import { readFile, stat } from 'node:fs/promises';
 import { extname, resolve, sep } from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { PairingCoordinator, PairingError, SimulatorAdapter } from '../gateway/pairing.mjs';
+import { PairingCoordinator } from '../gateway/pairing.mjs';
 import { BaileysAdapter } from '../gateway/baileys.mjs';
 import { Store } from './lib/store.mjs';
 import { redact, safeError, newSessionSecret, cookieValue, constantTimeEqual } from './lib/security.mjs';
@@ -61,12 +61,14 @@ export async function createApp({ home, publicDir = resolve('public'), host = '1
     if (!snapshot?.state || !['unpaired', 'reconnecting', 'paired', 'logged_out', 'failed'].includes(snapshot.state)) return;
     store.setPairing({ state: snapshot.state, mode: snapshot.adapter, sessionHint: snapshot.state === 'paired' ? 'Live WhatsApp session connected.' : null, lastErrorCode: snapshot.lastErrorCode || null });
   };
-  const selectedAdapter = adapter || (process.env.EMMA_WHATSAPP_MODE === 'live' ? new BaileysAdapter({ home: actualHome, onMessage: message => handleInbound(message), onState: onGatewayState }) : new SimulatorAdapter());
+  if (process.env.EMMA_WHATSAPP_MODE && process.env.EMMA_WHATSAPP_MODE !== 'live') throw new Error('Unsupported EMMA_WHATSAPP_MODE; remove it and use the live WhatsApp adapter.');
+  const selectedAdapter = adapter || new BaileysAdapter({ home: actualHome, onMessage: message => handleInbound(message), onState: onGatewayState });
+  if (!selectedAdapter.liveIntegration) throw new Error('A live WhatsApp adapter is required.');
   if (selectedAdapter.liveIntegration && selectedAdapter.onMessage !== undefined) selectedAdapter.onMessage = message => handleInbound(message);
   if (selectedAdapter.liveIntegration && selectedAdapter.onState !== undefined) selectedAdapter.onState = onGatewayState;
-  if (selectedAdapter.initialize) await selectedAdapter.initialize();
-  if (selectedAdapter.liveIntegration && selectedAdapter.state?.().state === 'paired' && store.getPairing().state === 'unpaired') store.setPairing({ state: 'paired', mode: selectedAdapter.kind, sessionHint: 'Saved WhatsApp session loaded.' });
   const pairing = new PairingCoordinator({ store, adapter: selectedAdapter });
+  if (selectedAdapter.initialize) await selectedAdapter.initialize();
+  if (selectedAdapter.state?.().state === 'paired' && store.getPairing().state !== 'paired') store.setPairing({ state: 'paired', mode: selectedAdapter.kind, sessionHint: 'Saved WhatsApp session loaded.' });
   const localSession = newSessionSecret();
   const envFile = resolve(actualHome, '.env');
   const configuredSettings = store.getSettings();
@@ -88,7 +90,7 @@ export async function createApp({ home, publicDir = resolve('public'), host = '1
         if (!constantTimeEqual(cookie, localSession)) return send(res, 403, { error: { code: 'LOCAL_SESSION_REQUIRED', summary: 'Open the dashboard first.' } });
       }
       if (req.method === 'GET' && url.pathname === '/api/health') return send(res, 200, { ok: true, service: 'emma-control-plane', version: '0.1.0', storage: 'sqlite', pairingAdapter: pairing.adapter.kind, liveIntegration: Boolean(pairing.adapter.liveIntegration), host, port, remoteBindWarning: remote });
-      if (isApi && req.method === 'GET' && url.pathname === '/api/status') return send(res, 200, { service: 'healthy', pairing: pairing.state(), settingsUpdatedAt: store.getSetting('runtimeUpdatedAt') || null, capabilities: [{ id: 'whatsapp.pair', availability: pairing.adapter.liveIntegration ? 'live' : 'simulator-only', effects: pairing.adapter.liveIntegration ? ['whatsapp-account-link', 'whatsapp-messaging'] : ['session-state-demo'] }, { id: 'agent.tasks', availability: 'local-provider-dependent', effects: ['workspace-read', 'workspace-write-with-approval'] }, { id: 'provider.configure', availability: 'settings-only' }], warnings: [pairing.adapter.liveIntegration ? 'Live mode: WhatsApp auth state stays on this machine and is never returned by the API.' : 'Demo mode: no WhatsApp session or account is connected.', remote ? 'Remote bind is enabled; do not expose this server publicly.' : null].filter(Boolean) });
+      if (isApi && req.method === 'GET' && url.pathname === '/api/status') return send(res, 200, { service: 'healthy', pairing: pairing.state(), settingsUpdatedAt: store.getSetting('runtimeUpdatedAt') || null, capabilities: [{ id: 'whatsapp.pair', availability: 'live', effects: ['whatsapp-account-link', 'whatsapp-messaging'] }, { id: 'agent.tasks', availability: 'local-provider-dependent', effects: ['workspace-read', 'workspace-write-with-approval'] }, { id: 'provider.configure', availability: 'settings-only' }], warnings: ['WhatsApp auth state stays on this machine and is never returned by the API.', remote ? 'Remote bind is enabled; do not expose this server publicly.' : null].filter(Boolean) });
       if (isApi && req.method === 'GET' && url.pathname === '/api/agent/tasks') return send(res, 200, { tasks: store.listTasks() });
       if (isApi && req.method === 'POST' && url.pathname === '/api/agent/tasks') {
         const body = await bodyJson(req); const task = await agent.createTask({ goal: body.goal, actorId: body.actorId || 'local-owner', actorRole: body.actorRole || 'owner', conversationId: body.conversationId || 'local-dashboard' });
@@ -107,25 +109,12 @@ export async function createApp({ home, publicDir = resolve('public'), host = '1
       if (isApi && req.method === 'POST' && url.pathname === '/api/pairing/start') {
         const body = await bodyJson(req);
         const result = await pairing.startFresh({ phoneNumber: String(body.phoneNumber || '').replace(/\D/g, '') });
-        store.audit({ action: pairing.adapter.liveIntegration ? 'pairing.live.start' : 'pairing.demo.start', correlationId, details: { mode: pairing.adapter.kind } });
+        store.audit({ action: 'pairing.live.start', correlationId, details: { mode: pairing.adapter.kind } });
         return send(res, 200, result);
-      }
-      if (isApi && req.method === 'POST' && url.pathname === '/api/pairing/complete-demo') {
-        const body = await bodyJson(req);
-        const result = pairing.completeDemo(String(body.code || ''));
-        const state = await result;
-        store.audit({ action: 'pairing.demo.complete', correlationId, details: { mode: 'simulator' } });
-        return send(res, 200, state);
       }
       if (isApi && req.method === 'POST' && url.pathname === '/api/pairing/reconnect') {
         const state = await pairing.reconnect();
         store.audit({ action: 'pairing.reconnect', correlationId, details: { mode: pairing.adapter.kind } });
-        return send(res, 200, state);
-      }
-      if (isApi && req.method === 'POST' && url.pathname === '/api/pairing/simulate-disconnect') {
-        const body = await bodyJson(req);
-        const state = await pairing.simulateDisconnect(body.kind === 'logout' ? 'logout' : 'temporary');
-        store.audit({ action: 'pairing.demo.disconnect', correlationId, details: { kind: body.kind === 'logout' ? 'logout' : 'temporary' } });
         return send(res, 200, state);
       }
       if (isApi && req.method === 'DELETE' && url.pathname === '/api/pairing') {
@@ -178,10 +167,10 @@ export async function createApp({ home, publicDir = resolve('public'), host = '1
       const normalized = safeError(error);
       const statusByCode = { PAIRING_STATE_CONFLICT: 409, SESSION_NOT_PAIRED: 409, INVALID_STATE_TRANSITION: 409, PAIRING_EXPIRED: 410, PAIRING_CODE_INVALID: 400, UNSUPPORTED_OPERATION: 400, ENV_KEY_NOT_ALLOWED: 400, ENV_VALUE_INVALID: 400, TASK_INVALID: 400, TASK_NOT_FOUND: 404, TASK_NOT_APPROVABLE: 409, APPROVAL_MISMATCH: 409, APPROVAL_REQUIRED: 409, PERMISSION_DENIED: 403, PROVIDER_NOT_CONFIGURED: 503 };
       const status = error.status || (error instanceof TypeError ? 400 : statusByCode[error.code] || 500);
-      const safeSummary = ({ PAIRING_CODE_INVALID: 'Demo pairing code is invalid. Start a new demo pairing.', PAIRING_EXPIRED: 'Demo pairing code expired. Reset the demo state and start again.', PAIRING_STATE_CONFLICT: 'A session is already active. Reconnect or reset it explicitly first.', SESSION_NOT_PAIRED: 'There is no paired session to reconnect.', INVALID_STATE_TRANSITION: 'That pairing state change is not allowed.', UNSUPPORTED_OPERATION: 'This operation is unavailable for the current adapter.' })[error.code] || normalized.summary;
+      const safeSummary = ({ PAIRING_STATE_CONFLICT: 'A session is already active. Reconnect or reset it explicitly first.', SESSION_NOT_PAIRED: 'There is no connected WhatsApp session to reconnect.', INVALID_STATE_TRANSITION: 'That pairing state change is not allowed.' })[error.code] || normalized.summary;
       store.diagnostic({ level: status >= 500 ? 'error' : 'warn', code: normalized.code, summary: normalized.summary, correlationId, details: { diagnostic: normalized.diagnostic } });
       return send(res, status, { error: { code: normalized.code, summary: safeSummary, retryable: Boolean(error.retryable || normalized.retryable), correlationId } });
     }
   });
-  return { server, store, pairing, host, port, remote, close: () => { server.close(); store.close(); } };
+  return { server, store, pairing, host, port, remote, close: async () => { await new Promise((resolveClose, rejectClose) => server.close(error => error ? rejectClose(error) : resolveClose())); await selectedAdapter.shutdown?.(); store.close(); } };
 }
