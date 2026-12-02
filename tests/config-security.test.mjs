@@ -4,7 +4,7 @@ import { mkdtemp, readFile, stat, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { redact, safeError } from '../apps/server/lib/security.mjs';
-import { validateSettings, DEFAULT_SETTINGS } from '../apps/server/lib/settings.mjs';
+import { validateSettings, recoverStoredSettings, DEFAULT_SETTINGS } from '../apps/server/lib/settings.mjs';
 import { setSecret, unsetSecret, secretStatuses, loadPrivateEnv } from '../apps/server/lib/env.mjs';
 
 test('settings accept valid provider metadata and reject invalid/credentialed URLs', () => {
@@ -12,6 +12,13 @@ test('settings accept valid provider metadata and reject invalid/credentialed UR
   assert.throws(() => validateSettings({ ...DEFAULT_SETTINGS, maxRetries:9 }), /Retry count/);
   assert.throws(() => validateSettings({ ...DEFAULT_SETTINGS, endpoint:'https://user:pass@example.org/v1' }), /no credentials/);
   assert.throws(() => validateSettings({ ...DEFAULT_SETTINGS, provider:'unknown' }), /implemented provider/);
+  assert.throws(() => validateSettings({ ...DEFAULT_SETTINGS, provider:'google' }), /implemented provider/);
+});
+
+test('removed persisted providers recover to safe defaults without weakening write validation', () => {
+  assert.deepEqual(recoverStoredSettings({ provider:'google', model:'gemini-pro' }), { settings:DEFAULT_SETTINGS, recovered:true });
+  assert.deepEqual(recoverStoredSettings({ provider:'nvidia', model:'old-model' }), { settings:DEFAULT_SETTINGS, recovered:true });
+  assert.deepEqual(recoverStoredSettings({ ...DEFAULT_SETTINGS }), { settings:DEFAULT_SETTINGS, recovered:false });
   assert.throws(() => validateSettings({ ...DEFAULT_SETTINGS, provider:'google' }), /implemented provider/);
 });
 

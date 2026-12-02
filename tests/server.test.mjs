@@ -4,6 +4,8 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createApp } from '../apps/server/server.mjs';
+import { Store } from '../apps/server/lib/store.mjs';
+import { DEFAULT_SETTINGS } from '../apps/server/lib/settings.mjs';
 
 class LiveAdapterFixture {
   kind='baileys'; liveIntegration=true;
@@ -24,6 +26,17 @@ async function serve(t) {
   const call=(path,{method='GET',body}={})=>fetch(`${base}${path}`,{method,headers:{cookie,origin:base,...(body===undefined?{}:{'content-type':'application/json'})},body:body===undefined?undefined:JSON.stringify(body)});
   return {base,cookie,call};
 }
+
+test('startup migrates an unsupported saved provider to working defaults', async t=>{
+  const home=await mkdtemp(join(tmpdir(),'emma-legacy-settings-'));
+  const store=await new Store(join(home,'data','emma.sqlite')).open();
+  store.setSetting('runtime',{provider:'google',model:'gemini-pro'});
+  const app=await createApp({home,host:'127.0.0.1',port:0,adapter:new LiveAdapterFixture(),store});
+  t.after(async()=>{store.close();await rm(home,{recursive:true,force:true});});
+  assert.deepEqual(store.getSetting('runtime'),DEFAULT_SETTINGS);
+  assert.equal(store.getSetting('runtimeUpdatedAt') !== undefined,true);
+  assert.equal(store.listDiagnostics().some(event=>event.code==='UNSUPPORTED_PROVIDER_RESET'),true);
+});
 
 test('health is readable; dashboard data requires local session; cross-origin changes fail',async t=>{
   const {base,cookie,call}=await serve(t);

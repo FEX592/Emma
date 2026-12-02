@@ -6,7 +6,7 @@ import { PairingCoordinator } from '../gateway/pairing.mjs';
 import { BaileysAdapter } from '../gateway/baileys.mjs';
 import { Store } from './lib/store.mjs';
 import { redact, safeError, newSessionSecret, cookieValue, constantTimeEqual } from './lib/security.mjs';
-import { DEFAULT_SETTINGS, validateSettings } from './lib/settings.mjs';
+import { recoverStoredSettings, validateSettings } from './lib/settings.mjs';
 import { SECRET_KEYS, secretStatuses, setSecret, unsetSecret } from './lib/env.mjs';
 import { AgentRuntime, AgentError } from '../agent/engine.mjs';
 
@@ -72,7 +72,15 @@ export async function createApp({ home, publicDir = resolve('public'), host = '1
   const localSession = newSessionSecret();
   const envFile = resolve(actualHome, '.env');
   const configuredSettings = store.getSettings();
-  let settings = configuredSettings.runtime ? validateSettings(configuredSettings.runtime) : { ...DEFAULT_SETTINGS };
+  const recoveredSettings = recoverStoredSettings(configuredSettings.runtime);
+  let settings = recoveredSettings.settings;
+  if (recoveredSettings.recovered) {
+    const updatedAt = new Date().toISOString();
+    store.setSetting('runtime', settings);
+    store.setSetting('runtimeUpdatedAt', updatedAt);
+    store.diagnostic({ level: 'warn', code: 'UNSUPPORTED_PROVIDER_RESET', summary: 'Saved settings selected a provider that is no longer implemented. Runtime settings were reset to the OpenAI default; configure a supported provider to use the agent.' });
+    store.audit({ action: 'settings.unsupported-provider-reset', details: { provider: 'unsupported', resetTo: settings.provider } });
+  }
   agent = new AgentRuntime({ store, settings, workspace: resolve(actualHome, 'workspace') });
   const server = httpCreateServer(async (req, res) => {
     const correlationId = randomUUID();
