@@ -1,0 +1,6 @@
+{
+  "schema_version": 1,
+  "admitted_packages": [],
+  "live_gateway_enabled": false,
+  "reason": "No WhatsApp package has passed independent source, integrity, and outbound-behavior review for this build."
+}

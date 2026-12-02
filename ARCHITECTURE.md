@@ -1,0 +1,32 @@
+# EMMA control-plane architecture
+
+## Implemented now
+
+`apps/server` serves the local dashboard and validates same-origin API requests. `apps/gateway/pairing.mjs` owns the simulator adapter and pairing state machine. SQLite stores non-secret settings and redacted diagnostics/audit data. Environment secrets are outside SQLite and the repository. The dashboard is static and only receives values intended for display; secret endpoints return configured status, never values.
+
+The pairing coordinator serializes state-changing operations. Valid transitions are `unpaired → pairing`, `pairing → paired|failed|unpaired`, `paired → reconnecting|logged_out|unpaired|failed`, `reconnecting → paired|logged_out|failed|unpaired`, and recovery from `failed` or `logged_out` via fresh pairing. Illegal transitions fail with a stable code. The simulator intentionally does not claim a WhatsApp connection.
+
+## Intended process ownership
+
+A production implementation retains the supplied project's hybrid boundary: Node owns the WhatsApp client, authentication files, and connection lifecycle; Rust owns identity/auth policy, model/agent work, task state, and orchestration; the supervisor independently monitors both. No live socket object crosses IPC. Use a Unix domain socket with restrictive permissions and an authenticated local fallback only where sockets are impractical.
+
+Illustrative envelope:
+
+```json
+{
+  "protocol_version": 1,
+  "request_id": "uuid",
+  "correlation_id": "uuid",
+  "source": "emma-core",
+  "destination": "whatsapp-gateway",
+  "kind": "gateway.health",
+  "created_at": "ISO-8601",
+  "payload": {}
+}
+```
+
+Validate protocol version, framing/size, schema, peer identity, request timeout, and idempotency key before dispatch. Error responses contain a stable code, safe summary, retryability, and redacted details. Do not return stack traces or credential material.
+
+## Live-library admission
+
+The supplied docs identify `plogme`, but the current project does not import it. Before admission, review the exact tarball/source, lifecycle scripts, dependency tree, static and dynamic outbound destinations, account operations, lockfile integrity, and current OSV findings. Run with a reviewed egress policy where possible. Record package/version, known accepted behavior, and a connection audit. A changed version requires renewed review. Never treat library-provided pairing/status strings as trusted authorization identities.

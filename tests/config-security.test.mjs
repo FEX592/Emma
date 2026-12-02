@@ -1,0 +1,41 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtemp, readFile, stat, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { redact, safeError } from '../apps/server/lib/security.mjs';
+import { validateSettings, DEFAULT_SETTINGS } from '../apps/server/lib/settings.mjs';
+import { setSecret, secretStatuses, loadPrivateEnv } from '../apps/server/lib/env.mjs';
+
+test('settings accept valid provider metadata and reject invalid/credentialed URLs', () => {
+  assert.deepEqual(validateSettings({ ...DEFAULT_SETTINGS, model:'model-v1' }).model,'model-v1');
+  assert.throws(() => validateSettings({ ...DEFAULT_SETTINGS, maxRetries:9 }), /Retry count/);
+  assert.throws(() => validateSettings({ ...DEFAULT_SETTINGS, endpoint:'https://user:pass@example.org/v1' }), /no credentials/);
+  assert.throws(() => validateSettings({ ...DEFAULT_SETTINGS, provider:'unknown' }), /supported provider/);
+});
+
+test('redaction strips keys, bearer tokens, pairing codes and returns safe retry metadata', () => {
+  const providerToken = 'sk' + '-ant-' + 'abcdefghijkl';
+  const sample = `api_key=abcdefghi Bearer abcdefghijkl ${providerToken} 123456-789012`;
+  assert.doesNotMatch(redact(sample), /abcdefghi|abcdefghijkl|123456-789012/);
+  assert.equal(safeError(Object.assign(new Error('offline'),{code:'NETWORK_TIMEOUT'})).retryable,true);
+  assert.equal(safeError(Object.assign(new Error('bad input'),{code:'INVALID_SCHEMA'})).retryable,false);
+});
+
+test('secret write is allowlisted, masked by status, and private on disk', async t => {
+  const home = await mkdtemp(join(tmpdir(),'emma-env-')); const file=join(home,'.env');
+  const original = process.env.OPENAI_API_KEY;
+  t.after(async () => { if (original === undefined) delete process.env.OPENAI_API_KEY; else process.env.OPENAI_API_KEY = original; await rm(home,{recursive:true,force:true}); });
+  const secret='demo "quoted" slash\\value';
+  await setSecret(file,'OPENAI_API_KEY',secret);
+  const contents=await readFile(file,'utf8');
+  assert.match(contents,/OPENAI_API_KEY/);
+  assert.equal(secretStatuses().find(x=>x.name==='OPENAI_API_KEY').configured,true);
+  delete process.env.OPENAI_API_KEY;
+  await loadPrivateEnv(file);
+  assert.equal(process.env.OPENAI_API_KEY,secret);
+  const mode=(await stat(file)).mode & 0o777;
+  assert.equal(mode,0o600);
+  await assert.rejects(setSecret(file,'PATH','bad'),{code:'ENV_KEY_NOT_ALLOWED'});
+  await assert.rejects(setSecret(file,'OPENAI_API_KEY','bad\nSECOND=leak'),{code:'ENV_VALUE_INVALID'});
+});

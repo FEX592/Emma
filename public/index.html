@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>EMMA — Control Plane</title>
+  <link rel="stylesheet" href="/styles.css">
+  <script type="module" src="/app.js"></script>
+</head>
+<body>
+  <div class="shell">
+    <aside class="rail" aria-label="Main navigation">
+      <a class="brand" href="#overview" aria-label="EMMA overview"><span class="brand-mark"><i></i><i></i><i></i></span><span>EMMA<span class="brand-caption">LOCAL CONTROL</span></span></a>
+      <div class="rail-label">WORKSPACE</div>
+      <a class="nav-item active" href="#overview"><span class="nav-icon">◉</span> Overview</a>
+      <a class="nav-item" href="#pairing"><span class="nav-icon">⌁</span> WhatsApp gateway</a>
+      <a class="nav-item" href="#settings"><span class="nav-icon">⚙</span> Runtime settings</a>
+      <a class="nav-item" href="#diagnostics"><span class="nav-icon">⌁</span> Diagnostics</a>
+      <div class="rail-bottom"><span class="tiny-dot"></span><span>RUNNING LOCALLY</span><span class="version">v0.1.0</span></div>
+    </aside>
+
+    <main class="main" id="overview">
+      <header class="topbar"><div class="crumb">EMMA <span>/</span> CONTROL PLANE</div><div class="host-label"><span class="tiny-dot"></span> LOOPBACK ONLY <code id="host-label">127.0.0.1</code></div></header>
+      <div class="content">
+        <section class="page-head"><div><div class="eyebrow">SYSTEM OVERVIEW <span id="current-time"></span></div><h1>Control plane</h1><p class="lede">Gateway, pairing lifecycle, and local runtime configuration.</p></div><div class="service-badge"><span class="beacon" id="service-beacon"></span><span><strong id="service-status">Checking</strong><small>CONTROL SERVICE</small></span></div></section>
+        <div id="alert-stack" class="alert-stack" aria-live="polite"></div>
+
+        <section class="status-strip" aria-label="System status">
+          <div class="status-item"><span class="status-label">GATEWAY</span><strong id="gateway-status">SIMULATOR</strong><small id="gateway-sub">Live adapter disabled</small></div>
+          <div class="status-item"><span class="status-label">SESSION</span><strong id="session-status">UNPAIRED</strong><small id="session-updated">—</small></div>
+          <div class="status-item"><span class="status-label">MODEL ROUTE</span><strong id="model-status">OPENAI</strong><small id="model-sub">Settings only · not connected</small></div>
+          <div class="status-item"><span class="status-label">LOCAL DATA</span><strong>SQLITE</strong><small>Private runtime directory</small></div>
+        </section>
+
+        <section class="pairing-layout" id="pairing">
+          <article class="panel pairing-panel">
+            <div class="panel-top"><div><div class="eyebrow">WHATSAPP GATEWAY <span class="live-tag"><span class="tiny-dot"></span> SIMULATOR</span></div><h2>Pairing lifecycle</h2></div><button class="icon-button" id="refresh-button" title="Refresh status" aria-label="Refresh status">↻</button></div>
+            <div class="pairing-content">
+              <div class="pair-visual" id="pair-visual"><div class="orbit orbit-a"></div><div class="orbit orbit-b"></div><div class="pair-core"><span class="brand-mark large"><i></i><i></i><i></i></span><span>EMMA</span></div><span class="orbit-node node-a"></span><span class="orbit-node node-b"></span></div>
+              <div class="pair-details"><div class="state-line"><span class="beacon" id="pair-beacon"></span><span id="pair-state-label">Not paired</span><span class="state-pill" id="state-pill">UNPAIRED</span></div><h3 id="pair-title">No linked session</h3><p id="pair-copy">Start a demo flow to exercise fresh pairing, completion, reconnect, and reset behavior. This does not connect to WhatsApp.</p><div id="pair-code-wrap" class="pair-code-wrap" hidden><div class="pair-code-label">SIMULATED CODE · NOT A WHATSAPP CODE</div><code id="pair-code"></code><span id="pair-expiry"></span></div><div class="action-row"><button class="button primary" id="pair-start">Start demo pairing <span>→</span></button><button class="button secondary" id="pair-reconnect" hidden>Reconnect demo session</button><button class="button secondary" id="pair-complete" hidden>Complete demo pairing</button><button class="button danger" id="pair-reset" hidden>Reset demo state</button></div><div class="sim-controls" id="sim-controls" hidden><button class="text-button" id="sim-disconnect">Simulate transient disconnect</button><button class="text-button warn" id="sim-logout">Simulate logout</button></div></div>
+            </div>
+            <div class="notice"><span class="notice-icon">i</span><p><strong>Live WhatsApp pairing is disabled.</strong> The selected package is not loaded. This demo intentionally cannot link or control a WhatsApp account.</p></div>
+          </article>
+          <aside class="panel side-panel"><div class="eyebrow">CONNECTION DETAILS</div><h3>Gateway health</h3><dl class="detail-list"><div><dt>Adapter</dt><dd id="detail-adapter">simulator</dd></div><div><dt>Live integration</dt><dd class="unavailable">Disabled</dd></div><div><dt>Retry policy</dt><dd>Bounded · transient only</dd></div><div><dt>Session storage</dt><dd>Outside database</dd></div><div><dt>Last transition</dt><dd id="detail-updated">—</dd></div></dl><div class="side-note"><span class="tiny-dot amber"></span><span>Demo status is never presented as a real linked account.</span></div></aside>
+        </section>
+
+        <section class="settings-layout" id="settings">
+          <article class="panel settings-panel"><div class="panel-top"><div><div class="eyebrow">MODEL PROVIDER</div><h2>Runtime settings</h2></div><span class="section-index">01 / CONFIG</span></div><p class="panel-intro">These values configure a future provider adapter. No model requests are made in this build.</p>
+            <form id="settings-form" class="settings-form">
+              <label>Provider<select name="provider"><option value="openai">OpenAI</option><option value="anthropic">Anthropic</option><option value="google">Google</option><option value="nvidia">NVIDIA</option><option value="custom">Custom OpenAI-compatible</option></select></label>
+              <label>Model ID<input name="model" maxlength="128" required placeholder="e.g. gpt-4o-mini"></label>
+              <label class="wide">API endpoint <span class="optional">optional · no credentials in URL</span><input name="endpoint" maxlength="512" type="url" placeholder="https://api.example.com/v1"></label>
+              <label>Request timeout <span class="optional">1,000–120,000 ms</span><input name="requestTimeoutMs" type="number" min="1000" max="120000" step="1000"></label>
+              <label>Retry limit <span class="optional">transient errors only</span><input name="maxRetries" type="number" min="0" max="5" step="1"></label>
+              <label class="toggle-row wide"><span><strong>Voice output</strong><small>Capability toggle only · no TTS backend installed</small></span><input name="voiceEnabled" type="checkbox"><span class="toggle"></span></label>
+              <div class="form-footer wide"><span id="settings-message" role="status"></span><button class="button primary" type="submit">Save settings <span>→</span></button></div>
+            </form>
+          </article>
+          <article class="panel secrets-panel"><div class="panel-top"><div><div class="eyebrow">LOCAL ENVIRONMENT</div><h2>Provider keys</h2></div><span class="lock-icon">▣</span></div><p class="panel-intro">Only presence is shown. Values stay in the private environment file and are never returned to this page.</p><div id="secret-list" class="secret-list"></div><form id="secret-form" class="secret-form"><label>Set or replace a key<select name="name" id="secret-name"></select></label><label>Secret value<input name="value" type="password" autocomplete="new-password" minlength="1" maxlength="4096" required placeholder="Paste a provider key"></label><div class="secret-footer"><span id="secret-message" role="status">Saved to the local runtime directory.</span><button class="button secondary" type="submit">Save key</button></div></form><div class="security-footnote"><span>●</span> Never shown again after saving · file permissions 0600</div></article>
+        </section>
+
+        <section class="panel diagnostics-panel" id="diagnostics"><div class="panel-top"><div><div class="eyebrow">SIDE <span class="muted">SYSTEM INTELLIGENCE &amp; DIAGNOSTICS ENGINE</span></div><h2>Recent activity</h2></div><button class="text-button" id="diagnostics-refresh">Refresh log ↻</button></div><div class="event-head"><span>EVENT</span><span>DETAIL</span><span>TIME</span></div><div id="event-list" class="event-list"><div class="empty-state">No events recorded yet.</div></div><div class="diagnostics-footer"><span>Redacted local telemetry · capped retention · no message content stored</span><span id="event-count">0 EVENTS</span></div></section>
+        <footer><span>EMMA CONTROL PLANE <span class="muted">· LOCAL FIRST</span></span><span>Credentials stay on this machine. Live WhatsApp integration is not enabled.</span></footer>
+      </div>
+    </main>
+  </div>
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+</body>
+</html>
