@@ -43,6 +43,24 @@ Real WhatsApp pairing is disabled. The current gateway is a simulator and cannot
 
 The project must not silently substitute an unreviewed WhatsApp package. Before a live adapter is admitted, the exact package version, dependency tree, lifecycle scripts, outbound hosts, account-side effects, auth persistence, reconnect behavior, exported types, and target-device behavior must be reviewed and tested.
 
+## Secrets: never expose or share them
+
+Provider API keys, WhatsApp authentication files, QR strings, pairing codes, session cookies, access tokens, passwords, and private identity data are secrets.
+
+**Never put a secret in a chat message, prompt, model context, generated code, workspace file, README, issue, screenshot, terminal transcript, diagnostic report, or Git commit.**
+
+EMMA follows these rules:
+
+- Provider keys are entered through a masked field and stored locally. The saved value is never shown again by the dashboard.
+- API responses expose only whether a key is configured. They never return the key.
+- Diagnostics, audit records, task traces, logs, prompts, and tool results must be redacted before storage or display.
+- Provider keys belong in `$EMMA_HOME/.env` or an approved external secret store, never in the repository or workspace.
+- Future WhatsApp auth state belongs only in the private `$EMMA_HOME/auth` directory. It must never be served to the browser or copied into SQLite diagnostics.
+- EMMA must not send secrets to a model, generated worker, external website, or unapproved integration.
+- If a secret is accidentally exposed, revoke or rotate it immediately and remove the exposed copy from the affected system.
+
+Secret names such as `OPENAI_API_KEY` may appear in configuration and status output. Secret values must remain private on the machine.
+
 ## Quick start
 
 EMMA targets Linux, WSL 2 with Ubuntu/Debian, and Ubuntu/Debian inside Termux `proot-distro`.
@@ -145,7 +163,7 @@ Runtime settings include provider, model ID, endpoint, request timeout, retry li
 
 Google and NVIDIA are accepted as configuration metadata for roadmap compatibility, but their native adapters are not implemented. Agent tasks fail closed with `PROVIDER_UNSUPPORTED` rather than routing them through the wrong API.
 
-Provider keys are stored in `$EMMA_HOME/.env`. The dashboard shows only configured/not-configured status and never returns a saved value.
+Provider keys are stored in `$EMMA_HOME/.env` with restrictive permissions. The dashboard shows only configured/not-configured status and never returns a saved value. Do not paste a key into a task goal, workspace file, prompt, issue, screenshot, or log.
 
 ## EMMA operating prompt
 
