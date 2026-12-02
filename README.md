@@ -85,13 +85,12 @@ source "$HOME/.nvm/nvm.sh"
 nvm install 22.13.0
 nvm alias default 22.13.0
 nvm use 22.13.0
-corepack enable
-corepack prepare pnpm@11.25.0 --activate
+npm install --global --force pnpm@11.25.0
 node --version
 pnpm --version
 ```
 
-The final commands must report Node.js `v22.13.0` or newer and pnpm `11.25.0`. If `nvm` or `pnpm` is not found after opening a new terminal, run `source "$HOME/.nvm/nvm.sh"` once or start a new shell. On Fedora, Arch, Alpine, or another distribution, install the equivalent `git`, `curl`, certificate, and compiler packages with that distribution's package manager, then use the same `nvm` and Corepack commands.
+Installing pnpm directly with npm avoids Corepack signature/key mismatches. The final commands must report Node.js `v22.13.0` or newer and pnpm `11.25.0`. If `nvm` or `pnpm` is not found after opening a new terminal, run `source "$HOME/.nvm/nvm.sh"` once or start a new shell. On Fedora, Arch, Alpine, or another distribution, install the equivalent `git`, `curl`, certificate, and compiler packages with that distribution's package manager, then use the same `nvm` and npm commands.
 
 ### Install prerequisites on WSL 2
 
@@ -111,8 +110,7 @@ source "$HOME/.nvm/nvm.sh"
 nvm install 22.13.0
 nvm alias default 22.13.0
 nvm use 22.13.0
-corepack enable
-corepack prepare pnpm@11.25.0 --activate
+npm install --global --force pnpm@11.25.0
 git --version
 node --version
 pnpm --version
@@ -132,7 +130,7 @@ proot-distro install ubuntu
 proot-distro login ubuntu
 ```
 
-After entering the Ubuntu shell, run this complete block. It installs Git, Node.js, Corepack, and the pinned pnpm version inside Ubuntu; do not install Node.js or pnpm only in the outer Termux shell:
+After entering the Ubuntu shell, run this complete block. It installs Git, Node.js, and the pinned pnpm version inside Ubuntu; do not install Node.js or pnpm only in the outer Termux shell:
 
 ```sh
 apt update
@@ -142,8 +140,7 @@ source "$HOME/.nvm/nvm.sh"
 nvm install 22.13.0
 nvm alias default 22.13.0
 nvm use 22.13.0
-corepack enable
-corepack prepare pnpm@11.25.0 --activate
+npm install --global --force pnpm@11.25.0
 git --version
 node --version
 pnpm --version
@@ -164,7 +161,7 @@ Open the dashboard at [http://127.0.0.1:3000](http://127.0.0.1:3000). Keep the t
 Manual setup:
 
 ```sh
-corepack prepare pnpm@11.25.0 --activate
+npm install --global --force pnpm@11.25.0
 ./scripts/install.sh
 pnpm start
 ```

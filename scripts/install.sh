@@ -16,25 +16,23 @@ if (( node_major < 22 || (node_major == 22 && node_minor < 13) )); then
 fi
 
 required_pnpm="11.25.0"
-if ! command -v pnpm >/dev/null 2>&1; then
-  if command -v corepack >/dev/null 2>&1; then
-    corepack prepare "pnpm@${required_pnpm}" --activate
-  else
-    echo "pnpm ${required_pnpm} is missing and Corepack is unavailable. Install it once with: npm install --global pnpm@${required_pnpm}" >&2
-    exit 1
-  fi
+pnpm_version=""
+if command -v pnpm >/dev/null 2>&1; then
+  pnpm_version="$(pnpm --version 2>/dev/null || true)"
 fi
 
-pnpm_version="$(pnpm --version)"
+# Corepack may expose a pnpm shim even when its signature metadata is stale.
+# Validate the shim, then use npm's direct package install if it is broken.
+if [[ "$pnpm_version" != "$required_pnpm" ]] && command -v npm >/dev/null 2>&1; then
+  echo "Installing pinned pnpm ${required_pnpm} directly with npm (bypassing Corepack)." >&2
+  npm install --global --force "pnpm@${required_pnpm}"
+  hash -r
+  pnpm_version="$(pnpm --version 2>/dev/null || true)"
+fi
+
 if [[ "$pnpm_version" != "$required_pnpm" ]]; then
-  if command -v corepack >/dev/null 2>&1; then
-    corepack prepare "pnpm@${required_pnpm}" --activate
-    pnpm_version="$(pnpm --version)"
-  fi
-  if [[ "$pnpm_version" != "$required_pnpm" ]]; then
-    echo "EMMA requires pnpm ${required_pnpm}; found ${pnpm_version}. Activate the pinned version with: corepack prepare pnpm@${required_pnpm} --activate" >&2
-    exit 1
-  fi
+  echo "EMMA requires pnpm ${required_pnpm}; found ${pnpm_version:-unavailable}. Install it directly with: npm install --global --force pnpm@${required_pnpm}" >&2
+  exit 1
 fi
 
 pnpm install --frozen-lockfile
