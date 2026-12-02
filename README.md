@@ -1,8 +1,8 @@
 # EMMA Local Control Plane
 
-EMMA is currently a local control-plane slice, not the complete assistant agent. It provides a loopback web dashboard for settings and local API-key management, plus a simulator for exercising fresh-pairing and paired-session recovery flows.
+EMMA is a local-first control plane with a working bounded autonomous-agent slice. It provides a loopback web dashboard for settings, local API-key management, safe workspace tasks, and a simulator for exercising fresh-pairing and paired-session recovery flows.
 
-> **Important:** Real WhatsApp pairing is not implemented. The simulator cannot link, message, or control a WhatsApp account. Provider/model settings are saved as metadata only; this build does not call a model API, run the Rust core or agent loop, or provide TTS.
+> **Important:** Real WhatsApp pairing is not implemented. The simulator cannot link, message, or control a WhatsApp account. The agent runtime does call the configured provider when a supported key is present, but it is currently a Node.js local runtime rather than the planned Rust core/IPC deployment and it only exposes safe workspace tools.
 
 ## Quick start
 
@@ -88,7 +88,7 @@ Clone the repository inside the proot and use `./run.sh`. Open `http://127.0.0.1
 
 ## Dashboard setup
 
-The **Overview and diagnostics** area shows service health and recent redacted lifecycle/configuration events. The **WhatsApp gateway** exercises the simulator's pairing lifecycle, with every action visibly labeled as a demo. **Runtime settings** store the provider, model ID, optional API endpoint, request timeout, retry limit, and voice-output toggle; saving them does not make provider or TTS requests in this build. **Provider keys** let you set, replace, and remove the allowlisted `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GOOGLE_API_KEY`, `NVIDIA_API_KEY`, and `CUSTOM_API_KEY`. The dashboard shows only whether each key is configured and never displays a saved value.
+The **Overview and diagnostics** area shows service health and recent redacted lifecycle/configuration events. The **WhatsApp gateway** exercises the simulator's pairing lifecycle, with every action visibly labeled as a demo. **Agent workspace** accepts natural-language goals and runs the bounded proposal/tool loop against `$EMMA_HOME/workspace`; listing and reading are automatic, while writes pause at a plan-review checkpoint and require explicit approval. **Runtime settings** configure the active provider adapter, model ID, optional API endpoint, request timeout, retry limit, and voice-output toggle. **Provider keys** let you set, replace, and remove the allowlisted `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GOOGLE_API_KEY`, `NVIDIA_API_KEY`, and `CUSTOM_API_KEY`. The dashboard shows only whether each key is configured and never displays a saved value.
 
 Keys set through the dashboard are saved in `$EMMA_HOME/.env` (default: `~/.emma/.env`) with mode `0600`; the containing directory is mode `0700`. Removing a key deletes it from this file and the running EMMA process. If the same variable is supplied by the shell or service environment, it can reappear on the next restart; remove it from that external environment as well. Never put real keys in Git, screenshots, issue reports, or logs.
 
@@ -113,6 +113,12 @@ The simulator stores its lifecycle state in `$EMMA_HOME/data/emma.sqlite`. A pai
 
 Retries are bounded to three attempts with exponential backoff and jitter, and only classified transient errors are retried. Authentication-like and other non-transient failures are not retried. Reset is an explicit operator action; the simulator never overwrites real credentials because it creates none.
 
+### Running an agent task
+
+Configure a supported provider and model, save the matching key, then use **Agent workspace**. Tasks are persisted in SQLite with status, approval checkpoint, result, and redacted trace records. The runtime accepts typed model proposals only (`final`, `clarification`, `tool_call`, or `plan_review`), enforces an eight-step limit, canonicalizes workspace paths, rejects traversal/symlink access, caps file sizes, and never gives model output authorization to write. A task with no configured provider key fails clearly with `PROVIDER_NOT_CONFIGURED`; no key is printed in responses or diagnostics.
+
+The runtime loads the versioned EMMA operating prompt from [`config/emma-system-prompt.md`](config/emma-system-prompt.md). It requires objective-oriented behavior, selective discovery, verified outcomes, separate identity/authority, exact approvals, and strict separation between socket documentation and executable gateway capabilities. Baileys reference material lives under [`sockets/bailey/`](sockets/bailey/); the package is not installed or pinned in this build, so those files do not enable live WhatsApp operations.
+
 ### Why real WhatsApp pairing remains disabled
 
 The supplied pre-development docs selected `plogme`. The GitHub Advisory Database reports malicious behavior in `plogme` 1.0.0–1.0.3 and says there are no patched versions; a later v2 cleanup claim was still under open review in the sources already recorded in the project ([advisory](https://github.com/advisories/GHSA-q276-hmjg-47qw), [review request](https://github.com/github/advisory-database/issues/9600)). EMMA does not install or load that package.
@@ -129,4 +135,4 @@ Run `pnpm test` after changing the code. `pnpm health` checks the default local 
 
 ## Project status
 
-The pairing-focused control plane is a first runnable slice, not the full pre-development roadmap. Real WhatsApp transport, provider calls, agent/task loop, Rust core and IPC, memory/privacy workflows, worker isolation, voice, and controlled repair remain unimplemented. See [the architecture notes](ARCHITECTURE.md), [the implementation plan](plan.md), and [the outcomes checklist](TODO.md).
+The pairing-focused control plane now includes a first runnable local agent slice, but it is not the full pre-development roadmap. Real WhatsApp transport, Rust core and IPC, full memory/privacy workflows, worker isolation, voice, and controlled repair remain unimplemented. See [the architecture notes](ARCHITECTURE.md), [the implementation plan](plan.md), and [the outcomes checklist](TODO.md).

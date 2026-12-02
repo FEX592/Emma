@@ -99,6 +99,20 @@ async function refreshDiagnostics() {
     $('#event-count').textContent=`${rows.length} EVENTS`;
   } catch (error) { say(error.message, true); }
 }
+async function refreshAgentTasks() {
+  try {
+    const { tasks } = await api('/api/agent/tasks'); const list = $('#agent-task-list'); list.replaceChildren();
+    if (!tasks.length) { const empty = document.createElement('div'); empty.className = 'empty-state'; empty.textContent = 'No tasks submitted yet.'; list.append(empty); return; }
+    for (const task of tasks.slice(0, 20)) {
+      const row = document.createElement('div'); row.className = 'agent-task-row';
+      const main = document.createElement('div'); const title = document.createElement('strong'); title.textContent = task.goal; const meta = document.createElement('small'); meta.textContent = `${task.status.toUpperCase()} · ${new Date(task.updatedAt).toLocaleString()}`; main.append(title, meta); row.append(main);
+      if (task.status === 'completed' && task.result) { const result = document.createElement('p'); result.textContent = task.result; row.append(result); }
+      if (task.status === 'failed') { const error = document.createElement('p'); error.className = 'task-error'; error.textContent = task.errorCode || 'TASK_FAILED'; row.append(error); }
+      if (task.status === 'waiting_for_approval') { const approval = document.createElement('button'); approval.className = 'button secondary'; approval.textContent = 'Approve plan'; approval.addEventListener('click', () => withAction(async () => { const detail = await api(`/api/agent/tasks/${task.id}`); await api(`/api/agent/tasks/${task.id}/approve`, { method:'POST', body:JSON.stringify({ planHash:detail.task.checkpoint.planHash}) }); say('Plan approved.'); await refreshAgentTasks(); })); row.append(approval); }
+      list.append(row);
+    }
+  } catch (error) { say(error.message, true); }
+}
 async function withAction(fn) { if (state.busy) return; setBusy(true); try { await fn(); await Promise.all([refreshStatus(),refreshDiagnostics()]); } catch (error) { say(error.message, true); } finally { setBusy(false); } }
 $('#pair-start').addEventListener('click', () => withAction(async () => { const result=await api('/api/pairing/start',{method:'POST',body:'{}'}); state.code=result.pairing.code; state.expiresAt=result.pairing.expiresAt; updatePairing(result); say('Demo code created. It cannot pair a WhatsApp device.'); }));
 $('#pair-complete').addEventListener('click', () => withAction(async () => { await api('/api/pairing/complete-demo',{method:'POST',body:JSON.stringify({code:state.code})}); state.code=null; state.expiresAt=null; say('Demo session marked paired.'); }));
@@ -110,6 +124,9 @@ $('#settings-form').addEventListener('submit', event => { event.preventDefault()
 $('#secret-form').addEventListener('submit', event => { event.preventDefault(); withAction(async () => { const f=event.currentTarget; await api(`/api/env/${encodeURIComponent(f.elements.name.value)}`,{method:'PUT',body:JSON.stringify({value:f.elements.value.value})}); f.elements.value.value=''; $('#secret-message').textContent='Saved. The value is not returned.'; await refreshSecrets(); say('Key stored locally.'); }); });
 $('#refresh-button').addEventListener('click', () => Promise.all([refreshStatus(),refreshSettings(),refreshSecrets(),refreshDiagnostics()]));
 $('#diagnostics-refresh').addEventListener('click', refreshDiagnostics);
+$('#agent-form').addEventListener('submit', event => { event.preventDefault(); withAction(async () => { const form = event.currentTarget; const goal = form.elements.goal.value.trim(); await api('/api/agent/tasks', { method:'POST', body:JSON.stringify({ goal }) }); form.reset(); $('#agent-message').textContent = 'Task started.'; say('Agent task started.'); await refreshAgentTasks(); }); });
+$('#agent-refresh').addEventListener('click', refreshAgentTasks);
 $('#current-time').textContent=new Date().toLocaleDateString(undefined,{year:'numeric',month:'short',day:'2-digit'}).toUpperCase();
-await Promise.all([refreshStatus(),refreshSettings(),refreshSecrets(),refreshDiagnostics()]);
+await Promise.all([refreshStatus(),refreshSettings(),refreshSecrets(),refreshDiagnostics(),refreshAgentTasks()]);
 setInterval(refreshStatus,5000);
+setInterval(refreshAgentTasks,3000);

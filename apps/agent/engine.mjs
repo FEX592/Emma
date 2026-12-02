@@ -1,0 +1,144 @@
+import { randomUUID, createHash } from 'node:crypto';
+import { readdir, readFile, stat, realpath, mkdir, writeFile, rename } from 'node:fs/promises';
+import { readFileSync } from 'node:fs';
+import { join, relative, resolve, sep } from 'node:path';
+
+const MAX_STEPS = 8;
+const MAX_OUTPUT = 24_000;
+const EMMA_SYSTEM_PROMPT = readFileSync(new URL('../../config/emma-system-prompt.md', import.meta.url), 'utf8');
+const TOOL_DEFINITIONS = [
+  { name: 'list_files', description: 'List files under the EMMA workspace. Read-only.', permission: 'workspace.read', risk: 'read-only', arguments: { type: 'object', properties: { path: { type: 'string' } } } },
+  { name: 'read_file', description: 'Read a UTF-8 text file under the EMMA workspace. Read-only.', permission: 'workspace.read', risk: 'read-only', arguments: { type: 'object', required: ['path'], properties: { path: { type: 'string' } } } },
+  { name: 'write_file', description: 'Create or replace a UTF-8 text file under the EMMA workspace. Requires approval.', permission: 'workspace.write', risk: 'reversible-workspace-change', arguments: { type: 'object', required: ['path', 'content'], properties: { path: { type: 'string' }, content: { type: 'string' } } } }
+];
+
+export class AgentError extends Error {
+  constructor(code, message, retryable = false) { super(message); this.name = 'AgentError'; this.code = code; this.retryable = retryable; }
+}
+
+function safeJson(value) { try { return JSON.stringify(value); } catch { return '{}'; } }
+function hashPlan(plan) { return createHash('sha256').update(safeJson(plan)).digest('hex'); }
+
+export function validateProposal(value, taskId, stepId) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new AgentError('MODEL_PROPOSAL_INVALID', 'Model returned an invalid proposal.');
+  const type = value.type;
+  if (!['final', 'clarification', 'tool_call', 'plan_review'].includes(type)) throw new AgentError('MODEL_PROPOSAL_INVALID', 'Model proposal type is not supported.');
+  const proposal = { taskId, stepId, type, intent: typeof value.intent === 'string' ? value.intent.slice(0, 500) : '' };
+  if (type === 'final' || type === 'clarification') {
+    if (typeof value.text !== 'string' || !value.text.trim()) throw new AgentError('MODEL_PROPOSAL_INVALID', 'Response text is required.');
+    proposal.text = value.text.slice(0, MAX_OUTPUT);
+  }
+  if (type === 'tool_call') {
+    if (!TOOL_DEFINITIONS.some(tool => tool.name === value.tool)) throw new AgentError('CAPABILITY_UNSUPPORTED', 'The requested tool is not available.');
+    if (!value.arguments || typeof value.arguments !== 'object' || Array.isArray(value.arguments)) throw new AgentError('MODEL_PROPOSAL_INVALID', 'Tool arguments must be an object.');
+    proposal.tool = value.tool; proposal.arguments = value.arguments;
+  }
+  if (type === 'plan_review') {
+    if (!Array.isArray(value.steps) || value.steps.length < 1 || value.steps.length > MAX_STEPS) throw new AgentError('MODEL_PROPOSAL_INVALID', 'A plan must contain between one and eight steps.');
+    proposal.steps = value.steps.map((step, index) => ({ order: index + 1, description: String(step.description || '').slice(0, 500), tool: step.tool ? String(step.tool) : null, sideEffects: Array.isArray(step.sideEffects) ? step.sideEffects.map(String).slice(0, 8) : [] }));
+    proposal.planHash = hashPlan(proposal.steps);
+  }
+  return proposal;
+}
+
+function workspacePath(root, requested) {
+  if (typeof requested !== 'string' || !requested.trim()) throw new AgentError('WORKSPACE_PATH_INVALID', 'A workspace path is required.');
+  const base = resolve(root); const target = resolve(base, requested);
+  if (target !== base && !target.startsWith(base + sep)) throw new AgentError('WORKSPACE_ACCESS_DENIED', 'The path must stay inside the EMMA workspace.');
+  return { base, target, relative: relative(base, target) || '.' };
+}
+
+async function assertNoSymlink(target, base) {
+  const parts = relative(base, target).split(sep).filter(Boolean); let current = base;
+  for (const part of parts) { current = join(current, part); const info = await stat(current).catch(() => null); if (info?.isSymbolicLink?.()) throw new AgentError('WORKSPACE_SYMLINK_DENIED', 'Symlinked workspace paths are not allowed.'); }
+}
+
+export async function executeTool(name, args, { workspace, actor, store, taskId, approved = false }) {
+  const definition = TOOL_DEFINITIONS.find(tool => tool.name === name);
+  if (!definition) throw new AgentError('CAPABILITY_UNSUPPORTED', `Tool ${name} is not available.`);
+  if (definition.permission === 'workspace.write' && actor.role !== 'owner') throw new AgentError('PERMISSION_DENIED', 'Only the local owner may write to the workspace.');
+  if (definition.permission === 'workspace.write' && !approved) throw new AgentError('APPROVAL_REQUIRED', 'Workspace writes require approval.');
+  const location = workspacePath(workspace, args.path || '.'); await assertNoSymlink(location.target, location.base);
+  if (name === 'list_files') {
+    const entries = await readdir(location.target, { withFileTypes: true }).catch(() => { throw new AgentError('WORKSPACE_NOT_FOUND', 'Workspace directory was not found.'); });
+    return { path: location.relative, entries: entries.slice(0, 200).map(entry => ({ name: entry.name, type: entry.isDirectory() ? 'directory' : 'file' })) };
+  }
+  if (name === 'read_file') {
+    const info = await stat(location.target).catch(() => null); if (!info?.isFile()) throw new AgentError('WORKSPACE_NOT_FOUND', 'Workspace file was not found.');
+    if (info.size > 256_000) throw new AgentError('OUTPUT_LIMIT', 'The requested file is too large to read.');
+    return { path: location.relative, content: (await readFile(location.target, 'utf8')).slice(0, MAX_OUTPUT) };
+  }
+  if (name === 'write_file') {
+    if (typeof args.content !== 'string' || args.content.length > 128_000) throw new AgentError('INPUT_LIMIT', 'File content is empty or too large.');
+    await mkdir(resolve(location.target, '..'), { recursive: true, mode: 0o700 });
+    const temp = `${location.target}.emma-${process.pid}-${randomUUID()}.tmp`;
+    await writeFile(temp, args.content, { encoding: 'utf8', mode: 0o600, flag: 'wx' }); await rename(temp, location.target);
+    store.audit({ action: 'agent.workspace.write', correlationId: taskId, details: { path: location.relative, bytes: args.content.length } });
+    return { path: location.relative, bytes: args.content.length, written: true };
+  }
+}
+
+export class OpenAIProvider {
+  constructor({ settings, env = process.env, fetchImpl = fetch } = {}) { this.settings = settings; this.env = env; this.fetch = fetchImpl; }
+  async complete(messages, tools) {
+    const provider = this.settings.provider; const keyName = provider === 'anthropic' ? 'ANTHROPIC_API_KEY' : provider === 'custom' ? 'CUSTOM_API_KEY' : 'OPENAI_API_KEY';
+    if (!['openai', 'anthropic', 'custom'].includes(provider)) throw new AgentError('PROVIDER_UNSUPPORTED', `The ${provider} adapter is not implemented yet.`);
+    const key = this.env[keyName]; if (!key) throw new AgentError('PROVIDER_NOT_CONFIGURED', `No ${keyName} is configured.`, false);
+    const endpoint = this.settings.endpoint || (provider === 'anthropic' ? 'https://api.anthropic.com/v1/messages' : 'https://api.openai.com/v1/chat/completions');
+    const controller = new AbortController(); const timer = setTimeout(() => controller.abort(), this.settings.requestTimeoutMs);
+    try {
+      const body = provider === 'anthropic' ? { model: this.settings.model, max_tokens: 1800, system: messages.find(m => m.role === 'system')?.content || '', messages: messages.filter(m => m.role !== 'system'), temperature: 0.2 } : { model: this.settings.model, messages, tools: [{ type: 'function', function: { name: 'emit_proposal', description: 'Return the next typed EMMA proposal.', parameters: { type: 'object', additionalProperties: true } } }], tool_choice: { type: 'function', function: { name: 'emit_proposal' } }, temperature: 0.2 };
+      const headers = { 'content-type': 'application/json', authorization: `Bearer ${key}` }; if (provider === 'anthropic') { headers['x-api-key'] = key; headers['anthropic-version'] = '2023-06-01'; delete headers.authorization; }
+      const response = await this.fetch(endpoint, { method: 'POST', headers, body: JSON.stringify(body), signal: controller.signal });
+      const payload = await response.json().catch(() => ({})); if (!response.ok) throw new AgentError(response.status === 429 || response.status >= 500 ? 'PROVIDER_TRANSIENT' : 'PROVIDER_REQUEST_FAILED', 'The model provider rejected the request.', response.status === 429 || response.status >= 500);
+      if (provider === 'anthropic') { const text = payload.content?.find(x => x.type === 'text')?.text || ''; return JSON.parse(text); }
+      const args = payload.choices?.[0]?.message?.tool_calls?.[0]?.function?.arguments; if (!args) throw new AgentError('MODEL_RESPONSE_INVALID', 'The provider returned no typed proposal.'); return JSON.parse(args);
+    } catch (error) { if (error.name === 'AbortError') throw new AgentError('PROVIDER_TIMEOUT', 'The model provider request timed out.', true); if (error instanceof AgentError) throw error; throw new AgentError('PROVIDER_RESPONSE_INVALID', 'The model provider response could not be used.'); }
+    finally { clearTimeout(timer); }
+  }
+}
+
+function promptForTask(task, context, tools) {
+  return `${EMMA_SYSTEM_PROMPT}
+
+Runtime proposal contract: return exactly one JSON proposal object: {"type":"final|clarification|tool_call|plan_review", ...}. For tool_call use {"tool":"...","arguments":{...}}. For plan_review use {"steps":[{"description":"...","tool":"...","sideEffects":[]}]}.
+Task goal: ${task.goal}
+Actor: ${task.actorId} (${task.actorRole})
+Available tools: ${tools.map(x => `${x.name}: ${x.description}`).join('; ')}
+Observed context: ${JSON.stringify(context).slice(0, 16_000)}
+If the goal is already answered, emit final. If a workspace write is needed, first emit plan_review. Keep responses concise and do not reveal secrets.`;
+}
+
+export class AgentRuntime {
+  constructor({ store, settings, workspace, provider = null, maxSteps = MAX_STEPS } = {}) { this.store = store; this.settings = settings; this.workspace = workspace; this.provider = provider || new OpenAIProvider({ settings }); this.maxSteps = Math.min(MAX_STEPS, Math.max(1, maxSteps)); this.running = new Map(); }
+  async createTask({ goal, actorId = 'local-owner', actorRole = 'owner', conversationId = 'local-dashboard' }) {
+    if (typeof goal !== 'string' || goal.trim().length < 2 || goal.length > 4000) throw new AgentError('TASK_INVALID', 'Goal must be between 2 and 4,000 characters.');
+    await mkdir(this.workspace, { recursive: true, mode: 0o700 });
+    const task = this.store.createTask({ goal: goal.trim(), actorId, actorRole, conversationId }); this.run(task.id).catch(() => {}); return task;
+  }
+  async run(taskId, { approvedPlanHash = null } = {}) {
+    if (this.running.has(taskId)) return this.running.get(taskId);
+    const promise = this._run(taskId, approvedPlanHash).finally(() => this.running.delete(taskId)); this.running.set(taskId, promise); return promise;
+  }
+  async _run(taskId, approvedPlanHash) {
+    const task = this.store.getTask(taskId); if (!task) throw new AgentError('TASK_NOT_FOUND', 'Task not found.');
+    this.store.updateTask(taskId, { status: 'running' }); let context = { messages: this.store.listTaskMessages(taskId), toolResults: [] };
+    for (let step = 1; step <= this.maxSteps; step += 1) {
+      const stepId = randomUUID(); this.store.addTaskTrace({ taskId, stepId, event: 'model.request', details: { step } });
+      let raw; try { raw = await this.provider.complete([{ role: 'system', content: 'You are a safe task executor.' }, { role: 'user', content: promptForTask(task, context, TOOL_DEFINITIONS) }], TOOL_DEFINITIONS); } catch (error) { this.store.failTask(taskId, error); throw error; }
+      let proposal; try { proposal = validateProposal(raw, taskId, stepId); } catch (error) { this.store.failTask(taskId, error); throw error; }
+      this.store.addTaskTrace({ taskId, stepId, event: `proposal.${proposal.type}`, details: { intent: proposal.intent, tool: proposal.tool, planHash: proposal.planHash } });
+      if (proposal.type === 'final' || proposal.type === 'clarification') { this.store.addTaskMessage({ taskId, role: 'assistant', content: proposal.text }); this.store.completeTask(taskId, proposal.text, proposal.type); return this.store.getTask(taskId); }
+      if (proposal.type === 'plan_review') { this.store.updateTask(taskId, { status: 'waiting_for_approval', checkpoint: { planHash: proposal.planHash, steps: proposal.steps } }); return this.store.getTask(taskId); }
+      try {
+        const definition = TOOL_DEFINITIONS.find(x => x.name === proposal.tool); const approved = approvedPlanHash && approvedPlanHash === task.approvedPlanHash;
+        const result = await executeTool(proposal.tool, proposal.arguments, { workspace: this.workspace, actor: { id: task.actorId, role: task.actorRole }, store: this.store, taskId, approved });
+        context.toolResults.push({ tool: proposal.tool, result }); this.store.addTaskTrace({ taskId, stepId, event: 'tool.result', details: { tool: proposal.tool, result: { ...result, content: result.content ? '[REDACTED]' : undefined } } });
+      } catch (error) { this.store.addTaskTrace({ taskId, stepId, event: 'tool.error', details: { code: error.code || 'TOOL_FAILED' } }); this.store.failTask(taskId, error); throw error; }
+    }
+    const error = new AgentError('STEP_LIMIT_REACHED', 'The task reached its bounded action-step limit.'); this.store.failTask(taskId, error); throw error;
+  }
+  async approve(taskId, planHash) { const task = this.store.getTask(taskId); if (!task || task.status !== 'waiting_for_approval') throw new AgentError('TASK_NOT_APPROVABLE', 'Task is not waiting for approval.'); if (task.checkpoint?.planHash !== planHash) throw new AgentError('APPROVAL_MISMATCH', 'Approval does not match the current plan.'); this.store.updateTask(taskId, { status: 'running', approvedPlanHash: planHash }); return this.run(taskId, { approvedPlanHash: planHash }); }
+}
+
+export { TOOL_DEFINITIONS };

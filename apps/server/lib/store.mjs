@@ -44,6 +44,35 @@ export class Store {
         correlation_id TEXT,
         details_json TEXT NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS tasks (
+        id TEXT PRIMARY KEY,
+        conversation_id TEXT NOT NULL,
+        actor_id TEXT NOT NULL,
+        actor_role TEXT NOT NULL,
+        goal TEXT NOT NULL,
+        status TEXT NOT NULL,
+        checkpoint_json TEXT,
+        approved_plan_hash TEXT,
+        result TEXT,
+        error_code TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS task_messages (
+        id TEXT PRIMARY KEY,
+        task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+        role TEXT NOT NULL,
+        content TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS task_traces (
+        id TEXT PRIMARY KEY,
+        task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+        step_id TEXT,
+        event TEXT NOT NULL,
+        details_json TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      );
       INSERT OR IGNORE INTO pairing_state(singleton,state,mode,updated_at,session_hint,last_error_code)
       VALUES (1,'unpaired','simulator',datetime('now'),'No session is paired.',NULL);
     `);
@@ -95,6 +124,39 @@ export class Store {
       .run(crypto.randomUUID(), new Date().toISOString(), redact(action), redact(outcome), correlationId,
         JSON.stringify(Object.fromEntries(Object.entries(details).map(([k, v]) => [redact(k), redact(v)]))));
   }
+
+  createTask({ goal, actorId, actorRole, conversationId }) {
+    const id = crypto.randomUUID(); const now = new Date().toISOString();
+    this.db.prepare(`INSERT INTO tasks(id,conversation_id,actor_id,actor_role,goal,status,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)`)
+      .run(id, conversationId, actorId, actorRole, goal, 'queued', now, now);
+    this.audit({ action: 'agent.task.create', correlationId: id, details: { actorId, actorRole, goalLength: goal.length } });
+    return this.getTask(id);
+  }
+
+  getTask(id) {
+    const row = this.db.prepare(`SELECT id,conversation_id AS conversationId,actor_id AS actorId,actor_role AS actorRole,goal,status,checkpoint_json AS checkpointJson,approved_plan_hash AS approvedPlanHash,result,error_code AS errorCode,created_at AS createdAt,updated_at AS updatedAt FROM tasks WHERE id=?`).get(id);
+    if (!row) return null; row.checkpoint = row.checkpointJson ? JSON.parse(row.checkpointJson) : null; delete row.checkpointJson; return row;
+  }
+
+  listTasks(limit = 50) {
+    return this.db.prepare(`SELECT id,conversation_id AS conversationId,actor_id AS actorId,actor_role AS actorRole,goal,status,result,error_code AS errorCode,created_at AS createdAt,updated_at AS updatedAt FROM tasks ORDER BY updated_at DESC LIMIT ?`).all(Math.max(1, Math.min(100, limit)));
+  }
+
+  updateTask(id, patch) {
+    const fields = []; const values = [];
+    const map = { status: 'status', checkpoint: 'checkpoint_json', approvedPlanHash: 'approved_plan_hash', result: 'result', errorCode: 'error_code' };
+    for (const [key, column] of Object.entries(map)) if (Object.hasOwn(patch, key)) { fields.push(`${column}=?`); values.push(key === 'checkpoint' ? JSON.stringify(patch[key]) : patch[key]); }
+    if (!fields.length) return this.getTask(id); fields.push('updated_at=?'); values.push(new Date().toISOString()); values.push(id);
+    this.db.prepare(`UPDATE tasks SET ${fields.join(',')} WHERE id=?`).run(...values); return this.getTask(id);
+  }
+
+  completeTask(id, result, status = 'final') { return this.updateTask(id, { status: 'completed', result: String(result).slice(0, 24000), errorCode: null }); }
+  failTask(id, error) { return this.updateTask(id, { status: 'failed', errorCode: error.code || 'TASK_FAILED', result: null }); }
+
+  addTaskMessage({ taskId, role, content }) { this.db.prepare(`INSERT INTO task_messages(id,task_id,role,content,created_at) VALUES(?,?,?,?,?)`).run(crypto.randomUUID(), taskId, role, String(content).slice(0, 24000), new Date().toISOString()); }
+  listTaskMessages(taskId) { return this.db.prepare(`SELECT role,content,created_at AS createdAt FROM task_messages WHERE task_id=? ORDER BY created_at ASC LIMIT 100`).all(taskId); }
+  addTaskTrace({ taskId, stepId = null, event, details = {} }) { this.db.prepare(`INSERT INTO task_traces(id,task_id,step_id,event,details_json,created_at) VALUES(?,?,?,?,?,?)`).run(crypto.randomUUID(), taskId, stepId, event, JSON.stringify(Object.fromEntries(Object.entries(details).map(([k, v]) => [redact(k), redact(v)]))), new Date().toISOString()); }
+  listTaskTraces(taskId) { return this.db.prepare(`SELECT id,step_id AS stepId,event,details_json AS detailsJson,created_at AS createdAt FROM task_traces WHERE task_id=? ORDER BY created_at ASC LIMIT 200`).all(taskId).map(row => ({ ...row, details: JSON.parse(row.detailsJson), detailsJson: undefined })); }
 
   close() { this.db?.close(); }
 }

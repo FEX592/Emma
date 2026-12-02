@@ -15,6 +15,7 @@
       <div class="rail-label">WORKSPACE</div>
       <a class="nav-item active" href="#overview"><span class="nav-icon">◉</span> Overview</a>
       <a class="nav-item" href="#pairing"><span class="nav-icon">⌁</span> WhatsApp gateway</a>
+      <a class="nav-item" href="#agent"><span class="nav-icon">◆</span> Agent workspace</a>
       <a class="nav-item" href="#settings"><span class="nav-icon">⚙</span> Runtime settings</a>
       <a class="nav-item" href="#diagnostics"><span class="nav-icon">⌁</span> Diagnostics</a>
       <div class="rail-bottom"><span class="tiny-dot"></span><span>RUNNING LOCALLY</span><span class="version">v0.1.0</span></div>
@@ -46,7 +47,7 @@
         </section>
 
         <section class="settings-layout" id="settings">
-          <article class="panel settings-panel"><div class="panel-top"><div><div class="eyebrow">MODEL PROVIDER</div><h2>Runtime settings</h2></div><span class="section-index">01 / CONFIG</span></div><p class="panel-intro">These values configure a future provider adapter. No model requests are made in this build.</p>
+          <article class="panel settings-panel"><div class="panel-top"><div><div class="eyebrow">MODEL PROVIDER</div><h2>Runtime settings</h2></div><span class="section-index">01 / CONFIG</span></div><p class="panel-intro">These values configure the active provider adapter used by Agent workspace tasks.</p>
             <form id="settings-form" class="settings-form">
               <label>Provider<select name="provider"><option value="openai">OpenAI</option><option value="anthropic">Anthropic</option><option value="google">Google</option><option value="nvidia">NVIDIA</option><option value="custom">Custom OpenAI-compatible</option></select></label>
               <label>Model ID<input name="model" maxlength="128" required placeholder="e.g. gpt-4o-mini"></label>
@@ -58,6 +59,15 @@
             </form>
           </article>
           <article class="panel secrets-panel"><div class="panel-top"><div><div class="eyebrow">LOCAL ENVIRONMENT</div><h2>Provider keys</h2></div><span class="lock-icon">▣</span></div><p class="panel-intro">Only presence is shown. Values stay in the private environment file and are never returned to this page.</p><div id="secret-list" class="secret-list"></div><form id="secret-form" class="secret-form"><label>Set or replace a key<select name="name" id="secret-name"></select></label><label>Secret value<input name="value" type="password" autocomplete="new-password" minlength="1" maxlength="4096" required placeholder="Paste a provider key"></label><div class="secret-footer"><span id="secret-message" role="status">Saved to the local runtime directory.</span><button class="button secondary" type="submit">Save key</button></div></form><div class="security-footnote"><span>●</span> Never shown again after saving · file permissions 0600</div></article>
+        </section>
+
+        <section class="agent-layout" id="agent">
+          <article class="panel agent-panel"><div class="panel-top"><div><div class="eyebrow">EMMA CORE <span class="live-tag"><span class="tiny-dot"></span> ACTIVE</span></div><h2>Agent workspace</h2></div><span class="section-index">02 / TASKS</span></div>
+            <p class="panel-intro">Describe an outcome in natural language. EMMA selects only validated local tools, stays inside the private workspace, and pauses for approval before writes.</p>
+            <form id="agent-form" class="agent-form"><label>Goal<textarea name="goal" rows="4" maxlength="4000" required placeholder="e.g. List the files in the workspace and summarize what is present."></textarea></label><div class="form-footer"><span id="agent-message" role="status"></span><button class="button primary" type="submit">Run agent <span>→</span></button></div></form>
+            <div class="agent-task-head"><span>RECENT TASKS</span><button class="text-button" id="agent-refresh">Refresh ↻</button></div><div id="agent-task-list" class="agent-task-list"><div class="empty-state">No tasks submitted yet.</div></div>
+          </article>
+          <aside class="panel side-panel"><div class="eyebrow">EXECUTION POLICY</div><h3>Bounded by default</h3><dl class="detail-list"><div><dt>Tools</dt><dd>Read files · write with approval</dd></div><div><dt>Workspace</dt><dd>Private EMMA directory</dd></div><div><dt>Action steps</dt><dd>Maximum 8 per task</dd></div><div><dt>Provider</dt><dd>Configured key only</dd></div></dl><div class="side-note"><span class="tiny-dot amber"></span><span>Model output is a proposal, never an authorization decision.</span></div></aside>
         </section>
 
         <section class="panel diagnostics-panel" id="diagnostics"><div class="panel-top"><div><div class="eyebrow">SIDE <span class="muted">SYSTEM INTELLIGENCE &amp; DIAGNOSTICS ENGINE</span></div><h2>Recent activity</h2></div><button class="text-button" id="diagnostics-refresh">Refresh log ↻</button></div><div class="event-head"><span>EVENT</span><span>DETAIL</span><span>TIME</span></div><div id="event-list" class="event-list"><div class="empty-state">No events recorded yet.</div></div><div class="diagnostics-footer"><span>Redacted local telemetry · capped retention · no message content stored</span><span id="event-count">0 EVENTS</span></div></section>

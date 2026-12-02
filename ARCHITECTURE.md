@@ -2,9 +2,11 @@
 
 ## Implemented now
 
-`apps/server` serves the local dashboard and validates same-origin API requests. `apps/gateway/pairing.mjs` owns the simulator adapter and pairing state machine. SQLite stores non-secret settings and redacted diagnostics/audit data. Environment secrets are outside SQLite and the repository. The dashboard is static and only receives values intended for display; secret endpoints return configured status, never values.
+`apps/server` serves the local dashboard and validates same-origin API requests. `apps/gateway/pairing.mjs` owns the simulator adapter and pairing state machine. `apps/agent/engine.mjs` provides the first working bounded agent loop: provider routing for OpenAI-compatible and Anthropic Messages APIs, typed proposal validation, safe workspace tools, task limits, and approval-gated writes. SQLite stores non-secret settings, durable task state, task traces, and redacted diagnostics/audit data. Environment secrets are outside SQLite and the repository. The dashboard is static and only receives values intended for display; secret endpoints return configured status, never values.
 
 The pairing coordinator serializes state-changing operations. Valid transitions are `unpaired → pairing`, `pairing → paired|failed|unpaired`, `paired → reconnecting|logged_out|unpaired|failed`, `reconnecting → paired|logged_out|failed|unpaired`, and recovery from `failed` or `logged_out` via fresh pairing. Illegal transitions fail with a stable code. The simulator intentionally does not claim a WhatsApp connection.
+
+The current agent runtime is intentionally a Node.js vertical slice. It does not yet claim the planned Rust core, authenticated Node/Rust IPC, WhatsApp event ingestion, OS-level worker isolation, or full identity enrollment. The local dashboard actor is an explicitly scoped `local-owner`; this is not a substitute for WhatsApp identity resolution.
 
 ## Intended process ownership
 

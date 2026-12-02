@@ -7,6 +7,7 @@ import { Store } from './lib/store.mjs';
 import { redact, safeError, newSessionSecret, cookieValue, constantTimeEqual } from './lib/security.mjs';
 import { DEFAULT_SETTINGS, validateSettings } from './lib/settings.mjs';
 import { SECRET_KEYS, secretStatuses, setSecret, unsetSecret } from './lib/env.mjs';
+import { AgentRuntime, AgentError } from '../agent/engine.mjs';
 
 const TYPES = { '.html':'text/html; charset=utf-8','.css':'text/css; charset=utf-8','.js':'text/javascript; charset=utf-8','.json':'application/json; charset=utf-8','.svg':'image/svg+xml' };
 const MAX_BODY = 16 * 1024;
@@ -47,6 +48,7 @@ export async function createApp({ home, publicDir = resolve('public'), host = '1
   const envFile = resolve(actualHome, '.env');
   const configuredSettings = store.getSettings();
   let settings = configuredSettings.runtime ? validateSettings(configuredSettings.runtime) : { ...DEFAULT_SETTINGS };
+  const agent = new AgentRuntime({ store, settings, workspace: resolve(actualHome, 'workspace') });
   const server = httpCreateServer(async (req, res) => {
     const correlationId = randomUUID();
     try {
@@ -63,7 +65,21 @@ export async function createApp({ home, publicDir = resolve('public'), host = '1
         if (!constantTimeEqual(cookie, localSession)) return send(res, 403, { error: { code: 'LOCAL_SESSION_REQUIRED', summary: 'Open the dashboard first.' } });
       }
       if (req.method === 'GET' && url.pathname === '/api/health') return send(res, 200, { ok: true, service: 'emma-control-plane', version: '0.1.0', storage: 'sqlite', pairingAdapter: pairing.adapter.kind, liveIntegration: false, host, port, remoteBindWarning: remote });
-      if (isApi && req.method === 'GET' && url.pathname === '/api/status') return send(res, 200, { service: 'healthy', pairing: pairing.state(), settingsUpdatedAt: store.getSetting('runtimeUpdatedAt') || null, capabilities: [{ id: 'whatsapp.pair', availability: 'simulator-only', effects: ['session-state-demo'] }, { id: 'provider.configure', availability: 'settings-only' }], warnings: [pairing.adapter.kind === 'simulator' ? 'Demo mode: no WhatsApp session or account is connected.' : 'Live adapter is not verified.', remote ? 'Remote bind is enabled; do not expose this server publicly.' : null].filter(Boolean) });
+      if (isApi && req.method === 'GET' && url.pathname === '/api/status') return send(res, 200, { service: 'healthy', pairing: pairing.state(), settingsUpdatedAt: store.getSetting('runtimeUpdatedAt') || null, capabilities: [{ id: 'whatsapp.pair', availability: 'simulator-only', effects: ['session-state-demo'] }, { id: 'agent.tasks', availability: 'local-provider-dependent', effects: ['workspace-read', 'workspace-write-with-approval'] }, { id: 'provider.configure', availability: 'settings-only' }], warnings: [pairing.adapter.kind === 'simulator' ? 'Demo mode: no WhatsApp session or account is connected.' : 'Live adapter is not verified.', remote ? 'Remote bind is enabled; do not expose this server publicly.' : null].filter(Boolean) });
+      if (isApi && req.method === 'GET' && url.pathname === '/api/agent/tasks') return send(res, 200, { tasks: store.listTasks() });
+      if (isApi && req.method === 'POST' && url.pathname === '/api/agent/tasks') {
+        const body = await bodyJson(req); const task = await agent.createTask({ goal: body.goal, actorId: body.actorId || 'local-owner', actorRole: body.actorRole || 'owner', conversationId: body.conversationId || 'local-dashboard' });
+        return send(res, 202, { task });
+      }
+      const taskMatch = url.pathname.match(/^\/api\/agent\/tasks\/([^/]+)$/);
+      if (isApi && req.method === 'GET' && taskMatch) {
+        const task = store.getTask(taskMatch[1]); if (!task) return send(res, 404, { error: { code: 'TASK_NOT_FOUND', summary: 'Task not found.' } });
+        return send(res, 200, { task, traces: store.listTaskTraces(task.id), messages: store.listTaskMessages(task.id) });
+      }
+      const approveMatch = url.pathname.match(/^\/api\/agent\/tasks\/([^/]+)\/approve$/);
+      if (isApi && req.method === 'POST' && approveMatch) {
+        const body = await bodyJson(req); const task = await agent.approve(approveMatch[1], String(body.planHash || '')); return send(res, 202, { task });
+      }
       if (isApi && req.method === 'GET' && url.pathname === '/api/pairing') return send(res, 200, { ...pairing.state(), pairing: pairing.pendingDemoPairing() });
       if (isApi && req.method === 'POST' && url.pathname === '/api/pairing/start') {
         const result = await pairing.startFresh();
@@ -99,6 +115,7 @@ export async function createApp({ home, publicDir = resolve('public'), host = '1
       if (isApi && req.method === 'PUT' && url.pathname === '/api/settings') {
         const next = validateSettings(await bodyJson(req));
         settings = next;
+        agent.settings = settings; agent.provider.settings = settings;
         store.setSetting('runtime', next);
         store.setSetting('runtimeUpdatedAt', new Date().toISOString());
         store.audit({ action: 'settings.update', correlationId, details: { provider: next.provider, model: next.model, endpointConfigured: Boolean(next.endpoint) } });
@@ -135,7 +152,7 @@ export async function createApp({ home, publicDir = resolve('public'), host = '1
       return res.end(data);
     } catch (error) {
       const normalized = safeError(error);
-      const statusByCode = { PAIRING_STATE_CONFLICT: 409, SESSION_NOT_PAIRED: 409, INVALID_STATE_TRANSITION: 409, PAIRING_EXPIRED: 410, PAIRING_CODE_INVALID: 400, UNSUPPORTED_OPERATION: 400, ENV_KEY_NOT_ALLOWED: 400, ENV_VALUE_INVALID: 400 };
+      const statusByCode = { PAIRING_STATE_CONFLICT: 409, SESSION_NOT_PAIRED: 409, INVALID_STATE_TRANSITION: 409, PAIRING_EXPIRED: 410, PAIRING_CODE_INVALID: 400, UNSUPPORTED_OPERATION: 400, ENV_KEY_NOT_ALLOWED: 400, ENV_VALUE_INVALID: 400, TASK_INVALID: 400, TASK_NOT_FOUND: 404, TASK_NOT_APPROVABLE: 409, APPROVAL_MISMATCH: 409, APPROVAL_REQUIRED: 409, PERMISSION_DENIED: 403, PROVIDER_NOT_CONFIGURED: 503 };
       const status = error.status || (error instanceof TypeError ? 400 : statusByCode[error.code] || 500);
       const safeSummary = ({ PAIRING_CODE_INVALID: 'Demo pairing code is invalid. Start a new demo pairing.', PAIRING_EXPIRED: 'Demo pairing code expired. Reset the demo state and start again.', PAIRING_STATE_CONFLICT: 'A session is already active. Reconnect or reset it explicitly first.', SESSION_NOT_PAIRED: 'There is no paired session to reconnect.', INVALID_STATE_TRANSITION: 'That pairing state change is not allowed.', UNSUPPORTED_OPERATION: 'This operation is unavailable for the current adapter.' })[error.code] || normalized.summary;
       store.diagnostic({ level: status >= 500 ? 'error' : 'warn', code: normalized.code, summary: normalized.summary, correlationId, details: { diagnostic: normalized.diagnostic } });
