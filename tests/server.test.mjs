@@ -40,7 +40,7 @@ test('pairing API completes demo flow and reset requires exact confirmation',asy
   assert.equal((await goodReset.json()).state,'unpaired');
 });
 
-test('provider secret API never echoes a stored value',async t=>{
+test('provider key can be saved and removed without returning its value',async t=>{
   const {call}=await serve(t);
   const testValue='integration-demo-secret-value-123456';
   const response=await call('/api/env/OPENAI_API_KEY',{method:'PUT',body:{value:testValue}});
@@ -51,4 +51,10 @@ test('provider secret API never echoes a stored value',async t=>{
   const environment=await call('/api/env');
   const body=await environment.text();
   assert.doesNotMatch(body,new RegExp(testValue));
+  const removal=await call('/api/env/OPENAI_API_KEY',{method:'DELETE'});
+  assert.equal(removal.status,200);
+  assert.deepEqual(await removal.json(),{name:'OPENAI_API_KEY',configured:false,removed:true});
+  const afterRemoval=await call('/api/env');
+  const statuses=(await afterRemoval.json()).secrets;
+  assert.equal(statuses.find(x=>x.name==='OPENAI_API_KEY').configured,false);
 });

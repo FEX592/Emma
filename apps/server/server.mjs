@@ -6,7 +6,7 @@ import { PairingCoordinator, PairingError } from '../gateway/pairing.mjs';
 import { Store } from './lib/store.mjs';
 import { redact, safeError, newSessionSecret, cookieValue, constantTimeEqual } from './lib/security.mjs';
 import { DEFAULT_SETTINGS, validateSettings } from './lib/settings.mjs';
-import { SECRET_KEYS, secretStatuses, setSecret } from './lib/env.mjs';
+import { SECRET_KEYS, secretStatuses, setSecret, unsetSecret } from './lib/env.mjs';
 
 const TYPES = { '.html':'text/html; charset=utf-8','.css':'text/css; charset=utf-8','.js':'text/javascript; charset=utf-8','.json':'application/json; charset=utf-8','.svg':'image/svg+xml' };
 const MAX_BODY = 16 * 1024;
@@ -112,6 +112,13 @@ export async function createApp({ home, publicDir = resolve('public'), host = '1
         await setSecret(envFile, name, body.value);
         store.audit({ action: 'environment.secret.set', correlationId, details: { name, value: '[REDACTED]' } });
         return send(res, 200, { name, configured: true, saved: true, value: '[REDACTED]' });
+      }
+      if (isApi && req.method === 'DELETE' && url.pathname.startsWith('/api/env/')) {
+        const name = decodeURIComponent(url.pathname.slice('/api/env/'.length));
+        if (!SECRET_KEYS.includes(name)) return send(res, 400, { error: { code: 'ENV_KEY_NOT_ALLOWED', summary: 'This variable is not editable from the dashboard.' } });
+        await unsetSecret(envFile, name);
+        store.audit({ action: 'environment.secret.remove', correlationId, details: { name, value: '[REDACTED]' } });
+        return send(res, 200, { name, configured: false, removed: true });
       }
       if (isApi && req.method === 'GET' && url.pathname === '/api/diagnostics') return send(res, 200, { events: store.listDiagnostics(), audit: store.db.prepare('SELECT created_at AS createdAt,action,outcome,correlation_id AS correlationId,details_json AS detailsJson FROM audit_events ORDER BY created_at DESC LIMIT 100').all().map(row => ({ ...row, details: JSON.parse(row.detailsJson), detailsJson: undefined })) });
       if (isApi) return send(res, 404, { error: { code: 'NOT_FOUND', summary: 'API route not found.' } });

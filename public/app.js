@@ -67,7 +67,16 @@ async function refreshSecrets() {
       const row = document.createElement('div'); row.className = 'secret-row';
       const name = document.createElement('span'); name.textContent = entry.name;
       const status = document.createElement('span'); status.className = `secret-status ${entry.configured ? 'set' : ''}`; status.textContent = entry.configured ? '● CONFIGURED' : '○ NOT SET';
-      row.append(name, status); $('#secret-list').append(row);
+      row.append(name, status);
+      if (entry.configured) {
+        const remove = document.createElement('button'); remove.type = 'button'; remove.className = 'text-button warn'; remove.textContent = 'Remove'; remove.setAttribute('aria-label', `Remove ${entry.name}`);
+        remove.addEventListener('click', () => {
+          if (!window.confirm(`Remove ${entry.name} from EMMA's local environment? A value supplied by the launching shell may return after restart.`)) return;
+          withAction(async () => { await api(`/api/env/${encodeURIComponent(entry.name)}`, { method:'DELETE' }); await refreshSecrets(); say(`${entry.name} removed from EMMA's local environment.`); });
+        });
+        row.append(remove);
+      }
+      $('#secret-list').append(row);
       const option = document.createElement('option'); option.value = entry.name; option.textContent = entry.name; select.append(option);
     }
   } catch (error) { say(error.message, true); }

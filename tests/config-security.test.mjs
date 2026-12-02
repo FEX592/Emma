@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { redact, safeError } from '../apps/server/lib/security.mjs';
 import { validateSettings, DEFAULT_SETTINGS } from '../apps/server/lib/settings.mjs';
-import { setSecret, secretStatuses, loadPrivateEnv } from '../apps/server/lib/env.mjs';
+import { setSecret, unsetSecret, secretStatuses, loadPrivateEnv } from '../apps/server/lib/env.mjs';
 
 test('settings accept valid provider metadata and reject invalid/credentialed URLs', () => {
   assert.deepEqual(validateSettings({ ...DEFAULT_SETTINGS, model:'model-v1' }).model,'model-v1');
@@ -22,7 +22,7 @@ test('redaction strips keys, bearer tokens, pairing codes and returns safe retry
   assert.equal(safeError(Object.assign(new Error('bad input'),{code:'INVALID_SCHEMA'})).retryable,false);
 });
 
-test('secret write is allowlisted, masked by status, and private on disk', async t => {
+test('secret write and removal are allowlisted, masked by status, and private on disk', async t => {
   const home = await mkdtemp(join(tmpdir(),'emma-env-')); const file=join(home,'.env');
   const original = process.env.OPENAI_API_KEY;
   t.after(async () => { if (original === undefined) delete process.env.OPENAI_API_KEY; else process.env.OPENAI_API_KEY = original; await rm(home,{recursive:true,force:true}); });
@@ -38,4 +38,9 @@ test('secret write is allowlisted, masked by status, and private on disk', async
   assert.equal(mode,0o600);
   await assert.rejects(setSecret(file,'PATH','bad'),{code:'ENV_KEY_NOT_ALLOWED'});
   await assert.rejects(setSecret(file,'OPENAI_API_KEY','bad\nSECOND=leak'),{code:'ENV_VALUE_INVALID'});
+  await unsetSecret(file,'OPENAI_API_KEY');
+  assert.doesNotMatch(await readFile(file,'utf8'),/OPENAI_API_KEY/);
+  assert.equal(secretStatuses().find(x=>x.name==='OPENAI_API_KEY').configured,false);
+  assert.equal((await stat(file)).mode & 0o777,0o600);
+  await assert.rejects(unsetSecret(file,'PATH'),{code:'ENV_KEY_NOT_ALLOWED'});
 });

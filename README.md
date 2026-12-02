@@ -1,16 +1,26 @@
-# EMMA Control Plane
+# EMMA Local Control Plane
 
-A local-first operations dashboard and pairing lifecycle prototype for EMMA, based on the supplied pre-development documents. It provides durable pairing-state simulation, runtime/provider settings, local secret management, redacted diagnostics, and a loopback-only web interface.
+EMMA is currently a local control-plane slice, not the complete assistant agent. It provides a loopback web dashboard for settings and local API-key management, plus a simulator for exercising fresh-pairing and paired-session recovery flows.
 
-## Current capability boundary
+> **Important:** Real WhatsApp pairing is not implemented. The simulator cannot link, message, or control a WhatsApp account. Provider/model settings are saved as metadata only; this build does not call a model API, run the Rust core or agent loop, or provide TTS.
 
-The WhatsApp adapter is **simulator-only**. It cannot link, message, or control a WhatsApp account, and a green paired status means only that the simulator state machine completed. The dashboard labels the fake pairing code and all demo actions accordingly. The included settings configure metadata only; no provider request, agent loop, Rust core, or TTS operation is implemented in this pairing-focused slice.
+## Quick start
 
-Live integration is intentionally disabled. The uploaded docs select `plogme`. The GitHub Advisory Database lists `plogme` 1.0.0–1.0.3 as malicious and says there are no patched versions; it describes forced channel follows and a machine fingerprint POST on connect ([GHSA-q276-hmjg-47qw](https://github.com/advisories/GHSA-q276-hmjg-47qw)). A later v2.0.0 clean-up was claimed by its maintainer in an open review request, but that is not an independent code audit ([review request](https://github.com/github/advisory-database/issues/9600)). EMMA therefore does not install or import the package. Do not enable a live account until an owner-approved exact package/version has been independently inspected, pinned with an integrity hash, and its network/operation behavior reviewed.
+The supported first targets are Linux, WSL 2 with an Ubuntu/Debian distribution, and Ubuntu/Debian inside Termux `proot-distro`. You need Node.js 22.x (at least 22.13.0), Git, and Corepack or pnpm 11.25.0. The `.nvmrc` pins the Node major line; Node 22.23.4 and pnpm 11.25.0 were used for the current checks. Node's built-in SQLite module may print an experimental-feature warning.
 
-## Requirements and start
+Clone the repository into a directory you own, enter it, and run the launcher:
 
-Node.js 22.13 or later is required. The project uses Node's built-in SQLite module and no production npm dependencies. In this Node release line, `node:sqlite` still emits an experimental-feature warning; pin the Node version and back up `$EMMA_HOME/data/emma.sqlite` before upgrades. Install pnpm 11.25.0 via Corepack, then run:
+```sh
+git clone <repository-url> emma
+cd emma
+./run.sh
+```
+
+`run.sh` verifies Node, prepares the pinned pnpm version through Corepack when pnpm is missing or mismatched, installs the locked dependencies, creates the private runtime directory, and starts EMMA in the foreground. If Corepack is not installed, install pnpm 11.25.0 once with `npm install --global pnpm@11.25.0`, then rerun `./run.sh`.
+
+When the terminal says the control plane is listening, open **http://127.0.0.1:3000** in a browser on the same machine. The launcher does not open a browser automatically. Keep the terminal running while using the dashboard; stop EMMA with `Ctrl+C`. Start it again with `./run.sh`.
+
+For a manual install/start instead:
 
 ```sh
 corepack prepare pnpm@11.25.0 --activate
@@ -18,22 +28,105 @@ corepack prepare pnpm@11.25.0 --activate
 pnpm start
 ```
 
-Open `http://127.0.0.1:3000`. The first launch creates `~/.emma` with restrictive permissions. Override its location with `EMMA_HOME=/path/to/private/state`. The app defaults to `127.0.0.1`; it refuses non-loopback binding unless `EMMA_ALLOW_REMOTE=1` is explicitly set. A remote bind is not safe for public access without proper authentication and TLS.
+The automated checks are:
 
-Run the automated suite with `pnpm test` and check the HTTP readiness endpoint with `pnpm health`.
+```sh
+pnpm test
+pnpm health  # requires EMMA to be listening on the default port
+```
 
-## Pairing state and recovery
+## Platform setup
 
-The simulator exercises `unpaired → pairing → paired`, temporary disconnect/reconnect, logout, failed attempts, and explicit reset. Pair-start calls are serialized, invalid concurrent starts are rejected, and reset requires the exact confirmation phrase. Reconnect retries are capped at three attempts with exponential backoff and jitter, and only transient network/rate-limit codes are retryable; authentication errors are terminal. A real gateway adapter must preserve these state boundaries and treat logout as requiring fresh enrollment. Never clear or replace existing credentials automatically. An interrupted pairing/reconnect is marked failed at startup for operator review; for corrupt auth state, stop the gateway, preserve a redacted diagnostic, and require an explicit owner-directed re-pair decision.
+### Linux
 
-The demo code is generated only in memory, expires after one minute, is not an actual QR or WhatsApp code, and is not persisted. The active demo code can be restored by the session-protected local pairing endpoint after a page refresh. The simulator status is persisted in SQLite under `$EMMA_HOME/data/emma.sqlite`; no WhatsApp auth state is created by this project.
+On Debian or Ubuntu, install the basic tools:
 
-## Settings and secrets
+```sh
+sudo apt update
+sudo apt install -y ca-certificates curl git
+```
 
-Non-secret settings and redacted audit/diagnostic records are stored in SQLite. The dashboard shows only whether each allowlisted provider key is set. Secret values are written to `$EMMA_HOME/.env` with mode `0600`; the containing home directory is `0700`. Quoted values are JSON-decoded on startup so quotes and backslashes round-trip correctly. The API does not return the saved value. Keys can also be supplied by process environment. Do not place real credentials in this repository, `.env.example`, screenshots, or logs.
+Install `nvm` using the instructions in the [official nvm project](https://github.com/nvm-sh/nvm#installing-and-updating). If you choose its versioned installer, review it before running it. Then open a new shell (or source your shell profile), clone EMMA, and install Node 22:
 
-The UI uses a same-origin, HttpOnly, SameSite=Strict local cookie and rejects cross-origin writes. It is designed for a local operator, not internet exposure. Do not publish this control plane or bind it to a public interface as-is.
+```sh
+nvm install 22
+nvm use 22
+node --version
+```
 
-## Architecture and limitations
+Check that the result is `v22.13.0` or newer, then use the [Quick start](#quick-start). Other Linux distributions are supported if they provide a compatible Node.js 22.x build with `node:sqlite`.
 
-Node owns WhatsApp socket/session state in the source architecture. Rust is intended to own durable task state behind authenticated local IPC, and a separate supervisor owns process lifecycle. Those components, real provider adapters, memory/privacy workflows, worker isolation, voice, and controlled repair remain later roadmap phases and are not represented as complete here. See [the implementation plan](plan.md) and [the deliverables checklist](TODO.md).
+### WSL 2
+
+Install an Ubuntu or Debian WSL distribution, then install Node **inside WSL** using the Linux instructions above. Keep the checkout in the WSL filesystem, for example `~/src/emma`, rather than under `/mnt/c`; this avoids cross-filesystem permission and file-watching issues. Run `./run.sh` in the WSL shell. Open `http://127.0.0.1:3000` in a Windows browser; WSL 2 localhost forwarding normally makes the WSL service reachable there.
+
+Do not install Node only in Windows and then try to run the Linux checkout with that Windows Node executable.
+
+### Termux with `proot-distro`
+
+Install Termux from a trusted distribution source, then create an Ubuntu userland from the Termux shell. The [official proot-distro project](https://github.com/termux/proot-distro#quick-start) documents these commands:
+
+```sh
+pkg update
+pkg install proot-distro
+proot-distro install ubuntu:24.04
+proot-distro login ubuntu
+```
+
+Inside the Ubuntu proot, install `curl`, certificates, and Git, then install Node 22 with the official nvm instructions:
+
+```sh
+apt update
+apt install -y ca-certificates curl git
+# Install nvm using the linked official instructions, then load it:
+source ~/.bashrc
+nvm install 22
+nvm use 22
+```
+
+Clone the repository inside the proot and use `./run.sh`. Open `http://127.0.0.1:3000` in the browser on the Android device. Keep the proot session active while EMMA runs; Android may suspend or terminate background processes. This project does not install a system service or configure Android to keep the process alive. Device-specific Termux/proot behavior has not yet been tested on physical hardware.
+
+## Dashboard setup
+
+The **Overview and diagnostics** area shows service health and recent redacted lifecycle/configuration events. The **WhatsApp gateway** exercises the simulator's pairing lifecycle, with every action visibly labeled as a demo. **Runtime settings** store the provider, model ID, optional API endpoint, request timeout, retry limit, and voice-output toggle; saving them does not make provider or TTS requests in this build. **Provider keys** let you set, replace, and remove the allowlisted `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GOOGLE_API_KEY`, `NVIDIA_API_KEY`, and `CUSTOM_API_KEY`. The dashboard shows only whether each key is configured and never displays a saved value.
+
+Keys set through the dashboard are saved in `$EMMA_HOME/.env` (default: `~/.emma/.env`) with mode `0600`; the containing directory is mode `0700`. Removing a key deletes it from this file and the running EMMA process. If the same variable is supplied by the shell or service environment, it can reappear on the next restart; remove it from that external environment as well. Never put real keys in Git, screenshots, issue reports, or logs.
+
+Other runtime variables are not editable in the dashboard. Set them in the shell before starting EMMA:
+
+```sh
+EMMA_HOME="$HOME/.emma" EMMA_PORT=3001 ./run.sh
+```
+
+`EMMA_HOME` changes the private storage directory. `EMMA_PORT` selects a port from 1024 through 65535. `EMMA_HOST` defaults to `127.0.0.1`. Non-loopback binding is refused unless `EMMA_ALLOW_REMOTE=1` is set; do not enable it on an untrusted network. This dashboard has no authentication suitable for public exposure and must not be published or placed behind an untrusted network interface.
+
+## Pairing and session recovery
+
+The current adapter is a **simulator**, not a WhatsApp client. Use the following steps to exercise its state machine:
+
+1. On a fresh launch, the session state is `UNPAIRED`. Select **Start demo pairing**. EMMA creates a `DEMO-...` code that exists only in the local app process and expires after 60 seconds.
+2. Select **Complete demo pairing** to mark the simulated session as `PAIRED · DEMO`. No code is sent to WhatsApp, and the code cannot be entered in WhatsApp.
+3. Select **Reconnect demo session** to exercise the paired-session reconnect path. **Simulate transient disconnect** exercises a transient reconnect; **Simulate logout** moves the simulator to `LOGGED OUT`, where a new demo flow can be started.
+4. **Reset demo state** asks for confirmation and returns the simulator to `UNPAIRED`. It clears no provider keys or settings.
+
+The simulator stores its lifecycle state in `$EMMA_HOME/data/emma.sqlite`. A paired demo state survives an EMMA restart. An active demo code can be restored after a browser refresh while the same server process is still running, but a process restart interrupts that in-progress operation; EMMA marks it `FAILED` for review, and a new demo pairing must be started. A displayed demo `PAIRED` state is never evidence of a linked WhatsApp account.
+
+Retries are bounded to three attempts with exponential backoff and jitter, and only classified transient errors are retried. Authentication-like and other non-transient failures are not retried. Reset is an explicit operator action; the simulator never overwrites real credentials because it creates none.
+
+### Why real WhatsApp pairing remains disabled
+
+The supplied pre-development docs selected `plogme`. The GitHub Advisory Database reports malicious behavior in `plogme` 1.0.0–1.0.3 and says there are no patched versions; a later v2 cleanup claim was still under open review in the sources already recorded in the project ([advisory](https://github.com/advisories/GHSA-q276-hmjg-47qw), [review request](https://github.com/github/advisory-database/issues/9600)). EMMA does not install or load that package.
+
+The official [Baileys QR guide](https://baileys.wiki/authentication/qr-code) and [pairing-code guide](https://baileys.wiki/authentication/pairing-code) describe how an adapter could expose a QR code or an eight-digit phone-number code. However, the official [session-management guide](https://baileys.wiki/authentication/session-management) says its built-in multi-file auth store is not recommended for production, and the npm package page currently labels its 7.0.0 release candidate as a breaking-change release ([package page](https://www.npmjs.com/package/@whiskeysockets/baileys)). This project has not independently audited and tested an exact alternative package version, its complete dependency tree, session storage, reconnect behavior, and account-side effects. Therefore it does not enable real pairing or silently substitute a different package.
+
+## Data, recovery, and troubleshooting
+
+The runtime directory contains the SQLite database, local environment file, and reserved private `auth` and `logs` directories. Back up `$EMMA_HOME` before upgrades or manual repair. Do not commit the runtime directory. Non-secret settings, pairing metadata, redacted diagnostics, and audit events are stored in SQLite; real WhatsApp auth state is not created in this simulator-only build.
+
+If port 3000 is already in use, choose another local port with `EMMA_PORT=3001 ./run.sh`, then open the matching URL. If Node is too old, update to Node 22.x at least 22.13.0. If pnpm is missing and Corepack is unavailable, install the pinned pnpm version once as described in [Quick start](#quick-start). If a demo code expires, start a new demo flow. If an active demo pairing is interrupted by a server restart, review the diagnostic and start again; do not treat the old code as valid.
+
+Run `pnpm test` after changing the code. `pnpm health` checks the default local port; use it only when EMMA is running on port 3000. No user credentials are needed for these checks.
+
+## Project status
+
+The pairing-focused control plane is a first runnable slice, not the full pre-development roadmap. Real WhatsApp transport, provider calls, agent/task loop, Rust core and IPC, memory/privacy workflows, worker isolation, voice, and controlled repair remain unimplemented. See [the architecture notes](ARCHITECTURE.md), [the implementation plan](plan.md), and [the outcomes checklist](TODO.md).

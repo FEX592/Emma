@@ -40,11 +40,28 @@ export async function setSecret(envFile, name, value) {
   let previous = '';
   try { previous = await readFile(envFile, 'utf8'); } catch (error) { if (error.code !== 'ENOENT') throw error; }
   const lines = previous.split(/\r?\n/).filter(line => !line.match(new RegExp(`^\\s*${name}\\s*=`)));
+  const kept = lines.filter(Boolean);
   const safeValue = JSON.stringify(value);
-  const next = `${lines.filter(Boolean).join('\n')}${lines.filter(Boolean).length ? '\n' : ''}${name}=${safeValue}\n`;
+  const next = `${kept.join('\n')}${kept.length ? '\n' : ''}${name}=${safeValue}\n`;
   const temp = join(dirname(envFile), `.env-${process.pid}-${Date.now()}.tmp`);
   await writeFile(temp, next, { mode: 0o600, flag: 'wx' });
   await chmod(temp, 0o600);
   await rename(temp, envFile);
   process.env[name] = value;
+}
+
+export async function unsetSecret(envFile, name) {
+  if (!SECRET_KEYS.includes(name)) throw Object.assign(new Error('Unsupported environment variable.'), { code: 'ENV_KEY_NOT_ALLOWED' });
+  await mkdir(dirname(envFile), { recursive: true, mode: 0o700 });
+  let previous = '';
+  try { previous = await readFile(envFile, 'utf8'); } catch (error) { if (error.code !== 'ENOENT') throw error; }
+  const lines = previous.split(/\r?\n/).filter(line => !line.match(new RegExp(`^\\s*${name}\\s*=`)));
+  const kept = lines.filter(Boolean);
+  const next = kept.length ? `${kept.join('\n')}\n` : '';
+  const temp = join(dirname(envFile), `.env-${process.pid}-${Date.now()}.tmp`);
+  await writeFile(temp, next, { mode: 0o600, flag: 'wx' });
+  await chmod(temp, 0o600);
+  await rename(temp, envFile);
+  delete process.env[name];
+  return true;
 }
