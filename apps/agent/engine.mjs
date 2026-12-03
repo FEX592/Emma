@@ -28,14 +28,26 @@ export function workspaceForActor(root, actorId) {
 function safeJson(value) { try { return JSON.stringify(value); } catch { return '{}'; } }
 function hashPlan(plan) { return createHash('sha256').update(safeJson(plan)).digest('hex'); }
 
+function proposalText(value) {
+  for (const key of ['text', 'answer', 'content', 'response', 'output_text']) {
+    const candidate = value?.[key];
+    const text = typeof candidate === 'string' ? candidate : Array.isArray(candidate) ? normalizeContent(candidate) : normalizeContent(candidate?.text ?? candidate?.content);
+    if (text.trim()) return text.trim();
+  }
+  return '';
+}
+
 export function validateProposal(value, taskId, stepId) {
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new AgentError('MODEL_PROPOSAL_INVALID', 'Model returned an invalid proposal.');
-  const type = value.type;
+  const rawType = typeof value.type === 'string' ? value.type.toLowerCase() : '';
+  const typeAliases = { answer: 'final', final_answer: 'final', response: 'final', complete: 'final', completed: 'final', question: 'clarification' };
+  const type = typeAliases[rawType] || rawType || (Array.isArray(value.steps) ? 'plan_review' : value.tool && value.arguments ? 'tool_call' : proposalText(value) ? 'final' : '');
   if (!['final', 'clarification', 'tool_call', 'plan_review'].includes(type)) throw new AgentError('MODEL_PROPOSAL_INVALID', 'Model proposal type is not supported.');
   const proposal = { taskId, stepId, type, intent: typeof value.intent === 'string' ? value.intent.slice(0, 500) : '' };
   if (type === 'final' || type === 'clarification') {
-    if (typeof value.text !== 'string' || !value.text.trim()) throw new AgentError('MODEL_PROPOSAL_INVALID', 'Response text is required.');
-    proposal.text = value.text.slice(0, MAX_OUTPUT);
+    const text = proposalText(value);
+    if (!text) throw new AgentError('MODEL_PROPOSAL_INVALID', 'Response text is required.');
+    proposal.text = text.slice(0, MAX_OUTPUT);
   }
   if (type === 'tool_call') {
     if (!TOOL_DEFINITIONS.some(tool => tool.name === value.tool)) throw new AgentError('CAPABILITY_UNSUPPORTED', 'The requested tool is not available.');
@@ -261,8 +273,29 @@ export class AgentRuntime {
     this.store.updateTask(taskId, { status: 'running' }); let context = { messages: this.store.listTaskMessages(taskId), toolResults: [] };
     for (let step = 1; step <= this.maxSteps; step += 1) {
       const stepId = randomUUID(); this.store.addTaskTrace({ taskId, stepId, event: 'model.request', details: { step } });
-      let raw; try { raw = await this.provider.complete([{ role: 'system', content: 'You are a safe task executor.' }, { role: 'user', content: promptForTask(task, context, tools) }], tools); } catch (error) { this.store.failTask(taskId, error); throw error; }
-      let proposal; try { proposal = validateProposal(raw, taskId, stepId); } catch (error) { this.store.failTask(taskId, error); throw error; }
+      const messages = [{ role: 'system', content: 'You are a safe task executor.' }, { role: 'user', content: promptForTask(task, context, tools) }];
+      let raw; let repairCause = null;
+      try { raw = await this.provider.complete(messages, tools); }
+      catch (error) {
+        if (error.code === 'MODEL_RESPONSE_INVALID') repairCause = error;
+        else { this.store.failTask(taskId, error); throw error; }
+      }
+      let proposal;
+      if (!repairCause) {
+        try { proposal = validateProposal(raw, taskId, stepId); }
+        catch (error) {
+          if (error.code === 'MODEL_PROPOSAL_INVALID') repairCause = error;
+          else { this.store.failTask(taskId, error); throw error; }
+        }
+      }
+      if (repairCause) {
+        this.store.addTaskTrace({ taskId, stepId, event: 'proposal.repair', details: { code: repairCause.code, reason: repairCause.message } });
+        const correction = `${messages[1].content}\n\nYour previous response was unusable (${repairCause.message}). Try once more. Return exactly one proposal. A final or clarification MUST include a non-empty string in text; use {"type":"final","text":"..."} for an answer. Use a supported tool call only when an action is needed.`;
+        try {
+          raw = await this.provider.complete([messages[0], { role: 'user', content: correction }], tools);
+          proposal = validateProposal(raw, taskId, stepId);
+        } catch (error) { this.store.failTask(taskId, error); throw error; }
+      }
       this.store.addTaskTrace({ taskId, stepId, event: `proposal.${proposal.type}`, details: { intent: proposal.intent, tool: proposal.tool, planHash: proposal.planHash } });
       if (proposal.type === 'final' || proposal.type === 'clarification') { this.store.addTaskMessage({ taskId, role: 'assistant', content: proposal.text }); this.store.completeTask(taskId, proposal.text, proposal.type); return this.store.getTask(taskId); }
       if (proposal.type === 'plan_review') {

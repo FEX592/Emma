@@ -18,6 +18,26 @@ test('proposal validation rejects malformed or unknown tool output', () => {
   assert.throws(() => validateProposal({ type: 'tool_call', tool: 'shell', arguments: {} }, 't', 's'), { code: 'CAPABILITY_UNSUPPORTED' });
   assert.throws(() => validateProposal({ type: 'final' }, 't', 's'), { code: 'MODEL_PROPOSAL_INVALID' });
   assert.equal(validateProposal({ type: 'final', text: 'done' }, 't', 's').text, 'done');
+  assert.deepEqual(validateProposal({ type: 'answer', content: 'alternate shape' }, 't', 's'), { taskId: 't', stepId: 's', type: 'final', intent: '', text: 'alternate shape' });
+});
+
+test('agent retries one malformed or empty model response with a schema correction', async t => {
+  const { home, store } = await setup(); t.after(async () => { store.close(); await rm(home, { recursive: true, force: true }); });
+  let calls = 0; let correctionPrompt = '';
+  const provider = { async complete(messages) {
+    calls += 1;
+    if (calls === 1) return { type: 'final', text: '' };
+    correctionPrompt = messages[1].content;
+    return { type: 'final', text: 'Recovered response.' };
+  } };
+  const agent = new AgentRuntime({ store, settings, workspace: join(home, 'workspace'), provider });
+  const created = await agent.createTask({ goal: 'Answer this request.' });
+  for (let i = 0; i < 30 && !['completed', 'failed'].includes(store.getTask(created.id).status); i += 1) await new Promise(resolve => setTimeout(resolve, 10));
+  assert.equal(store.getTask(created.id).status, 'completed');
+  assert.equal(store.getTask(created.id).result, 'Recovered response.');
+  assert.equal(calls, 2);
+  assert.match(correctionPrompt, /MUST include a non-empty string in text/);
+  assert.equal(store.listTaskTraces(created.id).some(trace => trace.event === 'proposal.repair'), true);
 });
 
 test('agent executes a read-only tool then returns a verified final response', async t => {
