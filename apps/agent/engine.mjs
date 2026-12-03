@@ -140,6 +140,27 @@ async function runCommand(args, { workspace, store, taskId }) {
   });
 }
 
+const CURRENT_CHAT_ALIASES = new Set(['', 'current', 'current chat', 'this chat', 'this', 'here', 'chat', 'conversation', 'current conversation']);
+const JID_PATTERN = /^[^@\s]+@(s\.whatsapp\.net|c\.us|g\.us|lid|broadcast|newsletter)$/i;
+
+// Turn whatever the model supplied (JID, formatted phone number, group id, "this chat", nothing) into a real WhatsApp JID, or null.
+export function normalizeWhatsAppJid(value, conversationId) {
+  const fallback = typeof conversationId === 'string' && JID_PATTERN.test(conversationId) ? conversationId : null;
+  if (value === undefined || value === null) return fallback;
+  if (typeof value !== 'string') return null;
+  const text = value.trim();
+  if (CURRENT_CHAT_ALIASES.has(text.toLowerCase())) return fallback;
+  if (JID_PATTERN.test(text)) return text.replace(/@c\.us$/i, '@s.whatsapp.net');
+  if (/^\d{8,15}-\d{8,}$/.test(text)) return `${text}@g.us`;
+  const digits = text.replace(/^whatsapp:/i, '').replace(/[\s().-]/g, '');
+  if (/^\+?[1-9]\d{7,14}$/.test(digits)) return `${digits.replace(/^\+/, '')}@s.whatsapp.net`;
+  return null;
+}
+
+// Bad tool arguments are the model's mistake, not a system fault: let it correct itself a few times before failing the task.
+const RECOVERABLE_TOOL_ERROR = /^(WHATSAPP_[A-Z_]+_(INVALID|REQUIRED|UNSUPPORTED)|MEMORY_INPUT_INVALID|WORKSPACE_NOT_FOUND)$/;
+const MAX_RECOVERABLE_TOOL_FAILURES = 3;
+
 export async function executeTool(name, args, { workspace, store, taskId, actorId, actorRole, conversationId, gateway }) {
   const definition = TOOL_DEFINITIONS.find(tool => tool.name === name);
   if (!definition) throw new AgentError('CAPABILITY_UNSUPPORTED', `Tool ${name} is not available.`);
@@ -155,8 +176,14 @@ export async function executeTool(name, args, { workspace, store, taskId, actorI
     if (!gateway?.executeOperation) throw new AgentError('GATEWAY_UNAVAILABLE', 'The WhatsApp gateway is not available.');
     const operationArgs = { ...args };
     if (['send_text', 'send_media', 'group_metadata', 'profile_picture', 'group_participants'].includes(operationArgs.operation)) {
-      operationArgs.jid ||= conversationId;
-      if (typeof operationArgs.jid === 'string' && /^\+?[1-9]\d{7,14}$/.test(operationArgs.jid)) operationArgs.jid = `${operationArgs.jid.replace(/^\+/, '')}@s.whatsapp.net`;
+      const jid = normalizeWhatsAppJid(operationArgs.jid, conversationId);
+      if (!jid) {
+        const received = operationArgs.jid === undefined || operationArgs.jid === null ? '' : String(operationArgs.jid).slice(0, 80);
+        throw new AgentError('WHATSAPP_JID_INVALID', received
+          ? `"${received}" is not a usable WhatsApp ID. Use a JID from list_groups or contact_lookup (…@s.whatsapp.net or …@g.us), a phone number with country code, or omit jid to use the current chat.`
+          : 'No WhatsApp chat is attached to this task. Provide jid as a phone number with country code or a JID from list_groups or contact_lookup.', false, received ? { operation: operationArgs.operation, received } : { operation: operationArgs.operation });
+      }
+      operationArgs.jid = jid;
     }
     return gateway.executeOperation(operationArgs);
   }
@@ -389,7 +416,7 @@ export class AgentRuntime {
     const workspace = this.workspace;
     const tools = toolsFor(task.actorRole);
     this.store.updateTask(taskId, { status: 'running' }); let context = { messages: this.store.listTaskMessages(taskId), toolResults: [], memories: this.store.searchMemory(task.actorId, task.goal), episodes: this.store.searchEpisodes(task.actorId, task.goal) };
-    let progressCount = 0;
+    let progressCount = 0; let recoverableToolFailures = 0;
     for (let step = 1; ; step += 1) {
       const stepId = randomUUID(); this.store.addTaskTrace({ taskId, stepId, event: 'model.request', details: { step } });
       const messages = [{ role: 'system', content: runtimeSystemPrompt(this.workspace) }, { role: 'user', content: promptForTask(task, context, tools) }];
@@ -433,7 +460,7 @@ export class AgentRuntime {
       }
       try {
         const result = await executeTool(proposal.tool, proposal.arguments, { workspace, store: this.store, taskId, actorId: task.actorId, actorRole: task.actorRole, conversationId: task.conversationId, gateway: this.gateway });
-        context.toolResults.push({ tool: proposal.tool, result });
+        context.toolResults.push({ tool: proposal.tool, result }); recoverableToolFailures = 0;
         if (['save_memory', 'delete_memory'].includes(proposal.tool)) context.memories = this.store.searchMemory(task.actorId, task.goal);
         if (proposal.tool === 'search_episodes') context.episodes = this.store.searchEpisodes(task.actorId, proposal.arguments.query || task.goal);
         const traceResult = proposal.tool === 'run_command'
@@ -442,7 +469,13 @@ export class AgentRuntime {
             ? { ...result, directNumbers: result.directNumbers?.length ? '[REDACTED]' : [] }
             : { ...result, content: result.content ? '[REDACTED]' : undefined };
         this.store.addTaskTrace({ taskId, stepId, event: 'tool.result', details: { tool: proposal.tool, result: traceResult } });
-      } catch (error) { this.store.addTaskTrace({ taskId, stepId, event: 'tool.error', details: { code: error.code || 'TOOL_FAILED' } }); this.store.failTask(taskId, error); throw error; }
+      } catch (error) {
+        const recoverable = RECOVERABLE_TOOL_ERROR.test(error.code || '') && recoverableToolFailures < MAX_RECOVERABLE_TOOL_FAILURES;
+        this.store.addTaskTrace({ taskId, stepId, event: 'tool.error', details: { code: error.code || 'TOOL_FAILED', recoverable } });
+        if (!recoverable) { this.store.failTask(taskId, error); throw error; }
+        recoverableToolFailures += 1;
+        context.toolResults.push({ tool: proposal.tool, result: { ok: false, error: error.code, message: error.message } });
+      }
     }
     throw new AgentError('AGENT_LOOP_TERMINATED', 'The agent loop terminated unexpectedly.');
   }

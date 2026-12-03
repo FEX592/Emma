@@ -68,6 +68,7 @@ function validateAllowedNumbers(input) {
 function formatFailureDetails(d = {}) {
   const parts = [];
   if (d.status) parts.push(`HTTP ${d.status}`);
+  if (d.received) parts.push(`received "${d.received}"`);
   if (d.tool) parts.push(`tool ${d.tool}`);
   if (d.requiredRole) parts.push(`needs ${d.requiredRole} role (this chat: ${d.actorRole || 'unknown-user'})`);
   if (d.networkError) parts.push(`network error ${d.networkError}`);
@@ -93,6 +94,7 @@ function agentFailureReply(errorCode, taskId, failureDetails = {}) {
     COMMAND_SANDBOX_UNAVAILABLE: 'The root-confined command sandbox is unavailable. EMMA did not run the command; install bubblewrap and enable Linux user namespaces.',
     COMMAND_INVALID: 'EMMA received an invalid or oversized command request and did not run it.',
     COMMAND_TIMEOUT_INVALID: 'The requested command timeout is outside the supported range.',
+    WHATSAPP_JID_INVALID: 'EMMA could not tell which WhatsApp chat or contact to use. Say who to message, with a country-code number such as +2348012345678, or ask from inside the target chat.',
     WHATSAPP_ACCESS_INVALID: 'That access-policy change was invalid. Use a country code and 8–15 digits for each direct contact.',
     WHATSAPP_GROUP_CONTEXT_REQUIRED: 'To enable or remove a group, an owner must ask from inside that exact group.',
     OWNER_CONTROL_REQUIRED: 'Only a phone number configured as an agent owner may change WhatsApp access.',

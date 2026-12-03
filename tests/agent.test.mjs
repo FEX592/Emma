@@ -5,7 +5,7 @@ import { existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Store } from '../apps/server/lib/store.mjs';
-import { AgentRuntime, AgentError, OpenAIProvider, validateProposal, toolsFor, executeTool } from '../apps/agent/engine.mjs';
+import { AgentRuntime, AgentError, OpenAIProvider, validateProposal, toolsFor, executeTool, normalizeWhatsAppJid } from '../apps/agent/engine.mjs';
 
 async function setup() {
   const home = await mkdtemp(join(tmpdir(), 'emma-agent-'));
@@ -345,4 +345,62 @@ test('WhatsApp convenience operations default to current chat and normalize bare
   await executeTool('whatsapp_operation', { operation: 'send_media', jid: '442071838750', mediaType: 'image', path: '/tmp/photo.jpg' }, context);
   assert.equal(calls[0].jid, '15551234567@s.whatsapp.net');
   assert.equal(calls[1].jid, '442071838750@s.whatsapp.net');
+});
+
+test('normalizeWhatsAppJid accepts JIDs, formatted numbers, group ids and chat aliases and rejects guesses', () => {
+  const chat = '15551234567@s.whatsapp.net';
+  assert.equal(normalizeWhatsAppJid(undefined, chat), chat);
+  assert.equal(normalizeWhatsAppJid('This chat', chat), chat);
+  assert.equal(normalizeWhatsAppJid('+44 20 7183 8750', chat), '442071838750@s.whatsapp.net');
+  assert.equal(normalizeWhatsAppJid('(234) 801-234-5678', chat), '2348012345678@s.whatsapp.net');
+  assert.equal(normalizeWhatsAppJid('whatsapp:+15551234567', chat), '15551234567@s.whatsapp.net');
+  assert.equal(normalizeWhatsAppJid('2348012345678@c.us', chat), '2348012345678@s.whatsapp.net');
+  assert.equal(normalizeWhatsAppJid('120363025246125486@g.us', chat), '120363025246125486@g.us');
+  assert.equal(normalizeWhatsAppJid('2348012345678-1612345678', chat), '2348012345678-1612345678@g.us');
+  assert.equal(normalizeWhatsAppJid('123456789012@lid', chat), '123456789012@lid');
+  assert.equal(normalizeWhatsAppJid('Family group', chat), null);
+  assert.equal(normalizeWhatsAppJid(12345, chat), null);
+  assert.equal(normalizeWhatsAppJid(undefined, 'local-dashboard'), null);
+  assert.equal(normalizeWhatsAppJid('current', 'local-dashboard'), null);
+});
+
+test('whatsapp_operation reports an unusable jid with what was received', async () => {
+  const gateway = { async executeOperation() { throw new Error('must not be called'); } };
+  const context = { workspace: '/', store: {}, taskId: 'j', conversationId: 'local-dashboard', gateway };
+  await assert.rejects(executeTool('whatsapp_operation', { operation: 'send_text', jid: 'Family group', text: 'hi' }, context), error => error.code === 'WHATSAPP_JID_INVALID' && error.details.received === 'Family group' && /not a usable WhatsApp ID/.test(error.message));
+  await assert.rejects(executeTool('whatsapp_operation', { operation: 'send_text', text: 'hi' }, context), error => error.code === 'WHATSAPP_JID_INVALID' && /No WhatsApp chat is attached/.test(error.message) && error.details.received === undefined);
+});
+
+test('the agent recovers when the model first supplies an unusable jid', async t => {
+  const { home, store } = await setup(); t.after(async () => { store.close(); await rm(home, { recursive: true, force: true }); });
+  const sent = [];
+  const gateway = { async executeOperation(args) { sent.push(args); return { accepted: true }; } };
+  const proposals = [
+    { type: 'tool_call', tool: 'whatsapp_operation', arguments: { operation: 'send_text', jid: 'Family group', text: 'hello' } },
+    { type: 'tool_call', tool: 'whatsapp_operation', arguments: { operation: 'send_text', jid: '+44 20 7183 8750', text: 'hello' } },
+    { type: 'final', text: 'Sent.' }
+  ];
+  let seenFailure = false;
+  const provider = { async complete(messages) { if (/WHATSAPP_JID_INVALID/.test(messages[1].content)) seenFailure = true; return proposals.shift(); } };
+  const agent = new AgentRuntime({ store, settings, workspace: join(home, 'workspace'), provider, gateway });
+  const created = await agent.createTask({ goal: 'Message my family', conversationId: '15551234567@s.whatsapp.net' });
+  for (let i = 0; i < 50 && !['completed', 'failed'].includes(store.getTask(created.id).status); i += 1) await new Promise(resolve => setTimeout(resolve, 10));
+  assert.equal(store.getTask(created.id).status, 'completed');
+  assert.equal(seenFailure, true);
+  assert.deepEqual(sent.map(call => call.jid), ['442071838750@s.whatsapp.net']);
+  assert.equal(store.listTaskTraces(created.id).some(x => x.event === 'tool.error' && String(x.details.recoverable) === 'true'), true);
+});
+
+test('repeated unusable jids still fail the task after a bounded number of retries', async t => {
+  const { home, store } = await setup(); t.after(async () => { store.close(); await rm(home, { recursive: true, force: true }); });
+  let calls = 0;
+  const provider = { async complete() { calls += 1; return { type: 'tool_call', tool: 'whatsapp_operation', arguments: { operation: 'send_text', jid: 'nobody', text: 'x' } }; } };
+  const agent = new AgentRuntime({ store, settings, workspace: join(home, 'workspace'), provider, gateway: { async executeOperation() { return {}; } } });
+  const created = await agent.createTask({ goal: 'Message nobody', conversationId: 'local-dashboard' });
+  for (let i = 0; i < 50 && store.getTask(created.id).status !== 'failed'; i += 1) await new Promise(resolve => setTimeout(resolve, 10));
+  assert.equal(store.getTask(created.id).status, 'failed');
+  assert.equal(calls, 4);
+  const failure = store.getTaskFailure(created.id);
+  assert.equal(failure.code, 'WHATSAPP_JID_INVALID');
+  assert.equal(failure.details.received, 'nobody');
 });
