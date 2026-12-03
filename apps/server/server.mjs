@@ -51,6 +51,12 @@ function isAuthorizedChat({ senderNumber, chatId, text = '', ownerNumbers, polic
   return policy.groupJids.includes(chatId) || (!forReply && ownerNumbers.includes(senderNumber) && isAccessPolicyRequest(text));
 }
 
+function isReplyDestination({ senderNumber, chatId }) {
+  if (!senderNumber) return false;
+  const chatNumber = phoneNumberFromJid(chatId);
+  return chatNumber === senderNumber || isGroupJid(chatId);
+}
+
 function validateAllowedNumbers(input) {
   if (!Array.isArray(input) || input.length > MAX_ALLOWED_NUMBERS) throw new TypeError(`Provide up to ${MAX_ALLOWED_NUMBERS} WhatsApp phone numbers.`);
   const numbers = input.map(value => typeof value === 'string' ? value.trim() : '');
@@ -145,13 +151,24 @@ export async function createApp({ home, agentRoot = null, publicDir = resolve('p
   };
   const handleInbound = async message => {
     const senderNumber = phoneNumberFromJid(message?.senderJid);
-    const ownerNumbers = store.getSetting('whatsapp.allowedNumbers') || [];
-    const accessPolicy = chatAccessPolicy(store);
-    if (!isAuthorizedChat({ senderNumber, chatId: message?.chatId, text: message?.text, ownerNumbers, policy: accessPolicy })) {
-      store.diagnostic({ level: 'warn', code: 'WHATSAPP_SENDER_BLOCKED', summary: 'Inbound WhatsApp message ignored because its sender or chat is outside the configured owner/contact/group access policy.' });
+    if (!agent || !selectedAdapter?.sendText) return;
+    const initialOwnerNumbers = store.getSetting('whatsapp.allowedNumbers') || [];
+    const mayStartAgentTask = isAuthorizedChat({ senderNumber, chatId: message?.chatId, text: message?.text, ownerNumbers: initialOwnerNumbers, policy: chatAccessPolicy(store) });
+    let screening;
+    try {
+      screening = await agent.screenInboundMessage({ text: message?.text, isGroup: isGroupJid(message?.chatId), mayStartAgentTask });
+    } catch (error) {
+      store.diagnostic({ level: 'warn', code: error.code || 'WHATSAPP_SCREENING_FAILED', summary: 'The inbound WhatsApp message could not be screened by the model; no reply was sent.', correlationId: message?.messageId, details: { retryable: Boolean(error.retryable) } });
       return;
     }
-    if (!agent || !selectedAdapter?.sendText) return;
+    if (!screening?.shouldReply) return;
+    const ownerNumbers = store.getSetting('whatsapp.allowedNumbers') || [];
+    const accessPolicy = chatAccessPolicy(store);
+    const authorizedNow = isAuthorizedChat({ senderNumber, chatId: message?.chatId, text: message?.text, ownerNumbers, policy: accessPolicy });
+    if (!authorizedNow) {
+      if (screening.reply && isReplyDestination({ senderNumber, chatId: message?.chatId })) await sendSafeReply(message.chatId, screening.reply, message.messageId);
+      return;
+    }
     try { await selectedAdapter.sendTyping?.(message.chatId, 'composing'); }
     catch (error) { store.diagnostic({ level: 'warn', code: error.code || 'WHATSAPP_TYPING_FAILED', summary: 'The agent could not start the WhatsApp typing indicator.', correlationId: message.messageId }); }
     let progressCount = 0;

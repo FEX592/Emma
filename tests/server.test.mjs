@@ -25,7 +25,15 @@ class LiveAdapterFixture {
 async function serve(t, { agentProvider = null, agentRoot = null } = {}) {
   const home = await mkdtemp(join(tmpdir(), 'emma-api-'));
   const adapter = new LiveAdapterFixture();
-  const app = await createApp({ home, agentRoot, host: '127.0.0.1', port: 0, adapter, agentProvider });
+  const wrappedProvider = agentProvider ? { complete: async (messages, tools) => {
+    if (messages[0]?.content?.includes('## Inbound WhatsApp message screening')) {
+      return agentProvider.screenInbound
+        ? agentProvider.screenInbound(messages, tools)
+        : { shouldReply: true, reply: 'Hello. I am here to help.' };
+    }
+    return agentProvider.complete(messages, tools);
+  } } : null;
+  const app = await createApp({ home, agentRoot, host: '127.0.0.1', port: 0, adapter, agentProvider: wrappedProvider });
   await new Promise(resolve => app.server.listen(0, '127.0.0.1', resolve));
   const port = app.server.address().port;
   const base = `http://127.0.0.1:${port}`;
@@ -75,7 +83,7 @@ test('pairing API uses live adapter and reset requires exact confirmation', asyn
   assert.equal((await goodReset.json()).state, 'unpaired');
 });
 
-test('authorized-number list is private, validated, normalized, deduplicated, and deny-by-default', async t => {
+test('owner-number list is private, validated, normalized, and deduplicated', async t => {
   const { call } = await serve(t);
   const initial = await call('/api/whatsapp/allowlist');
   assert.equal(initial.status, 200);
@@ -94,7 +102,7 @@ test('authorized-number list is private, validated, normalized, deduplicated, an
   assert.deepEqual((await clear.json()).numbers, []);
 });
 
-test('only authorized direct WhatsApp senders reach the agent; browser task routes are absent', async t => {
+test('inbound messages fail closed when no model can screen them; browser task routes are absent', async t => {
   const previousKey = process.env.OPENAI_API_KEY;
   delete process.env.OPENAI_API_KEY;
   try {
@@ -106,17 +114,11 @@ test('only authorized direct WhatsApp senders reach the agent; browser task rout
     const saved = await call('/api/whatsapp/allowlist', { method: 'PUT', body: { numbers: [authorized] } });
     assert.equal(saved.status, 200);
     await adapter.receive({ senderJid: `${authorized}@s.whatsapp.net`, chatId: `${authorized}@s.whatsapp.net`, text: 'Hello EMMA' });
-    const acceptedTasks = app.store.listTasks();
-    assert.equal(acceptedTasks.length, 1, 'an authorized direct sender may start a task');
-    assert.equal(acceptedTasks[0].actorRole, 'owner', 'a dashboard-listed number is an agent owner');
-    assert.equal(acceptedTasks[0].status, 'failed', 'provider call must stop because the test has no configured key');
     await adapter.receive({ senderJid: `${authorized}@s.whatsapp.net`, chatId: `${authorized}@g.us`, text: 'Group message' });
     await adapter.receive({ senderJid: '15557654321@s.whatsapp.net', chatId: '15557654321@s.whatsapp.net', text: 'Unlisted message' });
-    assert.equal(app.store.listTasks().length, 1, 'groups and unlisted numbers must not start additional tasks');
-    assert.equal(adapter.sent.length, 1);
-    assert.equal(adapter.sent[0].chatId, `${authorized}@s.whatsapp.net`);
-    assert.match(adapter.sent[0].text, /No model provider API key is configured/);
-    assert.match(adapter.sent[0].text, /Reference: [a-f0-9]{8}\./);
+    assert.equal(app.store.listTasks().length, 0, 'without a configured model, no inbound message may start an agent task');
+    assert.equal(adapter.sent.length, 0, 'screening failures never cause automatic replies');
+    assert.equal(app.store.listDiagnostics().some(event => event.code === 'PROVIDER_NOT_CONFIGURED'), true);
 
     for (const path of ['/api/agent/tasks', '/api/agent/tasks/example', '/api/agent/tasks/example/approve']) {
       const response = await call(path);
@@ -126,6 +128,34 @@ test('only authorized direct WhatsApp senders reach the agent; browser task rout
     if (previousKey === undefined) delete process.env.OPENAI_API_KEY;
     else process.env.OPENAI_API_KEY = previousKey;
   }
+});
+
+test('model screens every new direct text and can stay silent or reply without granting task tools', async t => {
+  const screened = [];
+  const agentProvider = {
+    screenInbound: async (messages, tools) => {
+      screened.push({ messages, tools });
+      if (screened.length === 1) return { shouldReply: false };
+      return { shouldReply: true, reply: screened.length === 2 ? 'Hello. What would you like help with?' : 'I can help with that.' };
+    },
+    complete: async () => { throw new Error('Unapproved chats must not start tasks.'); }
+  };
+  const { app, adapter } = await serve(t, { agentProvider });
+  await adapter.receive({ senderJid: '442071838750@s.whatsapp.net', chatId: '442071838750@s.whatsapp.net', text: 'A private conversation EMMA should ignore' });
+  await adapter.receive({ senderJid: '15557654321@s.whatsapp.net', chatId: '15557654321@s.whatsapp.net', text: 'Hello, EMMA' });
+  const group = '123456789-987654321@g.us';
+  await adapter.receive({ senderJid: '15557654321@s.whatsapp.net', chatId: group, text: 'EMMA, can you help?' });
+  assert.equal(screened.length, 3, 'unapproved direct and group messages reach the model screening step');
+  assert.deepEqual(screened[0].tools, []);
+  assert.match(screened[0].messages[0].content, /## Preloaded skills and capability references/);
+  assert.match(screened[0].messages[0].content, /## Preloaded socket reference/);
+  assert.match(screened[0].messages[0].content, /avoid interrupting ordinary conversation/);
+  assert.equal(JSON.parse(screened[2].messages[1].content).isGroup, true);
+  assert.equal(app.store.listTasks().length, 0);
+  assert.deepEqual(adapter.sent, [
+    { chatId: '15557654321@s.whatsapp.net', text: 'Hello. What would you like help with?' },
+    { chatId: group, text: 'I can help with that.' }
+  ]);
 });
 
 test('owners control selected direct contacts and exact groups, and can return EMMA to private mode', async t => {
@@ -245,6 +275,8 @@ test('recoverable task failures are rewritten by the model with no tools', async
   assert.equal(calls, 2);
   assert.deepEqual(rewriteTools, []);
   assert.equal(rewriteMessages[0].role, 'system');
+  assert.match(rewriteMessages[0].content, /## Preloaded skills and capability references/);
+  assert.match(rewriteMessages[0].content, /## Preloaded socket reference/);
   assert.match(rewriteMessages[1].content, /Reference: [a-f0-9]{8}\./);
   assert.match(adapter.sent[0].text, /I could not finish because that capability is unavailable/);
   assert.match(adapter.sent[0].text, /Reference: [a-f0-9]{8}\./);

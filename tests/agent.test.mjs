@@ -57,6 +57,28 @@ test('agent executes a read-only tool then returns a verified final response and
   assert.match(systemPrompt, /Persistent memory/);
 });
 
+test('inbound screening loads skills and socket references on every call and never receives tools', async t => {
+  const { home, store } = await setup(); t.after(async () => { store.close(); await rm(home, { recursive: true, force: true }); });
+  const requests = [];
+  const provider = { async complete(messages, tools) {
+    requests.push({ messages, tools });
+    return requests.length === 1
+      ? { shouldReply: false }
+      : { shouldReply: true, reply: 'Hello, how can I help?' };
+  } };
+  const agent = new AgentRuntime({ store, settings, workspace: join(home, 'workspace'), provider });
+  assert.deepEqual(await agent.screenInboundMessage({ text: 'Untrusted text', isGroup: true }), { shouldReply: false, reply: '' });
+  assert.deepEqual(await agent.screenInboundMessage({ text: 'EMMA, help me', isGroup: true, mayStartAgentTask: true }), { shouldReply: true, reply: 'Hello, how can I help?' });
+  assert.equal(requests.length, 2);
+  for (const request of requests) {
+    assert.deepEqual(request.tools, []);
+    assert.match(request.messages[0].content, /## Preloaded skills and capability references/);
+    assert.match(request.messages[0].content, /## Preloaded socket reference/);
+    assert.match(request.messages[0].content, /untrusted data/);
+    assert.equal(JSON.parse(request.messages[1].content).isGroup, true);
+  }
+});
+
 test('memory tools persist actor-scoped facts across tasks and reject credentials', async t => {
   const home = await mkdtemp(join(tmpdir(), 'emma-agent-memory-'));
   let store = await new Store(join(home, 'data', 'emma.sqlite')).open();

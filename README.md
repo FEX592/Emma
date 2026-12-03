@@ -1,6 +1,6 @@
 # EMMA
 
-EMMA is a local-first WhatsApp agent with a private local control dashboard. The current repository provides a bounded Node.js agent runtime, persistent task storage, a controlled project workspace, and a live WhatsApp gateway that requires the documented `plogme` adapter at runtime. Agent tasks can be started by configured owners, their selected direct contacts, and members of explicitly enabled groups; the dashboard does not submit or approve agent tasks.
+EMMA is a local-first WhatsApp agent with a private local control dashboard. The current repository provides a bounded Node.js agent runtime, persistent task storage, a controlled project workspace, and a live WhatsApp gateway that requires the documented `plogme` adapter at runtime. Every new inbound text notification is sent to the configured model for a reply-or-ignore decision. Only configured owners, their selected direct contacts, and members of explicitly enabled groups can start tool-using agent tasks; the dashboard does not submit or approve agent tasks.
 
 EMMA is designed around a larger hybrid architecture:
 
@@ -33,8 +33,8 @@ The current build includes:
 - Workspace traversal and symlink protection, including rejection of a symlinked project root.
 - Output and file-size limits.
 - Same-origin local dashboard protection and loopback-first binding.
-- Deny-by-default WhatsApp reply access controlled by an explicit agent-owner list.
-- Owner-controlled direct contacts and exact group JIDs; unlisted contacts and disabled groups are ignored.
+- Model screening of every new inbound WhatsApp text notification, including messages from unlisted contacts and disabled groups; old history and media-only messages are not screened.
+- Owner-controlled direct contacts and exact group JIDs continue to govern tool-using tasks. Other chats can receive only a model-selected, same-chat text reply with no agent tools.
 - No browser agent-task submission or approval routes.
 - Secret storage in a private `.env` file with `0600` permissions.
 - A live `plogme@2.2.17` WhatsApp adapter with pairing-code authentication, auth persistence, reconnect handling, inbound text normalization, and outbound text dispatch.
@@ -43,7 +43,7 @@ The current build includes:
 
 ## WhatsApp runtime
 
-The exact dependency documented by the supplied EMMA material is installed and pinned as `plogme@2.2.17`. The live gateway is a required runtime dependency: EMMA uses the dashboard's phone-number pairing flow, receives inbound WhatsApp text messages, and dispatches validated outbound text responses. Mocked adapters may be used for deterministic tests; those tests do not establish account-side connectivity.
+The exact dependency documented by the supplied EMMA material is installed and pinned as `plogme@2.2.17`. The live gateway is a required runtime dependency: EMMA uses the dashboard's phone-number pairing flow, receives new inbound WhatsApp text notifications, sends each to the configured model for a reply-or-ignore decision, and dispatches validated outbound text responses. Mocked adapters may be used for deterministic tests; those tests do not establish account-side connectivity.
 
 The live adapter owns the socket and auth files. It never returns the raw socket, auth state, QR data, or private keys to the agent, model, browser API, SQLite diagnostics, or logs. The review and exact integrity are recorded in [`docs/live-pairing-review.md`](docs/live-pairing-review.md) and [`config/accepted-library-behaviors.json`](config/accepted-library-behaviors.json). A changed package version requires a new review.
 
@@ -221,17 +221,17 @@ Shows service health, gateway state, recent redacted diagnostics, and audit acti
 
 ### Agent owner numbers
 
-The dashboard's saved numbers are agent owners (up to 50, with country code and 8–15 digits). Owners always retain direct access and may ask EMMA to become private, set/add/remove selected direct contacts, or enable/remove the exact group where the owner made the request. An empty owner list denies all WhatsApp access. Adding a contact does not make that person an owner or grant access-policy control. Before enablement, a group accepts only a clear access-management request from an owner; after enablement, group participants may use EMMA in that specific group. Removing an owner, contact, or group prevents any still-running task from sending progress or a reply to that sender/chat. The legacy `whatsapp.allowedNumbers` setting and `/api/whatsapp/allowlist` route are retained for data/API compatibility; they now represent owners.
+The dashboard's saved numbers are agent owners (up to 50, with country code and 8–15 digits). Owners may ask EMMA to become private, set/add/remove selected direct contacts, or enable/remove the exact group where the owner made the request. The owner/contact/group policy controls which senders can start tool-using tasks; an empty owner list does not turn off AI screening or no-tool conversational replies. Messages from all other chats still go to the configured provider, which can choose silence or a concise reply in that same chat, but those senders cannot use agent tools or change access settings. Adding a contact does not make that person an owner or grant access-policy control. Before enablement, a group accepts only a clear access-management request from an owner for tool-using access; after enablement, group participants may use EMMA's task tools in that specific group. Removing an owner, contact, or group prevents any still-running task from sending progress or a task reply to that sender/chat. The legacy `whatsapp.allowedNumbers` setting and `/api/whatsapp/allowlist` route are retained for data/API compatibility; they now represent owners.
 
 ### WhatsApp gateway
 
-Enter the WhatsApp phone number with country code and digits only, start pairing, and enter the displayed pairing code in WhatsApp on the phone. EMMA persists the session under `$EMMA_HOME/auth/baileys`, reconnects recoverable sessions, ignores history backfill for the inbound agent path, and exposes only normalized text and validated outbound operations across the gateway boundary.
+Enter the WhatsApp phone number with country code and digits only, start pairing, and enter the displayed pairing code in WhatsApp on the phone. EMMA persists the session under `$EMMA_HOME/auth/baileys`, reconnects recoverable sessions, ignores history backfill for the inbound agent path, and exposes only normalized text and validated outbound operations across the gateway boundary. Every new text notification is sent to the configured model, including messages from people or groups not on the task allowlist; media-only messages, old history, and the account's own messages are not included.
 
 The adapter must confirm a linked session before EMMA reports WhatsApp connectivity. Automated tests use mocked adapter behavior where account credentials or live WhatsApp access are unavailable.
 
 ### WhatsApp agent
 
-Send a natural-language message to EMMA from an owner, selected direct contact, or enabled WhatsApp group. The agent iterates between model proposals and validated tool results, stores task state in SQLite, and may send brief progress updates before the final response. The local dashboard is for pairing, owner numbers, settings, and diagnostics only; no browser task submission, task inspection, or task approval endpoints are exposed.
+Every new incoming text notification is screened by the configured model. In direct chats, EMMA engages when a reply seems useful or the message is addressed to it; in groups it avoids interrupting unless addressed, asked, or directly useful. If the model chooses to engage, an owner, selected contact, or participant in an enabled group can start a normal tool-using task. For other chats, EMMA can send only the model's concise same-chat reply, with no filesystem, command, memory, or access-management tools. If the provider is unavailable or the screening response is invalid, EMMA sends no reply. Tool-using tasks iterate between model proposals and validated tool results, store task state in SQLite, and may send brief progress updates before the final response. The local dashboard is for pairing, owner numbers, settings, and diagnostics only; no browser task submission, task inspection, or task approval endpoints are exposed.
 
 Available agent tools:
 
@@ -241,9 +241,9 @@ Available agent tools:
 - `run_command`: execute a command with the configured root as its working directory and writable host filesystem mount.
 - `manage_whatsapp_access` (verified owners only): make EMMA private, change selected direct contacts, or allow/remove the current group.
 
-All actors use the same configured root; actor roles do not add or remove file or command tools. Only owners receive the WhatsApp access-management tool. There is no owner-approval gate for in-root writes or commands. By default, `EMMA_AGENT_ROOT=/` gives EMMA access across the complete filesystem visible inside its surrounding sandbox, including the user's home; set it to a narrower path to reduce scope. `run_command` uses Linux bubblewrap when available, mounting the configured root writable at `/workspace`; if bubblewrap is unavailable and the configured root is `/`, commands run directly inside the existing outer sandbox. Narrower roots still require bubblewrap. Both modes clear inherited environment variables and cap runtime/output. This does not change the app process's host UID or escape the outer sandbox.
+Task actors with owner/contact/enabled-group authorization use the same configured root; actor role controls access-management authority, not filesystem or command tools. Messages from other chats never start tasks and receive no tools. There is no owner-approval gate for in-root writes or commands. By default, `EMMA_AGENT_ROOT=/` gives EMMA access across the complete filesystem visible inside its surrounding sandbox, including the user's home; set it to a narrower path to reduce scope. `run_command` uses Linux bubblewrap when available, mounting the configured root writable at `/workspace`; if bubblewrap is unavailable and the configured root is `/`, commands run directly inside the existing outer sandbox. Narrower roots still require bubblewrap. Both modes clear inherited environment variables and cap runtime/output. This does not change the app process's host UID or escape the outer sandbox.
 
-For WhatsApp-related requests, the agent is instructed to inspect `sockets/bailey/` and the actual gateway implementation in `apps/gateway/`. This helps it distinguish documented socket operations from the small set the gateway currently implements. The live socket itself is never exposed to the model. Current WhatsApp actions available through the runtime are inbound text, progress/final responses to the same authorized conversation, and gateway-owned pairing/reconnect controls; the agent does not receive general access to those control operations.
+For WhatsApp-related requests, the agent is instructed to inspect `sockets/bailey/` and the actual gateway implementation in `apps/gateway/`. Normal task, inbound-screening, and failure-explanation model calls all receive the preloaded skill and socket references on every call. This helps the model distinguish documented socket operations from the small set the gateway currently implements. The live socket itself is never exposed to the model. Current WhatsApp actions available through the runtime are inbound text, same-chat screening/conversational replies, task progress/final responses, and gateway-owned pairing/reconnect controls; the agent does not receive general access to those control operations.
 
 ### Runtime settings and provider keys
 
@@ -277,7 +277,7 @@ The runtime contract validates proposals and enforces the configured project-roo
 
 ## Agent task state
 
-Agent tasks are created only from authorized WhatsApp messages. Task state and bounded execution traces are stored internally in SQLite; task submission, inspection, and approval are not exposed as browser routes. Task states include:
+Tool-using tasks are created only after the model screens an authorized WhatsApp message and chooses to engage. Other inbound texts are screened but do not create tasks. Task state and bounded execution traces are stored internally in SQLite; task submission, inspection, and approval are not exposed as browser routes. Task states include:
 
 ```text
 queued
@@ -326,7 +326,9 @@ Security boundaries currently enforced include:
 
 - Loopback binding by default.
 - Same-origin mutation checks.
-- Deny-by-default WhatsApp owner list and dynamic owner/contact/exact-group authorization.
+- Inbound screening sends every new text notification to the configured model; model/provider failure is fail-closed (no reply).
+- Dynamic owner/contact/exact-group authorization for tool-using tasks; other chats get no tools and can receive only a same-chat model reply.
+- Screening can disclose message content from unlisted direct contacts and group participants to the configured model provider; it does not load history or media-only messages.
 - Reauthorization before progress, failure, timeout, or final replies; selected contacts do not receive owner access-control authority.
 - HttpOnly, SameSite local session cookie.
 - Request body-size limits.
@@ -336,7 +338,7 @@ Security boundaries currently enforced include:
 - Workspace path canonicalization.
 - Workspace traversal rejection.
 - Symlink rejection for workspace access.
-- Bubblewrap command sandbox with a writable project-root mount and no unsandboxed fallback.
+- Bubblewrap command sandbox with a writable project-root mount; if bubblewrap is unavailable and the configured root is `/`, commands run inside the existing outer sandbox, while narrower roots fail closed.
 - Provider and tool proposal validation.
 - A shared configured root for all actors; there is no actor-private workspace or owner-approval gate.
 - Bounded agent steps, command runtime, file sizes, and output sizes.
