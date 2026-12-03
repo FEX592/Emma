@@ -88,10 +88,14 @@ export class OpenAIProvider {
     const endpoint = resolveProviderEndpoint(provider, this.settings.endpoint);
     const controller = new AbortController(); const timer = setTimeout(() => controller.abort(), this.settings.requestTimeoutMs);
     try {
-      const body = provider === 'anthropic' ? { model: this.settings.model, max_tokens: 1800, system: messages.find(m => m.role === 'system')?.content || '', messages: messages.filter(m => m.role !== 'system'), temperature: 0.2 } : { model: this.settings.model, messages, tools: [{ type: 'function', function: { name: 'emit_proposal', description: 'Return the next typed EMMA proposal.', parameters: { type: 'object', additionalProperties: true } } }], tool_choice: { type: 'function', function: { name: 'emit_proposal' } }, temperature: 0.2 };
+      const body = provider === 'anthropic' ? { model: this.settings.model, max_tokens: 1800, system: messages.find(m => m.role === 'system')?.content || '', messages: messages.filter(m => m.role !== 'system'), temperature: 0.2 } : openAIRequestBody(this.settings.model, messages, true);
       const headers = { 'content-type': 'application/json', authorization: `Bearer ${key}` }; if (provider === 'anthropic') { headers['x-api-key'] = key; headers['anthropic-version'] = '2023-06-01'; delete headers.authorization; }
-      const response = await this.fetch(endpoint, { method: 'POST', headers, body: JSON.stringify(body), signal: controller.signal });
-      const payload = await response.json().catch(() => ({}));
+      let response = await this.fetch(endpoint, { method: 'POST', headers, body: JSON.stringify(body), signal: controller.signal });
+      let payload = await response.json().catch(() => ({}));
+      if (provider === 'custom' && !response.ok && (response.status === 400 || response.status === 422)) {
+        response = await this.fetch(endpoint, { method: 'POST', headers, body: JSON.stringify(openAIRequestBody(this.settings.model, messages, false)), signal: controller.signal });
+        payload = await response.json().catch(() => ({}));
+      }
       if (!response.ok) {
         const status = response.status;
         const transient = status === 408 || status === 425 || status === 429 || status >= 500;
@@ -111,10 +115,8 @@ export class OpenAIProvider {
           : `The model provider returned HTTP ${status}.`;
         throw new AgentError(code, message, transient);
       }
-      if (provider === 'anthropic') { const text = payload.content?.find(x => x.type === 'text')?.text || ''; return JSON.parse(text); }
-      const args = payload.choices?.[0]?.message?.tool_calls?.[0]?.function?.arguments;
-      if (!args) throw new AgentError('MODEL_RESPONSE_INVALID', 'The provider returned no typed proposal.');
-      return typeof args === 'string' ? JSON.parse(args) : args;
+      if (provider === 'anthropic') { const text = payload.content?.find(x => x.type === 'text')?.text || ''; return parseProposalText(text); }
+      return parseOpenAIProposal(payload);
     } catch (error) { if (error.name === 'AbortError') throw new AgentError('PROVIDER_TIMEOUT', 'The model provider request timed out.', true); if (error instanceof AgentError) throw error; throw new AgentError('PROVIDER_RESPONSE_INVALID', 'The model provider response could not be used.'); }
     finally { clearTimeout(timer); }
   }
@@ -123,6 +125,66 @@ export class OpenAIProvider {
 function providerErrorDetail(payload) {
   const raw = payload?.error?.message || payload?.detail || payload?.message || payload?.title || '';
   return String(raw).replace(/Bearer\s+[A-Za-z0-9._-]+/gi, 'Bearer [redacted]').replace(/[A-Za-z0-9_-]{32,}/g, '[redacted]').replace(/\s+/g, ' ').trim().slice(0, 240) || 'no provider error detail was returned';
+}
+
+function openAIRequestBody(model, messages, includeTools) {
+  const body = { model, messages, temperature: 0.2 };
+  if (includeTools) {
+    body.tools = [{ type: 'function', function: { name: 'emit_proposal', description: 'Return the next typed EMMA proposal.', parameters: { type: 'object', additionalProperties: true } } }];
+    body.tool_choice = 'auto';
+  } else {
+    body.messages = messages.map(message => message.role === 'system'
+      ? { ...message, content: `${message.content}\nReturn exactly one JSON proposal object. Do not use markdown fences or citations outside the JSON.` }
+      : message);
+  }
+  return body;
+}
+
+function parseOpenAIProposal(payload) {
+  const message = payload?.choices?.[0]?.message || {};
+  const call = message.tool_calls?.find(item => item?.function?.name === 'emit_proposal') || message.tool_calls?.[0];
+  const argumentsValue = call?.function?.arguments ?? message.function_call?.arguments;
+  if (argumentsValue !== undefined) return parseProposalText(argumentsValue);
+  const content = normalizeContent(message.content ?? payload?.choices?.[0]?.text);
+  if (!content) throw new AgentError('MODEL_RESPONSE_INVALID', 'The provider returned neither a tool call nor message content.');
+  const parsed = tryParseJson(content);
+  return parsed || { type: 'final', text: cleanModelText(content).slice(0, MAX_OUTPUT) };
+}
+
+function parseProposalText(value) {
+  if (value && typeof value === 'object') return value;
+  const text = normalizeContent(value);
+  const parsed = tryParseJson(text);
+  if (parsed) return parsed;
+  if (text) return { type: 'final', text: cleanModelText(text).slice(0, MAX_OUTPUT) };
+  throw new AgentError('MODEL_RESPONSE_INVALID', 'The provider returned an empty response.');
+}
+
+function normalizeContent(value) {
+  if (typeof value === 'string') return value.trim();
+  if (Array.isArray(value)) return value.map(part => typeof part === 'string' ? part : part?.text || '').join('').trim();
+  return '';
+}
+
+function cleanModelText(value) {
+  return String(value).replace(/<think>[\s\S]*?<\/think>/gi, '').replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/i, '').trim();
+}
+
+function tryParseJson(value) {
+  const text = cleanModelText(normalizeContent(value));
+  if (!text) return null;
+  try { return JSON.parse(text); } catch {}
+  const start = text.indexOf('{');
+  if (start < 0) return null;
+  let depth = 0; let quoted = false; let escaped = false;
+  for (let index = start; index < text.length; index += 1) {
+    const character = text[index];
+    if (quoted) { if (escaped) escaped = false; else if (character === '\\') escaped = true; else if (character === '"') quoted = false; continue; }
+    if (character === '"') quoted = true;
+    else if (character === '{') depth += 1;
+    else if (character === '}' && --depth === 0) { try { return JSON.parse(text.slice(start, index + 1)); } catch { return null; } }
+  }
+  return null;
 }
 
 function resolveProviderEndpoint(provider, configuredEndpoint) {

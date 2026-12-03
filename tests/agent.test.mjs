@@ -66,8 +66,40 @@ test('custom OpenAI-compatible provider normalizes NVIDIA NIM base URLs and pars
   assert.equal(captured.options.headers.authorization, 'Bearer test-nim-key');
   const request = JSON.parse(captured.options.body);
   assert.equal(request.model, 'nvidia/model-name');
-  assert.equal(request.tool_choice.function.name, 'emit_proposal');
+  assert.equal(request.tool_choice, 'auto');
   assert.deepEqual(result, { type: 'final', text: 'NIM is reachable' });
+});
+
+test('custom provider accepts standard assistant content and legacy function-call responses', async () => {
+  const contentProvider = new OpenAIProvider({
+    settings: { provider: 'custom', model: 'content-model', endpoint: 'https://provider.example/v1', requestTimeoutMs: 1000 },
+    env: { CUSTOM_API_KEY: 'test' },
+    fetchImpl: async () => new Response(JSON.stringify({ choices: [{ message: { role: 'assistant', content: '```json\n{"type":"final","text":"content response"}\n```\nReferences: [1]' } }] }), { status: 200 })
+  });
+  assert.deepEqual(await contentProvider.complete([], []), { type: 'final', text: 'content response' });
+
+  const legacyProvider = new OpenAIProvider({
+    settings: { provider: 'custom', model: 'legacy-model', endpoint: 'https://provider.example/v1', requestTimeoutMs: 1000 },
+    env: { CUSTOM_API_KEY: 'test' },
+    fetchImpl: async () => new Response(JSON.stringify({ choices: [{ message: { function_call: { arguments: '{"type":"final","text":"legacy response"}' } } }] }), { status: 200 })
+  });
+  assert.deepEqual(await legacyProvider.complete([], []), { type: 'final', text: 'legacy response' });
+});
+
+test('custom provider retries without tools when an OpenAI-compatible endpoint rejects tool parameters', async () => {
+  let calls = 0;
+  const provider = new OpenAIProvider({
+    settings: { provider: 'custom', model: 'plain-model', endpoint: 'https://provider.example/v1', requestTimeoutMs: 1000 },
+    env: { CUSTOM_API_KEY: 'test' },
+    fetchImpl: async (_url, options) => {
+      calls += 1;
+      const request = JSON.parse(options.body);
+      if (request.tools) return new Response(JSON.stringify({ error: { message: 'tools are not supported' } }), { status: 400 });
+      return new Response(JSON.stringify({ choices: [{ message: { content: '{"type":"final","text":"fallback response"}' } }] }), { status: 200 });
+    }
+  });
+  assert.deepEqual(await provider.complete([], []), { type: 'final', text: 'fallback response' });
+  assert.equal(calls, 2);
 });
 
 test('custom provider preserves a full completion URL and reports safe endpoint and authentication errors', async () => {

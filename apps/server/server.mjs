@@ -35,7 +35,7 @@ function agentFailureReply(errorCode, taskId) {
     PROVIDER_ENDPOINT_NOT_CONFIGURED: 'The custom model provider endpoint is missing. Configure the endpoint in the EMMA dashboard.',
     PROVIDER_AUTH_FAILED: 'The model provider rejected the API key. Check the configured key and provider account.',
     PROVIDER_MODEL_UNAVAILABLE: 'The configured model is unavailable for this provider account. Use an ID returned by the provider’s own model list, not only the public catalog.',
-    PROVIDER_ENDPOINT_OR_MODEL_NOT_FOUND: 'The configured provider route or model ID was not found. Check that the endpoint is https://integrate.api.nvidia.com/v1 (or its /chat/completions URL) and that the model ID exactly matches a currently available model in the provider catalog.',
+    PROVIDER_ENDPOINT_OR_MODEL_NOT_FOUND: 'The configured provider route or model ID was not found. Check that the endpoint is the provider’s OpenAI-compatible /v1/chat/completions route and that the model ID exactly matches a model available to this API key.',
     PROVIDER_QUOTA_OR_PAYMENT: 'The model provider reported a quota or payment problem. Check the provider account and billing status.',
     PROVIDER_BAD_REQUEST: 'The model provider rejected the request. Check the selected model and endpoint settings.',
     PROVIDER_TIMEOUT: 'The model provider did not respond before the timeout. Check connectivity or increase the request timeout.',
