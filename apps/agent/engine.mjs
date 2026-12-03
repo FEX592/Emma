@@ -94,34 +94,42 @@ async function assertNoSymlink(target, base) {
 
 async function runSandboxedCommand(args, { workspace, store, taskId }) {
   const bwrapPath = existsSync('/usr/bin/bwrap') ? '/usr/bin/bwrap' : existsSync('/bin/bwrap') ? '/bin/bwrap' : null;
-  if (process.platform !== 'linux' || !bwrapPath) {
-    throw new AgentError('COMMAND_SANDBOX_UNAVAILABLE', 'Command execution requires Linux bubblewrap (bwrap) with user namespaces. The command was not run.');
-  }
   if (typeof args.command !== 'string' || !args.command.trim() || args.command.length > 8000) throw new AgentError('COMMAND_INVALID', 'Provide a non-empty command up to 8,000 characters.');
   const timeoutMs = args.timeoutMs === undefined ? 30_000 : args.timeoutMs;
   if (!Number.isInteger(timeoutMs) || timeoutMs < 1000 || timeoutMs > 90_000) throw new AgentError('COMMAND_TIMEOUT_INVALID', 'Command timeout must be between 1,000 and 90,000 ms.');
   const root = resolve(workspace);
+  const outerSandboxFallback = !bwrapPath && process.platform === 'linux' && root === sep;
+  if ((!bwrapPath || process.platform !== 'linux') && !outerSandboxFallback) {
+    throw new AgentError('COMMAND_SANDBOX_UNAVAILABLE', 'This configured agent root requires Linux bubblewrap. The command was not run.');
+  }
   await assertNoSymlink(root, root);
   const rootInfo = await stat(root).catch(() => null);
   if (!rootInfo?.isDirectory()) throw new AgentError('WORKSPACE_NOT_FOUND', 'The configured agent root was not found.');
-  const nodePrefix = resolve(dirname(dirname(await realpath(process.execPath))));
-  const bwrapArgs = [
-    '--die-with-parent', '--unshare-user', '--unshare-pid', '--unshare-ipc', '--unshare-uts',
-    '--ro-bind', '/usr', '/usr', '--symlink', 'usr/bin', '/bin',
-    '--ro-bind-try', '/lib', '/lib', '--ro-bind-try', '/lib64', '/lib64', '--ro-bind-try', '/etc', '/etc',
-    '--proc', '/proc', '--dev', '/dev', '--tmpfs', '/tmp', '--dir', '/opt'
-  ];
-  let toolPath = '/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:/workspace/node_modules/.bin';
-  if (nodePrefix !== '/usr' && !nodePrefix.startsWith('/usr/')) {
-    bwrapArgs.push('--ro-bind', nodePrefix, '/opt/node-toolchain');
-    toolPath = `/opt/node-toolchain/bin:${toolPath}`;
+  let executable; let commandArgs; let spawnOptions;
+  if (outerSandboxFallback) {
+    executable = '/bin/sh'; commandArgs = ['-c', args.command];
+    spawnOptions = { cwd: root, env: { PATH: process.env.PATH || '/usr/local/bin:/usr/bin:/bin', HOME: process.env.HOME || '/root', TMPDIR: '/tmp', LANG: 'C.UTF-8' } };
+  } else {
+    const nodePrefix = resolve(dirname(dirname(await realpath(process.execPath))));
+    const bwrapArgs = [
+      '--die-with-parent', '--unshare-user', '--unshare-pid', '--unshare-ipc', '--unshare-uts',
+      '--ro-bind', '/usr', '/usr', '--symlink', 'usr/bin', '/bin',
+      '--ro-bind-try', '/lib', '/lib', '--ro-bind-try', '/lib64', '/lib64', '--ro-bind-try', '/etc', '/etc',
+      '--proc', '/proc', '--dev', '/dev', '--tmpfs', '/tmp', '--dir', '/opt'
+    ];
+    let toolPath = '/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:/workspace/node_modules/.bin';
+    if (nodePrefix !== '/usr' && !nodePrefix.startsWith('/usr/')) {
+      bwrapArgs.push('--ro-bind', nodePrefix, '/opt/node-toolchain');
+      toolPath = `/opt/node-toolchain/bin:${toolPath}`;
+    }
+    const sandboxHome = root === sep ? `/workspace${resolve(process.env.HOME || '/root')}` : '/workspace';
+    bwrapArgs.push('--bind', root, '/workspace', '--chdir', '/workspace', '--clearenv', '--setenv', 'PATH', toolPath, '--setenv', 'HOME', sandboxHome, '--setenv', 'TMPDIR', '/tmp', '--setenv', 'LANG', 'C.UTF-8', '/bin/sh', '-c', args.command);
+    executable = bwrapPath; commandArgs = bwrapArgs; spawnOptions = {};
   }
-  const sandboxHome = root === sep ? `/workspace${resolve(process.env.HOME || '/root')}` : '/workspace';
-  bwrapArgs.push('--bind', root, '/workspace', '--chdir', '/workspace', '--clearenv', '--setenv', 'PATH', toolPath, '--setenv', 'HOME', sandboxHome, '--setenv', 'TMPDIR', '/tmp', '--setenv', 'LANG', 'C.UTF-8', '/bin/sh', '-c', args.command);
   store.audit({ action: 'agent.command.start', correlationId: taskId, details: { timeoutMs, commandLength: args.command.length } });
   return await new Promise((resolvePromise, rejectPromise) => {
     let stdout = ''; let stderr = ''; let stdoutTruncated = false; let stderrTruncated = false; let timedOut = false; let killTimer = null;
-    const child = spawn(bwrapPath, bwrapArgs, { detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
+    const child = spawn(executable, commandArgs, { detached: true, stdio: ['ignore', 'pipe', 'pipe'], ...spawnOptions });
     const capture = (current, chunk, setValue, setTruncated) => {
       const remaining = MAX_OUTPUT - current.length;
       if (remaining > 0) setValue(current + chunk.toString('utf8').slice(0, remaining));
@@ -142,9 +150,9 @@ async function runSandboxedCommand(args, { workspace, store, taskId }) {
     child.once('close', (exitCode, signal) => {
       clearTimeout(timer); if (killTimer) clearTimeout(killTimer);
       const result = { exitCode, signal, timedOut, stdout, stderr, stdoutTruncated, stderrTruncated };
-      const sandboxStartupFailed = exitCode !== 0 && /^bwrap:/m.test(stderr);
+      const sandboxStartupFailed = !outerSandboxFallback && exitCode !== 0 && /^bwrap:/m.test(stderr);
       store.audit({ action: 'agent.command.finish', correlationId: taskId, outcome: sandboxStartupFailed ? 'sandbox_unavailable' : timedOut ? 'timeout' : exitCode === 0 ? 'success' : 'nonzero', details: { exitCode, timedOut, stdoutTruncated, stderrTruncated } });
-      if (sandboxStartupFailed) { rejectPromise(new AgentError('COMMAND_SANDBOX_UNAVAILABLE', 'Bubblewrap could not start a user-namespace sandbox. The command was not run. Install bubblewrap and enable unprivileged user namespaces.')); return; }
+      if (sandboxStartupFailed) { rejectPromise(new AgentError('COMMAND_SANDBOX_UNAVAILABLE', 'Bubblewrap could not start a user-namespace sandbox. The command was not run. Install bubblewrap and enable unprivileged user namespaces, or use the full-root runtime inside a trusted outer sandbox.')); return; }
       resolvePromise(result);
     });
   });

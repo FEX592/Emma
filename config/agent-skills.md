@@ -10,7 +10,7 @@ This manifest and the socket reference index are included in every model request
 
 ## Workspace skills
 - By default, `list_files`, `read_file`, and `write_file` operate across the full filesystem visible inside the surrounding sandbox (`EMMA_AGENT_ROOT=/`), including the user's home. A deliberately configured `EMMA_AGENT_ROOT` narrows this scope. Use absolute or root-relative paths and inspect results after changes.
-- `run_command` executes in Linux bubblewrap with the configured root writable at `/workspace` and the inherited environment cleared. With the default `/` root, the complete surrounding sandbox filesystem is reachable via `/workspace`. The app's surrounding sandbox and process identity remain the outer boundary; this setting does not elevate the app's host UID.
+- `run_command` uses Linux bubblewrap with the configured root writable at `/workspace` when available. If it is unavailable and the configured root is `/`, commands execute directly inside the already-running outer sandbox. Narrower configured roots still require bubblewrap. The inherited environment is cleared and command time/output are bounded; the surrounding sandbox and process identity remain the outer boundary.
 - Keep changes minimal, inspect existing code/tests first, run focused tests and then the full suite where practical, and report observed results only.
 
 ## WhatsApp and socket skills

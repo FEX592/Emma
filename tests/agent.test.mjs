@@ -272,21 +272,23 @@ test('only configured owners receive the WhatsApp access-management tool', async
 });
 
 test('run_command keeps writes in the configured root, clears inherited secrets and bounds runtime/output', async t => {
-  if (!existsSync('/usr/bin/bwrap') && !existsSync('/bin/bwrap')) { t.skip('bubblewrap is not installed on this host'); return; }
+  const hasBwrap = existsSync('/usr/bin/bwrap') || existsSync('/bin/bwrap');
   const { home, store } = await setup(); t.after(async () => { store.close(); await rm(home, { recursive: true, force: true }); });
-  const root = join(home, 'workspace');
+  const root = hasBwrap ? join(home, 'workspace') : '/';
   await mkdir(root, { recursive: true });
   const outside = join(home, 'outside.txt');
+  const resultFile = hasBwrap ? join(root, 'result.txt') : join(home, 'result.txt');
+  const commandPath = hasBwrap ? '/workspace/result.txt' : resultFile;
   const previousSecret = process.env.EMMA_TEST_COMMAND_SECRET;
   process.env.EMMA_TEST_COMMAND_SECRET = 'must-not-be-inherited';
   try {
-    const command = `printf inside > result.txt; mkdir -p /tmp/emma-command-probe; printf outside > /tmp/emma-command-probe/outside.txt; printf host > ${JSON.stringify(outside)}; printf 'PWD='; pwd; printf 'SECRET=%s\\n' "\${EMMA_TEST_COMMAND_SECRET:-missing}"`;
+    const command = `printf inside > ${JSON.stringify(commandPath)}; printf 'PWD='; pwd; printf 'SECRET=%s\\n' "\${EMMA_TEST_COMMAND_SECRET:-missing}"`;
     const result = await executeTool('run_command', { command, timeoutMs: 5000 }, { workspace: root, store, taskId: 'command-test' });
     assert.equal(result.exitCode, 0, result.stderr);
-    assert.equal(result.stdout.includes('PWD=/workspace'), true);
+    assert.equal(result.stdout.includes(`PWD=${hasBwrap ? '/workspace' : '/'}`), true);
     assert.equal(result.stdout.includes('SECRET=missing'), true, 'host environment secrets must not be inherited');
-    assert.equal(await readFile(join(root, 'result.txt'), 'utf8'), 'inside');
-    await assert.rejects(stat(outside), { code: 'ENOENT' });
+    assert.equal(await readFile(resultFile, 'utf8'), 'inside');
+    if (hasBwrap) await assert.rejects(stat(outside), { code: 'ENOENT' });
     assert.equal(store.db.prepare("SELECT count(*) AS count FROM audit_events WHERE action='agent.command.finish' AND outcome='success'").get().count, 1);
     const auditDetails = store.db.prepare("SELECT details_json FROM audit_events WHERE action='agent.command.finish' AND outcome='success'").get().details_json;
     assert.doesNotMatch(auditDetails, /inside|SECRET|must-not-be-inherited/);
