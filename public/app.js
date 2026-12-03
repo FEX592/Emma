@@ -42,12 +42,12 @@ function updatePairing(pairing) {
     failed: 'Pairing needs attention'
   })[current] || 'Gateway status';
   $('#pair-copy').textContent = current === 'paired'
-    ? (pairing.sessionHint || 'The live WhatsApp session is connected. Only listed direct chats can receive replies.')
+    ? (pairing.sessionHint || 'The live WhatsApp session is connected. Owners control which direct contacts and groups can receive replies.')
     : current === 'pairing' ? 'Enter the code in WhatsApp on your phone. Keep the code private.'
     : current === 'reconnecting' ? 'The gateway is reconnecting with saved credentials.'
     : current === 'logged_out' ? 'Start a new pairing when you are ready to link the device again.'
     : current === 'failed' ? `The last attempt failed (${pairing.lastErrorCode || 'unknown error'}). Review the activity log, then retry.`
-    : 'Link the live WhatsApp device. No messages receive replies until you authorize numbers below.';
+    : 'Link the live WhatsApp device. No messages receive replies until you configure owner numbers below.';
   $('#pair-beacon').className = `beacon ${current === 'paired' ? 'healthy' : ['failed', 'logged_out'].includes(current) ? 'error' : ''}`;
   $('#service-beacon').className = 'beacon healthy';
   $('#service-status').textContent = 'Service online';
@@ -95,7 +95,7 @@ async function refreshAllowlist() {
     const { numbers } = await api('/api/whatsapp/allowlist');
     $('#allow-numbers').value = numbers.join('\n');
     $('#allow-count').textContent = String(numbers.length);
-    $('#allow-message').textContent = numbers.length ? `${numbers.length} number${numbers.length === 1 ? '' : 's'} authorized` : 'No numbers are authorized. EMMA will answer nobody.';
+    $('#allow-message').textContent = numbers.length ? `${numbers.length} agent owner${numbers.length === 1 ? '' : 's'} configured` : 'No owners are configured. EMMA will answer nobody.';
   } catch (error) { say(error.message, true); }
 }
 
@@ -245,8 +245,8 @@ $('#allowlist-form').addEventListener('submit', event => {
     const result = await api('/api/whatsapp/allowlist', { method: 'PUT', body: JSON.stringify({ numbers }) });
     $('#allow-numbers').value = result.numbers.join('\n');
     $('#allow-count').textContent = String(result.numbers.length);
-    $('#allow-message').textContent = result.numbers.length ? `${result.numbers.length} number${result.numbers.length === 1 ? '' : 's'} authorized` : 'No numbers are authorized. EMMA will answer nobody.';
-    say('Authorized numbers saved');
+    $('#allow-message').textContent = result.numbers.length ? `${result.numbers.length} agent owner${result.numbers.length === 1 ? '' : 's'} configured` : 'No owners are configured. EMMA will answer nobody.';
+    say('Agent owners saved');
   });
 });
 $('#settings-form').addEventListener('submit', event => {

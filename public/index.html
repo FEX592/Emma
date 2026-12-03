@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="dark">
-  <meta name="description" content="Local EMMA WhatsApp gateway controls, authorized sender list, runtime settings, and diagnostics.">
+  <meta name="description" content="Local EMMA WhatsApp gateway controls, agent owner numbers, access settings, and diagnostics.">
   <title>EMMA — WhatsApp control</title>
   <link rel="stylesheet" href="/styles.css">
   <script type="module" src="/app.js"></script>
@@ -17,7 +17,7 @@
       <div class="rail-label">Control</div>
       <a class="nav-item active" href="#overview">Overview</a>
       <a class="nav-item" href="#gateway">Gateway</a>
-      <a class="nav-item" href="#access">Authorized numbers</a>
+      <a class="nav-item" href="#access">Agent owners</a>
       <a class="nav-item" href="#settings">Settings</a>
       <a class="nav-item" href="#activity">Activity</a>
       <div class="rail-bottom"><span class="tiny-dot"></span><span>Local service</span><span class="version">v0.1.0</span></div>
@@ -27,14 +27,14 @@
       <header class="topbar"><div class="crumb">EMMA <span>/</span> WhatsApp control</div><div class="host-label"><span class="tiny-dot"></span> Private service <code id="host-label">127.0.0.1</code></div></header>
       <div class="content" id="overview">
         <section class="page-head">
-          <div><div class="eyebrow">Local operations <span id="current-time"></span></div><h1>WhatsApp control</h1><p class="lede">Manage the live connection and choose exactly which numbers EMMA may answer.</p></div>
+          <div><div class="eyebrow">Local operations <span id="current-time"></span></div><h1>WhatsApp control</h1><p class="lede">Manage the live connection and configure agent owners. Owners control who else EMMA may answer.</p></div>
           <div class="service-badge"><span class="beacon" id="service-beacon"></span><span><strong id="service-status">Checking service</strong><small>Control plane</small></span></div>
         </section>
         <div id="alert-stack" class="alert-stack" aria-live="polite"></div>
 
         <section class="status-strip" aria-label="System status">
           <div class="status-item"><span class="status-label">WhatsApp</span><strong id="session-status">Not paired</strong><small id="session-updated">Live gateway</small></div>
-          <div class="status-item"><span class="status-label">Authorized numbers</span><strong id="allow-count">0</strong><small>Zero means replies are disabled</small></div>
+          <div class="status-item"><span class="status-label">Agent owners</span><strong id="allow-count">0</strong><small>Zero means no WhatsApp access</small></div>
           <div class="status-item"><span class="status-label">Model provider</span><strong id="model-status">OpenAI</strong><small id="model-sub">Configure in settings</small></div>
         </section>
 
@@ -43,7 +43,7 @@
             <div class="panel-top"><div><div class="eyebrow">Live transport <span class="live-tag"><span class="tiny-dot"></span> Required</span></div><h2 id="gateway-heading">WhatsApp gateway</h2></div><button class="icon-button" id="refresh-button" type="button" title="Refresh status" aria-label="Refresh status">↻</button></div>
             <div class="gateway-content">
               <div class="connection-diagram" id="connection-diagram" role="img" aria-label="Connection from the local EMMA service to WhatsApp on your phone"><span class="connection-node"><span class="brand-mark large" aria-hidden="true"><i></i><i></i><i></i></span><span>EMMA</span><small>This device</small></span><span class="connection-link" aria-hidden="true"><i></i></span><span class="connection-node phone-node"><span class="phone-glyph" aria-hidden="true"><svg viewBox="0 0 18 22"><rect x="3" y="1.5" width="12" height="19" rx="2"></rect><path d="M7 4h4M8 17.5h2"></path></svg></span><span>WhatsApp</span><small>Your phone</small></span></div>
-              <div class="gateway-details"><div class="state-line"><span class="beacon" id="pair-beacon"></span><span id="pair-state-label">Not paired</span><span class="state-pill" id="state-pill">Not paired</span></div><h3 id="pair-title">No linked session</h3><p id="pair-copy">Link the live WhatsApp device. No messages receive replies until you authorize numbers below.</p>
+              <div class="gateway-details"><div class="state-line"><span class="beacon" id="pair-beacon"></span><span id="pair-state-label">Not paired</span><span class="state-pill" id="state-pill">Not paired</span></div><h3 id="pair-title">No linked session</h3><p id="pair-copy">Link the live WhatsApp device. No messages receive replies until you configure owner numbers below.</p>
                 <label id="phone-number-wrap" class="pair-phone" hidden>Phone number with country code<input id="phone-number" inputmode="numeric" autocomplete="tel" placeholder="15551234567" maxlength="15"></label>
                 <div id="pair-code-wrap" class="pair-code-wrap" hidden><span class="pair-code-label">Pairing code · keep private</span><code id="pair-code"></code><span id="pair-expiry"></span></div>
                 <div class="action-row"><button class="button primary" id="pair-start" type="button">Start pairing <span aria-hidden="true">→</span></button><button class="button secondary" id="pair-reconnect" type="button" hidden>Reconnect</button><button class="button danger" id="pair-reset" type="button" hidden>Reset session</button></div>
@@ -56,21 +56,21 @@
 
         <section class="access-layout" id="access" aria-labelledby="access-heading">
           <article class="panel access-panel">
-            <div class="panel-top"><div><div class="eyebrow">Reply access <span class="access-tag">Deny by default</span></div><h2 id="access-heading">Authorized WhatsApp numbers</h2></div><span class="section-index">Access settings</span></div>
-            <p class="panel-intro">Only the phone numbers listed here can start an agent task and receive a reply. An empty list means EMMA answers nobody.</p>
+            <div class="panel-top"><div><div class="eyebrow">Owner access <span class="access-tag">Deny by default</span></div><h2 id="access-heading">Agent owner numbers</h2></div><span class="section-index">Access settings</span></div>
+            <p class="panel-intro">These numbers are EMMA's owners. Owners can ask EMMA to become private, select direct contacts, and enable individual group chats under their control. An empty list means no one can use EMMA through WhatsApp.</p>
             <form id="allowlist-form" class="allowlist-form">
-              <label for="allow-numbers">One phone number per line, including country code</label>
+              <label for="allow-numbers">One owner phone number per line, including country code</label>
               <textarea id="allow-numbers" name="numbers" rows="5" maxlength="850" spellcheck="false" autocomplete="off" placeholder="15551234567&#10;+442071838750" aria-describedby="allow-help"></textarea>
-              <div class="form-footer"><span id="allow-help">8–15 digits per number · up to 50 numbers · direct chats only</span><button class="button primary" type="submit">Save access list <span aria-hidden="true">→</span></button></div>
-              <p class="inline-status" id="allow-message" role="status">No numbers are authorized.</p>
+              <div class="form-footer"><span id="allow-help">8–15 digits per number · up to 50 owners · owners retain access</span><button class="button primary" type="submit">Save owners <span aria-hidden="true">→</span></button></div>
+              <p class="inline-status" id="allow-message" role="status">No owner numbers are configured.</p>
             </form>
-            <div class="policy-note"><span class="policy-icon" aria-hidden="true">!</span><p><strong>Reply access is not system privilege.</strong> These numbers are allowlisted to use the WhatsApp agent; this does not grant shell, sudo, or administrator powers. Group chats and unlisted senders are ignored.</p></div>
+            <div class="policy-note"><span class="policy-icon" aria-hidden="true">!</span><p><strong>Owners control WhatsApp access.</strong> EMMA can use a sandboxed command tool, but its writable filesystem is confined to <code>~/emma</code>; it does not receive host administrator or sudo access. Contacts and groups remain disabled unless an owner explicitly adds them.</p></div>
           </article>
-          <aside class="panel policy-panel"><div class="eyebrow">Message policy</div><h3>WhatsApp only</h3><ul class="policy-list"><li><p>Requests enter through the live WhatsApp connection.</p></li><li><p>The sender must match a saved phone number exactly.</p></li><li><p>Only one-to-one phone-number chats receive replies.</p></li><li><p>Browser task submission is not available.</p></li></ul></aside>
+          <aside class="panel policy-panel"><div class="eyebrow">Message policy</div><h3>Owner controlled</h3><ul class="policy-list"><li><p>Requests enter through the live WhatsApp connection.</p></li><li><p>Owners always retain access; they choose any additional direct contacts.</p></li><li><p>Groups are enabled individually by an owner from inside the group.</p></li><li><p>Browser task submission is not available.</p></li></ul></aside>
         </section>
 
         <section class="settings-layout" id="settings" aria-labelledby="settings-heading">
-          <article class="panel settings-panel"><div class="panel-top"><div><div class="eyebrow">Model provider</div><h2 id="settings-heading">Runtime settings</h2></div><span class="section-index">Provider settings</span></div><p class="panel-intro">Choose the model provider used to answer authorized WhatsApp messages.</p>
+          <article class="panel settings-panel"><div class="panel-top"><div><div class="eyebrow">Model provider</div><h2 id="settings-heading">Runtime settings</h2></div><span class="section-index">Provider settings</span></div><p class="panel-intro">Choose the model provider used to answer WhatsApp messages permitted by the owner access policy.</p>
             <form id="settings-form" class="settings-form">
               <label>Provider<select name="provider"><option value="openai">OpenAI</option><option value="anthropic">Anthropic</option><option value="custom">Custom OpenAI-compatible</option></select></label>
               <label>Model ID<input name="model" maxlength="128" required placeholder="e.g. gpt-4o-mini" aria-describedby="model-help"><small id="model-help" class="field-help">Full value: <code id="model-value-preview">—</code></small></label>
@@ -84,7 +84,7 @@
         </section>
 
         <section class="panel activity-panel" id="activity" aria-labelledby="activity-heading"><div class="panel-top"><div><div class="eyebrow">Local audit trail</div><h2 id="activity-heading">Recent activity</h2></div><button class="text-button" id="activity-refresh" type="button">Refresh</button></div><div class="event-head"><span>Event</span><span>Detail</span><span>Time</span></div><div id="event-list" class="event-list"><div class="empty-state">No events recorded yet</div></div><div class="activity-footer"><span>Redacted local diagnostics and access-list changes</span><span id="event-count">0 events</span></div></section>
-        <footer><span>EMMA <span class="muted">· WhatsApp first</span></span><span>Only authorized senders receive agent replies.</span></footer>
+        <footer><span>EMMA <span class="muted">· WhatsApp first</span></span><span>Owners manage contacts and group access from WhatsApp.</span></footer>
       </div>
     </main>
   </div>

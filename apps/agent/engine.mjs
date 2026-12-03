@@ -1,23 +1,26 @@
 import { randomUUID, createHash } from 'node:crypto';
-import { readdir, readFile, stat, lstat, mkdir, writeFile, rename } from 'node:fs/promises';
-import { readFileSync } from 'node:fs';
-import { join, relative, resolve, sep } from 'node:path';
+import { readdir, readFile, stat, lstat, mkdir, writeFile, rename, realpath } from 'node:fs/promises';
+import { readFileSync, existsSync } from 'node:fs';
+import { spawn } from 'node:child_process';
+import { dirname, join, relative, resolve, sep } from 'node:path';
 
 const MAX_OUTPUT = 24_000;
 const EMMA_SYSTEM_PROMPT = readFileSync(new URL('../../config/emma-system-prompt.md', import.meta.url), 'utf8');
-const TOOL_DEFINITIONS = [
+const FILE_TOOL_DEFINITIONS = [
   { name: 'list_files', description: 'List files under the configured ~/emma project root.', arguments: { type: 'object', properties: { path: { type: 'string' } } } },
   { name: 'read_file', description: 'Read a UTF-8 text file under the configured ~/emma project root.', arguments: { type: 'object', required: ['path'], properties: { path: { type: 'string' } } } },
-  { name: 'write_file', description: 'Create or replace a UTF-8 text file anywhere inside the configured ~/emma project root.', arguments: { type: 'object', required: ['path', 'content'], properties: { path: { type: 'string' }, content: { type: 'string' } } } }
+  { name: 'write_file', description: 'Create or replace a UTF-8 text file anywhere inside the configured ~/emma project root.', arguments: { type: 'object', required: ['path', 'content'], properties: { path: { type: 'string' }, content: { type: 'string' } } } },
+  { name: 'run_command', description: 'Run a project command in the configured root inside an OS sandbox. The working directory and writable host filesystem are restricted to the project root.', arguments: { type: 'object', required: ['command'], properties: { command: { type: 'string', minLength: 1, maxLength: 8000 }, timeoutMs: { type: 'integer', minimum: 1000, maximum: 90000 } } } }
 ];
+const ACCESS_TOOL = { name: 'manage_whatsapp_access', description: 'For a verified owner only: make the agent private, or add/remove approved direct contacts or the current group. Do not modify access unless the owner explicitly asked.', arguments: { type: 'object', required: ['operation'], properties: { operation: { type: 'string', enum: ['make_private', 'set_direct_numbers', 'add_direct_numbers', 'remove_direct_numbers', 'allow_current_group', 'remove_current_group'] }, numbers: { type: 'array', items: { type: 'string' }, maxItems: 50 } } } };
+const TOOL_DEFINITIONS = [...FILE_TOOL_DEFINITIONS, ACCESS_TOOL];
 
 export class AgentError extends Error {
   constructor(code, message, retryable = false, details = {}) { super(message); this.name = 'AgentError'; this.code = code; this.retryable = retryable; this.details = details; }
 }
 
-// Role labels do not restrict the tool list; path confinement is enforced at execution time.
 export function toolsFor(role) {
-  return TOOL_DEFINITIONS;
+  return role === 'owner' ? TOOL_DEFINITIONS : FILE_TOOL_DEFINITIONS;
 }
 
 function safeJson(value) { try { return JSON.stringify(value); } catch { return '{}'; } }
@@ -32,7 +35,7 @@ function proposalText(value) {
   return '';
 }
 
-export function validateProposal(value, taskId, stepId) {
+export function validateProposal(value, taskId, stepId, availableTools = TOOL_DEFINITIONS) {
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new AgentError('MODEL_PROPOSAL_INVALID', 'Model returned an invalid proposal.');
   const rawType = typeof value.type === 'string' ? value.type.toLowerCase() : '';
   const typeAliases = { answer: 'final', final_answer: 'final', response: 'final', complete: 'final', completed: 'final', question: 'clarification' };
@@ -50,7 +53,7 @@ export function validateProposal(value, taskId, stepId) {
     proposal.text = text.slice(0, 320);
   }
   if (type === 'tool_call') {
-    if (!TOOL_DEFINITIONS.some(tool => tool.name === value.tool)) throw new AgentError('CAPABILITY_UNSUPPORTED', 'The requested tool is not available.');
+    if (!availableTools.some(tool => tool.name === value.tool)) throw new AgentError('CAPABILITY_UNSUPPORTED', 'The requested tool is not available.');
     if (!value.arguments || typeof value.arguments !== 'object' || Array.isArray(value.arguments)) throw new AgentError('MODEL_PROPOSAL_INVALID', 'Tool arguments must be an object.');
     proposal.tool = value.tool; proposal.arguments = value.arguments;
   }
@@ -70,15 +73,101 @@ function workspacePath(root, requested) {
 }
 
 async function assertNoSymlink(target, base) {
-  const baseInfo = await lstat(base).catch(() => null);
-  if (baseInfo?.isSymbolicLink()) throw new AgentError('WORKSPACE_SYMLINK_DENIED', 'The configured project root cannot be a symlink.');
-  const parts = relative(base, target).split(sep).filter(Boolean); let current = base;
+  const absoluteBase = resolve(base); let ancestor = sep;
+  for (const part of absoluteBase.split(sep).filter(Boolean)) {
+    ancestor = join(ancestor, part);
+    const info = await lstat(ancestor).catch(() => null);
+    if (info?.isSymbolicLink()) throw new AgentError('WORKSPACE_SYMLINK_DENIED', 'The configured project root cannot use a symlinked directory.');
+  }
+  const parts = relative(absoluteBase, target).split(sep).filter(Boolean); let current = absoluteBase;
   for (const part of parts) { current = join(current, part); const info = await lstat(current).catch(() => null); if (info?.isSymbolicLink?.()) throw new AgentError('WORKSPACE_SYMLINK_DENIED', 'Symlinked workspace paths are not allowed.'); }
 }
 
-export async function executeTool(name, args, { workspace, store, taskId }) {
+async function runSandboxedCommand(args, { workspace, store, taskId }) {
+  const bwrapPath = existsSync('/usr/bin/bwrap') ? '/usr/bin/bwrap' : existsSync('/bin/bwrap') ? '/bin/bwrap' : null;
+  if (process.platform !== 'linux' || !bwrapPath) {
+    throw new AgentError('COMMAND_SANDBOX_UNAVAILABLE', 'Command execution requires Linux bubblewrap (bwrap) with user namespaces. The command was not run.');
+  }
+  if (typeof args.command !== 'string' || !args.command.trim() || args.command.length > 8000) throw new AgentError('COMMAND_INVALID', 'Provide a non-empty command up to 8,000 characters.');
+  const timeoutMs = args.timeoutMs === undefined ? 30_000 : args.timeoutMs;
+  if (!Number.isInteger(timeoutMs) || timeoutMs < 1000 || timeoutMs > 90_000) throw new AgentError('COMMAND_TIMEOUT_INVALID', 'Command timeout must be between 1,000 and 90,000 ms.');
+  const root = resolve(workspace);
+  await assertNoSymlink(root, root);
+  const rootInfo = await stat(root).catch(() => null);
+  if (!rootInfo?.isDirectory()) throw new AgentError('WORKSPACE_NOT_FOUND', 'The configured agent root was not found.');
+  const nodePrefix = resolve(dirname(dirname(await realpath(process.execPath))));
+  const bwrapArgs = [
+    '--die-with-parent', '--unshare-user', '--unshare-pid', '--unshare-ipc', '--unshare-uts',
+    '--ro-bind', '/usr', '/usr', '--symlink', 'usr/bin', '/bin',
+    '--ro-bind-try', '/lib', '/lib', '--ro-bind-try', '/lib64', '/lib64', '--ro-bind-try', '/etc', '/etc',
+    '--proc', '/proc', '--dev', '/dev', '--tmpfs', '/tmp', '--dir', '/opt'
+  ];
+  let toolPath = '/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:/workspace/node_modules/.bin';
+  if (nodePrefix !== '/usr' && !nodePrefix.startsWith('/usr/')) {
+    bwrapArgs.push('--ro-bind', nodePrefix, '/opt/node-toolchain');
+    toolPath = `/opt/node-toolchain/bin:${toolPath}`;
+  }
+  bwrapArgs.push('--bind', root, '/workspace', '--chdir', '/workspace', '--clearenv', '--setenv', 'PATH', toolPath, '--setenv', 'HOME', '/workspace', '--setenv', 'TMPDIR', '/tmp', '--setenv', 'LANG', 'C.UTF-8', '/bin/sh', '-c', args.command);
+  store.audit({ action: 'agent.command.start', correlationId: taskId, details: { timeoutMs, commandLength: args.command.length } });
+  return await new Promise((resolvePromise, rejectPromise) => {
+    let stdout = ''; let stderr = ''; let stdoutTruncated = false; let stderrTruncated = false; let timedOut = false; let killTimer = null;
+    const child = spawn(bwrapPath, bwrapArgs, { detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
+    const capture = (current, chunk, setValue, setTruncated) => {
+      const remaining = MAX_OUTPUT - current.length;
+      if (remaining > 0) setValue(current + chunk.toString('utf8').slice(0, remaining));
+      if (chunk.length > Math.max(0, remaining)) setTruncated(true);
+    };
+    child.stdout.on('data', chunk => { capture(stdout, chunk, value => { stdout = value; }, value => { stdoutTruncated ||= value; }); });
+    child.stderr.on('data', chunk => { capture(stderr, chunk, value => { stderr = value; }, value => { stderrTruncated ||= value; }); });
+    const timer = setTimeout(() => {
+      timedOut = true;
+      try { process.kill(-child.pid, 'SIGTERM'); } catch {}
+      killTimer = setTimeout(() => { try { process.kill(-child.pid, 'SIGKILL'); } catch {} }, 1500);
+      killTimer.unref?.();
+    }, timeoutMs);
+    child.once('error', error => {
+      clearTimeout(timer); if (killTimer) clearTimeout(killTimer);
+      rejectPromise(new AgentError('COMMAND_SANDBOX_UNAVAILABLE', `The command sandbox could not start (${error.code || 'spawn error'}). The command was not run.`));
+    });
+    child.once('close', (exitCode, signal) => {
+      clearTimeout(timer); if (killTimer) clearTimeout(killTimer);
+      const result = { exitCode, signal, timedOut, stdout, stderr, stdoutTruncated, stderrTruncated };
+      const sandboxStartupFailed = exitCode !== 0 && /^bwrap:/m.test(stderr);
+      store.audit({ action: 'agent.command.finish', correlationId: taskId, outcome: sandboxStartupFailed ? 'sandbox_unavailable' : timedOut ? 'timeout' : exitCode === 0 ? 'success' : 'nonzero', details: { exitCode, timedOut, stdoutTruncated, stderrTruncated } });
+      if (sandboxStartupFailed) { rejectPromise(new AgentError('COMMAND_SANDBOX_UNAVAILABLE', 'Bubblewrap could not start a user-namespace sandbox. The command was not run. Install bubblewrap and enable unprivileged user namespaces.')); return; }
+      resolvePromise(result);
+    });
+  });
+}
+
+export async function executeTool(name, args, { workspace, store, taskId, actorId, actorRole, conversationId }) {
   const definition = TOOL_DEFINITIONS.find(tool => tool.name === name);
   if (!definition) throw new AgentError('CAPABILITY_UNSUPPORTED', `Tool ${name} is not available.`);
+  if (name === 'manage_whatsapp_access') {
+    const ownerNumber = typeof actorId === 'string' ? actorId.match(/^whatsapp:([1-9]\d{7,14})$/)?.[1] : null;
+    if (actorRole !== 'owner' || !ownerNumber || !(store.getSetting('whatsapp.allowedNumbers') || []).includes(ownerNumber)) throw new AgentError('OWNER_CONTROL_REQUIRED', 'Only a number configured as an agent owner may change WhatsApp access.');
+    const current = store.getSetting('whatsapp.chatAccess') || { directNumbers: [], groupJids: [] };
+    const next = { directNumbers: Array.isArray(current.directNumbers) ? current.directNumbers : [], groupJids: Array.isArray(current.groupJids) ? current.groupJids : [] };
+    const normalizeNumbers = values => {
+      if (!Array.isArray(values) || values.length > 50 || values.some(value => typeof value !== 'string' || !/^\+?[1-9]\d{7,14}$/.test(value.trim()))) throw new AgentError('WHATSAPP_ACCESS_INVALID', 'Provide at most 50 phone numbers, each with a country code and 8–15 digits.');
+      return [...new Set(values.map(value => value.trim().replace(/^\+/, '')))];
+    };
+    if (args.operation === 'make_private') { next.directNumbers = []; next.groupJids = []; }
+    else if (args.operation === 'set_direct_numbers') next.directNumbers = normalizeNumbers(args.numbers);
+    else if (args.operation === 'add_direct_numbers') next.directNumbers = [...new Set([...next.directNumbers, ...normalizeNumbers(args.numbers)])];
+    else if (args.operation === 'remove_direct_numbers') {
+      const removed = normalizeNumbers(args.numbers); next.directNumbers = next.directNumbers.filter(number => !removed.includes(number));
+    } else if (args.operation === 'allow_current_group' || args.operation === 'remove_current_group') {
+      if (typeof conversationId !== 'string' || !/^\d+-\d+@g\.us$/.test(conversationId)) throw new AgentError('WHATSAPP_GROUP_CONTEXT_REQUIRED', 'This access action must be requested from inside the group it changes.');
+      if (args.operation === 'allow_current_group') next.groupJids = [...new Set([...next.groupJids, conversationId])];
+      else next.groupJids = next.groupJids.filter(jid => jid !== conversationId);
+    } else throw new AgentError('WHATSAPP_ACCESS_INVALID', 'That WhatsApp access operation is not supported.');
+    if (next.directNumbers.length > 50 || next.groupJids.length > 50) throw new AgentError('WHATSAPP_ACCESS_INVALID', 'The agent can manage up to 50 direct contacts and 50 groups.');
+    store.setSetting('whatsapp.chatAccess', next);
+    store.audit({ action: 'whatsapp.chat-access.update', correlationId: taskId, details: { operation: args.operation, directNumberCount: next.directNumbers.length, groupCount: next.groupJids.length } });
+    return { updated: true, operation: args.operation, directNumbers: next.directNumbers, groupCount: next.groupJids.length };
+  }
+  if (name === 'run_command') return runSandboxedCommand(args, { workspace, store, taskId });
   const location = workspacePath(workspace, args.path || '.'); await assertNoSymlink(location.target, location.base);
   if (name === 'list_files') {
     const entries = await readdir(location.target, { withFileTypes: true }).catch(() => { throw new AgentError('WORKSPACE_NOT_FOUND', 'Workspace directory was not found.'); });
@@ -285,7 +374,7 @@ export class AgentRuntime {
       }
       let proposal;
       if (!repairCause) {
-        try { proposal = validateProposal(raw, taskId, stepId); }
+        try { proposal = validateProposal(raw, taskId, stepId, tools); }
         catch (error) {
           if (error.code === 'MODEL_PROPOSAL_INVALID') repairCause = error;
           else { this.store.failTask(taskId, error); throw error; }
@@ -296,7 +385,7 @@ export class AgentRuntime {
         const correction = `${messages[1].content}\n\nYour previous response was unusable (${repairCause.message}). Try once more. Return exactly one proposal. A final or clarification MUST include a non-empty string in text; use {"type":"final","text":"..."} for an answer. Use a supported tool call only when an action is needed.`;
         try {
           raw = await this.provider.complete([messages[0], { role: 'user', content: correction }], tools);
-          proposal = validateProposal(raw, taskId, stepId);
+          proposal = validateProposal(raw, taskId, stepId, tools);
         } catch (error) { this.store.failTask(taskId, error); throw error; }
       }
       this.store.addTaskTrace({ taskId, stepId, event: `proposal.${proposal.type}`, details: { intent: proposal.intent, tool: proposal.tool, planHash: proposal.planHash } });
@@ -316,8 +405,14 @@ export class AgentRuntime {
         continue;
       }
       try {
-        const result = await executeTool(proposal.tool, proposal.arguments, { workspace, store: this.store, taskId });
-        context.toolResults.push({ tool: proposal.tool, result }); this.store.addTaskTrace({ taskId, stepId, event: 'tool.result', details: { tool: proposal.tool, result: { ...result, content: result.content ? '[REDACTED]' : undefined } } });
+        const result = await executeTool(proposal.tool, proposal.arguments, { workspace, store: this.store, taskId, actorId: task.actorId, actorRole: task.actorRole, conversationId: task.conversationId });
+        context.toolResults.push({ tool: proposal.tool, result });
+        const traceResult = proposal.tool === 'run_command'
+          ? { ...result, stdout: result.stdout ? '[captured output]' : '', stderr: result.stderr ? '[captured output]' : '' }
+          : proposal.tool === 'manage_whatsapp_access'
+            ? { ...result, directNumbers: result.directNumbers?.length ? '[REDACTED]' : [] }
+            : { ...result, content: result.content ? '[REDACTED]' : undefined };
+        this.store.addTaskTrace({ taskId, stepId, event: 'tool.result', details: { tool: proposal.tool, result: traceResult } });
       } catch (error) { this.store.addTaskTrace({ taskId, stepId, event: 'tool.error', details: { code: error.code || 'TOOL_FAILED' } }); this.store.failTask(taskId, error); throw error; }
     }
     if (Number.isFinite(this.maxSteps)) {

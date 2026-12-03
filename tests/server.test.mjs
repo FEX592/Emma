@@ -108,7 +108,7 @@ test('only authorized direct WhatsApp senders reach the agent; browser task rout
     await adapter.receive({ senderJid: `${authorized}@s.whatsapp.net`, chatId: `${authorized}@s.whatsapp.net`, text: 'Hello EMMA' });
     const acceptedTasks = app.store.listTasks();
     assert.equal(acceptedTasks.length, 1, 'an authorized direct sender may start a task');
-    assert.equal(acceptedTasks[0].actorRole, 'unknown-user', 'allowlisting must not grant owner privileges');
+    assert.equal(acceptedTasks[0].actorRole, 'owner', 'a dashboard-listed number is an agent owner');
     assert.equal(acceptedTasks[0].status, 'failed', 'provider call must stop because the test has no configured key');
     await adapter.receive({ senderJid: `${authorized}@s.whatsapp.net`, chatId: `${authorized}@g.us`, text: 'Group message' });
     await adapter.receive({ senderJid: '15557654321@s.whatsapp.net', chatId: '15557654321@s.whatsapp.net', text: 'Unlisted message' });
@@ -128,6 +128,50 @@ test('only authorized direct WhatsApp senders reach the agent; browser task rout
   }
 });
 
+test('owners control selected direct contacts and exact groups, and can return EMMA to private mode', async t => {
+  const owner = '15551234567';
+  const contact = '442071838750';
+  const group = '123456789-987654321@g.us';
+  const callsByGoal = new Map();
+  const agentProvider = { complete: async messages => {
+    const prompt = messages[1].content;
+    const goal = prompt.match(/Task goal: ([^\n]+)/)?.[1] || '';
+    const calls = (callsByGoal.get(goal) || 0) + 1;
+    callsByGoal.set(goal, calls);
+    if (calls === 1 && goal === 'Add direct contact') return { type: 'tool_call', tool: 'manage_whatsapp_access', arguments: { operation: 'add_direct_numbers', numbers: [contact] } };
+    if (calls === 1 && goal === 'Enable this group') return { type: 'tool_call', tool: 'manage_whatsapp_access', arguments: { operation: 'allow_current_group' } };
+    if (calls === 1 && goal === 'Make EMMA private') return { type: 'tool_call', tool: 'manage_whatsapp_access', arguments: { operation: 'make_private' } };
+    return { type: 'final', text: `Handled: ${goal}` };
+  } };
+  const { call, app, adapter } = await serve(t, { agentProvider });
+  await call('/api/whatsapp/allowlist', { method: 'PUT', body: { numbers: [owner] } });
+  await adapter.receive({ senderJid: `${contact}@s.whatsapp.net`, chatId: `${contact}@s.whatsapp.net`, text: 'Not allowed yet' });
+  await adapter.receive({ senderJid: `${owner}@s.whatsapp.net`, chatId: group, text: 'Ordinary group message' });
+  assert.equal(app.store.listTasks().length, 0, 'unconfigured contacts and ordinary messages in disabled groups are ignored');
+
+  await adapter.receive({ senderJid: `${owner}@s.whatsapp.net`, chatId: `${owner}@s.whatsapp.net`, text: 'Add direct contact' });
+  assert.deepEqual(app.store.getSetting('whatsapp.chatAccess').directNumbers, [contact]);
+  assert.equal(app.store.listTasks().find(task => task.actorId === `whatsapp:${owner}`).actorRole, 'owner');
+  await adapter.receive({ senderJid: `${contact}@s.whatsapp.net`, chatId: `${contact}@s.whatsapp.net`, text: 'Hello as a contact' });
+  assert.equal(app.store.listTasks().find(task => task.actorId === `whatsapp:${contact}`).actorRole, 'unknown-user', 'selected contacts do not become owners');
+  assert.deepEqual(adapter.sent.slice(-1), [{ chatId: `${contact}@s.whatsapp.net`, text: 'Handled: Hello as a contact' }]);
+
+  await adapter.receive({ senderJid: `${owner}@s.whatsapp.net`, chatId: group, text: 'Enable this group' });
+  assert.deepEqual(app.store.getSetting('whatsapp.chatAccess').groupJids, [group]);
+  const participant = '15557654321';
+  await adapter.receive({ senderJid: `${participant}@s.whatsapp.net`, chatId: group, text: 'Hello from enabled group' });
+  assert.deepEqual(adapter.sent.slice(-1), [{ chatId: group, text: 'Handled: Hello from enabled group' }]);
+
+  await adapter.receive({ senderJid: `${owner}@s.whatsapp.net`, chatId: `${owner}@s.whatsapp.net`, text: 'Make EMMA private' });
+  assert.deepEqual(app.store.getSetting('whatsapp.chatAccess'), { directNumbers: [], groupJids: [] });
+  const priorTaskCount = app.store.listTasks().length;
+  await adapter.receive({ senderJid: `${contact}@s.whatsapp.net`, chatId: `${contact}@s.whatsapp.net`, text: 'I should be blocked' });
+  await adapter.receive({ senderJid: `${participant}@s.whatsapp.net`, chatId: group, text: 'This group should be blocked' });
+  assert.equal(app.store.listTasks().length, priorTaskCount);
+  await adapter.receive({ senderJid: `${owner}@s.whatsapp.net`, chatId: `${owner}@s.whatsapp.net`, text: 'Owner remains authorized' });
+  assert.equal(app.store.listTasks().length, priorTaskCount + 1);
+});
+
 test('an in-flight reply is withheld if its sender is removed from the allowlist', async t => {
   let finishModel;
   let markStarted;
@@ -141,6 +185,25 @@ test('an in-flight reply is withheld if its sender is removed from the allowlist
   await started;
   await call('/api/whatsapp/allowlist', { method: 'PUT', body: { numbers: [] } });
   finishModel({ type: 'final', text: 'This response must not be sent.' });
+  await inbound;
+  assert.deepEqual(adapter.sent, []);
+  assert.equal(app.store.listDiagnostics().some(event => event.code === 'WHATSAPP_REPLY_WITHHELD'), true);
+});
+
+test('an in-flight group reply is withheld when an owner disables that exact group', async t => {
+  let finishModel;
+  let markStarted;
+  const started = new Promise(resolve => { markStarted = resolve; });
+  const waitingForModel = new Promise(resolve => { finishModel = resolve; });
+  const agentProvider = { complete: async () => { markStarted(); return waitingForModel; } };
+  const { app, adapter } = await serve(t, { agentProvider });
+  const owner = '15551234567'; const participant = '15557654321'; const group = '123456789-987654321@g.us';
+  app.store.setSetting('whatsapp.allowedNumbers', [owner]);
+  app.store.setSetting('whatsapp.chatAccess', { directNumbers: [], groupJids: [group] });
+  const inbound = adapter.receive({ senderJid: `${participant}@s.whatsapp.net`, chatId: group, text: 'Prepare a group reply' });
+  await started;
+  app.store.setSetting('whatsapp.chatAccess', { directNumbers: [], groupJids: [] });
+  finishModel({ type: 'final', text: 'This group response must not be sent.' });
   await inbound;
   assert.deepEqual(adapter.sent, []);
   assert.equal(app.store.listDiagnostics().some(event => event.code === 'WHATSAPP_REPLY_WITHHELD'), true);

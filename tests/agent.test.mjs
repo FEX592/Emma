@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, rm, readFile, mkdir, symlink, writeFile } from 'node:fs/promises';
+import { mkdtemp, rm, readFile, mkdir, symlink, writeFile, stat } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Store } from '../apps/server/lib/store.mjs';
@@ -198,7 +199,7 @@ test('all actor roles share the configured root and cannot traverse outside it',
   const created = await agent.createTask({ goal: 'Create notes.txt', actorId, actorRole: 'unknown-user' });
   for (let i = 0; i < 20 && store.getTask(created.id).status !== 'completed'; i += 1) await new Promise(resolve => setTimeout(resolve, 10));
   assert.equal(store.getTask(created.id).status, 'completed');
-  assert.deepEqual(offered.sort(), ['list_files', 'read_file', 'write_file']);
+  assert.deepEqual(offered.sort(), ['list_files', 'read_file', 'run_command', 'write_file']);
   assert.match(prompt, /Use tools iteratively/);
   assert.match(systemPrompt, new RegExp(join(home, 'workspace').replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
   assert.equal(await readFile(join(home, 'workspace', 'notes.txt'), 'utf8'), 'shared');
@@ -219,6 +220,56 @@ test('file and root symlinks are rejected', async t => {
   const rootLink = join(home, 'root-link');
   await symlink(root, rootLink, 'dir');
   await assert.rejects(executeTool('list_files', { path: '.' }, { workspace: rootLink, store, taskId: 'symlink-root' }), { code: 'WORKSPACE_SYMLINK_DENIED' });
+});
+
+test('only configured owners receive the WhatsApp access-management tool', async t => {
+  const { home, store } = await setup(); t.after(async () => { store.close(); await rm(home, { recursive: true, force: true }); });
+  const owner = '15551234567';
+  const group = '123456789-987654321@g.us';
+  store.setSetting('whatsapp.allowedNumbers', [owner]);
+  assert.equal(toolsFor('owner').some(tool => tool.name === 'manage_whatsapp_access'), true);
+  assert.equal(toolsFor('unknown-user').some(tool => tool.name === 'manage_whatsapp_access'), false);
+  const context = { workspace: join(home, 'workspace'), store, taskId: 'access-policy', actorId: `whatsapp:${owner}`, actorRole: 'unknown-user', conversationId: `${owner}@s.whatsapp.net` };
+  await assert.rejects(executeTool('manage_whatsapp_access', { operation: 'make_private' }, context), { code: 'OWNER_CONTROL_REQUIRED' });
+  context.actorRole = 'owner';
+  await executeTool('manage_whatsapp_access', { operation: 'add_direct_numbers', numbers: ['+442071838750'] }, context);
+  assert.deepEqual(store.getSetting('whatsapp.chatAccess').directNumbers, ['442071838750']);
+  context.conversationId = group;
+  await executeTool('manage_whatsapp_access', { operation: 'allow_current_group' }, context);
+  assert.deepEqual(store.getSetting('whatsapp.chatAccess').groupJids, [group]);
+  context.conversationId = `${owner}@s.whatsapp.net`;
+  await executeTool('manage_whatsapp_access', { operation: 'make_private' }, context);
+  assert.deepEqual(store.getSetting('whatsapp.chatAccess'), { directNumbers: [], groupJids: [] });
+});
+
+test('run_command keeps writes in the configured root, clears inherited secrets and bounds runtime/output', async t => {
+  if (!existsSync('/usr/bin/bwrap') && !existsSync('/bin/bwrap')) { t.skip('bubblewrap is not installed on this host'); return; }
+  const { home, store } = await setup(); t.after(async () => { store.close(); await rm(home, { recursive: true, force: true }); });
+  const root = join(home, 'workspace');
+  await mkdir(root, { recursive: true });
+  const outside = join(home, 'outside.txt');
+  const previousSecret = process.env.EMMA_TEST_COMMAND_SECRET;
+  process.env.EMMA_TEST_COMMAND_SECRET = 'must-not-be-inherited';
+  try {
+    const command = `printf inside > result.txt; mkdir -p /tmp/emma-command-probe; printf outside > /tmp/emma-command-probe/outside.txt; printf host > ${JSON.stringify(outside)}; printf 'PWD='; pwd; printf 'SECRET=%s\\n' "\${EMMA_TEST_COMMAND_SECRET:-missing}"`;
+    const result = await executeTool('run_command', { command, timeoutMs: 5000 }, { workspace: root, store, taskId: 'command-test' });
+    assert.equal(result.exitCode, 0, result.stderr);
+    assert.equal(result.stdout.includes('PWD=/workspace'), true);
+    assert.equal(result.stdout.includes('SECRET=missing'), true, 'host environment secrets must not be inherited');
+    assert.equal(await readFile(join(root, 'result.txt'), 'utf8'), 'inside');
+    await assert.rejects(stat(outside), { code: 'ENOENT' });
+    assert.equal(store.db.prepare("SELECT count(*) AS count FROM audit_events WHERE action='agent.command.finish' AND outcome='success'").get().count, 1);
+    const auditDetails = store.db.prepare("SELECT details_json FROM audit_events WHERE action='agent.command.finish' AND outcome='success'").get().details_json;
+    assert.doesNotMatch(auditDetails, /inside|SECRET|must-not-be-inherited/);
+  } finally {
+    if (previousSecret === undefined) delete process.env.EMMA_TEST_COMMAND_SECRET;
+    else process.env.EMMA_TEST_COMMAND_SECRET = previousSecret;
+  }
+  const noisy = await executeTool('run_command', { command: "head -c 40000 /dev/zero | tr '\\0' x" }, { workspace: root, store, taskId: 'command-output-limit' });
+  assert.equal(noisy.stdout.length, 24_000);
+  assert.equal(noisy.stdoutTruncated, true);
+  const timed = await executeTool('run_command', { command: 'sleep 3', timeoutMs: 1000 }, { workspace: root, store, taskId: 'command-timeout' });
+  assert.equal(timed.timedOut, true);
 });
 
 test('agent emits optional progress proposals as callbacks without exposing private reasoning', async t => {

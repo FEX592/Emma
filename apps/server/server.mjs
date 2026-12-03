@@ -27,6 +27,30 @@ function phoneNumberFromJid(jid) {
   return /^[1-9]\d{7,14}$/.test(number) ? number : null;
 }
 
+function isGroupJid(jid) { return typeof jid === 'string' && /^\d+-\d+@g\.us$/.test(jid); }
+
+function chatAccessPolicy(store) {
+  const policy = store.getSetting('whatsapp.chatAccess') || {};
+  return {
+    directNumbers: Array.isArray(policy.directNumbers) ? policy.directNumbers : [],
+    groupJids: Array.isArray(policy.groupJids) ? policy.groupJids : []
+  };
+}
+
+function isAccessPolicyRequest(text) {
+  const value = String(text || '');
+  return /\b(?:private|allow|enable|add|remove|block|disable|grant|revoke|restrict|authorize|authorized|access|manage|let|talk|chat|reply|respond|join|turn\s+on|switch\s+to|set\s+up)\b/i.test(value)
+    && /\b(?:group|groups|number|contact|people|person|chat|chats|privacy|private)\b/i.test(value);
+}
+
+function isAuthorizedChat({ senderNumber, chatId, text = '', ownerNumbers, policy, forReply = false }) {
+  if (!senderNumber) return false;
+  const chatNumber = phoneNumberFromJid(chatId);
+  if (chatNumber === senderNumber) return ownerNumbers.includes(senderNumber) || policy.directNumbers.includes(senderNumber);
+  if (!isGroupJid(chatId)) return false;
+  return policy.groupJids.includes(chatId) || (!forReply && ownerNumbers.includes(senderNumber) && isAccessPolicyRequest(text));
+}
+
 function validateAllowedNumbers(input) {
   if (!Array.isArray(input) || input.length > MAX_ALLOWED_NUMBERS) throw new TypeError(`Provide up to ${MAX_ALLOWED_NUMBERS} WhatsApp phone numbers.`);
   const numbers = input.map(value => typeof value === 'string' ? value.trim() : '');
@@ -59,6 +83,12 @@ function agentFailureReply(errorCode, taskId, failureDetails = {}) {
     PROVIDER_BAD_REQUEST: 'The model provider rejected the request. Check the selected model and endpoint settings.',
     WORKSPACE_ACCESS_DENIED: 'That path leaves the configured ~/emma project root. Keep file operations inside that root.',
     WORKSPACE_SYMLINK_DENIED: 'That file path uses a symlink, which is not allowed inside the agent root.',
+    COMMAND_SANDBOX_UNAVAILABLE: 'The root-confined command sandbox is unavailable. EMMA did not run the command; install bubblewrap and enable Linux user namespaces.',
+    COMMAND_INVALID: 'EMMA received an invalid or oversized command request and did not run it.',
+    COMMAND_TIMEOUT_INVALID: 'The requested command timeout is outside the supported range.',
+    WHATSAPP_ACCESS_INVALID: 'That access-policy change was invalid. Use a country code and 8–15 digits for each direct contact.',
+    WHATSAPP_GROUP_CONTEXT_REQUIRED: 'To enable or remove a group, an owner must ask from inside that exact group.',
+    OWNER_CONTROL_REQUIRED: 'Only a phone number configured as an agent owner may change WhatsApp access.',
     CAPABILITY_UNSUPPORTED: 'The model asked for a tool EMMA does not have. Try rephrasing the request.',
     MODEL_PROPOSAL_INVALID: 'The model returned a response EMMA could not use. Try again, or choose a different model.',
     STEP_LIMIT_REACHED: 'The task used up its allowed number of steps before finishing. Try a smaller request.',
@@ -115,10 +145,10 @@ export async function createApp({ home, agentRoot = null, publicDir = resolve('p
   };
   const handleInbound = async message => {
     const senderNumber = phoneNumberFromJid(message?.senderJid);
-    const chatNumber = phoneNumberFromJid(message?.chatId);
-    const allowedNumbers = store.getSetting('whatsapp.allowedNumbers') || [];
-    if (!senderNumber || senderNumber !== chatNumber || !allowedNumbers.includes(senderNumber)) {
-      store.diagnostic({ level: 'warn', code: 'WHATSAPP_SENDER_BLOCKED', summary: senderNumber && senderNumber === chatNumber ? 'Inbound WhatsApp message ignored because its sender is not on the authorized-number list.' : 'Inbound WhatsApp message ignored; only authorized direct phone-number chats are supported.' });
+    const ownerNumbers = store.getSetting('whatsapp.allowedNumbers') || [];
+    const accessPolicy = chatAccessPolicy(store);
+    if (!isAuthorizedChat({ senderNumber, chatId: message?.chatId, text: message?.text, ownerNumbers, policy: accessPolicy })) {
+      store.diagnostic({ level: 'warn', code: 'WHATSAPP_SENDER_BLOCKED', summary: 'Inbound WhatsApp message ignored because its sender or chat is outside the configured owner/contact/group access policy.' });
       return;
     }
     if (!agent || !selectedAdapter?.sendText) return;
@@ -129,37 +159,36 @@ export async function createApp({ home, agentRoot = null, publicDir = resolve('p
     const task = await agent.createTask({
       goal: message.text,
       actorId: `whatsapp:${senderNumber}`,
-      actorRole: 'unknown-user',
+      actorRole: ownerNumbers.includes(senderNumber) ? 'owner' : 'unknown-user',
       conversationId: message.chatId,
       initialMessage: { role: 'user', content: message.text },
       onProgress: async (text, taskId) => {
         const now = Date.now();
         if (progressCount >= 3 || now - lastProgressAt < 8_000) return;
-        if (!(store.getSetting('whatsapp.allowedNumbers') || []).includes(senderNumber)) return;
+        if (!isAuthorizedChat({ senderNumber, chatId: message.chatId, ownerNumbers: store.getSetting('whatsapp.allowedNumbers') || [], policy: chatAccessPolicy(store), forReply: true })) return;
         progressCount += 1;
         lastProgressAt = now;
         await sendSafeReply(message.chatId, `Update: ${text}`, taskId);
       }
     });
-    const deadline = Date.now() + 120_000;
+    const deadline = Date.now() + 300_000;
     while (Date.now() < deadline) {
       const current = store.getTask(task.id);
       if (current?.status === 'completed') {
-        const currentAllowlist = store.getSetting('whatsapp.allowedNumbers') || [];
-        if (currentAllowlist.includes(senderNumber)) await sendSafeReply(message.chatId, current.result, task.id);
-        else store.diagnostic({ level: 'warn', code: 'WHATSAPP_REPLY_WITHHELD', summary: 'Agent reply withheld because the sender was removed from the authorized-number list.', correlationId: task.id });
+        if (isAuthorizedChat({ senderNumber, chatId: message.chatId, ownerNumbers: store.getSetting('whatsapp.allowedNumbers') || [], policy: chatAccessPolicy(store), forReply: true })) await sendSafeReply(message.chatId, current.result, task.id);
+        else store.diagnostic({ level: 'warn', code: 'WHATSAPP_REPLY_WITHHELD', summary: 'Agent reply withheld because the sender or chat no longer has access.', correlationId: task.id });
         return;
       }
       if (current?.status === 'failed') {
         const failure = store.getTaskFailure(task.id);
         store.diagnostic({ level: 'error', code: current.errorCode || 'WHATSAPP_AGENT_FAILED', summary: `Agent task failed before a WhatsApp reply could be sent${failure?.message ? `: ${failure.message}` : '.'}`, correlationId: task.id, details: failure?.details || {} });
-        if ((store.getSetting('whatsapp.allowedNumbers') || []).includes(senderNumber)) await sendSafeReply(message.chatId, agentFailureReply(current.errorCode, task.id, failure?.details), task.id);
+        if (isAuthorizedChat({ senderNumber, chatId: message.chatId, ownerNumbers: store.getSetting('whatsapp.allowedNumbers') || [], policy: chatAccessPolicy(store), forReply: true })) await sendSafeReply(message.chatId, agentFailureReply(current.errorCode, task.id, failure?.details), task.id);
         return;
       }
       await new Promise(resolveSleep => setTimeout(resolveSleep, 250));
     }
     store.diagnostic({ level: 'warn', code: 'WHATSAPP_AGENT_TIMEOUT', summary: 'An inbound WhatsApp task exceeded the response wait limit.', correlationId: task.id });
-    if ((store.getSetting('whatsapp.allowedNumbers') || []).includes(senderNumber)) await sendSafeReply(message.chatId, 'I am still working on that request, but it is taking longer than expected. Please try again later.', task.id);
+    if (isAuthorizedChat({ senderNumber, chatId: message.chatId, ownerNumbers: store.getSetting('whatsapp.allowedNumbers') || [], policy: chatAccessPolicy(store), forReply: true })) await sendSafeReply(message.chatId, 'I am still working on that request, but it is taking longer than expected. Please try again later.', task.id);
   };
   const onGatewayState = snapshot => {
     if (!snapshot?.state || !['unpaired', 'reconnecting', 'paired', 'logged_out', 'failed'].includes(snapshot.state)) return;
@@ -202,7 +231,10 @@ export async function createApp({ home, agentRoot = null, publicDir = resolve('p
         if (!constantTimeEqual(cookie, localSession)) return send(res, 403, { error: { code: 'LOCAL_SESSION_REQUIRED', summary: 'Open the dashboard first.' } });
       }
       if (req.method === 'GET' && url.pathname === '/api/health') return send(res, 200, { ok: true, service: 'emma-control-plane', version: '0.1.0', storage: 'sqlite', pairingAdapter: pairing.adapter.kind, liveIntegration: Boolean(pairing.adapter.liveIntegration), host, port, remoteBindWarning: remote });
-      if (isApi && req.method === 'GET' && url.pathname === '/api/status') return send(res, 200, { service: 'healthy', pairing: pairing.state(), settingsUpdatedAt: store.getSetting('runtimeUpdatedAt') || null, allowedNumberCount: (store.getSetting('whatsapp.allowedNumbers') || []).length, capabilities: [{ id: 'whatsapp.pair', availability: 'live', effects: ['whatsapp-account-link', 'whatsapp-messaging'] }, { id: 'whatsapp.agent', availability: 'allowlist-gated', effects: ['authorized-direct-message-replies'] }, { id: 'provider.configure', availability: 'settings-only' }], warnings: ['Only configured phone numbers receive replies; group chats are ignored.', 'WhatsApp auth state stays on this machine and is never returned by the API.', remote ? 'Remote bind is enabled; do not expose this server publicly.' : null].filter(Boolean) });
+      if (isApi && req.method === 'GET' && url.pathname === '/api/status') {
+        const ownerNumberCount = (store.getSetting('whatsapp.allowedNumbers') || []).length;
+        return send(res, 200, { service: 'healthy', pairing: pairing.state(), settingsUpdatedAt: store.getSetting('runtimeUpdatedAt') || null, ownerNumberCount, allowedNumberCount: ownerNumberCount, capabilities: [{ id: 'whatsapp.pair', availability: 'live', effects: ['whatsapp-account-link', 'whatsapp-messaging'] }, { id: 'whatsapp.agent', availability: 'owner-contact-group-policy-gated', effects: ['authorized-direct-and-enabled-group-replies'] }, { id: 'provider.configure', availability: 'settings-only' }], warnings: ['Only owners and their explicitly configured contacts or groups receive replies.', 'WhatsApp auth state stays on this machine and is never returned by the API.', remote ? 'Remote bind is enabled; do not expose this server publicly.' : null].filter(Boolean) });
+      }
       if (isApi && req.method === 'GET' && url.pathname === '/api/whatsapp/allowlist') return send(res, 200, { numbers: store.getSetting('whatsapp.allowedNumbers') || [], maxNumbers: MAX_ALLOWED_NUMBERS });
       if (isApi && req.method === 'PUT' && url.pathname === '/api/whatsapp/allowlist') {
         const body = await bodyJson(req);
