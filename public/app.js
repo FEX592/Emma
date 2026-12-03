@@ -189,7 +189,13 @@ async function refreshActivity() {
       code.append(mark, document.createTextNode(item.code || item.action || 'Event'));
       const summary = document.createElement('span');
       summary.className = 'event-message';
-      summary.textContent = item.summary || item.action || 'Activity recorded';
+      const detailParts = [];
+      if (item.correlationId) detailParts.push(`Reference: ${String(item.correlationId).slice(0, 8)}`);
+      for (const key of ['status', 'endpoint', 'model', 'reason', 'networkError', 'providerDetail']) {
+        if (item.details?.[key]) detailParts.push(`${key}: ${item.details[key]}`);
+      }
+      summary.textContent = [item.summary || item.action || 'Activity recorded', ...detailParts].join(' · ');
+      summary.title = summary.textContent;
       const time = document.createElement('time');
       time.className = 'event-time';
       time.dateTime = item.createdAt || '';
@@ -272,3 +278,4 @@ $('#activity-refresh').addEventListener('click', refreshActivity);
 $('#current-time').textContent = new Date().toLocaleDateString(undefined, { weekday: 'short', month: 'short', day: 'numeric' });
 await Promise.all([refreshStatus(), refreshAllowlist(), refreshSettings(), refreshSecrets(), refreshActivity()]);
 setInterval(refreshStatus, 8000);
+setInterval(refreshActivity, 8000);
