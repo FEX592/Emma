@@ -205,6 +205,23 @@ export class ChatSelector {
       }
     }
 
+    // Model may react naturally with an emoji on WhatsApp (even when staying quiet in chat).
+    if (screening?.reactionEmoji && message?.messageId && agent?.gateway?.executeOperation && chatId) {
+      try {
+        await agent.gateway.executeOperation({
+          operation: 'react',
+          jid: chatId,
+          messageId: message.messageId,
+          emoji: screening.reactionEmoji
+        });
+        this.appLogger?.route?.('Model reacted naturally to inbound message', {
+          chat: chatId,
+          emoji: screening.reactionEmoji,
+          messageId: message.messageId
+        });
+      } catch {}
+    }
+
     // Model may silently store an important observation from ambient chatter even when not replying.
     if (screening?.memoryNote?.key && screening?.memoryNote?.content && store?.saveMemory) {
       try {
@@ -229,12 +246,14 @@ export class ChatSelector {
     }
 
     if (!screening?.shouldReply) {
-      const decisionLabel = screening?.decision || (screening?.memoryNote ? 'note_memory' : 'defer');
+      const decisionLabel = screening?.invalid
+        ? 'invalid_parse'
+        : (screening?.decision || (screening?.memoryNote ? 'note_memory' : 'watch'));
       this.appLogger?.route?.(`Model chose not to reply (${decisionLabel})`, {
         chat: chatId,
         sender: senderName || senderNumber,
         priority,
-        reason: screening?.reason || 'watching'
+        reason: screening?.reason || (screening?.invalid ? 'invalid_screening_output' : 'watching')
       });
       return {
         engage: false,
@@ -248,6 +267,19 @@ export class ChatSelector {
       };
     }
 
+    let delayed = false;
+    if (screening?.decision === 'delay' && Number(screening?.delayMs) > 0) {
+      const waitMs = Math.max(200, Math.min(15_000, Math.round(Number(screening.delayMs))));
+      this.appLogger?.route?.('Model chose to delay reply briefly', {
+        chat: chatId,
+        sender: senderName || senderNumber,
+        delayMs: waitMs,
+        reason: screening?.reason || 'natural_pause'
+      });
+      await new Promise(resolveWait => setTimeout(resolveWait, waitMs));
+      delayed = true;
+    }
+
     if (store?.setChatPriority && chatId) {
       store.setChatPriority(chatId, { markRead: true });
     }
@@ -256,6 +288,7 @@ export class ChatSelector {
       chat: chatId,
       sender: senderName || senderNumber,
       priority,
+      delayed: delayed || undefined,
       isTask: Boolean(screening?.isTask),
       hasAck: Boolean(screening?.ack)
     });
@@ -266,6 +299,7 @@ export class ChatSelector {
       isGroup,
       isTagged,
       priority,
+      delayed,
       auth,
       screening,
       reason: priority === 'ambient_random' ? 'model_selected_random' : 'model_selected_priority'

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, rm, stat } from 'node:fs/promises';
+import { mkdtemp, mkdir, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { EventEmitter } from 'node:events';
@@ -308,7 +308,7 @@ test('AgentRuntime supports quoted proposals, immediate task acks, progress upda
         if (messages[0].content.includes('acknowledging that you accepted')) {
           return { type: 'final', text: 'Ugh, fine—starting on that right now, twerp~' };
         }
-        assert.match(messages[1].content, /snarky, very sassy teenage anime girl/);
+        assert.match(messages[1].content, /sassy|proot hacker/i);
         step += 1;
         if (step === 1) return { type: 'tool_call', tool: 'list_files', arguments: {} };
         if (step === 2) return { type: 'progress', text: 'Checking your messy files right now~' };
@@ -578,4 +578,306 @@ test('proposal-envelope pseudo-tool calls ("final", "no_reply") unwrap cleanly i
   assert.equal(res3.type, 'final');
   assert.equal(res3.text, 'Handled via Claude~');
 });
+
+test('screenInboundMessage recovers from eager tool_call, re-checks tagged_group tasks, and supports natural delay and reactionEmoji', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'emma-screening-adaptive-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const store = new Store(join(dir, 'emma.sqlite'));
+  await store.open();
+  t.after(() => store.close());
+
+  // 1. Eager tool_call during triage must coerce to engage + isTask rather than dropping to defer/watching.
+  const eagerRuntime = new AgentRuntime({
+    store,
+    settings: { provider: 'openai', model: 'gpt-4o-mini' },
+    workspace: dir,
+    provider: {
+      complete: async () => ({ type: 'tool_call', tool: 'write_file', arguments: { path: 'index.html', content: '<html/>' } })
+    }
+  });
+  const eagerRes = await eagerRuntime.screenInboundMessage({
+    text: 'Build a landing page in .html',
+    isGroup: true,
+    isOwner: true,
+    isTagged: true,
+    priority: 'tagged_group',
+    senderName: 'FEX'
+  });
+  assert.equal(eagerRes.shouldReply, true);
+  assert.equal(eagerRes.decision, 'engage');
+  assert.equal(eagerRes.isTask, true);
+
+  // 2. Tagged group actionable request initially returning watch triggers verification re-check and engages.
+  let recheckCalls = 0;
+  const recheckRuntime = new AgentRuntime({
+    store,
+    settings: { provider: 'openai', model: 'gpt-4o-mini' },
+    workspace: dir,
+    provider: {
+      complete: async (messages) => {
+        recheckCalls += 1;
+        if (messages.some(m => String(m.content).includes('Verification check:'))) {
+          return { shouldReply: true, decision: 'engage', isTask: true, ack: 'Ugh, fine—building your page now~' };
+        }
+        return { shouldReply: false, decision: 'watch', reason: 'watching' };
+      }
+    }
+  });
+  const recheckRes = await recheckRuntime.screenInboundMessage({
+    text: 'Hmmmm try building a simple landing page in .html and send it over to this group',
+    isGroup: true,
+    isOwner: true,
+    isTagged: true,
+    priority: 'tagged_group',
+    senderName: 'FEX'
+  });
+  assert.equal(recheckCalls, 2);
+  assert.equal(recheckRes.shouldReply, true);
+  assert.equal(recheckRes.decision, 'engage');
+  assert.equal(recheckRes.isTask, true);
+
+  // 3. Natural delay + reactionEmoji work cleanly in ChatSelector.
+  const reacted = [];
+  const gateway = {
+    executeOperation: async args => { reacted.push(args); return { ok: true }; }
+  };
+  const group = '120363025246125486@g.us';
+  const selector = new ChatSelector({ store });
+
+  const quietReactAgent = {
+    gateway,
+    screenInboundMessage: async () => ({
+      shouldReply: false,
+      decision: 'watch',
+      reason: 'funny banter',
+      reactionEmoji: '😂'
+    })
+  };
+  const quietMsg = { messageId: 'MSG-BANTER', chatId: group, senderJid: '15557654321@s.whatsapp.net', text: 'She snubbed me 😂💔' };
+  const reactOutcome = await selector.select({
+    message: quietMsg,
+    transcriptContent: quietMsg.text,
+    senderNumber: '15557654321',
+    senderName: 'FEX',
+    ownerNumbers: ['15551234567'],
+    policy: DEFAULT_CHAT_ACCESS,
+    agent: quietReactAgent,
+    store
+  });
+  assert.equal(reactOutcome.engage, false);
+  assert.equal(reacted.length, 1);
+  assert.deepEqual(reacted[0], { operation: 'react', jid: group, messageId: 'MSG-BANTER', emoji: '😂' });
+
+  const delayAgent = {
+    gateway,
+    screenInboundMessage: async () => ({
+      shouldReply: true,
+      decision: 'delay',
+      delayMs: 220,
+      isTask: false,
+      reply: 'Wait a sec—okay yeah, I got you~'
+    })
+  };
+  const started = Date.now();
+  const delayOutcome = await selector.select({
+    message: { messageId: 'MSG-DELAY', chatId: group, senderJid: '15551234567@s.whatsapp.net', text: 'Yo EMMA' },
+    transcriptContent: 'Yo EMMA',
+    senderNumber: '15551234567',
+    senderName: 'FEX',
+    ownerNumbers: ['15551234567'],
+    policy: DEFAULT_CHAT_ACCESS,
+    agent: delayAgent,
+    store
+  });
+  assert.equal(delayOutcome.engage, true);
+  assert.equal(delayOutcome.delayed, true);
+  assert.equal(Date.now() - started >= 180, true);
+});
+
+test('reviewResponse never lets better_to_watch silence a reply after ackSent, tool execution, or direct tagging', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'emma-review-guard-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const store = new Store(join(dir, 'emma.sqlite'));
+  await store.open();
+  t.after(() => store.close());
+
+  const runtime = new AgentRuntime({
+    store,
+    settings: { provider: 'openai', model: 'gpt-4o-mini' },
+    workspace: dir,
+    provider: {
+      complete: async () => ({ action: 'silent', reason: 'better_to_watch' })
+    }
+  });
+
+  const decision = await runtime.reviewResponse({
+    task: { goal: 'Build landing.html', actorRole: 'owner', conversationId: '120363025246125486@g.us' },
+    context: {
+      isTagged: true,
+      ackSent: true,
+      triggerMessageId: 'MSG-TASK',
+      participants: [{ name: 'FEX' }],
+      toolResults: [{ step: 1, tool: 'write_file', args: { path: 'landing.html' }, result: { ok: true } }],
+      memories: [],
+      transcript: []
+    },
+    proposal: { type: 'final', text: 'Here you go @FEX, landing page is ready~', mentions: ['FEX'], quotedMessageId: 'MSG-TASK' },
+    sentToCurrentChat: [{ kind: 'ack', text: 'Hold on, building it now~', messageId: 'ACK-1' }]
+  });
+  assert.equal(decision.action, 'send');
+  assert.match(decision.text, /landing page is ready/);
+
+  // However, if already_sent explicitly signals content was already delivered via send_file/send_text, silent is allowed.
+  const dupRuntime = new AgentRuntime({
+    store,
+    settings: { provider: 'openai', model: 'gpt-4o-mini' },
+    workspace: dir,
+    provider: {
+      complete: async () => ({ action: 'silent', reason: 'already_sent' })
+    }
+  });
+  const dupDecision = await dupRuntime.reviewResponse({
+    task: { goal: 'Send file', actorRole: 'owner', conversationId: '120363025246125486@g.us' },
+    context: { isTagged: true, ackSent: false, participants: [], toolResults: [], memories: [], transcript: [] },
+    proposal: { type: 'final', text: 'Sent it.' },
+    sentToCurrentChat: [{ kind: 'send_file', text: 'landing.html', messageId: 'FILE-1' }]
+  });
+  assert.equal(dupDecision.action, 'silent');
+  assert.equal(dupDecision.reason, 'already_sent');
+});
+
+test('server migrates legacy tagged_only DB setting to adaptive and relates multi-text replies using previous quote chaining', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'emma-legacy-multitext-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  // Pre-seed a legacy database with old groupReadMode: "tagged_only" and owner number.
+  await mkdir(join(dir, 'data'), { recursive: true });
+  const preStore = new Store(join(dir, 'data', 'emma.sqlite'));
+  await preStore.open();
+  preStore.setSetting('whatsapp.allowedNumbers', ['15551234567']);
+  preStore.setSetting('whatsapp.chatAccess', { dmPolicy: 'all', groupPolicy: 'all', groupReadMode: 'tagged_only', nonOwnerTools: 'chat', blockedNumbers: [], allowedGroups: [], mutedGroups: [] });
+  preStore.close();
+
+  const sent = [];
+  let seq = 0;
+  const adapter = {
+    kind: 'baileys',
+    liveIntegration: true,
+    onMessage: null,
+    onState: null,
+    initialize: async () => {},
+    shutdown: async () => {},
+    state: () => ({ state: 'paired', adapter: 'baileys', registered: true }),
+    getChatParticipants: () => [{ id: '15551234567@s.whatsapp.net', user: '15551234567', name: 'FEX' }],
+    sendTyping: async () => {},
+    sendText: async (jid, text, options = {}) => {
+      seq += 1;
+      const messageId = `BOT-MSG-${seq}`;
+      sent.push({ jid, text, options, messageId });
+      return { ok: true, messageId };
+    },
+    receive: msg => adapter.onMessage(msg)
+  };
+
+  let capturedTaskPrompt = '';
+  const agentProvider = {
+    complete: async (messages) => {
+      if (messages[0]?.content?.includes('## Inbound WhatsApp message screening')) {
+        return { shouldReply: true, decision: 'engage', isTask: true, ack: 'Ugh fine FEX, on it right now~' };
+      }
+      capturedTaskPrompt = String(messages[1]?.content || '');
+      return {
+        type: 'final',
+        text: 'Built your landing page already~',
+        quotedMessageId: 'TRIGGER-99',
+        messages: [
+          { text: 'Check the hero layout I added right after that~', mentions: ['FEX'], quotedMessageId: 'previous' }
+        ]
+      };
+    }
+  };
+
+  const app = await createApp({ home: dir, agentRoot: dir, adapter, agentProvider, host: '127.0.0.1', port: 0 });
+  t.after(() => app.close());
+
+  // Legacy tagged_only must be upgraded to adaptive at startup.
+  const migratedAccess = app.store.getSetting('whatsapp.chatAccess');
+  assert.equal(migratedAccess.groupReadMode, 'adaptive');
+  assert.equal(app.store.getSetting('whatsapp.chatAccess.adaptiveDefaultApplied'), true);
+  assert.equal(app.store.listDiagnostics(10).some(d => d.code === 'LEGACY_READ_MODE_MIGRATED'), true);
+
+  // Even a non-tagged group banter message must now reach the model in adaptive mode (no ambient_tagged_only drop).
+  const inboundMsg = {
+    messageId: 'TRIGGER-99',
+    senderJid: '15551234567@s.whatsapp.net',
+    chatId: '120363025246125486@g.us',
+    text: 'Try building a simple landing page'
+  };
+  Object.defineProperty(inboundMsg, 'meta', {
+    value: { pushName: 'FEX' },
+    enumerable: false
+  });
+  await adapter.receive(inboundMsg);
+
+  // Model sees screening ack in sentToCurrentChat and sends connected follow-up quoting EMMA's prior message (fromMe: true).
+  assert.match(capturedTaskPrompt, /Already sent by EMMA to this chat for THIS inbound message/);
+  assert.match(capturedTaskPrompt, /Ugh fine FEX, on it right now~/);
+  assert.equal(sent.length, 3);
+  assert.equal(sent[0].text, 'Ugh fine FEX, on it right now~');
+  assert.equal(sent[0].options.quotedMessageId, 'TRIGGER-99');
+  assert.equal(sent[1].text, 'Built your landing page already~');
+  assert.equal(sent[1].options.quotedMessageId, 'TRIGGER-99');
+  assert.equal(sent[2].text, 'Check the hero layout I added right after that~');
+  assert.equal(sent[2].options.quotedMessageId, 'BOT-MSG-2');
+  assert.equal(sent[2].options.fromMe, true);
+});
+
+test('BaileysAdapter cleans raw numeric @digits mentions inside quotedText', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'emma-quote-cleanup-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  const sock = Object.assign(new EventEmitter(), {
+    ev: new EventEmitter(),
+    user: { id: '15550000001:1@s.whatsapp.net', lid: '264935745572977@lid' },
+    sendPresenceUpdate: async () => {},
+    sendMessage: async () => ({ key: { id: 'X' } })
+  });
+  const inbound = [];
+  const adapter = new BaileysAdapter({
+    home: dir,
+    socketFactory: () => sock,
+    authStateLoader: async () => ({ state: { creds: { registered: true, me: { id: '15550000001:1@s.whatsapp.net', lid: '264935745572977@lid' } } }, saveCreds: async () => {} }),
+    onMessage: msg => inbound.push(msg)
+  });
+  await adapter.connect();
+  sock.ev.emit('connection.update', { connection: 'open' });
+
+  await adapter.handleMessages({
+    type: 'notify',
+    messages: [{
+      key: { id: 'IN-QUOTE', remoteJid: '120363025246125486@g.us', participant: '15557654321@s.whatsapp.net', fromMe: false },
+      pushName: 'FEX',
+      message: {
+        extendedTextMessage: {
+          text: 'Try building a landing page',
+          contextInfo: {
+            stanzaId: 'PRIOR-BOT-1',
+            participant: '264935745572977@lid',
+            quotedMessage: {
+              extendedTextMessage: {
+                text: 'Whatever @264935745572977, keep moving~',
+                contextInfo: { mentionedJid: ['264935745572977@lid'] }
+              }
+            }
+          }
+        }
+      }
+    }]
+  });
+
+  assert.equal(inbound.length, 1);
+  assert.equal(inbound[0].meta.repliedToSelf, true);
+  assert.equal(inbound[0].meta.quotedText, 'Whatever @EMMA, keep moving~');
+});
+
 

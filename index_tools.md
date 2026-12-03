@@ -60,7 +60,7 @@ This file is the authoritative inventory of EMMA's supported tools and WhatsApp/
 - **Capability inspection**:
   - `discover` — Lists all currently supported & live-callable operations for the paired socket.
 - **Messaging & targeted replies**:
-  - `send_text` — Send text to `jid` (supports `mentions` and `quotedMessageId`). *Do not use on the current chat when emitting a `final` reply—return `final` directly.*
+  - `send_text` — Send text to `jid` (supports `mentions` and `quotedMessageId`, including `"previous"` for EMMA's prior sent message or `"current"` for the trigger message). *Do not use on the current chat when emitting a `final` reply—return `final` directly (with optional `"messages":[...]` for connected follow-ups).*
   - `send_media` / `send_file` — Send image, video, audio (`ptt: true` for voice note), sticker, or any document/archive/code file from `path` (auto-detects `mediaType`, `mimetype`, `fileName`; supports `caption`, `mentions`, `quotedMessageId`, `gifPlayback`, `asDocument`).
   - `react` — React to `messageId` with `emoji` (`""` removes reaction).
   - `edit_message` — Edit EMMA's own prior text message (`messageId`, `text`).

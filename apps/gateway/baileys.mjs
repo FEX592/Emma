@@ -779,7 +779,23 @@ export class BaileysAdapter {
       const quotedUser = jidUser(quotedParticipant);
       const repliedToSelf = Boolean(quotedUser && ((botUser && quotedUser === botUser) || (botLid && quotedUser === botLid)));
       const quotedSenderName = quotedParticipant && !repliedToSelf ? this.lookupName(quotedParticipant) : '';
-      const quotedText = contextInfo?.quotedMessage ? messageText({ message: contextInfo.quotedMessage }) : '';
+      let quotedText = contextInfo?.quotedMessage ? messageText({ message: contextInfo.quotedMessage }) : '';
+      if (quotedText) {
+        const quotedCtx = extractContextInfo(contextInfo?.quotedMessage);
+        const quotedMentions = Array.isArray(quotedCtx?.mentionedJid) ? quotedCtx.mentionedJid : [];
+        for (const mJid of quotedMentions) {
+          const u = jidUser(mJid);
+          if (!u) continue;
+          const label = isSelfMention(mJid) ? 'EMMA' : this.lookupName(mJid);
+          if (label) quotedText = quotedText.replace(new RegExp(`@${escapeRegex(u)}\\b`, 'g'), `@${label}`);
+        }
+        if (botUser) quotedText = quotedText.replace(new RegExp(`@${escapeRegex(botUser)}\\b`, 'g'), '@EMMA');
+        if (botLid) quotedText = quotedText.replace(new RegExp(`@${escapeRegex(botLid)}\\b`, 'g'), '@EMMA');
+        quotedText = quotedText.replace(/@(\d{10,20})\b/g, (match, digits) => {
+          const label = this.lookupName(`${digits}@s.whatsapp.net`) || this.lookupName(`${digits}@lid`);
+          return label ? `@${label}` : match;
+        });
+      }
       const fileName = unwrapped?.documentMessage?.fileName || '';
       const downloadedAttachment = mediaKind ? await this.extractInboundAttachment(message, unwrapped, mediaKind) : null;
       const attachments = downloadedAttachment ? [downloadedAttachment] : [];
@@ -980,6 +996,13 @@ export class BaileysAdapter {
         ? await this.sock.sendMessage(jid, content, sendOptions)
         : await this.sock.sendMessage(jid, content);
       if (sent?.key?.id) this.rememberMessageKey(sent.key, sent, jid);
+      this.appLogger?.waOut?.('Sent WhatsApp media/file', {
+        chat: jid,
+        mediaType: effectiveType,
+        fileName: effectiveName,
+        quoted: quotedMessageId || undefined,
+        messageId: sent?.key?.id || undefined
+      }, content.caption || `[${effectiveType}: ${effectiveName}]`);
       return { messageId: sent?.key?.id || null, accepted: true, mediaType: effectiveType };
     }
     if (op === 'react') {

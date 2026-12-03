@@ -137,7 +137,7 @@ export async function createApp({ home, agentRoot = null, publicDir = resolve('p
       if (!guarded.ok) {
         appLogger.warn('WA_OUT', 'Blocked leaked internal output before sending to WhatsApp', { reason: guarded.reason, chat: chatId });
         store.diagnostic({ level: 'warn', code: 'OUTBOUND_LEAK_BLOCKED', summary: `Blocked leaked internal output before sending to WhatsApp (${guarded.reason}).`, correlationId });
-        return;
+        return { ok: false, messageId: null, text: '', quotedMessageId: null };
       }
       const cleanText = guarded.text;
       const opts = Array.isArray(optionsOrMentions)
@@ -147,20 +147,25 @@ export async function createApp({ home, agentRoot = null, publicDir = resolve('p
       const quotedMessageId = typeof opts.quotedMessageId === 'string' && opts.quotedMessageId.trim() ? opts.quotedMessageId.trim() : null;
       const sendOpts = {
         ...(mentions.length > 0 ? { mentions } : {}),
-        ...(quotedMessageId ? { quotedMessageId } : {})
+        ...(quotedMessageId ? { quotedMessageId } : {}),
+        ...(opts.fromMe ? { fromMe: true } : {})
       };
       const hasSendOpts = Object.keys(sendOpts).length > 0;
+      let sendRes = null;
       if (selectedAdapter.sendTextWithTyping) {
-        if (hasSendOpts) await selectedAdapter.sendTextWithTyping(chatId, cleanText, sendOpts);
-        else await selectedAdapter.sendTextWithTyping(chatId, cleanText);
+        sendRes = hasSendOpts
+          ? await selectedAdapter.sendTextWithTyping(chatId, cleanText, sendOpts)
+          : await selectedAdapter.sendTextWithTyping(chatId, cleanText);
       } else if (hasSendOpts) {
-        await selectedAdapter.sendText(chatId, cleanText, sendOpts);
+        sendRes = await selectedAdapter.sendText(chatId, cleanText, sendOpts);
       } else {
-        await selectedAdapter.sendText(chatId, cleanText);
+        sendRes = await selectedAdapter.sendText(chatId, cleanText);
       }
+      return { ok: true, messageId: sendRes?.messageId || null, text: cleanText, quotedMessageId };
     } catch (error) {
       appLogger.error('WA_OUT', 'WhatsApp could not send reply', { code: error.code || 'WHATSAPP_REPLY_FAILED', chat: chatId, error: error?.message });
       store.diagnostic({ level: 'error', code: error.code || 'WHATSAPP_REPLY_FAILED', summary: 'The agent result was ready, but WhatsApp could not send the reply.', correlationId });
+      return { ok: false, messageId: null, text: '', quotedMessageId: null };
     }
   };
   const chatQueues = new Map();
@@ -257,13 +262,41 @@ export async function createApp({ home, agentRoot = null, publicDir = resolve('p
     try { await selectedAdapter.sendTyping?.(message.chatId, 'composing'); }
     catch { store.diagnostic({ level: 'warn', code: 'WHATSAPP_TYPING_FAILED', summary: 'The agent could not start the WhatsApp typing indicator.', correlationId: message.messageId }); }
 
+    const initialSent = [];
+    let sentCountForMessage = 0;
+    let lastBotMessageId = null;
+    const recordSentMessage = (content, messageId = null) => {
+      sentCountForMessage += 1;
+      if (messageId) lastBotMessageId = messageId;
+      try {
+        store.addConversationMessage({
+          conversationId: message.chatId,
+          senderId: 'emma',
+          senderName: 'EMMA',
+          senderRole: 'assistant',
+          role: 'assistant',
+          content,
+          messageId
+        });
+      } catch {}
+    };
+
     const screeningAck = typeof selection.screening?.ack === 'string' && selection.screening.ack.trim()
       ? selection.screening.ack.trim()
       : '';
     if (screeningAck) {
-      await sendSafeReply(message.chatId, screeningAck, message.messageId, {
+      const ackRes = await sendSafeReply(message.chatId, screeningAck, message.messageId, {
         quotedMessageId: message.messageId || null
       });
+      if (ackRes?.ok) {
+        recordSentMessage(ackRes.text || screeningAck, ackRes.messageId || null);
+        initialSent.push({
+          kind: 'ack',
+          text: ackRes.text || screeningAck,
+          ...(ackRes.messageId ? { messageId: ackRes.messageId } : {}),
+          ...(ackRes.quotedMessageId ? { quotedMessageId: ackRes.quotedMessageId } : {})
+        });
+      }
     }
     const shouldAutoAck = screeningAck
       ? false
@@ -282,21 +315,29 @@ export async function createApp({ home, agentRoot = null, publicDir = resolve('p
       attachments: message?.meta?.attachments || [],
       triggerMessageId: message?.messageId || null,
       autoTaskAck: shouldAutoAck,
+      initialSent,
+      isTagged: Boolean(selection.isTagged),
       initialMessage: { role: 'user', content: taskGoal },
       onAck: async (ackText, taskId) => {
-        await sendSafeReply(message.chatId, ackText, taskId, {
+        const ackRes = await sendSafeReply(message.chatId, ackText, taskId, {
           quotedMessageId: message.messageId || null
         });
+        if (ackRes?.ok) recordSentMessage(ackRes.text || ackText, ackRes.messageId || null);
+        return ackRes;
       },
       onProgress: async (text, taskId) => {
         const now = Date.now();
-        if (progressCount >= 3 || now - lastProgressAt < 8_000) return;
+        if (progressCount >= 3 || now - lastProgressAt < 8_000) return null;
         progressCount += 1;
         lastProgressAt = now;
         const formatted = /^Update:/i.test(text) ? text : `Update: ${text}`;
-        await sendSafeReply(message.chatId, formatted, taskId, {
-          quotedMessageId: message.messageId || null
+        const progressQuote = lastBotMessageId || message.messageId || null;
+        const progressRes = await sendSafeReply(message.chatId, formatted, taskId, {
+          quotedMessageId: progressQuote,
+          fromMe: Boolean(lastBotMessageId && progressQuote === lastBotMessageId)
         });
+        if (progressRes?.ok) recordSentMessage(progressRes.text || formatted, progressRes.messageId || null);
+        return progressRes;
       }
     });
     const runPromise = agent.running.get(task.id);
@@ -308,22 +349,53 @@ export async function createApp({ home, agentRoot = null, publicDir = resolve('p
         return;
       }
       const replyOpts = agent.getTaskReplyOptions?.(task.id) || { mentions: agent.getTaskMentions?.(task.id) || [], quotedMessageId: null };
-      const rawQuoted = replyOpts.quotedMessageId;
-      const resolvedQuoted = rawQuoted && ['current', 'latest', 'self'].includes(String(rawQuoted).toLowerCase())
-        ? (message.messageId || null)
-        : (rawQuoted || (isGroup && !agentProvider && message.messageId ? message.messageId : null));
-      store.addConversationMessage({
-        conversationId: message.chatId,
-        senderId: 'emma',
-        senderName: 'EMMA',
-        senderRole: 'assistant',
-        role: 'assistant',
-        content: current.result
-      });
-      await sendSafeReply(message.chatId, current.result, task.id, {
+      const followUps = agent.getTaskFollowUps?.(task.id) || [];
+      const resolveQuoteTarget = (rawQuoted, isFollowUp = false) => {
+        if (rawQuoted) {
+          const lower = String(rawQuoted).trim().toLowerCase();
+          if (['current', 'latest', 'self', 'trigger'].includes(lower)) return { quotedMessageId: message.messageId || null, fromMe: false };
+          if (['previous', 'last_sent', 'self_last'].includes(lower)) {
+            const target = lastBotMessageId || message.messageId || null;
+            return { quotedMessageId: target, fromMe: Boolean(lastBotMessageId && target === lastBotMessageId) };
+          }
+          return { quotedMessageId: rawQuoted, fromMe: Boolean(lastBotMessageId && rawQuoted === lastBotMessageId) };
+        }
+        // When EMMA sends more than one text for the same inbound message, relate the follow-up to the thread cleanly.
+        if (isFollowUp && lastBotMessageId) {
+          return { quotedMessageId: lastBotMessageId, fromMe: true };
+        }
+        if (!agentProvider) {
+          if (sentCountForMessage > 0 && lastBotMessageId) {
+            return { quotedMessageId: lastBotMessageId, fromMe: true };
+          }
+          if (isGroup && message.messageId) {
+            return { quotedMessageId: message.messageId, fromMe: false };
+          }
+        }
+        return { quotedMessageId: null, fromMe: false };
+      };
+      const primaryQuote = resolveQuoteTarget(replyOpts.quotedMessageId, false);
+      const primaryRes = await sendSafeReply(message.chatId, current.result, task.id, {
         mentions: replyOpts.mentions || [],
-        quotedMessageId: resolvedQuoted
+        quotedMessageId: primaryQuote.quotedMessageId,
+        fromMe: primaryQuote.fromMe
       });
+      if (primaryRes?.ok) {
+        recordSentMessage(current.result, primaryRes.messageId || null);
+      } else {
+        recordSentMessage(current.result, null);
+      }
+      for (const extra of followUps) {
+        const extraQuote = resolveQuoteTarget(extra.quotedMessageId, true);
+        const extraRes = await sendSafeReply(message.chatId, extra.text, task.id, {
+          mentions: extra.mentions || replyOpts.mentions || [],
+          quotedMessageId: extraQuote.quotedMessageId,
+          fromMe: extraQuote.fromMe
+        });
+        if (extraRes?.ok) {
+          recordSentMessage(extra.text, extraRes.messageId || null);
+        }
+      }
       selector.noteReplySent(message.chatId);
       return;
     }
@@ -380,6 +452,16 @@ export async function createApp({ home, agentRoot = null, publicDir = resolve('p
     store.diagnostic({ level: 'warn', code: 'UNSUPPORTED_PROVIDER_RESET', summary: 'Saved settings selected a provider that is no longer implemented. Runtime settings were reset to the OpenAI default; configure a supported provider to use the agent.' });
     store.audit({ action: 'settings.unsupported-provider-reset', details: { provider: 'unsupported', resetTo: settings.provider } });
   }
+  // Upgrade legacy saved groupReadMode="tagged_only" once to model-driven "adaptive" mode unless already migrated or explicitly changed.
+  const savedChatAccess = store.getSetting('whatsapp.chatAccess');
+  if (!store.getSetting('whatsapp.chatAccess.adaptiveDefaultApplied')) {
+    if (savedChatAccess && typeof savedChatAccess === 'object' && savedChatAccess.groupReadMode === 'tagged_only') {
+      const upgraded = validateChatAccess({ ...savedChatAccess, groupReadMode: 'adaptive' });
+      store.setSetting('whatsapp.chatAccess', upgraded);
+      store.diagnostic({ level: 'info', code: 'LEGACY_READ_MODE_MIGRATED', summary: 'Upgraded legacy tagged_only groupReadMode to model-driven adaptive mode so EMMA weighs every message herself.' });
+    }
+    store.setSetting('whatsapp.chatAccess.adaptiveDefaultApplied', true);
+  }
   // A crash or restart leaves tasks 'running' forever; close them honestly before accepting new work.
   const interruptedTasks = store.sweepStuckTasks();
   if (interruptedTasks) store.diagnostic({ level: 'warn', code: 'TASK_INTERRUPTED', summary: `${interruptedTasks} task(s) were interrupted by a restart and were marked failed.` });
@@ -418,6 +500,7 @@ export async function createApp({ home, agentRoot = null, publicDir = resolve('p
       if (isApi && req.method === 'PUT' && url.pathname === '/api/whatsapp/access') {
         const nextPolicy = validateChatAccess(await bodyJson(req));
         store.setSetting('whatsapp.chatAccess', nextPolicy);
+        store.setSetting('whatsapp.chatAccess.adaptiveDefaultApplied', true);
         store.audit({ action: 'whatsapp.chatAccess.update', correlationId, details: { dmPolicy: nextPolicy.dmPolicy, groupPolicy: nextPolicy.groupPolicy, nonOwnerTools: nextPolicy.nonOwnerTools } });
         return send(res, 200, { ...nextPolicy, saved: true });
       }
