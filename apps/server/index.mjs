@@ -3,6 +3,14 @@ import { resolve } from 'node:path';
 import { loadPrivateEnv } from './lib/env.mjs';
 import { createApp } from './server.mjs';
 
+process.on('uncaughtException', (err) => {
+  console.error('Uncaught Exception:', err?.message || err);
+});
+process.on('unhandledRejection', (reason) => {
+  console.error('Unhandled Rejection:', reason?.message || reason);
+});
+
+
 const homeDir = resolve(process.env.HOME || '.');
 const rawHome = process.env.EMMA_HOME ? String(process.env.EMMA_HOME).replace(/^\$HOME(?=\/|$)/, homeDir).replace(/^~(?=\/|$)/, homeDir) : resolve(homeDir, '.emma');
 const home = resolve(rawHome);

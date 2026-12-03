@@ -393,6 +393,22 @@ export class BaileysAdapter {
       const previous = this.sock;
       const sock = this.socketFactory({ auth: this.authState, markOnlineOnConnect: false, syncFullHistory: false, printQRInTerminal: false, ...(this.logger ? { logger: this.logger } : {}) });
       this.sock = sock;
+      if (sock && typeof sock.on === 'function') {
+        sock.on('error', err => {
+          if (sock === this.sock) {
+            this.lastErrorCode = err?.code || 'SOCKET_ERROR';
+            this.logger?.error?.({ errorCode: this.lastErrorCode, message: err?.message }, 'Socket error encountered');
+          }
+        });
+      }
+      if (sock?.ws && typeof sock.ws.on === 'function') {
+        sock.ws.on('error', err => {
+          if (sock === this.sock) {
+            this.lastErrorCode = err?.code || 'WEBSOCKET_ERROR';
+            this.logger?.error?.({ errorCode: this.lastErrorCode, message: err?.message }, 'WebSocket error encountered');
+          }
+        });
+      }
       if (previous && previous !== sock) { try { previous.end?.(); } catch {} }
       sock.ev.on('creds.update', (...args) => { if (sock === this.sock) this.saveCreds?.(...args); });
       sock.ev.on('contacts.upsert', contacts => { if (sock === this.sock) this.rememberContacts(contacts); });
