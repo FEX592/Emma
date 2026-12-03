@@ -775,7 +775,7 @@ export function normalizeWhatsAppJid(value, conversationId) {
 // A failing tool is information, not the end of the task: the error goes back to the model so it can fix its arguments or try another route.
 // Only a run of consecutive failures (or the same failing call repeated) fails the task.
 const MAX_CONSECUTIVE_TOOL_FAILURES = 4;
-const MAX_REPEATED_ACTIONS = 6;
+const MAX_REPEATED_ACTIONS = 5;
 const MAX_TASK_STEPS = 40;
 const PROMPT_RESULT_LIMIT = 6000;
 const PROMPT_RESULT_KEEP = 12;

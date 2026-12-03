@@ -397,6 +397,7 @@ export async function createApp({ home, agentRoot = null, publicDir = resolve('p
         }
       }
       selector.noteReplySent(message.chatId);
+      selector.noteProcessedMessage(message.messageId);
       return;
     }
     if (current?.status === 'failed') {

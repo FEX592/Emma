@@ -76,12 +76,33 @@ export class ChatSelector {
     this.appLogger = appLogger;
     this.store = store;
     this.groupActivity = new Map();
+    this.processedMessageIds = new Map();
   }
 
   noteReplySent(chatId) {
     if (!chatId) return;
     const prev = this.groupActivity.get(chatId) || { lastAmbientCheckAt: 0, skippedSinceCheck: 0 };
     this.groupActivity.set(chatId, { ...prev, lastAmbientCheckAt: this.now(), skippedSinceCheck: 0 });
+  }
+
+  noteProcessedMessage(messageId) {
+    if (!messageId) return;
+    this.processedMessageIds.set(messageId, this.now());
+    const cutoff = this.now() - 120_000;
+    for (const [id, ts] of this.processedMessageIds.entries()) {
+      if (ts < cutoff) this.processedMessageIds.delete(id);
+    }
+  }
+
+  isProcessedMessage(messageId) {
+    if (!messageId) return false;
+    const ts = this.processedMessageIds.get(messageId);
+    if (!ts) return false;
+    if (this.now() - ts > 120_000) {
+      this.processedMessageIds.delete(messageId);
+      return false;
+    }
+    return true;
   }
 
   shouldSampleAmbientGroup(chatId, { isMediaOnly = false, mentionedOther = false, groupReadMode = 'adaptive' } = {}) {
@@ -124,6 +145,11 @@ export class ChatSelector {
     onMissingModel = null
   } = {}) {
     const chatId = message?.chatId;
+    const msgId = message?.messageId;
+    if (msgId && this.isProcessedMessage(msgId)) {
+      this.appLogger?.route?.('Skipped duplicate inbound message (reply loop guard)', { chat: chatId, messageId: msgId });
+      return { engage: false, allowed: true, isGroup: isGroupJid(chatId), reason: 'duplicate_message_guard' };
+    }
     const isGroup = isGroupJid(chatId);
     const isMediaOnly = Boolean(message?.meta?.isMediaOnly && message?.meta?.mediaKind);
     const readMode = policy?.groupReadMode || 'adaptive';
