@@ -4,7 +4,7 @@ import { mkdtemp, rm, readFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Store } from '../apps/server/lib/store.mjs';
-import { AgentRuntime, AgentError, OpenAIProvider, validateProposal, toolsFor } from '../apps/agent/engine.mjs';
+import { AgentRuntime, AgentError, OpenAIProvider, validateProposal, toolsFor, workspaceForActor, executeTool } from '../apps/agent/engine.mjs';
 
 async function setup() {
   const home = await mkdtemp(join(tmpdir(), 'emma-agent-'));
@@ -40,7 +40,7 @@ test('workspace writes stop at plan review and require matching approval', async
   await assert.rejects(agent.approve(created.id, 'wrong'), { code: 'APPROVAL_MISMATCH' });
   await agent.approve(created.id, waiting.checkpoint.planHash);
   for (let i = 0; i < 20 && store.getTask(created.id).status === 'running'; i += 1) await new Promise(resolve => setTimeout(resolve, 10));
-  assert.equal(store.getTask(created.id).status, 'completed'); assert.equal(await readFile(join(home, 'workspace', 'notes.txt'), 'utf8'), 'hello');
+  assert.equal(store.getTask(created.id).status, 'completed'); assert.equal(await readFile(join(workspaceForActor(join(home, 'workspace'), 'local-owner'), 'notes.txt'), 'utf8'), 'hello');
 });
 
 test('agent refuses provider use when credentials are absent', async t => {
@@ -162,28 +162,28 @@ test('store keeps the failure cause and details for diagnostics', async () => {
   assert.equal(store.getTaskFailure('missing'), null);
 });
 
-test('non-owner actors are never offered write_file and are told they cannot modify files', async t => {
+test('non-owner agents can write only inside their own private workspace', async t => {
   const { home, store } = await setup(); t.after(async () => { store.close(); await rm(home, { recursive: true, force: true }); });
-  assert.equal(toolsFor('unknown-user').some(tool => tool.name === 'write_file'), false);
+  assert.equal(toolsFor('unknown-user').some(tool => tool.name === 'write_file'), true);
   assert.equal(toolsFor('owner').some(tool => tool.name === 'write_file'), true);
-  let offered; let prompt;
-  const provider = { async complete(messages, tools) { offered = tools.map(tool => tool.name); prompt = messages[1].content; return { type: 'final', text: 'I cannot write files from WhatsApp.' }; } };
+  let offered; let prompt; let calls = 0;
+  const provider = { async complete(messages, tools) {
+    offered = tools.map(tool => tool.name); prompt = messages[1].content; calls += 1;
+    if (calls === 1) return { type: 'plan_review', steps: [{ description: 'Write a file', tool: 'write_file', sideEffects: ['workspace-write'] }] };
+    if (calls === 2) return { type: 'tool_call', tool: 'write_file', arguments: { path: 'notes.txt', content: 'private' } };
+    return { type: 'final', text: 'I wrote the file in your private workspace.' };
+  } };
   const agent = new AgentRuntime({ store, settings, workspace: join(home, 'workspace'), provider });
-  const created = await agent.createTask({ goal: 'Create notes.txt', actorId: 'whatsapp:1', actorRole: 'unknown-user' });
+  const actorId = 'whatsapp:15551234567';
+  const created = await agent.createTask({ goal: 'Create notes.txt', actorId, actorRole: 'unknown-user' });
   for (let i = 0; i < 20 && store.getTask(created.id).status !== 'completed'; i += 1) await new Promise(resolve => setTimeout(resolve, 10));
-  assert.deepEqual(offered.sort(), ['list_files', 'read_file']);
-  assert.match(prompt, /cannot create or modify files/);
-  assert.doesNotMatch(prompt, /first emit plan_review/);
-});
-
-test('a forced write by a non-owner is denied with actionable details', async t => {
-  const { home, store } = await setup(); t.after(async () => { store.close(); await rm(home, { recursive: true, force: true }); });
-  const provider = { async complete() { return { type: 'tool_call', tool: 'write_file', arguments: { path: 'a.txt', content: 'x' } }; } };
-  const agent = new AgentRuntime({ store, settings, workspace: join(home, 'workspace'), provider });
-  const created = await agent.createTask({ goal: 'Create a.txt', actorId: 'whatsapp:1', actorRole: 'unknown-user' });
-  for (let i = 0; i < 20 && store.getTask(created.id).status !== 'failed'; i += 1) await new Promise(resolve => setTimeout(resolve, 10));
-  const failure = store.getTaskFailure(created.id);
-  assert.equal(failure.code, 'PERMISSION_DENIED');
-  assert.equal(failure.details.tool, 'write_file');
-  assert.equal(failure.details.requiredRole, 'owner');
+  assert.equal(store.getTask(created.id).status, 'completed');
+  assert.deepEqual(offered.sort(), ['list_files', 'read_file', 'write_file']);
+  assert.match(prompt, /only inside this actor’s private workspace/);
+  assert.equal(await readFile(join(workspaceForActor(join(home, 'workspace'), actorId), 'notes.txt'), 'utf8'), 'private');
+  assert.notEqual(workspaceForActor(join(home, 'workspace'), actorId), workspaceForActor(join(home, 'workspace'), 'whatsapp:another-user'));
+  await assert.rejects(executeTool('write_file', { path: '../another-agent/notes.txt', content: 'escape' }, {
+    workspace: workspaceForActor(join(home, 'workspace'), actorId), actor: { id: actorId, role: 'unknown-user' }, store, taskId: 'escape', approved: true
+  }), { code: 'WORKSPACE_ACCESS_DENIED' });
+  assert.equal(calls, 3);
 });

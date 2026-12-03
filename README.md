@@ -234,9 +234,9 @@ Available agent tools:
 
 - `list_files`: list entries within the EMMA workspace.
 - `read_file`: read a bounded UTF-8 file within the workspace.
-- `write_file`: write a bounded UTF-8 file after approval; unavailable to WhatsApp actors, who do not have the required owner role.
+- `write_file`: create or replace a bounded UTF-8 file inside the acting agent's private workspace. Local-owner writes require approval; authorized WhatsApp agents can write directly within their own isolated directory.
 
-The current workspace-write tool requires an `owner` actor and an exact approval bound to the plan hash. WhatsApp senders are assigned the `unknown-user` role, so an allowlisted sender cannot approve or perform workspace writes through the WhatsApp agent. A model cannot authorize its own write.
+Each actor's workspace is stored under a private directory derived from that actor's ID. WhatsApp senders remain `unknown-user` and do not gain owner or system privileges. They can read and write only within their own directory; path traversal outside that directory is rejected. Local-owner writes still require exact approval bound to the plan hash.
 
 ### Runtime settings and provider keys
 
@@ -313,7 +313,7 @@ $EMMA_HOME/
 ├── data/emma.sqlite    settings, tasks, traces, diagnostics, audit
 ├── auth/                private plogme auth state; never commit or serve
 ├── logs/                reserved for private runtime logs
-└── workspace/           controlled project workspace
+└── workspace/           actor-scoped workspaces under agents/<actor-hash>/
 ```
 
 Security boundaries currently enforced include:
@@ -331,7 +331,8 @@ Security boundaries currently enforced include:
 - Workspace traversal rejection.
 - Symlink rejection for workspace access.
 - Provider and tool proposal validation.
-- Approval gates for workspace writes.
+- Approval gates for local-owner workspace writes.
+- Actor-scoped private workspaces for WhatsApp agents.
 - Bounded agent steps, file sizes, and output sizes.
 
 These controls do not provide OS-level isolation for arbitrary generated code. Generated-code execution and external network access are not currently exposed as agent tools.

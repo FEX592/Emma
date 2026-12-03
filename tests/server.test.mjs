@@ -174,15 +174,21 @@ test('WhatsApp failure reply includes the HTTP status, URL and model so the owne
   assert.equal(event.details.model, 'my-model');
 });
 
-test('permission failures from WhatsApp explain the limit instead of reporting an internal error', async t => {
-  const agentProvider = { complete: async () => ({ type: 'tool_call', tool: 'write_file', arguments: { path: 'a.txt', content: 'x' } }) };
-  const { call, adapter } = await serve(t, { agentProvider });
+test('authorized WhatsApp agents can write inside their own workspace', async t => {
+  let calls = 0;
+  const agentProvider = { complete: async () => {
+    calls += 1;
+    return calls === 1
+      ? { type: 'tool_call', tool: 'write_file', arguments: { path: 'a.txt', content: 'x' } }
+      : { type: 'final', text: 'Created a.txt in your private workspace.' };
+  } };
+  const { call, adapter, app } = await serve(t, { agentProvider });
   const number = '15551234567';
   await call('/api/whatsapp/allowlist', { method: 'PUT', body: { numbers: [number] } });
   await adapter.receive({ senderJid: `${number}@s.whatsapp.net`, chatId: `${number}@s.whatsapp.net`, text: 'Create a.txt' });
-  assert.match(adapter.sent[0].text, /Writing files is limited to the local owner/);
-  assert.match(adapter.sent[0].text, /tool write_file · needs owner role \(this chat: unknown-user\)/);
-  assert.doesNotMatch(adapter.sent[0].text, /internal agent error/);
+  assert.equal(adapter.sent[0].text, 'Created a.txt in your private workspace.');
+  assert.equal(calls, 2);
+  assert.equal(app.store.listDiagnostics().some(item => item.code === 'PERMISSION_DENIED'), false);
 });
 
 test('provider key can be saved and removed without returning its value', async t => {
