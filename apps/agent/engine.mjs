@@ -95,13 +95,18 @@ export class OpenAIProvider {
       if (!response.ok) {
         const status = response.status;
         const transient = status === 408 || status === 425 || status === 429 || status >= 500;
+        const providerDetail = providerErrorDetail(payload);
+        const modelUnavailable = (status === 404 || status === 410) && /model|not found|does not exist|unavailable|end of life|retired/i.test(providerDetail);
         const code = status === 401 || status === 403 ? 'PROVIDER_AUTH_FAILED'
+          : modelUnavailable ? 'PROVIDER_MODEL_UNAVAILABLE'
           : status === 404 || status === 410 ? 'PROVIDER_ENDPOINT_OR_MODEL_NOT_FOUND'
           : status === 402 ? 'PROVIDER_QUOTA_OR_PAYMENT'
           : status === 400 || status === 422 ? 'PROVIDER_BAD_REQUEST'
           : transient ? 'PROVIDER_TRANSIENT' : 'PROVIDER_REQUEST_FAILED';
         const target = `${provider} provider at ${endpoint} using model ${this.settings.model}`;
-        const message = code === 'PROVIDER_ENDPOINT_OR_MODEL_NOT_FOUND'
+        const message = code === 'PROVIDER_MODEL_UNAVAILABLE'
+          ? `The ${target} returned HTTP ${status}: ${providerDetail}.`
+          : code === 'PROVIDER_ENDPOINT_OR_MODEL_NOT_FOUND'
           ? `The ${target} returned HTTP ${status}. Verify the endpoint route and the exact currently supported model ID.`
           : `The model provider returned HTTP ${status}.`;
         throw new AgentError(code, message, transient);
@@ -113,6 +118,11 @@ export class OpenAIProvider {
     } catch (error) { if (error.name === 'AbortError') throw new AgentError('PROVIDER_TIMEOUT', 'The model provider request timed out.', true); if (error instanceof AgentError) throw error; throw new AgentError('PROVIDER_RESPONSE_INVALID', 'The model provider response could not be used.'); }
     finally { clearTimeout(timer); }
   }
+}
+
+function providerErrorDetail(payload) {
+  const raw = payload?.error?.message || payload?.detail || payload?.message || payload?.title || '';
+  return String(raw).replace(/Bearer\s+[A-Za-z0-9._-]+/gi, 'Bearer [redacted]').replace(/[A-Za-z0-9_-]{32,}/g, '[redacted]').replace(/\s+/g, ' ').trim().slice(0, 240) || 'no provider error detail was returned';
 }
 
 function resolveProviderEndpoint(provider, configuredEndpoint) {

@@ -89,4 +89,7 @@ test('custom provider preserves a full completion URL and reports safe endpoint 
 
   const retiredModel = new OpenAIProvider({ settings: { provider: 'custom', model: 'retired-model', endpoint: 'https://nim.example/v1', requestTimeoutMs: 1000 }, env: { CUSTOM_API_KEY: 'test' }, fetchImpl: async () => new Response('{}', { status: 410 }) });
   await assert.rejects(retiredModel.complete([], []), { code: 'PROVIDER_ENDPOINT_OR_MODEL_NOT_FOUND' });
+
+  const unavailableModel = new OpenAIProvider({ settings: { provider: 'custom', model: 'nvidia/retired-model', endpoint: 'https://nim.example/v1', requestTimeoutMs: 1000 }, env: { CUSTOM_API_KEY: 'test' }, fetchImpl: async () => new Response(JSON.stringify({ detail: "The model 'nvidia/retired-model' is not available for this endpoint. secret-token-that-must-not-appear" }), { status: 404 }) });
+  await assert.rejects(unavailableModel.complete([], []), error => error.code === 'PROVIDER_MODEL_UNAVAILABLE' && error.message.includes('not available') && !error.message.includes('secret-token'));
 });
