@@ -12,7 +12,7 @@ const TOOL_DEFINITIONS = [
 ];
 
 export class AgentError extends Error {
-  constructor(code, message, retryable = false) { super(message); this.name = 'AgentError'; this.code = code; this.retryable = retryable; }
+  constructor(code, message, retryable = false, details = {}) { super(message); this.name = 'AgentError'; this.code = code; this.retryable = retryable; this.details = details; }
 }
 
 function safeJson(value) { try { return JSON.stringify(value); } catch { return '{}'; } }
@@ -85,6 +85,8 @@ export class OpenAIProvider {
     const key = this.env[keyName]; if (!key) throw new AgentError('PROVIDER_NOT_CONFIGURED', `No ${keyName} is configured.`, false);
     if (provider === 'custom' && !this.settings.endpoint) throw new AgentError('PROVIDER_ENDPOINT_NOT_CONFIGURED', 'A custom API endpoint is required for the custom provider.');
     const endpoint = resolveProviderEndpoint(provider, this.settings.endpoint);
+    const base = { provider, endpoint: safeEndpoint(endpoint), model: this.settings.model };
+    const target = `${provider} provider at ${base.endpoint} using model ${base.model}`;
     const controller = new AbortController(); const timer = setTimeout(() => controller.abort(), this.settings.requestTimeoutMs);
     try {
       const body = provider === 'anthropic' ? { model: this.settings.model, max_tokens: 1800, system: messages.find(m => m.role === 'system')?.content || '', messages: messages.filter(m => m.role !== 'system'), temperature: 0.2 } : openAIRequestBody(this.settings.model, messages, tools, true);
@@ -106,19 +108,35 @@ export class OpenAIProvider {
           : status === 402 ? 'PROVIDER_QUOTA_OR_PAYMENT'
           : status === 400 || status === 422 ? 'PROVIDER_BAD_REQUEST'
           : transient ? 'PROVIDER_TRANSIENT' : 'PROVIDER_REQUEST_FAILED';
-        const target = `${provider} provider at ${endpoint} using model ${this.settings.model}`;
-        const message = code === 'PROVIDER_MODEL_UNAVAILABLE'
-          ? `The ${target} returned HTTP ${status}: ${providerDetail}.`
+        // Auth failures can echo key fragments, so the provider's text is never kept for them.
+        const shownDetail = code === 'PROVIDER_AUTH_FAILED' ? '' : providerDetail;
+        const details = failureDetails({ ...base, status, providerDetail: shownDetail, contentType: response.headers?.get?.('content-type') });
+        const message = code === 'PROVIDER_AUTH_FAILED' ? `The ${target} returned HTTP ${status}.`
           : code === 'PROVIDER_ENDPOINT_OR_MODEL_NOT_FOUND'
-          ? `The ${target} returned HTTP ${status}. Verify the endpoint route and the exact currently supported model ID.`
-          : `The model provider returned HTTP ${status}.`;
-        throw new AgentError(code, message, transient);
+          ? `The ${target} returned HTTP ${status} (${providerDetail}). Verify the endpoint route and the exact currently supported model ID.`
+          : `The ${target} returned HTTP ${status}: ${providerDetail}.`;
+        throw new AgentError(code, message, transient, details);
       }
       if (provider === 'anthropic') { const text = payload.content?.find(x => x.type === 'text')?.text || ''; return parseProposalText(text); }
       return parseOpenAIProposal(payload);
-    } catch (error) { if (error.name === 'AbortError') throw new AgentError('PROVIDER_TIMEOUT', 'The model provider request timed out.', true); if (error instanceof AgentError) throw error; throw new AgentError('PROVIDER_RESPONSE_INVALID', 'The model provider response could not be used.'); }
+    } catch (error) {
+      if (error.name === 'AbortError') throw new AgentError('PROVIDER_TIMEOUT', `The ${target} did not respond within ${this.settings.requestTimeoutMs} ms.`, true, failureDetails({ ...base, timeoutMs: this.settings.requestTimeoutMs }));
+      if (error instanceof AgentError) { if (!error.details || !Object.keys(error.details).length) error.details = failureDetails(base); throw error; }
+      const networkCode = error?.cause?.code || error?.code;
+      if (error instanceof TypeError && (networkCode || /fetch failed/i.test(error.message))) throw new AgentError('PROVIDER_UNREACHABLE', `Could not connect to the ${target} (${networkCode || 'fetch failed'}).`, true, failureDetails({ ...base, networkError: networkCode || 'fetch failed' }));
+      throw new AgentError('PROVIDER_RESPONSE_INVALID', `The response from the ${target} could not be used.`, false, failureDetails({ ...base, reason: String(error?.message || error).slice(0, 200) }));
+    }
     finally { clearTimeout(timer); }
   }
+}
+
+function safeEndpoint(endpoint) {
+  try { const url = new URL(endpoint); return `${url.origin}${url.pathname}`; } catch { return 'invalid-endpoint'; }
+}
+
+// Flat, primitive-only, secret-free facts about a provider failure (safe to store, log and show to the owner).
+function failureDetails(fields) {
+  return Object.fromEntries(Object.entries(fields).filter(([, value]) => value !== undefined && value !== null && value !== '').map(([key, value]) => [key, typeof value === 'number' ? value : String(value).slice(0, 240)]));
 }
 
 function providerErrorDetail(payload) {

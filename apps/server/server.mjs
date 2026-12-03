@@ -29,7 +29,19 @@ function validateAllowedNumbers(input) {
   return [...new Set(numbers.map(value => value.replace(/^\+/, '')))];
 }
 
-function agentFailureReply(errorCode, taskId) {
+function formatFailureDetails(d = {}) {
+  const parts = [];
+  if (d.status) parts.push(`HTTP ${d.status}`);
+  if (d.networkError) parts.push(`network error ${d.networkError}`);
+  if (d.endpoint) parts.push(`URL ${d.endpoint}`);
+  if (d.model) parts.push(`model ${d.model}`);
+  if (d.timeoutMs) parts.push(`timeout ${d.timeoutMs} ms`);
+  if (d.providerDetail && d.providerDetail !== 'no provider error detail was returned') parts.push(`provider said: ${d.providerDetail}`);
+  else if (d.status) parts.push('provider sent no error text');
+  return parts.join(' · ').slice(0, 500);
+}
+
+function agentFailureReply(errorCode, taskId, failureDetails = {}) {
   const details = {
     PROVIDER_NOT_CONFIGURED: 'No model provider API key is configured. Add the required key in the EMMA dashboard.',
     PROVIDER_ENDPOINT_NOT_CONFIGURED: 'The custom model provider endpoint is missing. Configure the endpoint in the EMMA dashboard.',
@@ -38,12 +50,14 @@ function agentFailureReply(errorCode, taskId) {
     PROVIDER_ENDPOINT_OR_MODEL_NOT_FOUND: 'The configured provider route or model ID was not found. Check that the endpoint is the provider’s OpenAI-compatible /v1/chat/completions route and that the model ID exactly matches a model available to this API key.',
     PROVIDER_QUOTA_OR_PAYMENT: 'The model provider reported a quota or payment problem. Check the provider account and billing status.',
     PROVIDER_BAD_REQUEST: 'The model provider rejected the request. Check the selected model and endpoint settings.',
+    PROVIDER_UNREACHABLE: 'EMMA could not connect to the model provider. Check the endpoint host, your internet connection and DNS.',
     PROVIDER_TIMEOUT: 'The model provider did not respond before the timeout. Check connectivity or increase the request timeout.',
     PROVIDER_TRANSIENT: 'The model provider is temporarily unavailable. Check its status and try again shortly.',
     MODEL_RESPONSE_INVALID: 'The model provider returned an unsupported response. Check the selected model and endpoint compatibility.',
     PROVIDER_RESPONSE_INVALID: 'EMMA could not read the model provider response. Check the endpoint and provider compatibility.'
   }[errorCode] || `EMMA stopped because of an internal agent error (${errorCode || 'UNKNOWN_ERROR'}).`;
-  return `I could not complete that request. Problem: ${details} Reference: ${String(taskId).slice(0, 8)}.`;
+  const facts = formatFailureDetails(failureDetails);
+  return `I could not complete that request. Problem: ${details}${facts ? ` Details: ${facts}.` : ''} Reference: ${String(taskId).slice(0, 8)}.`;
 }
 
 function send(res, code, body, headers = {}) {
@@ -108,8 +122,9 @@ export async function createApp({ home, publicDir = resolve('public'), host = '1
         return;
       }
       if (current?.status === 'failed') {
-        store.diagnostic({ level: 'error', code: current.errorCode || 'WHATSAPP_AGENT_FAILED', summary: 'Agent task failed before a WhatsApp reply could be sent.', correlationId: task.id });
-        if ((store.getSetting('whatsapp.allowedNumbers') || []).includes(senderNumber)) await sendSafeReply(message.chatId, agentFailureReply(current.errorCode, task.id), task.id);
+        const failure = store.getTaskFailure(task.id);
+        store.diagnostic({ level: 'error', code: current.errorCode || 'WHATSAPP_AGENT_FAILED', summary: `Agent task failed before a WhatsApp reply could be sent${failure?.message ? `: ${failure.message}` : '.'}`, correlationId: task.id, details: failure?.details || {} });
+        if ((store.getSetting('whatsapp.allowedNumbers') || []).includes(senderNumber)) await sendSafeReply(message.chatId, agentFailureReply(current.errorCode, task.id, failure?.details), task.id);
         return;
       }
       if (current?.status === 'waiting_for_approval') {

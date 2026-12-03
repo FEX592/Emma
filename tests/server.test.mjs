@@ -162,6 +162,18 @@ test('provider failures create a safe diagnostic visible to the local dashboard'
   assert.match(adapter.sent[0].text, /Reference: [a-f0-9]{8}\./);
 });
 
+test('WhatsApp failure reply includes the HTTP status, URL and model so the owner can fix the settings', async t => {
+  const agentProvider = { complete: async () => { throw Object.assign(new Error('x'), { code: 'PROVIDER_ENDPOINT_OR_MODEL_NOT_FOUND', details: { status: 404, endpoint: 'https://nim.example/api/chat/completions', model: 'my-model', providerDetail: 'no provider error detail was returned' } }); } };
+  const { call, app, adapter } = await serve(t, { agentProvider });
+  const number = '15551234567';
+  await call('/api/whatsapp/allowlist', { method: 'PUT', body: { numbers: [number] } });
+  await adapter.receive({ senderJid: `${number}@s.whatsapp.net`, chatId: `${number}@s.whatsapp.net`, text: 'Please answer' });
+  assert.match(adapter.sent[0].text, /Details: HTTP 404 · URL https:\/\/nim\.example\/api\/chat\/completions · model my-model · provider sent no error text\./);
+  const event = app.store.listDiagnostics().find(item => item.code === 'PROVIDER_ENDPOINT_OR_MODEL_NOT_FOUND');
+  assert.equal(event.details.status, '404');
+  assert.equal(event.details.model, 'my-model');
+});
+
 test('provider key can be saved and removed without returning its value', async t => {
   const { call } = await serve(t);
   const testValue = 'integration-secret-value-123456';

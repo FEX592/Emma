@@ -151,7 +151,19 @@ export class Store {
   }
 
   completeTask(id, result, status = 'final') { return this.updateTask(id, { status: 'completed', result: String(result).slice(0, 24000), errorCode: null }); }
-  failTask(id, error) { return this.updateTask(id, { status: 'failed', errorCode: error.code || 'TASK_FAILED', result: null }); }
+  failTask(id, error) {
+    const task = this.updateTask(id, { status: 'failed', errorCode: error.code || 'TASK_FAILED', result: null });
+    // Keep the human-readable cause and structured facts (status, endpoint, model...) for diagnostics; values are redacted by addTaskTrace.
+    this.addTaskTrace({ taskId: id, event: 'task.failed', details: { code: error.code || 'TASK_FAILED', message: error.message || '', ...(error.details || {}) } });
+    return task;
+  }
+
+  getTaskFailure(id) {
+    const row = this.db.prepare(`SELECT details_json AS detailsJson FROM task_traces WHERE task_id=? AND event='task.failed' ORDER BY created_at DESC LIMIT 1`).get(id);
+    if (!row) return null;
+    const { code, message, ...details } = JSON.parse(row.detailsJson);
+    return { code, message, details };
+  }
 
   addTaskMessage({ taskId, role, content }) { this.db.prepare(`INSERT INTO task_messages(id,task_id,role,content,created_at) VALUES(?,?,?,?,?)`).run(crypto.randomUUID(), taskId, role, String(content).slice(0, 24000), new Date().toISOString()); }
   listTaskMessages(taskId) { return this.db.prepare(`SELECT role,content,created_at AS createdAt FROM task_messages WHERE task_id=? ORDER BY created_at ASC LIMIT 100`).all(taskId); }

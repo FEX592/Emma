@@ -132,3 +132,32 @@ test('custom provider preserves a full completion URL and reports safe endpoint 
   const unavailableModel = new OpenAIProvider({ settings: { provider: 'custom', model: 'nvidia/retired-model', endpoint: 'https://nim.example/v1', requestTimeoutMs: 1000 }, env: { CUSTOM_API_KEY: 'test' }, fetchImpl: async () => new Response(JSON.stringify({ detail: "The model 'nvidia/retired-model' is not available for this endpoint. secret-token-that-must-not-appear" }), { status: 404 }) });
   await assert.rejects(unavailableModel.complete([], []), error => error.code === 'PROVIDER_MODEL_UNAVAILABLE' && error.message.includes('not available') && !error.message.includes('secret-token'));
 });
+
+test('provider failures carry safe structured details: status, endpoint without query, model', async () => {
+  const notFound = new OpenAIProvider({ settings: { provider: 'custom', model: 'test-model', endpoint: 'https://nim.example/api?token=leak-me', requestTimeoutMs: 1000 }, env: { CUSTOM_API_KEY: 'test' }, fetchImpl: async () => new Response('Cannot POST /api/chat/completions', { status: 404 }) });
+  await assert.rejects(notFound.complete([], []), error => {
+    assert.equal(error.code, 'PROVIDER_ENDPOINT_OR_MODEL_NOT_FOUND');
+    assert.equal(error.details.status, 404);
+    assert.equal(error.details.model, 'test-model');
+    assert.equal(error.details.endpoint, 'https://nim.example/api/chat/completions');
+    assert.doesNotMatch(JSON.stringify(error.details) + error.message, /leak-me/);
+    return true;
+  });
+});
+
+test('network failures are reported as PROVIDER_UNREACHABLE, not as an unusable response', async () => {
+  const provider = new OpenAIProvider({ settings: { provider: 'custom', model: 'test-model', endpoint: 'https://nim.example/v1', requestTimeoutMs: 1000 }, env: { CUSTOM_API_KEY: 'test' }, fetchImpl: async () => { throw Object.assign(new TypeError('fetch failed'), { cause: { code: 'ENOTFOUND' } }); } });
+  await assert.rejects(provider.complete([], []), error => error.code === 'PROVIDER_UNREACHABLE' && error.retryable === true && error.details.networkError === 'ENOTFOUND' && error.message.includes('ENOTFOUND'));
+});
+
+test('store keeps the failure cause and details for diagnostics', async () => {
+  const { store } = await setup();
+  const task = store.createTask({ conversationId: 'c', actorId: 'a', actorRole: 'owner', goal: 'g' });
+  store.failTask(task.id, Object.assign(new Error('boom'), { code: 'PROVIDER_BAD_REQUEST', details: { status: 400, model: 'm', endpoint: 'https://x.example/v1/chat/completions' } }));
+  const failure = store.getTaskFailure(task.id);
+  assert.equal(failure.code, 'PROVIDER_BAD_REQUEST');
+  assert.equal(failure.message, 'boom');
+  assert.equal(failure.details.status, '400');
+  assert.equal(failure.details.model, 'm');
+  assert.equal(store.getTaskFailure('missing'), null);
+});
