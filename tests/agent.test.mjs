@@ -85,5 +85,8 @@ test('custom provider preserves a full completion URL and reports safe endpoint 
   await assert.rejects(missingEndpoint.complete([], []), { code: 'PROVIDER_ENDPOINT_NOT_CONFIGURED' });
 
   const notFound = new OpenAIProvider({ settings: { provider: 'custom', model: 'test-model', endpoint: 'https://nim.example/v1', requestTimeoutMs: 1000 }, env: { CUSTOM_API_KEY: 'test' }, fetchImpl: async () => new Response('{}', { status: 404 }) });
-  await assert.rejects(notFound.complete([], []), { code: 'PROVIDER_ENDPOINT_NOT_FOUND' });
+  await assert.rejects(notFound.complete([], []), error => error.code === 'PROVIDER_ENDPOINT_OR_MODEL_NOT_FOUND' && error.message.includes('custom provider') && error.message.includes('test-model'));
+
+  const retiredModel = new OpenAIProvider({ settings: { provider: 'custom', model: 'retired-model', endpoint: 'https://nim.example/v1', requestTimeoutMs: 1000 }, env: { CUSTOM_API_KEY: 'test' }, fetchImpl: async () => new Response('{}', { status: 410 }) });
+  await assert.rejects(retiredModel.complete([], []), { code: 'PROVIDER_ENDPOINT_OR_MODEL_NOT_FOUND' });
 });

@@ -96,11 +96,15 @@ export class OpenAIProvider {
         const status = response.status;
         const transient = status === 408 || status === 425 || status === 429 || status >= 500;
         const code = status === 401 || status === 403 ? 'PROVIDER_AUTH_FAILED'
-          : status === 404 ? 'PROVIDER_ENDPOINT_NOT_FOUND'
+          : status === 404 || status === 410 ? 'PROVIDER_ENDPOINT_OR_MODEL_NOT_FOUND'
           : status === 402 ? 'PROVIDER_QUOTA_OR_PAYMENT'
           : status === 400 || status === 422 ? 'PROVIDER_BAD_REQUEST'
           : transient ? 'PROVIDER_TRANSIENT' : 'PROVIDER_REQUEST_FAILED';
-        throw new AgentError(code, `The model provider returned HTTP ${status}.`, transient);
+        const target = `${provider} provider at ${endpoint} using model ${this.settings.model}`;
+        const message = code === 'PROVIDER_ENDPOINT_OR_MODEL_NOT_FOUND'
+          ? `The ${target} returned HTTP ${status}. Verify the endpoint route and the exact currently supported model ID.`
+          : `The model provider returned HTTP ${status}.`;
+        throw new AgentError(code, message, transient);
       }
       if (provider === 'anthropic') { const text = payload.content?.find(x => x.type === 'text')?.text || ''; return JSON.parse(text); }
       const args = payload.choices?.[0]?.message?.tool_calls?.[0]?.function?.arguments;
