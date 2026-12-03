@@ -182,7 +182,10 @@ export async function createApp({ home, agentRoot = null, publicDir = resolve('p
       if (current?.status === 'failed') {
         const failure = store.getTaskFailure(task.id);
         store.diagnostic({ level: 'error', code: current.errorCode || 'WHATSAPP_AGENT_FAILED', summary: `Agent task failed before a WhatsApp reply could be sent${failure?.message ? `: ${failure.message}` : '.'}`, correlationId: task.id, details: failure?.details || {} });
-        if (isAuthorizedChat({ senderNumber, chatId: message.chatId, ownerNumbers: store.getSetting('whatsapp.allowedNumbers') || [], policy: chatAccessPolicy(store), forReply: true })) await sendSafeReply(message.chatId, agentFailureReply(current.errorCode, task.id, failure?.details), task.id);
+        const fallbackReply = agentFailureReply(current.errorCode, task.id, failure?.details);
+        const reply = await agent.explainFailure(fallbackReply, current.errorCode);
+        if (isAuthorizedChat({ senderNumber, chatId: message.chatId, ownerNumbers: store.getSetting('whatsapp.allowedNumbers') || [], policy: chatAccessPolicy(store), forReply: true })) await sendSafeReply(message.chatId, reply, task.id);
+        else store.diagnostic({ level: 'warn', code: 'WHATSAPP_REPLY_WITHHELD', summary: 'Agent failure reply withheld because the sender or chat no longer has access.', correlationId: task.id });
         return;
       }
       await new Promise(resolveSleep => setTimeout(resolveSleep, 250));

@@ -210,7 +210,8 @@ test('an in-flight group reply is withheld when an owner disables that exact gro
 });
 
 test('provider failures create a safe diagnostic visible to the local dashboard', async t => {
-  const agentProvider = { complete: async () => { throw Object.assign(new Error('The model provider returned HTTP 400.'), { code: 'PROVIDER_BAD_REQUEST' }); } };
+  let calls = 0;
+  const agentProvider = { complete: async () => { calls += 1; throw Object.assign(new Error('The model provider returned HTTP 400.'), { code: 'PROVIDER_BAD_REQUEST' }); } };
   const { call, app, adapter } = await serve(t, { agentProvider });
   const number = '15551234567';
   await call('/api/whatsapp/allowlist', { method: 'PUT', body: { numbers: [number] } });
@@ -223,6 +224,55 @@ test('provider failures create a safe diagnostic visible to the local dashboard'
   assert.match(adapter.sent[0].text, /The model provider rejected the request/);
   assert.match(adapter.sent[0].text, /Check the selected model and endpoint settings/);
   assert.match(adapter.sent[0].text, /Reference: [a-f0-9]{8}\./);
+  assert.equal(calls, 1, 'an unavailable provider must not be called again to explain its own failure');
+});
+
+test('recoverable task failures are rewritten by the model with no tools', async t => {
+  let calls = 0;
+  let rewriteMessages;
+  let rewriteTools;
+  const agentProvider = { complete: async (messages, tools) => {
+    calls += 1;
+    if (calls === 1) return { type: 'tool_call', tool: 'not_a_tool', arguments: {} };
+    rewriteMessages = messages;
+    rewriteTools = tools;
+    return { type: 'final', text: 'I could not finish because that capability is unavailable. Please rephrase the request.' };
+  } };
+  const { call, adapter } = await serve(t, { agentProvider });
+  const number = '15551234567';
+  await call('/api/whatsapp/allowlist', { method: 'PUT', body: { numbers: [number] } });
+  await adapter.receive({ senderJid: `${number}@s.whatsapp.net`, chatId: `${number}@s.whatsapp.net`, text: 'Please answer' });
+  assert.equal(calls, 2);
+  assert.deepEqual(rewriteTools, []);
+  assert.equal(rewriteMessages[0].role, 'system');
+  assert.match(rewriteMessages[1].content, /Reference: [a-f0-9]{8}\./);
+  assert.match(adapter.sent[0].text, /I could not finish because that capability is unavailable/);
+  assert.match(adapter.sent[0].text, /Reference: [a-f0-9]{8}\./);
+  assert.doesNotMatch(adapter.sent[0].text, /The requested tool is not available/);
+});
+
+test('failure reply authorization is rechecked after the model explanation finishes', async t => {
+  let markExplanationStarted;
+  let finishExplanation;
+  const explanationStarted = new Promise(resolve => { markExplanationStarted = resolve; });
+  const waitingForExplanation = new Promise(resolve => { finishExplanation = resolve; });
+  let calls = 0;
+  const agentProvider = { complete: async () => {
+    calls += 1;
+    if (calls === 1) return { type: 'tool_call', tool: 'not_a_tool', arguments: {} };
+    markExplanationStarted();
+    return waitingForExplanation;
+  } };
+  const { call, app, adapter } = await serve(t, { agentProvider });
+  const number = '15551234567';
+  await call('/api/whatsapp/allowlist', { method: 'PUT', body: { numbers: [number] } });
+  const inbound = adapter.receive({ senderJid: `${number}@s.whatsapp.net`, chatId: `${number}@s.whatsapp.net`, text: 'Please answer' });
+  await explanationStarted;
+  await call('/api/whatsapp/allowlist', { method: 'PUT', body: { numbers: [] } });
+  finishExplanation({ type: 'final', text: 'The task could not be completed.' });
+  await inbound;
+  assert.deepEqual(adapter.sent, []);
+  assert.equal(app.store.listDiagnostics().some(event => event.code === 'WHATSAPP_REPLY_WITHHELD'), true);
 });
 
 test('WhatsApp failure reply includes the HTTP status, URL and model so the owner can fix the settings', async t => {
