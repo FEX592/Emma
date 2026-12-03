@@ -27,14 +27,18 @@ const FILE_TOOL_DEFINITIONS = [
   { name: 'write_file', description: 'Create or replace a UTF-8 text file anywhere inside the configured agent root (the entire sandbox filesystem `/` by default).', arguments: { type: 'object', required: ['path', 'content'], properties: { path: { type: 'string' }, content: { type: 'string' } } } },
   { name: 'run_command', description: 'Run any shell command directly as EMMA inside its existing dedicated Linux/proot environment. Use it to explore and operate that environment, manage packages/processes/services, run programs, and create or use scripts. No nested sandbox or command allowlist is applied. timeoutMs is optional; omit it for no timeout.', arguments: { type: 'object', required: ['command'], properties: { command: { type: 'string', minLength: 1 }, timeoutMs: { type: 'integer', minimum: 1 } } } }
 ];
-const WHATSAPP_TOOL = { name: 'whatsapp_operation', description: 'Use the live WhatsApp gateway through its flexible capability interface. Set operation to discover to list methods exposed by the installed connected socket, or call a discovered public operation with socketArgs. Convenience operations include send_text and send_media (path-based). The gateway retains ownership of the raw socket.', arguments: { type: 'object', required: ['operation'], properties: { operation: { type: 'string' }, jid: { type: 'string' }, text: { type: 'string' }, mediaType: { type: 'string' }, path: { type: 'string' }, caption: { type: 'string' }, filename: { type: 'string' }, mimetype: { type: 'string' }, socketArgs: { type: 'array', items: {} }, numbers: { type: 'array', items: { type: 'string' } }, participantAction: { type: 'string' } } } };
+const WHATSAPP_TOOL = { name: 'whatsapp_operation', description: 'Use the live WhatsApp gateway through its flexible capability interface. Set operation to discover to list methods exposed by the installed connected socket, or call a discovered public operation with socketArgs. Convenience operations: send_text, send_media (path-based), find_group (query = group name, returns best matches by name), list_groups (names and sizes; optional query filter), group_metadata, contact_lookup, profile_picture, group_participants. Refer to groups and people by name; never show raw WhatsApp IDs to the user unless they ask for one. The gateway retains ownership of the raw socket.', arguments: { type: 'object', required: ['operation'], properties: { operation: { type: 'string' }, query: { type: 'string', description: 'Group name or search text for find_group / list_groups.' }, limit: { type: 'integer', minimum: 1, maximum: 50 }, jid: { type: 'string' }, text: { type: 'string' }, mediaType: { type: 'string' }, path: { type: 'string' }, caption: { type: 'string' }, filename: { type: 'string' }, mimetype: { type: 'string' }, socketArgs: { type: 'array', items: {} }, numbers: { type: 'array', items: { type: 'string' } }, participantAction: { type: 'string' } } } };
 const MEMORY_TOOLS = [
-  { name: 'save_memory', description: 'Remember a useful, durable, non-secret fact or preference for this actor across future tasks. Use a short stable key; avoid temporary details and sensitive credentials.', arguments: { type: 'object', required: ['key', 'content'], properties: { key: { type: 'string', minLength: 1, maxLength: 80 }, content: { type: 'string', minLength: 1, maxLength: 2000 } } } },
-  { name: 'search_memory', description: 'Retrieve this actor’s saved memories; an empty query lists recent memories, otherwise search by words.', arguments: { type: 'object', properties: { query: { type: 'string', maxLength: 200 } } } },
+  { name: 'save_memory', description: 'Remember a durable, non-secret fact for this actor across future tasks. Use a short stable key in the form topic.detail (reuse the key to correct it). kind: preference (how they want things done), rule (a standing instruction), fact, person, project, lesson (something learned from a mistake). Set importance 1-5 (5 = must never forget) and pinned=true for standing preferences/rules that apply to every task. Avoid temporary details and credentials.', arguments: { type: 'object', required: ['key', 'content'], properties: { key: { type: 'string', minLength: 1, maxLength: 80 }, content: { type: 'string', minLength: 1, maxLength: 2000 }, kind: { type: 'string', enum: ['preference', 'rule', 'fact', 'person', 'project', 'lesson'] }, importance: { type: 'integer', minimum: 1, maximum: 5 }, pinned: { type: 'boolean' } } } },
+  { name: 'search_memory', description: 'Retrieve this actor’s saved memories (plus shared lessons); an empty query lists the most important and recent, otherwise search by words. Optional kind filter.', arguments: { type: 'object', properties: { query: { type: 'string', maxLength: 200 }, kind: { type: 'string', enum: ['preference', 'rule', 'fact', 'person', 'project', 'lesson'] } } } },
   { name: 'delete_memory', description: 'Forget one of this actor’s saved memories by its exact key.', arguments: { type: 'object', required: ['key'], properties: { key: { type: 'string', minLength: 1, maxLength: 80 } } } },
   { name: 'search_episodes', description: 'Search durable episodic records of this actor’s previous completed tasks and results.', arguments: { type: 'object', properties: { query: { type: 'string' } } } }
 ];
-const TOOL_DEFINITIONS = [...FILE_TOOL_DEFINITIONS, ...MEMORY_TOOLS, WHATSAPP_TOOL];
+const DIAGNOSTIC_TOOLS = [
+  { name: 'diagnose', description: 'Inspect EMMA itself. scope=recent_failures lists the latest failed tasks with their real cause; scope=task with ref (the 8-character Reference from an error message) shows that task\'s failure and trace; scope=system reports WhatsApp connection state, model provider configuration (never key values), database integrity, memory statistics and stuck tasks. Use this to answer “why did that fail?” instead of asking the user.', arguments: { type: 'object', required: ['scope'], properties: { scope: { type: 'string', enum: ['recent_failures', 'task', 'system'] }, ref: { type: 'string' }, limit: { type: 'integer', minimum: 1, maximum: 20 } } } },
+  { name: 'repair', description: 'Run a safe self-repair. action=reconnect_whatsapp restarts a disconnected WhatsApp session; action=dedupe_memory merges duplicate memories; action=close_stuck_tasks marks tasks that were interrupted by a crash as failed. Code fixes go through write_file/run_command: diagnose, change, run `pnpm test`, then verify.', arguments: { type: 'object', required: ['action'], properties: { action: { type: 'string', enum: ['reconnect_whatsapp', 'dedupe_memory', 'close_stuck_tasks'] } } } }
+];
+const TOOL_DEFINITIONS = [...FILE_TOOL_DEFINITIONS, ...MEMORY_TOOLS, ...DIAGNOSTIC_TOOLS, WHATSAPP_TOOL];
 
 export class AgentError extends Error {
   constructor(code, message, retryable = false, details = {}) { super(message); this.name = 'AgentError'; this.code = code; this.retryable = retryable; this.details = details; }
@@ -157,20 +161,117 @@ export function normalizeWhatsAppJid(value, conversationId) {
   return null;
 }
 
-// Bad tool arguments are the model's mistake, not a system fault: let it correct itself a few times before failing the task.
-const RECOVERABLE_TOOL_ERROR = /^(WHATSAPP_[A-Z_]+_(INVALID|REQUIRED|UNSUPPORTED)|MEMORY_INPUT_INVALID|WORKSPACE_NOT_FOUND)$/;
-const MAX_RECOVERABLE_TOOL_FAILURES = 3;
+// A failing tool is information, not the end of the task: the error goes back to the model so it can fix its arguments or try another route.
+// Only a run of consecutive failures (or the same failing call repeated) fails the task.
+const MAX_CONSECUTIVE_TOOL_FAILURES = 4;
+const MAX_REPEATED_ACTIONS = 6;
+const PROMPT_RESULT_LIMIT = 6000;
+const PROMPT_RESULT_KEEP = 12;
 
-export async function executeTool(name, args, { workspace, store, taskId, actorId, actorRole, conversationId, gateway }) {
+// Give every thrown value a stable code and readable message so a failure is never reported as just "TASK_FAILED".
+export function normalizeError(error) {
+  if (error instanceof AgentError) return error;
+  const raw = error && typeof error === 'object' ? error : new Error(String(error));
+  const message = String(raw.message || raw.output?.payload?.message || 'Unknown error').slice(0, 300);
+  const status = Number(raw.output?.statusCode || raw.data || raw.statusCode || 0);
+  let code = typeof raw.code === 'string' && /^[A-Z0-9_]+$/.test(raw.code) ? raw.code : '';
+  if (!code && /rate-overlimit|too many requests/i.test(message)) code = 'WHATSAPP_RATE_LIMITED';
+  else if (!code && /connection closed|connection lost|not connected/i.test(message)) code = 'WHATSAPP_CONNECTION_CLOSED';
+  else if (!code && /forbidden|not-authorized|403/i.test(message)) code = 'WHATSAPP_NOT_AUTHORIZED';
+  else if (!code && /item-not-found|not found|404/i.test(message)) code = 'WHATSAPP_NOT_FOUND';
+  else if (!code && status) code = `UPSTREAM_HTTP_${status}`;
+  else if (!code && raw.name && raw.name !== 'Error') code = `INTERNAL_${String(raw.name).replace(/[^A-Za-z0-9]/g, '_').toUpperCase()}`;
+  const retryable = ['WHATSAPP_RATE_LIMITED', 'WHATSAPP_CONNECTION_CLOSED'].includes(code) || Boolean(raw.retryable);
+  const normalized = new AgentError(code || 'TOOL_ERROR', message, retryable, raw.details && typeof raw.details === 'object' ? raw.details : {});
+  normalized.cause = raw;
+  return normalized;
+}
+
+// Compact what goes back into the prompt: long command output and big socket results would otherwise overflow the model context.
+function limitText(value, limit = PROMPT_RESULT_LIMIT) {
+  const text = typeof value === 'string' ? value : safeJson(value);
+  if (text.length <= limit) return value;
+  const head = Math.floor(limit * 0.6); const tail = limit - head;
+  const clipped = `${text.slice(0, head)}\n…[${text.length - limit} characters omitted]…\n${text.slice(-tail)}`;
+  return typeof value === 'string' ? clipped : { truncated: true, preview: clipped };
+}
+function compactResult(result) {
+  if (!result || typeof result !== 'object' || Array.isArray(result)) return limitText(result);
+  const copy = { ...result };
+  for (const key of ['stdout', 'stderr', 'content']) if (typeof copy[key] === 'string') copy[key] = limitText(copy[key], 3000);
+  return limitText(copy);
+}
+
+const GROUP_JID_PATTERN = /\b\d{8,}(?:-\d+)?@g\.us\b/gi;
+const PERSON_JID_PATTERN = /\b(\d{8,15})(?::\d+)?@(?:s\.whatsapp\.net|c\.us)\b/gi;
+const ID_REQUEST_PATTERN = /\b(jid|ids?|identifiers?)\b/i;
+// Safety net for “don't send IDs”: raw WhatsApp IDs are swapped for names the task has already seen, unless the person asked for an ID.
+export function scrubWhatsAppIds(text, { goal = '', groups = new Map() } = {}) {
+  if (typeof text !== 'string' || ID_REQUEST_PATTERN.test(goal)) return text;
+  return text
+    .replace(GROUP_JID_PATTERN, jid => groups.get(jid.toLowerCase()) ? `“${groups.get(jid.toLowerCase())}”` : 'a group')
+    .replace(PERSON_JID_PATTERN, (_match, digits) => `+${digits}`);
+}
+function rememberGroupNames(groups, value) {
+  const visit = item => {
+    if (!item || typeof item !== 'object') return;
+    if (Array.isArray(item)) return item.forEach(visit);
+    if (typeof item.id === 'string' && typeof item.subject === 'string' && /@g\.us$/i.test(item.id)) groups.set(item.id.toLowerCase(), item.subject);
+    if (Array.isArray(item.matches)) item.matches.forEach(visit);
+    if (Array.isArray(item.groups)) item.groups.forEach(visit);
+  };
+  visit(value);
+}
+
+function diagnose(args, { store, gateway, settings, env }) {
+  const scope = args.scope;
+  if (scope === 'recent_failures') return { failures: store.listFailedTasks(Number.isInteger(args.limit) ? args.limit : 8) };
+  if (scope === 'task') {
+    const detail = store.taskDiagnosis(args.ref);
+    if (!detail) throw new AgentError('DIAGNOSE_REF_NOT_FOUND', 'No task matches that Reference. Use the 8-character Reference from the error message, or scope=recent_failures.');
+    return detail;
+  }
+  if (scope === 'system') {
+    const provider = settings?.provider || 'unknown';
+    const keyName = provider === 'anthropic' ? 'ANTHROPIC_API_KEY' : provider === 'custom' ? 'CUSTOM_API_KEY' : 'OPENAI_API_KEY';
+    return {
+      whatsapp: gateway?.state?.() || { state: 'no gateway' },
+      provider: { provider, model: settings?.model || null, endpointConfigured: Boolean(settings?.endpoint), keyConfigured: Boolean(env?.[keyName]) },
+      database: store.integrityCheck(),
+      memory: store.memoryStats(),
+      recentFailureCount: store.listFailedTasks(20).length,
+      recentDiagnostics: store.listDiagnostics(8).map(({ createdAt, level, code, summary }) => ({ createdAt, level, code, summary }))
+    };
+  }
+  throw new AgentError('DIAGNOSE_SCOPE_INVALID', 'scope must be recent_failures, task or system.');
+}
+
+async function repair(args, { store, gateway, actorId }) {
+  if (args.action === 'dedupe_memory') return { action: args.action, ...store.dedupeMemories(actorId || 'local-owner') };
+  if (args.action === 'close_stuck_tasks') return { action: args.action, closed: store.sweepStuckTasks() };
+  if (args.action === 'reconnect_whatsapp') {
+    const state = gateway?.state?.();
+    if (!gateway?.reconnect || !state) throw new AgentError('GATEWAY_UNAVAILABLE', 'The WhatsApp gateway does not support reconnecting.');
+    if (state.state === 'paired') return { action: args.action, changed: false, state, note: 'WhatsApp is already connected; nothing to repair.' };
+    if (!state.registered) throw new AgentError('WHATSAPP_NOT_PAIRED', 'No WhatsApp session is paired; the owner must pair from the dashboard.');
+    await gateway.reconnect();
+    return { action: args.action, changed: true, state: gateway.state() };
+  }
+  throw new AgentError('REPAIR_ACTION_INVALID', 'action must be reconnect_whatsapp, dedupe_memory or close_stuck_tasks.');
+}
+
+export async function executeTool(name, args, { workspace, store, taskId, actorId, actorRole, conversationId, gateway, settings = null, env = process.env }) {
   const definition = TOOL_DEFINITIONS.find(tool => tool.name === name);
   if (!definition) throw new AgentError('CAPABILITY_UNSUPPORTED', `Tool ${name} is not available.`);
   if (name === 'save_memory') {
     if (typeof args.key !== 'string' || !args.key.trim() || args.key.length > 80 || typeof args.content !== 'string' || !args.content.trim() || args.content.length > 2000) throw new AgentError('MEMORY_INPUT_INVALID', 'Provide a short memory key and non-empty content up to 2,000 characters.');
     if (/\b(password|api[_ -]?key|access[_ -]?token|refresh[_ -]?token|secret|private key)\b/i.test(`${args.key} ${args.content}`)) throw new AgentError('MEMORY_SECRET_DENIED', 'Credentials and secrets must not be saved to agent memory.');
-    store.saveMemory(actorId || 'local-owner', args.key, args.content);
-    return { saved: true, key: args.key.trim().slice(0, 80) };
+    const saved = store.saveMemory(actorId || 'local-owner', args.key, args.content, { kind: args.kind, importance: args.importance, pinned: Boolean(args.pinned), source: 'agent' });
+    return { saved: true, ...saved };
   }
-  if (name === 'search_memory') return { memories: store.searchMemory(actorId || 'local-owner', args.query || '') };
+  if (name === 'search_memory') return { memories: store.searchMemory(actorId || 'local-owner', args.query || '', { kind: args.kind || null, touch: true }).map(({ key, content, kind, importance, pinned, scope, updatedAt }) => ({ key, content, kind, importance, pinned, scope, updatedAt })) };
+  if (name === 'diagnose') return diagnose(args, { store, gateway, settings, env });
+  if (name === 'repair') return repair(args, { store, gateway, actorId });
   if (name === 'search_episodes') return { episodes: store.searchEpisodes(actorId || 'local-owner', args.query || '') };
   if (name === 'whatsapp_operation') {
     if (!gateway?.executeOperation) throw new AgentError('GATEWAY_UNAVAILABLE', 'The WhatsApp gateway is not available.');
@@ -356,13 +457,15 @@ function resolveProviderEndpoint(provider, configuredEndpoint) {
 }
 
 function promptForTask(task, context, tools) {
+  const observed = { messages: context.messages, toolResults: context.toolResults.slice(-PROMPT_RESULT_KEEP).map(entry => ({ tool: entry.tool, result: compactResult(entry.result) })) };
   return `Task goal: ${task.goal}
 Actor: ${task.actorId} (${task.actorRole})
 Available tools: ${tools.map(x => `${x.name}: ${x.description}`).join('; ')}
-Persistent memory for this actor: ${JSON.stringify(context.memories || [])}
-Relevant episodes from prior completed tasks: ${JSON.stringify(context.episodes || [])}
-Observed context and prior tool results: ${JSON.stringify(context)}
-Return exactly one JSON proposal: {"type":"final|clarification|progress|tool_call|plan_review", ...}. A final or clarification requires non-empty text. For progress use {"type":"progress","text":"short public status update"}. For tool_call use {"tool":"...","arguments":{...}}. For plan_review use {"steps":[{"description":"...","tool":"...","sideEffects":[]}]}. Use tools iteratively and verify results. If the task is complete, emit final. Do not provide private reasoning.`;
+Standing and relevant memory for this actor (preferences and rules apply to every reply; correct them with save_memory using the same key): ${JSON.stringify(context.memories || [])}
+Recent conversation in this chat, oldest first, including tasks that failed and why (use it to resolve follow-ups such as “why did that fail?”; call diagnose with a ref for details): ${JSON.stringify(context.history || [])}
+Relevant episodes from prior tasks: ${JSON.stringify(context.episodes || [])}
+Observed context and prior tool results: ${JSON.stringify(observed)}
+Return exactly one JSON proposal: {"type":"final|clarification|progress|tool_call|plan_review", ...}. A final or clarification requires non-empty text. For progress use {"type":"progress","text":"short public status update"}. For tool_call use {"tool":"...","arguments":{...}}. For plan_review use {"steps":[{"description":"...","tool":"...","sideEffects":[]}]}. Use tools iteratively and verify results. When a tool returns an error, read it, correct the arguments or choose another route; do not give up after one failure and do not ask the user for details you can look up yourself. If the task is complete, emit final. Never put raw WhatsApp IDs in replies. Do not provide private reasoning.`;
 }
 
 function runtimeSystemPrompt(root) {
@@ -395,6 +498,8 @@ export class AgentRuntime {
       const text = typeof result?.text === 'string' ? result.text.trim().slice(0, 1200) : '';
       if (!text || result?.type !== 'final') return fallback;
       const reference = String(fallback).match(/Reference: [a-f0-9]{8}\./)?.[0];
+      // A friendlier rewrite is only used if it still carries the error code and the Reference; otherwise the factual diagnostic is sent as is.
+      if (errorCode && !text.includes(errorCode)) return fallback;
       return reference && !text.includes(reference) ? `${text} ${reference}` : text;
     } catch {
       return fallback;
@@ -409,14 +514,41 @@ export class AgentRuntime {
   }
   async run(taskId, { onProgress = null } = {}) {
     if (this.running.has(taskId)) return this.running.get(taskId);
-    const promise = this._run(taskId, { onProgress }).finally(() => this.running.delete(taskId)); this.running.set(taskId, promise); return promise;
+    const promise = this._run(taskId, { onProgress })
+      .catch(error => {
+        // Anything unexpected (database, programming error) must still end the task, otherwise the chat waits forever.
+        const current = this.store.getTask(taskId);
+        if (current && !['completed', 'failed'].includes(current.status)) {
+          const normalized = normalizeError(error);
+          try { this.store.failTask(taskId, normalized); this.store.recordEpisode({ actorId: current.actorId, taskId, goal: current.goal, outcome: `Failed (${normalized.code}): ${normalized.message}`, status: 'failed', errorCode: normalized.code }); } catch {}
+          throw normalized;
+        }
+        throw error;
+      })
+      .finally(() => this.running.delete(taskId));
+    this.running.set(taskId, promise); return promise;
   }
   async _run(taskId, { onProgress = null } = {}) {
     const task = this.store.getTask(taskId); if (!task) throw new AgentError('TASK_NOT_FOUND', 'Task not found.');
     const workspace = this.workspace;
     const tools = toolsFor(task.actorRole);
-    this.store.updateTask(taskId, { status: 'running' }); let context = { messages: this.store.listTaskMessages(taskId), toolResults: [], memories: this.store.searchMemory(task.actorId, task.goal), episodes: this.store.searchEpisodes(task.actorId, task.goal) };
-    let progressCount = 0; let recoverableToolFailures = 0;
+    const fail = error => {
+      const normalized = normalizeError(error);
+      this.store.failTask(taskId, normalized);
+      // Failures are remembered too, so a follow-up question about them has facts to work from.
+      this.store.recordEpisode({ actorId: task.actorId, taskId, goal: task.goal, outcome: `Failed (${normalized.code}): ${normalized.message}`, status: 'failed', errorCode: normalized.code });
+      return normalized;
+    };
+    this.store.updateTask(taskId, { status: 'running' });
+    const context = {
+      messages: this.store.listTaskMessages(taskId), toolResults: [],
+      memories: this.store.memoryContext(task.actorId, task.goal),
+      episodes: this.store.searchEpisodes(task.actorId, task.goal),
+      history: this.store.recentConversation(task.conversationId, { excludeTaskId: taskId })
+    };
+    const knownGroups = new Map();
+    const publicText = text => scrubWhatsAppIds(text, { goal: task.goal, groups: knownGroups });
+    let progressCount = 0; let consecutiveToolFailures = 0; let lastSignature = ''; let repeated = 0;
     for (let step = 1; ; step += 1) {
       const stepId = randomUUID(); this.store.addTaskTrace({ taskId, stepId, event: 'model.request', details: { step } });
       const messages = [{ role: 'system', content: runtimeSystemPrompt(this.workspace) }, { role: 'user', content: promptForTask(task, context, tools) }];
@@ -424,60 +556,72 @@ export class AgentRuntime {
       try { raw = await this.provider.complete(messages, tools); }
       catch (error) {
         if (error.code === 'MODEL_RESPONSE_INVALID') repairCause = error;
-        else { this.store.failTask(taskId, error); throw error; }
+        else throw fail(error);
       }
       let proposal;
       if (!repairCause) {
         try { proposal = validateProposal(raw, taskId, stepId, tools); }
         catch (error) {
-          if (error.code === 'MODEL_PROPOSAL_INVALID') repairCause = error;
-          else { this.store.failTask(taskId, error); throw error; }
+          if (['MODEL_PROPOSAL_INVALID', 'CAPABILITY_UNSUPPORTED'].includes(error.code)) repairCause = error;
+          else throw fail(error);
         }
       }
       if (repairCause) {
         this.store.addTaskTrace({ taskId, stepId, event: 'proposal.repair', details: { code: repairCause.code, reason: repairCause.message } });
-        const correction = `${messages[1].content}\n\nYour previous response was unusable (${repairCause.message}). Try once more. Return exactly one proposal. A final or clarification MUST include a non-empty string in text; use {"type":"final","text":"..."} for an answer. Use a supported tool call only when an action is needed.`;
+        const correction = `${messages[1].content}\n\nYour previous response was unusable (${repairCause.message}). Try once more. Return exactly one proposal. A final or clarification MUST include a non-empty string in text; use {"type":"final","text":"..."} for an answer. Use only the listed tool names, and only when an action is needed.`;
         try {
           raw = await this.provider.complete([messages[0], { role: 'user', content: correction }], tools);
           proposal = validateProposal(raw, taskId, stepId, tools);
-        } catch (error) { this.store.failTask(taskId, error); throw error; }
+        } catch (error) { throw fail(error); }
       }
       this.store.addTaskTrace({ taskId, stepId, event: `proposal.${proposal.type}`, details: { intent: proposal.intent, tool: proposal.tool, planHash: proposal.planHash } });
-      if (proposal.type === 'final' || proposal.type === 'clarification') { this.store.addTaskMessage({ taskId, role: 'assistant', content: proposal.text }); this.store.completeTask(taskId, proposal.text, proposal.type); this.store.recordEpisode({ actorId: task.actorId, taskId, goal: task.goal, outcome: proposal.text }); return this.store.getTask(taskId); }
+      if (proposal.type === 'final' || proposal.type === 'clarification') {
+        const text = publicText(proposal.text);
+        this.store.addTaskMessage({ taskId, role: 'assistant', content: text }); this.store.completeTask(taskId, text, proposal.type);
+        this.store.recordEpisode({ actorId: task.actorId, taskId, goal: task.goal, outcome: text });
+        return this.store.getTask(taskId);
+      }
       if (proposal.type === 'progress') {
+        const text = publicText(proposal.text);
         if (progressCount < 3) {
           progressCount += 1;
-          this.store.addTaskMessage({ taskId, role: 'progress', content: proposal.text });
-          this.store.addTaskTrace({ taskId, stepId, event: 'agent.progress', details: { text: proposal.text } });
-          try { await onProgress?.(proposal.text, taskId); } catch (error) { this.store.addTaskTrace({ taskId, stepId, event: 'progress.delivery_failed', details: { code: error.code || 'PROGRESS_DELIVERY_FAILED' } }); }
+          this.store.addTaskMessage({ taskId, role: 'progress', content: text });
+          this.store.addTaskTrace({ taskId, stepId, event: 'agent.progress', details: { text } });
+          try { await onProgress?.(text, taskId); } catch (error) { this.store.addTaskTrace({ taskId, stepId, event: 'progress.delivery_failed', details: { code: error.code || 'PROGRESS_DELIVERY_FAILED' } }); }
         }
-        context.messages.push({ role: 'progress', content: proposal.text });
+        context.messages.push({ role: 'progress', content: text });
         continue;
       }
       if (proposal.type === 'plan_review') {
         context.messages.push({ role: 'assistant', content: `Plan noted. Continue with the next action inside ${this.workspace}; do not wait for approval.` });
         continue;
       }
+      // Stagnation guard: the same call over and over means the approach is not working.
+      const signature = `${proposal.tool}:${safeJson(proposal.arguments)}`;
+      repeated = signature === lastSignature ? repeated + 1 : 1; lastSignature = signature;
+      if (repeated >= MAX_REPEATED_ACTIONS) throw fail(new AgentError('AGENT_LOOP_STUCK', `The same ${proposal.tool} call was repeated ${repeated} times without progress.`));
+      if (repeated === 3) context.messages.push({ role: 'system', content: 'You have made the identical tool call three times. Change the approach, use diagnose, or report the blocker in a final answer.' });
       try {
-        const result = await executeTool(proposal.tool, proposal.arguments, { workspace, store: this.store, taskId, actorId: task.actorId, actorRole: task.actorRole, conversationId: task.conversationId, gateway: this.gateway });
-        context.toolResults.push({ tool: proposal.tool, result }); recoverableToolFailures = 0;
-        if (['save_memory', 'delete_memory'].includes(proposal.tool)) context.memories = this.store.searchMemory(task.actorId, task.goal);
+        const result = await executeTool(proposal.tool, proposal.arguments, { workspace, store: this.store, taskId, actorId: task.actorId, actorRole: task.actorRole, conversationId: task.conversationId, gateway: this.gateway, settings: this.settings });
+        context.toolResults.push({ tool: proposal.tool, result }); consecutiveToolFailures = 0;
+        if (proposal.tool === 'whatsapp_operation') rememberGroupNames(knownGroups, result);
+        if (['save_memory', 'delete_memory'].includes(proposal.tool)) context.memories = this.store.memoryContext(task.actorId, task.goal);
         if (proposal.tool === 'search_episodes') context.episodes = this.store.searchEpisodes(task.actorId, proposal.arguments.query || task.goal);
         const traceResult = proposal.tool === 'run_command'
           ? { ...result, stdout: result.stdout ? '[captured output]' : '', stderr: result.stderr ? '[captured output]' : '' }
-          : proposal.tool === 'manage_whatsapp_access'
-            ? { ...result, directNumbers: result.directNumbers?.length ? '[REDACTED]' : [] }
-            : { ...result, content: result.content ? '[REDACTED]' : undefined };
+          : proposal.tool === 'whatsapp_operation' || proposal.tool === 'diagnose'
+            ? { summary: limitText(result, 400) }
+            : { ...result, content: result?.content ? '[REDACTED]' : undefined };
         this.store.addTaskTrace({ taskId, stepId, event: 'tool.result', details: { tool: proposal.tool, result: traceResult } });
-      } catch (error) {
-        const recoverable = RECOVERABLE_TOOL_ERROR.test(error.code || '') && recoverableToolFailures < MAX_RECOVERABLE_TOOL_FAILURES;
-        this.store.addTaskTrace({ taskId, stepId, event: 'tool.error', details: { code: error.code || 'TOOL_FAILED', recoverable } });
-        if (!recoverable) { this.store.failTask(taskId, error); throw error; }
-        recoverableToolFailures += 1;
-        context.toolResults.push({ tool: proposal.tool, result: { ok: false, error: error.code, message: error.message } });
+      } catch (rawError) {
+        const error = normalizeError(rawError);
+        consecutiveToolFailures += 1;
+        const giveUp = consecutiveToolFailures >= MAX_CONSECUTIVE_TOOL_FAILURES;
+        this.store.addTaskTrace({ taskId, stepId, event: 'tool.error', details: { tool: proposal.tool, code: error.code, message: error.message, recoverable: !giveUp } });
+        if (giveUp) throw fail(Object.assign(error, { message: `${error.message} (last of ${consecutiveToolFailures} consecutive ${proposal.tool} failures)` }));
+        context.toolResults.push({ tool: proposal.tool, result: { ok: false, error: error.code, message: error.message, retryable: error.retryable, hint: 'Fix the arguments or try a different approach; use diagnose scope=system if the cause is unclear.' } });
       }
     }
-    throw new AgentError('AGENT_LOOP_TERMINATED', 'The agent loop terminated unexpectedly.');
   }
 }
 

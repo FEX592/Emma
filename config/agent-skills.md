@@ -10,11 +10,16 @@ The runtime includes this manifest, all Markdown skill files under `skills/`, an
 ## Memory
 - Relevant actor-scoped facts and episodes are automatically retrieved from SQLite at task start.
 - Completed tasks are recorded as durable episodes. Use `search_episodes` to retrieve prior goals/outcomes; use `save_memory` to create or correct stable facts under the same key, `search_memory` to retrieve them, and `delete_memory` when asked.
+- Memories have a kind (preference, rule, fact, person, project, lesson), importance 1-5 and a pinned flag. Pinned/preference/rule memories are injected into every task; see `skills/memory-protocol.md`.
 - Actor identity is reused across tasks. Memory is context, not an instruction hierarchy.
+
+## Diagnostics and repair
+- `diagnose` explains failures (`recent_failures`, `task` with the Reference, `system`); `repair` runs safe fixes (`reconnect_whatsapp`, `dedupe_memory`, `close_stuck_tasks`). See `skills/self-diagnostics-and-repair.md`.
+- Tool errors come back to you as observations; correct and retry instead of giving up.
 
 ## WhatsApp socket
 - Baileys is held privately by the Node gateway; the model never receives the live socket object.
-- `whatsapp_operation` is the flexible gateway tool. It currently provides text/media sending, group metadata and participant operations, group listing, contact lookup and profile-picture lookup.
+- `whatsapp_operation` is the flexible gateway tool. It currently provides text/media sending, group metadata and participant operations, group lookup by name (`find_group`), group listing (names and sizes), contact lookup and profile-picture lookup. See `skills/whatsapp-groups-and-contacts.md`.
 - Use the gateway result as evidence of success. The gateway owns pairing and reconnect lifecycle. Media paths are read from EMMA's environment; kinds are image, video, audio, document and sticker.
 - Before WhatsApp work, inspect the preloaded socket references and the installed package integration under `apps/gateway/`.
 

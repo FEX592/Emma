@@ -119,8 +119,11 @@ test('gateway advertises and dispatches supported media, contact and group opera
   assert.deepEqual(Buffer.from(fixture.socket.sent.at(-1).content.image), Buffer.from([1,2,3]));
   assert.equal(fixture.socket.sent.at(-1).content.caption, 'Look');
   assert.deepEqual(await fixture.adapter.executeOperation({ operation:'sendMessage', socketArgs:['123@s.whatsapp.net', { text:'via generic socket method' }] }), { key:{ id:'outbound-1', remoteJid:'123@s.whatsapp.net' }, content:{ text:'via generic socket method' } });
-  assert.deepEqual(await fixture.adapter.executeOperation({ operation:'group_metadata', jid:'group@g.us' }), { id:'group@g.us', subject:'Test group' });
-  assert.deepEqual(await fixture.adapter.executeOperation({ operation:'list_groups' }), [{ id:'group@g.us', subject:'Test group', participants:[{ id:'123@s.whatsapp.net', admin:'admin' }] }]);
+  assert.deepEqual(await fixture.adapter.executeOperation({ operation:'group_metadata', jid:'group@g.us' }), { id:'group@g.us', subject:'Test group', description:null, owner:null, size:0, announceOnly:false, participants:[], participantsTruncated:false });
+  const listed = await fixture.adapter.executeOperation({ operation:'list_groups' });
+  assert.deepEqual(listed.groups, [{ id:'group@g.us', subject:'Test group', size:1 }]);
+  assert.equal(listed.total, 1);
+  assert.equal(JSON.stringify(listed).includes('123@s.whatsapp.net'), false, 'list_groups must not dump participant ids');
   assert.deepEqual(await fixture.adapter.executeOperation({ operation:'contact_lookup', numbers:['12345678'] }), [{ jid:'12345678', exists:true }]);
   assert.deepEqual(await fixture.adapter.executeOperation({ operation:'profile_picture', jid:'123@s.whatsapp.net' }), { url:'https://example.test/123@s.whatsapp.net.jpg' });
   assert.deepEqual(await fixture.adapter.executeOperation({ operation:'group_participants', jid:'group@g.us', numbers:['12345678'], participantAction:'add' }), { jid:'group@g.us', participants:['12345678'], action:'add' });

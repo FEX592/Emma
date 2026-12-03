@@ -129,7 +129,24 @@ export class BaileysAdapter {
     return [...new Set(['discover', 'send_text', 'send_media', ...names])].sort();
   }
 
-  async executeOperation({ operation, jid, text, mediaType, path, caption = '', filename, mimetype, numbers, participantAction, socketArgs = [] } = {}) {
+  normalizeName(value) { return String(value || '').toLowerCase().normalize('NFKD').replace(/[^\p{L}\p{N}]+/gu, ' ').trim(); }
+
+  // One cached, retried fetch of every group: WhatsApp rate-limits this call, and the agent used to repeat it for each question.
+  async fetchGroups({ fresh = false } = {}) {
+    if (!fresh && this.groupCache && Date.now() - this.groupCache.at < 60_000) return this.groupCache.groups;
+    let groups;
+    try { groups = await this.sock.groupFetchAllParticipating(); }
+    catch (error) {
+      if (!/rate-overlimit|too many/i.test(String(error?.message))) throw error;
+      await new Promise(resolve => setTimeout(resolve, 1500));
+      groups = await this.sock.groupFetchAllParticipating();
+    }
+    const list = Object.values(groups || {}).map(group => ({ id: group.id, subject: group.subject || '', size: group.participants?.length || 0 }));
+    this.groupCache = { at: Date.now(), groups: list };
+    return list;
+  }
+
+  async executeOperation({ operation, jid, text, mediaType, path, caption = '', filename, mimetype, numbers, participantAction, socketArgs = [], query, limit } = {}) {
     if (!this.sock || this.status !== 'paired') throw Object.assign(new Error('Baileys session is not connected.'), { code: 'SESSION_NOT_PAIRED' });
     const requireJid = () => { if (typeof jid !== 'string' || !jid.includes('@')) throw Object.assign(new Error('A WhatsApp JID is required.'), { code: 'WHATSAPP_JID_INVALID' }); return jid; };
     if (operation === 'discover') return this.capabilities();
@@ -146,10 +163,29 @@ export class BaileysAdapter {
       const sent = await this.sock.sendMessage(jid, content);
       return { messageId: sent?.key?.id || null, accepted: true, mediaType };
     }
-    if (operation === 'group_metadata') return this.sock.groupMetadata(requireJid());
+    if (operation === 'group_metadata') {
+      const meta = await this.sock.groupMetadata(requireJid());
+      const participants = (meta?.participants || []).map(participant => ({ id: participant.id, admin: participant.admin || null }));
+      return { id: meta?.id, subject: meta?.subject, description: meta?.desc || null, owner: meta?.owner || null, size: participants.length, announceOnly: Boolean(meta?.announce), participants: participants.slice(0, 50), participantsTruncated: participants.length > 50 };
+    }
     if (operation === 'list_groups') {
-      const groups = await this.sock.groupFetchAllParticipating();
-      return Object.values(groups || {}).map(group => ({ id: group.id, subject: group.subject, participants: group.participants?.map(participant => ({ id: participant.id, admin: participant.admin || null })) || [] }));
+      const all = await this.fetchGroups();
+      const needle = this.normalizeName(query);
+      const filtered = needle ? all.filter(group => this.normalizeName(group.subject).includes(needle)) : all;
+      const cap = Math.max(1, Math.min(50, Number.isInteger(limit) ? limit : 30));
+      return { total: all.length, shown: Math.min(cap, filtered.length), groups: filtered.slice(0, cap), note: 'Refer to groups by subject; do not show IDs to the user.' };
+    }
+    if (operation === 'find_group') {
+      const needle = this.normalizeName(query);
+      if (!needle) throw Object.assign(new Error('Provide the group name to look for in query.'), { code: 'WHATSAPP_QUERY_REQUIRED' });
+      const words = needle.split(' ').filter(Boolean);
+      const scored = (await this.fetchGroups()).map(group => {
+        const name = this.normalizeName(group.subject);
+        const overlap = words.filter(word => name.includes(word)).length / words.length;
+        const score = name === needle ? 100 : name.startsWith(needle) ? 90 : name.includes(needle) ? 80 : overlap >= 0.5 ? Math.round(overlap * 60) : 0;
+        return { ...group, score };
+      }).filter(group => group.score > 0).sort((a, b) => b.score - a.score).slice(0, Math.max(1, Math.min(10, Number.isInteger(limit) ? limit : 5)));
+      return { query, matches: scored, note: scored.length ? 'Use the matching group\'s id as jid for later operations; do not show IDs to the user.' : 'No group name matched. The account may not be a member, or the name differs; try list_groups with a shorter query.' };
     }
     if (operation === 'contact_lookup') {
       const values = Array.isArray(numbers) ? numbers : typeof numbers === 'string' ? [numbers] : [];

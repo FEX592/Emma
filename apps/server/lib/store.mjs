@@ -3,15 +3,27 @@ import { dirname } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { redact } from './security.mjs';
 
+const STOP_WORDS = new Set(['the','and','for','with','that','this','from','into','then','please','emma','about','what','when','where','how','can','could','would','should','have','has','was','are','you','your','why','did','does','not','but','all','any','get','got','just','also']);
+// Light stemming so "groups"/"grouped"/"grouping" all match "group".
+function stem(term) {
+  let value = term;
+  if (value.length > 5) value = value.replace(/(ing|ed)$/, '');
+  if (value.length > 4 && value.endsWith('es')) return value.slice(0, -2);
+  return value.length > 3 && value.endsWith('s') && !value.endsWith('ss') ? value.slice(0, -1) : value;
+}
 function searchTerms(query) {
-  return [...new Set(String(query || '').toLowerCase().match(/[\p{L}\p{N}]{2,}/gu) || [])]
-    .filter(term => !['the','and','for','with','that','this','from','into','then','please','emma','about','what','when','where','how','can','could','would','should','have','has','was','are','you','your'].includes(term));
+  return [...new Set((String(query || '').toLowerCase().match(/[\p{L}\p{N}]{2,}/gu) || []).filter(term => !STOP_WORDS.has(term)).map(stem))];
 }
 function relevance(text, terms) {
   if (!terms.length) return 0;
   const value = text.toLowerCase();
   return terms.reduce((score, term) => score + (value.includes(term) ? Math.min(5, 1 + term.length / 8) : 0), 0);
 }
+function normalizeText(text) { return String(text || '').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim(); }
+function recencyBonus(iso) { const days = Math.max(0, (Date.now() - (Date.parse(iso) || 0)) / 86_400_000); return Math.pow(0.5, days / 30); }
+
+export const MEMORY_KINDS = ['preference', 'rule', 'fact', 'person', 'project', 'lesson'];
+export const GLOBAL_ACTOR = 'global';
 
 export class Store {
   constructor(dbPath) {
@@ -102,8 +114,35 @@ export class Store {
       INSERT OR IGNORE INTO pairing_state(singleton,state,mode,updated_at,session_hint,last_error_code)
       VALUES (1,'unpaired','baileys',datetime('now'),'No WhatsApp session is paired.',NULL);
     `);
+    this.migrate();
     await chmod(this.dbPath, 0o600).catch(() => {});
     return this;
+  }
+
+  // Additive, idempotent migrations: existing databases keep their data and gain the richer memory schema.
+  ensureColumns(table, columns) {
+    const existing = new Set(this.db.prepare(`PRAGMA table_info(${table})`).all().map(column => column.name));
+    for (const [name, definition] of Object.entries(columns)) if (!existing.has(name)) this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${name} ${definition}`);
+  }
+
+  migrate() {
+    this.ensureColumns('agent_memory', {
+      kind: "TEXT NOT NULL DEFAULT 'fact'",
+      importance: 'INTEGER NOT NULL DEFAULT 3',
+      pinned: 'INTEGER NOT NULL DEFAULT 0',
+      source: "TEXT NOT NULL DEFAULT 'agent'",
+      created_at: 'TEXT',
+      last_used_at: 'TEXT',
+      use_count: 'INTEGER NOT NULL DEFAULT 0'
+    });
+    this.db.exec("UPDATE agent_memory SET created_at = updated_at WHERE created_at IS NULL");
+    this.ensureColumns('agent_episodes', { status: "TEXT NOT NULL DEFAULT 'completed'", error_code: 'TEXT' });
+    this.db.exec(`
+      CREATE INDEX IF NOT EXISTS agent_memory_actor_kind ON agent_memory(actor_id, kind);
+      CREATE INDEX IF NOT EXISTS tasks_conversation_created ON tasks(conversation_id, created_at DESC);
+      CREATE INDEX IF NOT EXISTS tasks_status ON tasks(status);
+      CREATE INDEX IF NOT EXISTS task_traces_task_created ON task_traces(task_id, created_at);
+    `);
   }
 
   getSetting(key) {
@@ -196,28 +235,94 @@ export class Store {
   addTaskTrace({ taskId, stepId = null, event, details = {} }) { this.db.prepare(`INSERT INTO task_traces(id,task_id,step_id,event,details_json,created_at) VALUES(?,?,?,?,?,?)`).run(crypto.randomUUID(), taskId, stepId, event, JSON.stringify(Object.fromEntries(Object.entries(details).map(([k, v]) => [redact(k), redact(v)]))), new Date().toISOString()); }
   listTaskTraces(taskId) { return this.db.prepare(`SELECT id,step_id AS stepId,event,details_json AS detailsJson,created_at AS createdAt FROM task_traces WHERE task_id=? ORDER BY created_at ASC LIMIT 200`).all(taskId).map(row => ({ ...row, details: JSON.parse(row.detailsJson), detailsJson: undefined })); }
 
-  saveMemory(actorId, key, content) {
-    this.db.prepare(`INSERT INTO agent_memory(actor_id,memory_key,content,updated_at) VALUES(?,?,?,?)
-      ON CONFLICT(actor_id,memory_key) DO UPDATE SET content=excluded.content,updated_at=excluded.updated_at`)
-      .run(String(actorId).slice(0, 160), String(key).trim().slice(0, 80), redact(content), new Date().toISOString());
+  saveMemory(actorId, key, content, { kind = 'fact', importance = 3, pinned = false, source = 'agent' } = {}) {
+    const actor = String(actorId).slice(0, 160); const cleanKey = String(key).trim().slice(0, 80); const text = redact(content);
+    const safeKind = MEMORY_KINDS.includes(kind) ? kind : 'fact';
+    const safeImportance = Math.max(1, Math.min(5, Number.isInteger(importance) ? importance : 3));
+    const now = new Date().toISOString();
+    // Same fact under a different key: update that record instead of storing a near-duplicate.
+    const duplicate = this.db.prepare('SELECT memory_key AS key FROM agent_memory WHERE actor_id=? AND memory_key<>?').all(actor, cleanKey)
+      .find(row => normalizeText(this.db.prepare('SELECT content FROM agent_memory WHERE actor_id=? AND memory_key=?').get(actor, row.key)?.content) === normalizeText(text));
+    const targetKey = duplicate?.key || cleanKey;
+    this.db.prepare(`INSERT INTO agent_memory(actor_id,memory_key,content,updated_at,kind,importance,pinned,source,created_at) VALUES(?,?,?,?,?,?,?,?,?)
+      ON CONFLICT(actor_id,memory_key) DO UPDATE SET content=excluded.content,updated_at=excluded.updated_at,kind=excluded.kind,importance=excluded.importance,pinned=excluded.pinned,source=excluded.source`)
+      .run(actor, targetKey, text, now, safeKind, safeImportance, pinned ? 1 : 0, source, now);
+    return { key: targetKey, merged: Boolean(duplicate), kind: safeKind, importance: safeImportance, pinned: Boolean(pinned) };
   }
 
-  searchMemory(actorId, query = '') {
-    const rows = this.db.prepare('SELECT memory_key AS key,content,updated_at AS updatedAt FROM agent_memory WHERE actor_id=?').all(String(actorId).slice(0, 160));
+  memoryRows(actorId) {
+    const actor = String(actorId).slice(0, 160);
+    return this.db.prepare(`SELECT actor_id AS actorId,memory_key AS key,content,kind,importance,pinned,source,updated_at AS updatedAt,last_used_at AS lastUsedAt,use_count AS useCount
+      FROM agent_memory WHERE actor_id IN (?,?)`).all(actor, GLOBAL_ACTOR).map(row => ({ ...row, pinned: Boolean(row.pinned), scope: row.actorId === GLOBAL_ACTOR ? 'global' : 'actor' }));
+  }
+
+  // Standing preferences, rules, pinned items and important lessons: injected into every task whether or not the words overlap the request.
+  coreMemories(actorId, limit = 12) {
+    return this.memoryRows(actorId)
+      .filter(row => row.pinned || row.kind === 'preference' || row.kind === 'rule' || (row.kind === 'lesson' && row.importance >= 4))
+      .sort((a, b) => Number(b.pinned) - Number(a.pinned) || b.importance - a.importance || (Date.parse(b.updatedAt) || 0) - (Date.parse(a.updatedAt) || 0))
+      .slice(0, limit);
+  }
+
+  searchMemory(actorId, query = '', { limit = 20, kind = null, touch = false } = {}) {
     const terms = searchTerms(query);
-    return rows.map(row => ({ row, score: relevance(`${row.key} ${row.content}`, terms), time: Date.parse(row.updatedAt) || 0 }))
-      .filter(item => !terms.length || item.score > 0).sort((a, b) => b.score - a.score || b.time - a.time)
-      .slice(0, 20).map(item => item.row);
+    const ranked = this.memoryRows(actorId).filter(row => !kind || row.kind === kind)
+      .map(row => {
+        const match = relevance(`${row.key} ${row.content} ${row.kind}`, terms);
+        const weight = row.importance * 0.4 + (row.pinned ? 3 : 0) + recencyBonus(row.updatedAt) + Math.min(1, row.useCount / 10);
+        return { row, match, score: (terms.length ? match * 2 : 0) + weight };
+      })
+      .filter(item => !terms.length || item.match > 0)
+      .sort((a, b) => b.score - a.score)
+      .slice(0, Math.max(1, Math.min(50, limit))).map(item => item.row);
+    if (touch && ranked.length) this.touchMemories(ranked);
+    return ranked;
   }
 
-  recordEpisode({ actorId, taskId, goal, outcome }) {
-    this.db.prepare(`INSERT INTO agent_episodes(id,actor_id,task_id,goal,outcome,completed_at) VALUES(?,?,?,?,?,?)
-      ON CONFLICT(task_id) DO UPDATE SET actor_id=excluded.actor_id,goal=excluded.goal,outcome=excluded.outcome,completed_at=excluded.completed_at`)
-      .run(crypto.randomUUID(), String(actorId).slice(0, 160), taskId, redact(goal), redact(outcome), new Date().toISOString());
+  touchMemories(rows) {
+    const now = new Date().toISOString();
+    const statement = this.db.prepare('UPDATE agent_memory SET last_used_at=?, use_count=use_count+1 WHERE actor_id=? AND memory_key=?');
+    for (const row of rows) statement.run(now, row.actorId, row.key);
+  }
+
+  // Memory the task should start with: standing core memories first, then whatever matches the request, without duplicates.
+  memoryContext(actorId, goal = '') {
+    const core = this.coreMemories(actorId);
+    const seen = new Set(core.map(row => `${row.actorId}:${row.key}`));
+    const relevant = this.searchMemory(actorId, goal, { limit: 12 }).filter(row => !seen.has(`${row.actorId}:${row.key}`));
+    const all = [...core, ...relevant];
+    this.touchMemories(all);
+    return all.map(({ key, content, kind, importance, pinned, scope, updatedAt }) => ({ key, content, kind, importance, pinned, scope, updatedAt }));
+  }
+
+  memoryStats(actorId = null) {
+    const rows = actorId ? this.memoryRows(actorId) : this.db.prepare('SELECT actor_id AS actorId,memory_key AS key,content,kind FROM agent_memory').all();
+    const byKind = {}; for (const row of rows) byKind[row.kind || 'fact'] = (byKind[row.kind || 'fact'] || 0) + 1;
+    return { total: rows.length, byKind };
+  }
+
+  // Repair: merge memories whose normalized content is identical (keeps the most important / pinned / newest).
+  dedupeMemories(actorId = null) {
+    const rows = this.db.prepare('SELECT actor_id AS actorId,memory_key AS key,content,importance,pinned,updated_at AS updatedAt FROM agent_memory' + (actorId ? ' WHERE actor_id=?' : '')).all(...(actorId ? [String(actorId).slice(0, 160)] : []));
+    const groups = new Map();
+    for (const row of rows) { const id = `${row.actorId}\u0000${normalizeText(row.content)}`; groups.set(id, [...(groups.get(id) || []), row]); }
+    let removed = 0;
+    for (const group of groups.values()) {
+      if (group.length < 2) continue;
+      group.sort((a, b) => b.pinned - a.pinned || b.importance - a.importance || (Date.parse(b.updatedAt) || 0) - (Date.parse(a.updatedAt) || 0));
+      for (const extra of group.slice(1)) { this.db.prepare('DELETE FROM agent_memory WHERE actor_id=? AND memory_key=?').run(extra.actorId, extra.key); removed += 1; }
+    }
+    return { removed };
+  }
+
+  recordEpisode({ actorId, taskId, goal, outcome, status = 'completed', errorCode = null }) {
+    this.db.prepare(`INSERT INTO agent_episodes(id,actor_id,task_id,goal,outcome,completed_at,status,error_code) VALUES(?,?,?,?,?,?,?,?)
+      ON CONFLICT(task_id) DO UPDATE SET actor_id=excluded.actor_id,goal=excluded.goal,outcome=excluded.outcome,completed_at=excluded.completed_at,status=excluded.status,error_code=excluded.error_code`)
+      .run(crypto.randomUUID(), String(actorId).slice(0, 160), taskId, redact(goal), redact(String(outcome).slice(0, 2000)), new Date().toISOString(), status, errorCode);
   }
 
   searchEpisodes(actorId, query = '', limit = 8) {
-    const rows = this.db.prepare('SELECT task_id AS taskId,goal,outcome,completed_at AS completedAt FROM agent_episodes WHERE actor_id=?')
+    const rows = this.db.prepare('SELECT task_id AS taskId,goal,outcome,completed_at AS completedAt,status,error_code AS errorCode FROM agent_episodes WHERE actor_id=?')
       .all(String(actorId).slice(0, 160));
     const terms = searchTerms(query);
     return rows.map(row => ({ row, score: relevance(`${row.goal} ${row.outcome}`, terms), time: Date.parse(row.completedAt) || 0 }))
@@ -225,9 +330,49 @@ export class Store {
       .slice(0, Math.max(1, Math.min(20, limit))).map(item => item.row);
   }
 
+  // The last few tasks in this chat, including failures and why they failed, so a follow-up like "why did it fail?" has something to work from.
+  recentConversation(conversationId, { limit = 6, excludeTaskId = null } = {}) {
+    const rows = this.db.prepare(`SELECT id,goal,status,result,error_code AS errorCode,created_at AS createdAt FROM tasks WHERE conversation_id=? AND id<>? ORDER BY created_at DESC LIMIT ?`)
+      .all(String(conversationId), excludeTaskId || '', Math.max(1, Math.min(20, limit))).reverse();
+    return rows.map(row => {
+      const failure = row.status === 'failed' ? this.getTaskFailure(row.id) : null;
+      return { ref: row.id.slice(0, 8), goal: String(row.goal).slice(0, 300), status: row.status, result: row.result ? String(row.result).slice(0, 400) : null, errorCode: row.errorCode, failureMessage: failure?.message?.slice(0, 300) || null, at: row.createdAt };
+    });
+  }
+
+  findTask(refOrId) {
+    const ref = String(refOrId || '').trim().toLowerCase().replace(/[^a-f0-9-]/g, '');
+    if (ref.length < 6) return null;
+    return this.db.prepare('SELECT id FROM tasks WHERE id LIKE ? ORDER BY created_at DESC LIMIT 1').get(`${ref}%`)?.id || null;
+  }
+
+  listFailedTasks(limit = 10) {
+    return this.db.prepare(`SELECT id,goal,error_code AS errorCode,updated_at AS updatedAt FROM tasks WHERE status='failed' ORDER BY updated_at DESC LIMIT ?`)
+      .all(Math.max(1, Math.min(50, limit))).map(row => ({ ref: row.id.slice(0, 8), goal: String(row.goal).slice(0, 200), errorCode: row.errorCode, at: row.updatedAt, failure: this.getTaskFailure(row.id) }));
+  }
+
+  taskDiagnosis(refOrId, traceLimit = 40) {
+    const id = this.findTask(refOrId); if (!id) return null;
+    const task = this.getTask(id);
+    const traces = this.listTaskTraces(id).slice(-traceLimit).map(trace => ({ event: trace.event, at: trace.createdAt, details: JSON.stringify(trace.details).slice(0, 500) }));
+    return { ref: id.slice(0, 8), goal: task.goal, status: task.status, errorCode: task.errorCode, failure: this.getTaskFailure(id), result: task.result ? String(task.result).slice(0, 500) : null, traces };
+  }
+
+  // Tasks left queued/running by a crash or restart can never finish; close them honestly so they do not look alive.
+  sweepStuckTasks() {
+    const stuck = this.db.prepare(`SELECT id FROM tasks WHERE status IN ('queued','running')`).all();
+    for (const { id } of stuck) this.failTask(id, Object.assign(new Error('EMMA restarted or crashed before this task finished.'), { code: 'TASK_INTERRUPTED' }));
+    return stuck.length;
+  }
+
+  integrityCheck() {
+    const result = this.db.prepare('PRAGMA integrity_check').all().map(row => Object.values(row)[0]);
+    return { ok: result.length === 1 && result[0] === 'ok', result: result.slice(0, 5) };
+  }
+
   deleteMemory(actorId, key) {
     return this.db.prepare('DELETE FROM agent_memory WHERE actor_id=? AND memory_key=?').run(String(actorId).slice(0, 160), String(key).trim().slice(0, 80)).changes > 0;
   }
 
-  close() { this.db?.close(); }
+  close() { try { this.db?.close(); } catch {} }
 }

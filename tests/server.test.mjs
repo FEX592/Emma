@@ -236,30 +236,59 @@ test('provider failures create a safe diagnostic visible to the local dashboard'
   assert.equal(calls, 1, 'an unavailable provider must not be called again to explain its own failure');
 });
 
-test('recoverable task failures are rewritten by the model with no tools', async t => {
+test('unknown tool requests get one correction instead of failing the task', async t => {
   let calls = 0;
-  let rewriteMessages;
-  let rewriteTools;
-  const agentProvider = { complete: async (messages, tools) => {
+  const agentProvider = { complete: async () => {
     calls += 1;
     if (calls === 1) return { type: 'tool_call', tool: 'not_a_tool', arguments: {} };
-    rewriteMessages = messages;
-    rewriteTools = tools;
-    return { type: 'final', text: 'I could not finish because that capability is unavailable. Please rephrase the request.' };
+    return { type: 'final', text: 'Done using the tools I actually have.' };
   } };
   const { call, adapter } = await serve(t, { agentProvider });
   const number = '15551234567';
   await call('/api/whatsapp/allowlist', { method: 'PUT', body: { numbers: [number] } });
   await adapter.receive({ senderJid: `${number}@s.whatsapp.net`, chatId: `${number}@s.whatsapp.net`, text: 'Please answer' });
   assert.equal(calls, 2);
+  assert.match(adapter.sent[0].text, /Done using the tools I actually have/);
+});
+
+test('exhausted tool failures are rewritten by the model with no tools and keep the real error code', async t => {
+  let calls = 0;
+  let rewriteMessages;
+  let rewriteTools;
+  const agentProvider = { complete: async (messages, tools) => {
+    calls += 1;
+    if (calls <= 4) return { type: 'tool_call', tool: 'read_file', arguments: { path: `/definitely/missing-${calls}` } };
+    rewriteMessages = messages;
+    rewriteTools = tools;
+    return { type: 'final', text: 'I could not finish because the file does not exist (WORKSPACE_NOT_FOUND).' };
+  } };
+  const { call, adapter } = await serve(t, { agentProvider });
+  const number = '15551234567';
+  await call('/api/whatsapp/allowlist', { method: 'PUT', body: { numbers: [number] } });
+  await adapter.receive({ senderJid: `${number}@s.whatsapp.net`, chatId: `${number}@s.whatsapp.net`, text: 'Please answer' });
+  assert.equal(calls, 5);
   assert.deepEqual(rewriteTools, []);
   assert.equal(rewriteMessages[0].role, 'system');
   assert.match(rewriteMessages[0].content, /## Preloaded skills and capability references/);
   assert.match(rewriteMessages[0].content, /## Preloaded socket reference/);
   assert.match(rewriteMessages[1].content, /Reference: [a-f0-9]{8}\./);
-  assert.match(adapter.sent[0].text, /I could not finish because that capability is unavailable/);
+  assert.match(adapter.sent[0].text, /I could not finish because the file does not exist/);
   assert.match(adapter.sent[0].text, /Reference: [a-f0-9]{8}\./);
-  assert.doesNotMatch(adapter.sent[0].text, /The requested tool is not available/);
+});
+
+test('a model rewrite that drops the error code is replaced by the factual diagnostic', async t => {
+  let calls = 0;
+  const agentProvider = { complete: async () => {
+    calls += 1;
+    if (calls <= 4) return { type: 'tool_call', tool: 'read_file', arguments: { path: `/definitely/missing-${calls}` } };
+    return { type: 'final', text: 'Something went wrong, sorry.' };
+  } };
+  const { call, adapter } = await serve(t, { agentProvider });
+  const number = '15551234567';
+  await call('/api/whatsapp/allowlist', { method: 'PUT', body: { numbers: [number] } });
+  await adapter.receive({ senderJid: `${number}@s.whatsapp.net`, chatId: `${number}@s.whatsapp.net`, text: 'Please answer' });
+  assert.match(adapter.sent[0].text, /WORKSPACE_NOT_FOUND|file was not found/i);
+  assert.doesNotMatch(adapter.sent[0].text, /Something went wrong, sorry/);
 });
 
 test('failure explanation is delivered even if the historical allowlist changes during generation', async t => {

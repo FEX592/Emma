@@ -257,7 +257,7 @@ test('all actor roles share the configured root and cannot traverse outside it',
   const created = await agent.createTask({ goal: 'Create notes.txt', actorId, actorRole: 'unknown-user' });
   for (let i = 0; i < 20 && store.getTask(created.id).status !== 'completed'; i += 1) await new Promise(resolve => setTimeout(resolve, 10));
   assert.equal(store.getTask(created.id).status, 'completed');
-  assert.deepEqual(offered.sort(), ['delete_memory', 'list_files', 'read_file', 'run_command', 'save_memory', 'search_episodes', 'search_memory', 'whatsapp_operation', 'write_file']);
+  assert.deepEqual(offered.sort(), ['delete_memory', 'diagnose', 'list_files', 'read_file', 'repair', 'run_command', 'save_memory', 'search_episodes', 'search_memory', 'whatsapp_operation', 'write_file']);
   assert.match(prompt, /Use tools iteratively/);
   assert.match(systemPrompt, new RegExp(join(home, 'workspace').replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
   assert.equal(await readFile(join(home, 'workspace', 'notes.txt'), 'utf8'), 'shared');
@@ -332,7 +332,7 @@ test('completed tasks become durable episodes and relevant episodes preload next
   const two = await agent.createTask({ goal: 'What forecast did I prepare for London?', actorId: 'shared-user' });
   for (let i=0; i<30 && !['completed','failed'].includes(store.getTask(two.id).status); i++) await new Promise(resolve => setTimeout(resolve,10));
   assert.equal(store.searchEpisodes('shared-user', 'weather')[0].taskId, one.id);
-  assert.match(prompts[1], /Relevant episodes from prior completed tasks/);
+  assert.match(prompts[1], /Relevant episodes from prior tasks/);
   assert.match(prompts[1], /Forecast saved for London/);
 });
 

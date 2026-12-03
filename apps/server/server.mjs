@@ -80,7 +80,7 @@ function formatFailureDetails(d = {}) {
   return parts.join(' · ').slice(0, 500);
 }
 
-function agentFailureReply(errorCode, taskId, failureDetails = {}) {
+function agentFailureReply(errorCode, taskId, failureDetails = {}, failureMessage = '') {
   const details = {
     PROVIDER_NOT_CONFIGURED: 'No model provider API key is configured. Add the required key in the EMMA dashboard.',
     PROVIDER_ENDPOINT_NOT_CONFIGURED: 'The custom model provider endpoint is missing. Configure the endpoint in the EMMA dashboard.',
@@ -89,24 +89,26 @@ function agentFailureReply(errorCode, taskId, failureDetails = {}) {
     PROVIDER_ENDPOINT_OR_MODEL_NOT_FOUND: 'The configured provider route or model ID was not found. Check that the endpoint is the provider’s OpenAI-compatible /v1/chat/completions route and that the model ID exactly matches a model available to this API key.',
     PROVIDER_QUOTA_OR_PAYMENT: 'The model provider reported a quota or payment problem. Check the provider account and billing status.',
     PROVIDER_BAD_REQUEST: 'The model provider rejected the request. Check the selected model and endpoint settings.',
-    WORKSPACE_ACCESS_DENIED: 'That path leaves the configured ~/emma project root. Keep file operations inside that root.',
     WORKSPACE_SYMLINK_DENIED: 'That file path uses a symlink, which is not allowed inside the agent root.',
-    COMMAND_SANDBOX_UNAVAILABLE: 'The root-confined command sandbox is unavailable. EMMA did not run the command; install bubblewrap and enable Linux user namespaces.',
     COMMAND_INVALID: 'EMMA received an invalid or oversized command request and did not run it.',
     COMMAND_TIMEOUT_INVALID: 'The requested command timeout is outside the supported range.',
     WHATSAPP_JID_INVALID: 'EMMA could not tell which WhatsApp chat or contact to use. Say who to message, with a country-code number such as +2348012345678, or ask from inside the target chat.',
-    WHATSAPP_ACCESS_INVALID: 'That access-policy change was invalid. Use a country code and 8–15 digits for each direct contact.',
-    WHATSAPP_GROUP_CONTEXT_REQUIRED: 'To enable or remove a group, an owner must ask from inside that exact group.',
-    OWNER_CONTROL_REQUIRED: 'Only a phone number configured as an agent owner may change WhatsApp access.',
     CAPABILITY_UNSUPPORTED: 'The model asked for a tool EMMA does not have. Try rephrasing the request.',
     MODEL_PROPOSAL_INVALID: 'The model returned a response EMMA could not use. Try again, or choose a different model.',
-    STEP_LIMIT_REACHED: 'The task used up its allowed number of steps before finishing. Try a smaller request.',
     PROVIDER_UNREACHABLE: 'EMMA could not connect to the model provider. Check the endpoint host, your internet connection and DNS.',
     PROVIDER_TIMEOUT: 'The model provider did not respond before the timeout. Check connectivity or increase the request timeout.',
     PROVIDER_TRANSIENT: 'The model provider is temporarily unavailable. Check its status and try again shortly.',
     MODEL_RESPONSE_INVALID: 'The model provider returned an unsupported response. Check the selected model and endpoint compatibility.',
-    PROVIDER_RESPONSE_INVALID: 'EMMA could not read the model provider response. Check the endpoint and provider compatibility.'
-  }[errorCode] || `EMMA stopped because of an internal agent error (${errorCode || 'UNKNOWN_ERROR'}).`;
+    PROVIDER_RESPONSE_INVALID: 'EMMA could not read the model provider response. Check the endpoint and provider compatibility.',
+    WHATSAPP_RATE_LIMITED: 'WhatsApp is rate-limiting this account for that operation. Wait a minute and ask again.',
+    WHATSAPP_CONNECTION_CLOSED: 'The WhatsApp connection dropped while EMMA was working. It reconnects automatically; ask again in a moment.',
+    SESSION_NOT_PAIRED: 'WhatsApp is not connected right now. Check the pairing state in the EMMA dashboard.',
+    WHATSAPP_NOT_FOUND: 'WhatsApp could not find that chat, group or contact.',
+    WHATSAPP_NOT_AUTHORIZED: 'WhatsApp refused the operation; the account probably lacks permission (for example, it is not an admin of that group).',
+    GATEWAY_UNAVAILABLE: 'The WhatsApp gateway is not available.',
+    TASK_INTERRUPTED: 'EMMA restarted before this request finished. Please send it again.',
+    AGENT_LOOP_STUCK: 'EMMA kept repeating the same action without progress and stopped.'
+  }[errorCode] || `EMMA hit an error it has no friendly explanation for (${errorCode || 'UNKNOWN_ERROR'})${failureMessage ? `: ${String(failureMessage).slice(0, 240)}` : ''}.`;
   const facts = formatFailureDetails(failureDetails);
   return `I could not complete that request. Problem: ${details}${facts ? ` Details: ${facts}.` : ''} Reference: ${String(taskId).slice(0, 8)}.`;
 }
@@ -192,7 +194,7 @@ export async function createApp({ home, agentRoot = null, publicDir = resolve('p
       if (current?.status === 'failed') {
         const failure = store.getTaskFailure(task.id);
         store.diagnostic({ level: 'error', code: current.errorCode || 'WHATSAPP_AGENT_FAILED', summary: `Agent task failed before a WhatsApp reply could be sent${failure?.message ? `: ${failure.message}` : '.'}`, correlationId: task.id, details: failure?.details || {} });
-        const fallbackReply = agentFailureReply(current.errorCode, task.id, failure?.details);
+        const fallbackReply = agentFailureReply(current.errorCode, task.id, failure?.details, failure?.message);
         const reply = await agent.explainFailure(fallbackReply, current.errorCode);
         await sendSafeReply(message.chatId, reply, task.id);
         return;
@@ -225,6 +227,9 @@ export async function createApp({ home, agentRoot = null, publicDir = resolve('p
     store.diagnostic({ level: 'warn', code: 'UNSUPPORTED_PROVIDER_RESET', summary: 'Saved settings selected a provider that is no longer implemented. Runtime settings were reset to the OpenAI default; configure a supported provider to use the agent.' });
     store.audit({ action: 'settings.unsupported-provider-reset', details: { provider: 'unsupported', resetTo: settings.provider } });
   }
+  // A crash or restart leaves tasks 'running' forever; close them honestly before accepting new work.
+  const interruptedTasks = store.sweepStuckTasks();
+  if (interruptedTasks) store.diagnostic({ level: 'warn', code: 'TASK_INTERRUPTED', summary: `${interruptedTasks} task(s) were interrupted by a restart and were marked failed.` });
   agent = new AgentRuntime({ store, settings, workspace: actualAgentRoot, provider: agentProvider, gateway: selectedAdapter });
   const server = httpCreateServer(async (req, res) => {
     const correlationId = randomUUID();
