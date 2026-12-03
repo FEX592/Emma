@@ -1,15 +1,43 @@
+import dns from 'node:dns';
+import net from 'node:net';
 import { mkdir, chmod } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { loadPrivateEnv } from './lib/env.mjs';
 import { createApp } from './server.mjs';
 
+dns.setDefaultResultOrder?.('ipv4first');
+net.setDefaultAutoSelectFamilyAttemptTimeout?.(5000);
+
+const TRANSIENT_NET_CODES = new Set([
+  'ETIMEDOUT',
+  'ENETUNREACH',
+  'ECONNRESET',
+  'ECONNABORTED',
+  'EPIPE',
+  'ECONNREFUSED',
+  'EHOSTUNREACH',
+  'EAI_AGAIN',
+  'ENOTFOUND'
+]);
+
+function isTransientNetworkError(err) {
+  if (!err || typeof err !== 'object') return false;
+  if (TRANSIENT_NET_CODES.has(err.code)) return true;
+  return Array.isArray(err.errors) && err.errors.some(inner => isTransientNetworkError(inner));
+}
+
+let serverListening = false;
 process.on('uncaughtException', (err) => {
-  console.error('Uncaught Exception:', err?.message || err);
+  if (serverListening && isTransientNetworkError(err)) {
+    console.error('Transient network error:', err?.message || err?.code || err);
+    return;
+  }
+  console.error('Fatal uncaught exception:', err);
+  process.exit(1);
 });
 process.on('unhandledRejection', (reason) => {
-  console.error('Unhandled Rejection:', reason?.message || reason);
+  console.error('Unhandled Rejection:', reason instanceof Error ? (reason.message || reason.code || reason) : reason);
 });
-
 
 const homeDir = resolve(process.env.HOME || '.');
 const rawHome = process.env.EMMA_HOME ? String(process.env.EMMA_HOME).replace(/^\$HOME(?=\/|$)/, homeDir).replace(/^~(?=\/|$)/, homeDir) : resolve(homeDir, '.emma');
@@ -25,7 +53,14 @@ if (!Number.isInteger(port) || port < 1024 || port > 65535) throw new Error('EMM
 const allowRemote = process.env.EMMA_ALLOW_REMOTE === '1' || process.env.EMMA_ALLOW_REMOTE === 'true' || host === '0.0.0.0' || isManagedContainer;
 if (!['127.0.0.1', '::1', 'localhost', '0.0.0.0'].includes(host) && !allowRemote) throw new Error('Refusing non-loopback bind; set EMMA_ALLOW_REMOTE=1 only behind trusted authentication and TLS.');
 const app = await createApp({ home, agentRoot, host, port, allowRemote });
-app.server.listen(port, host, () => console.log(`EMMA control plane listening on http://${host}:${port} (adapter=${app.pairing.adapter.kind}; live WhatsApp integration=${app.pairing.adapter.liveIntegration ? 'enabled' : 'disabled'})`));
+app.server.on('error', (err) => {
+  console.error(`EMMA control plane failed to listen on http://${host}:${port}:`, err?.message || err);
+  process.exit(1);
+});
+app.server.listen(port, host, () => {
+  serverListening = true;
+  console.log(`EMMA control plane listening on http://${host}:${port} (adapter=${app.pairing.adapter.kind}; live WhatsApp integration=${app.pairing.adapter.liveIntegration ? 'enabled' : 'disabled'})`);
+});
 const shutdown = () => app.close();
 process.on('SIGINT', shutdown);
 process.on('SIGTERM', shutdown);

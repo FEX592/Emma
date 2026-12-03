@@ -4,7 +4,7 @@ const ALLOWED = {
   unpaired: new Set(['pairing']),
   pairing: new Set(['paired', 'failed', 'unpaired']),
   paired: new Set(['reconnecting', 'logged_out', 'unpaired', 'failed']),
-  reconnecting: new Set(['paired', 'logged_out', 'failed', 'unpaired']),
+  reconnecting: new Set(['paired', 'reconnecting', 'logged_out', 'failed', 'unpaired']),
   logged_out: new Set(['pairing', 'unpaired']),
   failed: new Set(['pairing', 'reconnecting', 'unpaired'])
 };
@@ -53,7 +53,12 @@ export class PairingCoordinator {
         this.pendingPairing = pairing;
         return { ...this.state(), pairing: { ...pairing, mode: this.adapter.kind } };
       } catch (error) {
-        this.transition('failed', { hint: 'WhatsApp pairing could not start.', error: error.code || 'PAIRING_START_FAILED' });
+        this.pendingPairing = null;
+        const current = this.store.getPairing().state;
+        if (current !== 'failed') {
+          if (ALLOWED[current]?.has('failed')) this.transition('failed', { hint: 'WhatsApp pairing could not start.', error: error.code || 'PAIRING_START_FAILED' });
+          else this.store.setPairing({ state: 'failed', mode: this.adapter.kind, sessionHint: 'WhatsApp pairing could not start.', lastErrorCode: error.code || 'PAIRING_START_FAILED' });
+        }
         throw error;
       }
     });
@@ -61,14 +66,21 @@ export class PairingCoordinator {
 
   reconnect() {
     return this.runExclusive(async () => {
-      if (this.store.getPairing().state !== 'paired') throw new PairingError('SESSION_NOT_PAIRED', 'There is no connected WhatsApp session to reconnect.');
+      const current = this.store.getPairing().state;
+      const adapterRegistered = this.adapter.state?.()?.registered;
+      const canReconnect = current === 'paired' || current === 'reconnecting' || (current === 'failed' && adapterRegistered !== false);
+      if (!canReconnect) throw new PairingError('SESSION_NOT_PAIRED', 'There is no connected WhatsApp session to reconnect.');
       this.transition('reconnecting', { hint: 'Reconnecting the saved WhatsApp session without replacing credentials.' });
       try {
         const result = await withTransientRetry(() => this.adapter.reconnect(), { maxAttempts: 3, baseDelayMs: 200, maxDelayMs: 1000 });
         if (this.store.getPairing().state === 'paired') return this.state();
         return this.transition('paired', { hint: result.sessionHint });
       } catch (error) {
-        if (this.store.getPairing().state !== 'failed') this.transition('failed', { hint: 'WhatsApp reconnection failed.', error: error.code || 'RECONNECT_FAILED' });
+        const after = this.store.getPairing().state;
+        if (after !== 'failed') {
+          if (ALLOWED[after]?.has('failed')) this.transition('failed', { hint: 'WhatsApp reconnection failed.', error: error.code || 'RECONNECT_FAILED' });
+          else this.store.setPairing({ state: 'failed', mode: this.adapter.kind, sessionHint: 'WhatsApp reconnection failed.', lastErrorCode: error.code || 'RECONNECT_FAILED' });
+        }
         throw error;
       }
     });

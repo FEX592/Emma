@@ -58,7 +58,7 @@ function updatePairing(pairing) {
   $('#detail-updated').textContent = pairing.updatedAt ? new Date(pairing.updatedAt).toLocaleTimeString() : '—';
   $('#pair-start').hidden = !['unpaired', 'logged_out', 'failed'].includes(current);
   $('#phone-number-wrap').hidden = !['unpaired', 'logged_out', 'failed'].includes(current);
-  $('#pair-reconnect').hidden = current !== 'paired';
+  $('#pair-reconnect').hidden = !['paired', 'reconnecting'].includes(current);
   $('#pair-reset').hidden = current === 'unpaired';
   $('#pair-code-wrap').hidden = current !== 'pairing' || !state.code;
   $('#pair-code').textContent = state.code || '';

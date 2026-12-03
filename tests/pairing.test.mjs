@@ -66,3 +66,30 @@ test('transient reconnect errors use bounded exponential backoff and non-transie
   await assert.rejects(withTransientRetry(async()=>{authAttempts+=1;throw Object.assign(new Error('bad credentials'),{code:'AUTH_FAILED'});},{sleep:async()=>{}}),{code:'AUTH_FAILED'});
   assert.equal(authAttempts,1);
 });
+
+test('coordinator reconnects from reconnecting and failed states when session is registered', async t => {
+  const { home, store, pairing } = await setup(); t.after(async () => { store.close(); await rm(home,{recursive:true,force:true}); });
+  store.setPairing({ state: 'reconnecting', mode: 'baileys', sessionHint: 'reconnecting', lastErrorCode: null });
+  assert.equal((await pairing.reconnect()).state, 'paired');
+
+  store.setPairing({ state: 'failed', mode: 'baileys', sessionHint: 'network drop', lastErrorCode: 'NETWORK_TIMEOUT' });
+  assert.equal((await pairing.reconnect()).state, 'paired');
+});
+
+test('coordinator preserves adapter pairing error even if store already transitioned to failed', async t => {
+  const home = await mkdtemp(join(tmpdir(), 'emma-pair-err-'));
+  const store = await new Store(join(home, 'data', 'emma.sqlite')).open();
+  t.after(async () => { store.close(); await rm(home, { recursive: true, force: true }); });
+  const adapter = {
+    kind: 'baileys',
+    liveIntegration: true,
+    async startFreshPairing() {
+      store.setPairing({ state: 'failed', mode: 'baileys', sessionHint: null, lastErrorCode: 'ETIMEDOUT' });
+      throw Object.assign(new Error('WhatsApp timed out'), { code: 'ETIMEDOUT' });
+    }
+  };
+  const pairing = new PairingCoordinator({ store, adapter });
+  await assert.rejects(pairing.startFresh({ phoneNumber: '15551234567' }), { code: 'ETIMEDOUT' });
+  assert.equal(pairing.state().state, 'failed');
+});
+

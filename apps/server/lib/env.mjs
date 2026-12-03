@@ -45,7 +45,7 @@ export async function setSecret(envFile, name, value) {
   const next = `${kept.join('\n')}${kept.length ? '\n' : ''}${name}=${safeValue}\n`;
   const temp = join(dirname(envFile), `.env-${process.pid}-${Date.now()}.tmp`);
   await writeFile(temp, next, { mode: 0o600, flag: 'wx' });
-  await chmod(temp, 0o600);
+  await chmod(temp, 0o600).catch(() => {});
   await rename(temp, envFile);
   process.env[name] = value;
 }
@@ -60,7 +60,7 @@ export async function unsetSecret(envFile, name) {
   const next = kept.length ? `${kept.join('\n')}\n` : '';
   const temp = join(dirname(envFile), `.env-${process.pid}-${Date.now()}.tmp`);
   await writeFile(temp, next, { mode: 0o600, flag: 'wx' });
-  await chmod(temp, 0o600);
+  await chmod(temp, 0o600).catch(() => {});
   await rename(temp, envFile);
   delete process.env[name];
   return true;

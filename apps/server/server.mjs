@@ -323,8 +323,13 @@ export async function createApp({ home, agentRoot = null, publicDir = resolve('p
     return next;
   };
   const onGatewayState = snapshot => {
-    if (!snapshot?.state || !['unpaired', 'reconnecting', 'paired', 'logged_out', 'failed'].includes(snapshot.state)) return;
-    store.setPairing({ state: snapshot.state, mode: snapshot.adapter, sessionHint: snapshot.state === 'paired' ? 'Live WhatsApp session connected.' : null, lastErrorCode: snapshot.lastErrorCode || null });
+    if (!snapshot?.state || !['unpaired', 'pairing', 'reconnecting', 'paired', 'logged_out', 'failed'].includes(snapshot.state)) return;
+    const hint = snapshot.state === 'paired'
+      ? 'Live WhatsApp session connected.'
+      : snapshot.state === 'pairing'
+      ? 'WhatsApp pairing is starting. The code is private; display it only on this local dashboard.'
+      : null;
+    store.setPairing({ state: snapshot.state, mode: snapshot.adapter, sessionHint: hint, lastErrorCode: snapshot.lastErrorCode || null });
   };
   if (process.env.EMMA_WHATSAPP_MODE && process.env.EMMA_WHATSAPP_MODE !== 'live') throw new Error('Unsupported EMMA_WHATSAPP_MODE; remove it and use the live WhatsApp adapter.');
   const selectedAdapter = adapter || new BaileysAdapter({ home: actualHome, onMessage: message => handleInbound(message), onState: onGatewayState });

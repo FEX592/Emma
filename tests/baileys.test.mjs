@@ -270,4 +270,116 @@ test('baileys adapter inspects existing session credentials on disk and deletes 
   assert.equal(fixture.adapter.state().registered, false);
 });
 
+test('baileys adapter reloads authState on startFreshPairing after deleteSession or disconnect', async t => {
+  const seenAuth = [];
+  const home = await mkdtemp(join(tmpdir(), 'emma-baileys-reload-'));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const adapter = new BaileysAdapter({
+    home,
+    authStateLoader: async () => ({ state: { creds: { registered: false }, keys: {} }, saveCreds: async () => {} }),
+    socketFactory: config => {
+      seenAuth.push(config.auth);
+      const events = new Events();
+      const sock = { ev: events, requestPairingCode: async () => '9999-1111', logout: async () => {}, end() {} };
+      queueMicrotask(() => events.emit('connection.update', { qr: 'qr-token' }));
+      return sock;
+    }
+  });
+
+  await adapter.initialize();
+  await adapter.deleteSession('baileys');
+  const first = await adapter.startFreshPairing({ phoneNumber: '15551234567' });
+  assert.equal(first.code, '9999-1111');
+  assert.ok(seenAuth[0]?.creds);
+
+  await adapter.disconnect();
+  const second = await adapter.startFreshPairing({ phoneNumber: '15551234567' });
+  assert.equal(second.code, '9999-1111');
+  assert.ok(seenAuth[1]?.creds);
+});
+
+test('baileys adapter wipes stale unregistered creds.me before retrying pairing and handles ws errors safely', async t => {
+  const { EventEmitter } = await import('node:events');
+  const home = await mkdtemp(join(tmpdir(), 'emma-baileys-stale-'));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  let loadCount = 0;
+  let activeWs = null;
+  let activeEvents = null;
+  const seenMe = [];
+  const adapter = new BaileysAdapter({
+    home,
+    authStateLoader: async () => {
+      loadCount += 1;
+      return {
+        state: { creds: { registered: false, ...(loadCount === 1 ? { me: { id: '15550000000@s.whatsapp.net', name: '~' } } : {}) }, keys: {} },
+        saveCreds: async () => {}
+      };
+    },
+    socketFactory: config => {
+      seenMe.push(config.auth?.creds?.me || null);
+      activeEvents = new Events();
+      activeWs = new EventEmitter();
+      const sock = {
+        ev: activeEvents,
+        ws: activeWs,
+        requestPairingCode: async () => 'ABCD-EFGH',
+        end() {}
+      };
+      queueMicrotask(() => activeEvents.emit('connection.update', { qr: 'qr-fresh' }));
+      return sock;
+    }
+  });
+
+  await adapter.initialize();
+  const pairing = await adapter.startFreshPairing({ phoneNumber: '15551234567' });
+  assert.equal(pairing.code, 'ABCD-EFGH');
+  assert.equal(seenMe[0], null, 'stale unregistered creds.me must be cleared before connecting');
+
+  const aggErr = new AggregateError([Object.assign(new Error('timeout'), { code: 'ETIMEDOUT' })], 'ETIMEDOUT');
+  aggErr.code = 'ETIMEDOUT';
+  activeWs.emit('error', aggErr);
+  assert.equal(adapter.lastErrorCode, 'ETIMEDOUT');
+  assert.equal(adapter.preferIPv4, true);
+  await adapter.shutdown();
+});
+
+test('baileys adapter handles post-pairing 515 restartRequired without error and transitions to paired', async t => {
+  const home = await mkdtemp(join(tmpdir(), 'emma-baileys-515-'));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const sockets = [];
+  const creds = { registered: false };
+  const adapter = new BaileysAdapter({
+    home,
+    authStateLoader: async () => ({ state: { creds, keys: {} }, saveCreds: async () => {} }),
+    socketFactory: () => {
+      const events = new Events();
+      const sock = {
+        ev: events,
+        requestPairingCode: async () => 'PAIR-5150',
+        end() { this.ended = true; }
+      };
+      sockets.push({ sock, events });
+      if (sockets.length === 1) {
+        queueMicrotask(() => events.emit('connection.update', { qr: 'qr-1' }));
+      }
+      return sock;
+    }
+  });
+
+  await adapter.initialize();
+  const pairing = await adapter.startFreshPairing({ phoneNumber: '15551234567' });
+  assert.equal(pairing.code, 'PAIR-5150');
+
+  creds.registered = true;
+  await sockets[0].events.emit('connection.update', { connection: 'close', lastDisconnect: { error: { output: { statusCode: 515 } } } });
+  assert.equal(adapter.state().state, 'reconnecting');
+  assert.equal(adapter.state().lastErrorCode, null);
+
+  await new Promise(resolve => setTimeout(resolve, 250));
+  assert.equal(sockets.length, 2);
+  await sockets[1].events.emit('connection.update', { connection: 'open' });
+  assert.equal(adapter.state().state, 'paired');
+  assert.equal(adapter.pendingPairingState(), null);
+  await adapter.shutdown();
+});
 
