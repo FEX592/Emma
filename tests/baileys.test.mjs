@@ -87,3 +87,12 @@ test('live adapter shows typing and pauses for a length-based duration before se
   await fixture.adapter.sendTextWithTyping('chat', 'safe response');
   assert.deepEqual(fixture.socket.presence, [{ state: 'composing', jid: 'chat' }, { state: 'paused', jid: 'chat' }]);
 });
+
+test('live adapter still sends text when WhatsApp presence updates fail', async t => {
+  const fixture = await setup(); t.after(() => rm(fixture.home, { recursive: true, force: true }));
+  await fixture.adapter.initialize();
+  await fixture.adapter.connect();
+  fixture.adapter.status = 'paired';
+  fixture.socket.sendPresenceUpdate = async () => { throw Object.assign(new Error('presence unavailable'), { code: 'PRESENCE_UNAVAILABLE' }); };
+  assert.deepEqual(await fixture.adapter.sendTextWithTyping('chat', 'reply despite presence failure'), { messageId: 'outbound-1', accepted: true });
+});
