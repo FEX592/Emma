@@ -26,8 +26,8 @@ The current build includes:
 - An autonomous-agent loop with typed model proposals and observable task traces.
 - OpenAI, Anthropic, and custom OpenAI-compatible provider adapters.
 - SQLite persistence for settings, tasks, messages, traces, diagnostics, and audit events.
-- A configured agent project root at `~/emma` by default.
-- Tools for listing, reading, and writing files anywhere inside the configured root, plus `run_command` in a bubblewrap sandbox.
+- A configured agent root at `/` by default, covering the entire filesystem visible inside the surrounding sandbox, including the user's home.
+- Tools for listing, reading, and writing within the configured root, plus `run_command` in bubblewrap. Set `EMMA_AGENT_ROOT` to a narrower path if desired.
 - Iterative model/tool turns, with automatic continuation after plan proposals.
 - Optional concise WhatsApp progress updates for meaningful milestones.
 - Workspace traversal and symlink protection, including rejection of a symlinked project root.
@@ -238,10 +238,10 @@ Available agent tools:
 - `list_files`: list entries within the configured agent root.
 - `read_file`: read a bounded UTF-8 file within the configured agent root.
 - `write_file`: create or replace a bounded UTF-8 file within the configured agent root.
-- `run_command`: execute a command with the project root as its working directory and only writable host filesystem mount.
+- `run_command`: execute a command with the configured root as its working directory and writable host filesystem mount.
 - `manage_whatsapp_access` (verified owners only): make EMMA private, change selected direct contacts, or allow/remove the current group.
 
-All actors use the same configured root; actor roles do not add or remove file or command tools. Only owners receive the WhatsApp access-management tool. There is no owner-approval gate for in-root writes or commands. `run_command` requires Linux bubblewrap and working user namespaces; it mounts the workspace writable, operating-system files read-only, clears inherited environment variables, caps runtime/output, and never falls back to an unsandboxed shell. Hosts without a working sandbox return an explicit unavailable error. Commands may read mounted operating-system runtime files, but cannot write them. The root is `~/emma` by default and can be changed with `EMMA_AGENT_ROOT`.
+All actors use the same configured root; actor roles do not add or remove file or command tools. Only owners receive the WhatsApp access-management tool. There is no owner-approval gate for in-root writes or commands. By default, `EMMA_AGENT_ROOT=/` gives EMMA access across the complete filesystem visible inside its surrounding sandbox, including the user's home; set it to a narrower path to reduce scope. `run_command` requires Linux bubblewrap and working user namespaces; it mounts the configured root writable at `/workspace`, clears inherited environment variables, caps runtime/output, and never falls back to an unsandboxed shell. With root `/`, the full sandbox tree is reachable at `/workspace`. This does not change the app process's host UID or escape the outer sandbox.
 
 For WhatsApp-related requests, the agent is instructed to inspect `sockets/bailey/` and the actual gateway implementation in `apps/gateway/`. This helps it distinguish documented socket operations from the small set the gateway currently implements. The live socket itself is never exposed to the model. Current WhatsApp actions available through the runtime are inbound text, progress/final responses to the same authorized conversation, and gateway-owned pairing/reconnect controls; the agent does not receive general access to those control operations.
 

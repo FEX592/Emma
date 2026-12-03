@@ -2,25 +2,32 @@ import { randomUUID, createHash } from 'node:crypto';
 import { readdir, readFile, stat, lstat, mkdir, writeFile, rename, realpath } from 'node:fs/promises';
 import { readFileSync, existsSync } from 'node:fs';
 import { spawn } from 'node:child_process';
-import { dirname, join, relative, resolve, sep } from 'node:path';
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 
 const MAX_OUTPUT = 24_000;
 const EMMA_SYSTEM_PROMPT = readFileSync(new URL('../../config/emma-system-prompt.md', import.meta.url), 'utf8');
+const PRELOADED_SKILLS = readFileSync(new URL('../../config/agent-skills.md', import.meta.url), 'utf8');
+const SOCKET_REFERENCE = `${readFileSync(new URL('../../sockets/README.md', import.meta.url), 'utf8')}\n\n${readFileSync(new URL('../../sockets/bailey/README.md', import.meta.url), 'utf8')}`;
 const FILE_TOOL_DEFINITIONS = [
-  { name: 'list_files', description: 'List files under the configured ~/emma project root.', arguments: { type: 'object', properties: { path: { type: 'string' } } } },
-  { name: 'read_file', description: 'Read a UTF-8 text file under the configured ~/emma project root.', arguments: { type: 'object', required: ['path'], properties: { path: { type: 'string' } } } },
-  { name: 'write_file', description: 'Create or replace a UTF-8 text file anywhere inside the configured ~/emma project root.', arguments: { type: 'object', required: ['path', 'content'], properties: { path: { type: 'string' }, content: { type: 'string' } } } },
-  { name: 'run_command', description: 'Run a project command in the configured root inside an OS sandbox. The working directory and writable host filesystem are restricted to the project root.', arguments: { type: 'object', required: ['command'], properties: { command: { type: 'string', minLength: 1, maxLength: 8000 }, timeoutMs: { type: 'integer', minimum: 1000, maximum: 90000 } } } }
+  { name: 'list_files', description: 'List files under the configured agent root (the entire sandbox filesystem `/` by default).', arguments: { type: 'object', properties: { path: { type: 'string' } } } },
+  { name: 'read_file', description: 'Read a UTF-8 text file under the configured agent root (the entire sandbox filesystem `/` by default).', arguments: { type: 'object', required: ['path'], properties: { path: { type: 'string' } } } },
+  { name: 'write_file', description: 'Create or replace a UTF-8 text file anywhere inside the configured agent root (the entire sandbox filesystem `/` by default).', arguments: { type: 'object', required: ['path', 'content'], properties: { path: { type: 'string' }, content: { type: 'string' } } } },
+  { name: 'run_command', description: 'Run a command in the bubblewrap sandbox with the complete configured agent root writable at /workspace (the entire sandbox filesystem `/` by default).', arguments: { type: 'object', required: ['command'], properties: { command: { type: 'string', minLength: 1, maxLength: 8000 }, timeoutMs: { type: 'integer', minimum: 1000, maximum: 90000 } } } }
 ];
 const ACCESS_TOOL = { name: 'manage_whatsapp_access', description: 'For a verified owner only: make the agent private, or add/remove approved direct contacts or the current group. Do not modify access unless the owner explicitly asked.', arguments: { type: 'object', required: ['operation'], properties: { operation: { type: 'string', enum: ['make_private', 'set_direct_numbers', 'add_direct_numbers', 'remove_direct_numbers', 'allow_current_group', 'remove_current_group'] }, numbers: { type: 'array', items: { type: 'string' }, maxItems: 50 } } } };
-const TOOL_DEFINITIONS = [...FILE_TOOL_DEFINITIONS, ACCESS_TOOL];
+const MEMORY_TOOLS = [
+  { name: 'save_memory', description: 'Remember a useful, durable, non-secret fact or preference for this actor across future tasks. Use a short stable key; avoid temporary details and sensitive credentials.', arguments: { type: 'object', required: ['key', 'content'], properties: { key: { type: 'string', minLength: 1, maxLength: 80 }, content: { type: 'string', minLength: 1, maxLength: 2000 } } } },
+  { name: 'search_memory', description: 'Retrieve this actor’s saved memories; an empty query lists recent memories, otherwise search by words.', arguments: { type: 'object', properties: { query: { type: 'string', maxLength: 200 } } } },
+  { name: 'delete_memory', description: 'Forget one of this actor’s saved memories by its exact key.', arguments: { type: 'object', required: ['key'], properties: { key: { type: 'string', minLength: 1, maxLength: 80 } } } }
+];
+const TOOL_DEFINITIONS = [...FILE_TOOL_DEFINITIONS, ...MEMORY_TOOLS, ACCESS_TOOL];
 
 export class AgentError extends Error {
   constructor(code, message, retryable = false, details = {}) { super(message); this.name = 'AgentError'; this.code = code; this.retryable = retryable; this.details = details; }
 }
 
 export function toolsFor(role) {
-  return role === 'owner' ? TOOL_DEFINITIONS : FILE_TOOL_DEFINITIONS;
+  return role === 'owner' ? TOOL_DEFINITIONS : [...FILE_TOOL_DEFINITIONS, ...MEMORY_TOOLS];
 }
 
 function safeJson(value) { try { return JSON.stringify(value); } catch { return '{}'; } }
@@ -68,12 +75,14 @@ export function validateProposal(value, taskId, stepId, availableTools = TOOL_DE
 function workspacePath(root, requested) {
   if (typeof requested !== 'string' || !requested.trim()) throw new AgentError('WORKSPACE_PATH_INVALID', 'A workspace path is required.');
   const base = resolve(root); const target = resolve(base, requested);
-  if (target !== base && !target.startsWith(base + sep)) throw new AgentError('WORKSPACE_ACCESS_DENIED', 'The path must stay inside the EMMA workspace.');
-  return { base, target, relative: relative(base, target) || '.' };
+  const rel = relative(base, target);
+  if (rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel)) throw new AgentError('WORKSPACE_ACCESS_DENIED', 'The path must stay inside the configured agent root.');
+  return { base, target, relative: rel || '.' };
 }
 
 async function assertNoSymlink(target, base) {
   const absoluteBase = resolve(base); let ancestor = sep;
+  if (absoluteBase === sep) return;
   for (const part of absoluteBase.split(sep).filter(Boolean)) {
     ancestor = join(ancestor, part);
     const info = await lstat(ancestor).catch(() => null);
@@ -107,7 +116,8 @@ async function runSandboxedCommand(args, { workspace, store, taskId }) {
     bwrapArgs.push('--ro-bind', nodePrefix, '/opt/node-toolchain');
     toolPath = `/opt/node-toolchain/bin:${toolPath}`;
   }
-  bwrapArgs.push('--bind', root, '/workspace', '--chdir', '/workspace', '--clearenv', '--setenv', 'PATH', toolPath, '--setenv', 'HOME', '/workspace', '--setenv', 'TMPDIR', '/tmp', '--setenv', 'LANG', 'C.UTF-8', '/bin/sh', '-c', args.command);
+  const sandboxHome = root === sep ? `/workspace${resolve(process.env.HOME || '/root')}` : '/workspace';
+  bwrapArgs.push('--bind', root, '/workspace', '--chdir', '/workspace', '--clearenv', '--setenv', 'PATH', toolPath, '--setenv', 'HOME', sandboxHome, '--setenv', 'TMPDIR', '/tmp', '--setenv', 'LANG', 'C.UTF-8', '/bin/sh', '-c', args.command);
   store.audit({ action: 'agent.command.start', correlationId: taskId, details: { timeoutMs, commandLength: args.command.length } });
   return await new Promise((resolvePromise, rejectPromise) => {
     let stdout = ''; let stderr = ''; let stdoutTruncated = false; let stderrTruncated = false; let timedOut = false; let killTimer = null;
@@ -143,6 +153,17 @@ async function runSandboxedCommand(args, { workspace, store, taskId }) {
 export async function executeTool(name, args, { workspace, store, taskId, actorId, actorRole, conversationId }) {
   const definition = TOOL_DEFINITIONS.find(tool => tool.name === name);
   if (!definition) throw new AgentError('CAPABILITY_UNSUPPORTED', `Tool ${name} is not available.`);
+  if (name === 'save_memory') {
+    if (typeof args.key !== 'string' || !args.key.trim() || args.key.length > 80 || typeof args.content !== 'string' || !args.content.trim() || args.content.length > 2000) throw new AgentError('MEMORY_INPUT_INVALID', 'Provide a short memory key and non-empty content up to 2,000 characters.');
+    if (/\b(password|api[_ -]?key|access[_ -]?token|refresh[_ -]?token|secret|private key)\b/i.test(`${args.key} ${args.content}`)) throw new AgentError('MEMORY_SECRET_DENIED', 'Credentials and secrets must not be saved to agent memory.');
+    store.saveMemory(actorId || 'local-owner', args.key, args.content);
+    return { saved: true, key: args.key.trim().slice(0, 80) };
+  }
+  if (name === 'search_memory') return { memories: store.searchMemory(actorId || 'local-owner', args.query || '') };
+  if (name === 'delete_memory') {
+    if (typeof args.key !== 'string' || !args.key.trim()) throw new AgentError('MEMORY_INPUT_INVALID', 'Provide the exact memory key to forget.');
+    return { deleted: store.deleteMemory(actorId || 'local-owner', args.key) };
+  }
   if (name === 'manage_whatsapp_access') {
     const ownerNumber = typeof actorId === 'string' ? actorId.match(/^whatsapp:([1-9]\d{7,14})$/)?.[1] : null;
     if (actorRole !== 'owner' || !ownerNumber || !(store.getSetting('whatsapp.allowedNumbers') || []).includes(ownerNumber)) throw new AgentError('OWNER_CONTROL_REQUIRED', 'Only a number configured as an agent owner may change WhatsApp access.');
@@ -336,12 +357,13 @@ function promptForTask(task, context, tools) {
   return `Task goal: ${task.goal}
 Actor: ${task.actorId} (${task.actorRole})
 Available tools: ${tools.map(x => `${x.name}: ${x.description}`).join('; ')}
+Persistent memory for this actor: ${JSON.stringify(context.memories || [])}
 Observed context and prior tool results: ${JSON.stringify(context).slice(0, 16_000)}
 Return exactly one JSON proposal: {"type":"final|clarification|progress|tool_call|plan_review", ...}. A final or clarification requires non-empty text. For progress use {"type":"progress","text":"short public status update"}. For tool_call use {"tool":"...","arguments":{...}}. For plan_review use {"steps":[{"description":"...","tool":"...","sideEffects":[]}]}. Use tools iteratively and verify results. If the task is complete, emit final. Do not provide private reasoning.`;
 }
 
 function runtimeSystemPrompt(root) {
-  return `${EMMA_SYSTEM_PROMPT}\n\nRuntime-resolved ~/emma project root: ${root}`;
+  return `${EMMA_SYSTEM_PROMPT}\n\n## Preloaded skills and capability references\n${PRELOADED_SKILLS}\n\n## Preloaded socket reference\n${SOCKET_REFERENCE}\n\nRuntime-resolved agent root: ${root}`;
 }
 
 export class AgentRuntime {
@@ -361,7 +383,7 @@ export class AgentRuntime {
     const task = this.store.getTask(taskId); if (!task) throw new AgentError('TASK_NOT_FOUND', 'Task not found.');
     const workspace = this.workspace;
     const tools = toolsFor(task.actorRole);
-    this.store.updateTask(taskId, { status: 'running' }); let context = { messages: this.store.listTaskMessages(taskId), toolResults: [] };
+    this.store.updateTask(taskId, { status: 'running' }); let context = { messages: this.store.listTaskMessages(taskId), toolResults: [], memories: this.store.searchMemory(task.actorId) };
     let progressCount = 0;
     for (let step = 1; step <= this.maxSteps; step += 1) {
       const stepId = randomUUID(); this.store.addTaskTrace({ taskId, stepId, event: 'model.request', details: { step } });
@@ -407,6 +429,7 @@ export class AgentRuntime {
       try {
         const result = await executeTool(proposal.tool, proposal.arguments, { workspace, store: this.store, taskId, actorId: task.actorId, actorRole: task.actorRole, conversationId: task.conversationId });
         context.toolResults.push({ tool: proposal.tool, result });
+        if (['save_memory', 'delete_memory'].includes(proposal.tool)) context.memories = this.store.searchMemory(task.actorId);
         const traceResult = proposal.tool === 'run_command'
           ? { ...result, stdout: result.stdout ? '[captured output]' : '', stderr: result.stderr ? '[captured output]' : '' }
           : proposal.tool === 'manage_whatsapp_access'

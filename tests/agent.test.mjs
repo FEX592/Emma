@@ -50,9 +50,38 @@ test('agent executes a read-only tool then returns a verified final response and
   for (let i = 0; i < 20 && !['completed', 'failed'].includes(store.getTask(created.id).status); i += 1) await new Promise(resolve => setTimeout(resolve, 10));
   const task = store.getTask(created.id);
   assert.equal(task.status, 'completed'); assert.equal(task.result, 'I inspected the workspace.'); assert.equal(store.listTaskTraces(created.id).some(x => x.event === 'tool.result'), true);
-  assert.match(systemPrompt, /Runtime-resolved ~\/emma project root:/);
+  assert.match(systemPrompt, /Runtime-resolved agent root:/);
   assert.match(systemPrompt, /sockets\/bailey\//);
   assert.match(systemPrompt, /apps\/gateway\//);
+  assert.match(systemPrompt, /registered operations to agent tasks/);
+  assert.match(systemPrompt, /Persistent memory/);
+});
+
+test('memory tools persist actor-scoped facts across tasks and reject credentials', async t => {
+  const home = await mkdtemp(join(tmpdir(), 'emma-agent-memory-'));
+  let store = await new Store(join(home, 'data', 'emma.sqlite')).open();
+  t.after(async () => { store.close(); await rm(home, { recursive: true, force: true }); });
+  const context = { workspace: join(home, 'workspace'), store, taskId: 'memory-test', actorId: 'whatsapp:15551234567', actorRole: 'unknown-user' };
+  assert.equal(toolsFor('unknown-user').some(tool => tool.name === 'save_memory'), true);
+  await executeTool('save_memory', { key: 'reply-style', content: 'Prefers concise English answers.' }, context);
+  assert.deepEqual((await executeTool('search_memory', { query: 'concise' }, context)).memories.map(memory => memory.key), ['reply-style']);
+  assert.deepEqual(store.searchMemory('another-actor'), []);
+  await assert.rejects(executeTool('save_memory', { key: 'credentials', content: 'my API key is abc' }, context), { code: 'MEMORY_SECRET_DENIED' });
+  store.close();
+  store = await new Store(join(home, 'data', 'emma.sqlite')).open();
+  assert.equal(store.searchMemory(context.actorId)[0].content, 'Prefers concise English answers.');
+  assert.deepEqual(await executeTool('delete_memory', { key: 'reply-style' }, { ...context, store }), { deleted: true });
+  assert.deepEqual(store.searchMemory(context.actorId), []);
+});
+
+test('filesystem root grants access to absolute paths throughout the sandbox tree', async t => {
+  const { home, store } = await setup(); t.after(async () => { store.close(); await rm(home, { recursive: true, force: true }); });
+  const file = join(home, 'sandbox-root-access.txt');
+  const context = { workspace: '/', store, taskId: 'root-access-test', actorId: 'owner' };
+  await executeTool('write_file', { path: file, content: 'available from sandbox root' }, context);
+  assert.deepEqual(await executeTool('read_file', { path: file }, context), { path: file.slice(1), content: 'available from sandbox root' });
+  const listed = await executeTool('list_files', { path: home }, context);
+  assert.equal(listed.entries.some(entry => entry.name === 'sandbox-root-access.txt'), true);
 });
 
 test('plan-review proposals continue automatically and writes need no approval inside the root', async t => {
@@ -199,7 +228,7 @@ test('all actor roles share the configured root and cannot traverse outside it',
   const created = await agent.createTask({ goal: 'Create notes.txt', actorId, actorRole: 'unknown-user' });
   for (let i = 0; i < 20 && store.getTask(created.id).status !== 'completed'; i += 1) await new Promise(resolve => setTimeout(resolve, 10));
   assert.equal(store.getTask(created.id).status, 'completed');
-  assert.deepEqual(offered.sort(), ['list_files', 'read_file', 'run_command', 'write_file']);
+  assert.deepEqual(offered.sort(), ['delete_memory', 'list_files', 'read_file', 'run_command', 'save_memory', 'search_memory', 'write_file']);
   assert.match(prompt, /Use tools iteratively/);
   assert.match(systemPrompt, new RegExp(join(home, 'workspace').replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
   assert.equal(await readFile(join(home, 'workspace', 'notes.txt'), 'utf8'), 'shared');

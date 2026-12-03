@@ -8,7 +8,7 @@ await mkdir(home, { recursive: true, mode: 0o700 });
 await chmod(home, 0o700).catch(() => {});
 await loadPrivateEnv(resolve(home, '.env'));
 const homeDir = resolve(process.env.HOME || '.');
-const configuredAgentRoot = process.env.EMMA_AGENT_ROOT || '~/emma';
+const configuredAgentRoot = process.env.EMMA_AGENT_ROOT || '/';
 const agentRoot = resolve(configuredAgentRoot.replace(/^\$HOME(?=\/|$)/, homeDir).replace(/^~(?=\/|$)/, homeDir));
 const host = process.env.EMMA_HOST || '127.0.0.1';
 const port = Number(process.env.EMMA_PORT || 3000);

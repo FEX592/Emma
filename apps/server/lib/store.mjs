@@ -73,6 +73,13 @@ export class Store {
         details_json TEXT NOT NULL,
         created_at TEXT NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS agent_memory (
+        actor_id TEXT NOT NULL,
+        memory_key TEXT NOT NULL,
+        content TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY(actor_id, memory_key)
+      );
       INSERT OR IGNORE INTO pairing_state(singleton,state,mode,updated_at,session_hint,last_error_code)
       VALUES (1,'unpaired','baileys',datetime('now'),'No WhatsApp session is paired.',NULL);
     `);
@@ -169,6 +176,22 @@ export class Store {
   listTaskMessages(taskId) { return this.db.prepare(`SELECT role,content,created_at AS createdAt FROM task_messages WHERE task_id=? ORDER BY created_at ASC LIMIT 100`).all(taskId); }
   addTaskTrace({ taskId, stepId = null, event, details = {} }) { this.db.prepare(`INSERT INTO task_traces(id,task_id,step_id,event,details_json,created_at) VALUES(?,?,?,?,?,?)`).run(crypto.randomUUID(), taskId, stepId, event, JSON.stringify(Object.fromEntries(Object.entries(details).map(([k, v]) => [redact(k), redact(v)]))), new Date().toISOString()); }
   listTaskTraces(taskId) { return this.db.prepare(`SELECT id,step_id AS stepId,event,details_json AS detailsJson,created_at AS createdAt FROM task_traces WHERE task_id=? ORDER BY created_at ASC LIMIT 200`).all(taskId).map(row => ({ ...row, details: JSON.parse(row.detailsJson), detailsJson: undefined })); }
+
+  saveMemory(actorId, key, content) {
+    this.db.prepare(`INSERT INTO agent_memory(actor_id,memory_key,content,updated_at) VALUES(?,?,?,?)
+      ON CONFLICT(actor_id,memory_key) DO UPDATE SET content=excluded.content,updated_at=excluded.updated_at`)
+      .run(String(actorId).slice(0, 160), String(key).trim().slice(0, 80), redact(content), new Date().toISOString());
+  }
+
+  searchMemory(actorId, query = '') {
+    const rows = this.db.prepare('SELECT memory_key AS key,content,updated_at AS updatedAt FROM agent_memory WHERE actor_id=? ORDER BY updated_at DESC LIMIT 100').all(String(actorId).slice(0, 160));
+    const terms = String(query).toLowerCase().split(/\s+/).filter(Boolean);
+    return rows.filter(row => !terms.length || terms.every(term => `${row.key} ${row.content}`.toLowerCase().includes(term))).slice(0, 20);
+  }
+
+  deleteMemory(actorId, key) {
+    return this.db.prepare('DELETE FROM agent_memory WHERE actor_id=? AND memory_key=?').run(String(actorId).slice(0, 160), String(key).trim().slice(0, 80)).changes > 0;
+  }
 
   close() { this.db?.close(); }
 }
