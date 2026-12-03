@@ -68,6 +68,16 @@ test('live adapter persists creds updates and normalizes notify messages', async
   assert.deepEqual(received, [{ messageId: 'in-1', chatId: 'chat', senderJid: 'chat', text: 'hello EMMA', timestamp: 123, rawType: 'notify' }]);
 });
 
+test('live adapter unwraps ephemeral messages and uses phone JIDs when WhatsApp supplies LIDs', async t => {
+  const received = []; const fixture = await setup({ onMessage: message => received.push(message) }); t.after(() => rm(fixture.home, { recursive: true, force: true }));
+  await fixture.adapter.initialize();
+  await fixture.adapter.handleMessages({ type: 'notify', messages: [{
+    key: { remoteJid: '987654321@lid', remoteJidAlt: '15551234567@s.whatsapp.net', participant: '987654321@lid', participantPn: '15551234567@s.whatsapp.net', id: 'in-lid' },
+    message: { ephemeralMessage: { message: { extendedTextMessage: { text: 'hello through a wrapper' } } } }
+  }] });
+  assert.deepEqual(received, [{ messageId: 'in-lid', chatId: '15551234567@s.whatsapp.net', senderJid: '15551234567@s.whatsapp.net', text: 'hello through a wrapper', timestamp: received[0].timestamp, rawType: 'notify' }]);
+});
+
 test('live adapter sends only through validated text dispatch', async t => {
   const fixture = await setup(); t.after(() => rm(fixture.home, { recursive: true, force: true }));
   await fixture.adapter.initialize();

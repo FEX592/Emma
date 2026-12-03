@@ -6,8 +6,18 @@ import makeWASocket, { DisconnectReason, useMultiFileAuthState } from 'plogme';
 const TRANSIENT_CODES = new Set([DisconnectReason.connectionClosed, DisconnectReason.connectionLost, DisconnectReason.timedOut, DisconnectReason.restartRequired, DisconnectReason.unavailableService]);
 
 function statusCode(error) { return Number(error?.output?.statusCode || error?.statusCode || error?.data?.statusCode || 0); }
+function unwrapMessage(message) {
+  let content = message?.message;
+  for (let depth = 0; depth < 3; depth += 1) {
+    const wrapped = content?.ephemeralMessage || content?.viewOnceMessage || content?.viewOnceMessageV2 || content?.documentWithCaptionMessage;
+    if (!wrapped?.message) break;
+    content = wrapped.message;
+  }
+  return content;
+}
 function messageText(message) {
-  return message?.message?.conversation || message?.message?.extendedTextMessage?.text || message?.message?.imageMessage?.caption || message?.message?.videoMessage?.caption || '';
+  const content = unwrapMessage(message);
+  return content?.conversation || content?.extendedTextMessage?.text || content?.imageMessage?.caption || content?.videoMessage?.caption || '';
 }
 export function typingDelayMs(text) { return Math.min(5000, Math.max(600, [...String(text || '')].length * 18)); }
 
@@ -73,8 +83,13 @@ export class BaileysAdapter {
   async handleMessages({ messages, type }) {
     if (type !== 'notify') return;
     for (const message of messages || []) {
-      const text = messageText(message); const jid = message?.key?.remoteJid; if (!text || !jid || message?.key?.fromMe) continue;
-      await this.onMessage?.({ messageId: message.key.id || randomUUID(), chatId: jid, senderJid: message.key.participant || jid, text, timestamp: message.messageTimestamp || Math.floor(Date.now() / 1000), rawType: type });
+      const text = messageText(message);
+      const rawJid = message?.key?.remoteJid;
+      const alternateJid = message?.key?.remoteJidAlt;
+      const jid = rawJid?.endsWith('@lid') && alternateJid ? alternateJid : rawJid;
+      const senderJid = message?.key?.participantPn || message?.key?.participant || alternateJid || jid;
+      if (!text || !jid || message?.key?.fromMe) continue;
+      await this.onMessage?.({ messageId: message.key.id || randomUUID(), chatId: jid, senderJid, text, timestamp: message.messageTimestamp || Math.floor(Date.now() / 1000), rawType: type });
     }
   }
 
