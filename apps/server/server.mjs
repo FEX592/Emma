@@ -14,6 +14,11 @@ const TYPES = { '.html':'text/html; charset=utf-8','.css':'text/css; charset=utf
 const MAX_BODY = 16 * 1024;
 const MAX_ALLOWED_NUMBERS = 50;
 
+function resolveHomePath(value) {
+  const home = resolve(process.env.HOME || '.');
+  return resolve(String(value).replace(/^\$HOME(?=\/|$)/, home).replace(/^~(?=\/|$)/, home));
+}
+
 function phoneNumberFromJid(jid) {
   if (typeof jid !== 'string') return null;
   const [user, domain, ...rest] = jid.split('@');
@@ -52,8 +57,8 @@ function agentFailureReply(errorCode, taskId, failureDetails = {}) {
     PROVIDER_ENDPOINT_OR_MODEL_NOT_FOUND: 'The configured provider route or model ID was not found. Check that the endpoint is the provider’s OpenAI-compatible /v1/chat/completions route and that the model ID exactly matches a model available to this API key.',
     PROVIDER_QUOTA_OR_PAYMENT: 'The model provider reported a quota or payment problem. Check the provider account and billing status.',
     PROVIDER_BAD_REQUEST: 'The model provider rejected the request. Check the selected model and endpoint settings.',
-    PERMISSION_DENIED: 'That request crossed the agent’s private workspace boundary. Keep file operations inside your own workspace.',
-    APPROVAL_REQUIRED: 'That action needs your approval before it can run. Approve it from the local EMMA dashboard.',
+    WORKSPACE_ACCESS_DENIED: 'That path leaves the configured ~/emma project root. Keep file operations inside that root.',
+    WORKSPACE_SYMLINK_DENIED: 'That file path uses a symlink, which is not allowed inside the agent root.',
     CAPABILITY_UNSUPPORTED: 'The model asked for a tool EMMA does not have. Try rephrasing the request.',
     MODEL_PROPOSAL_INVALID: 'The model returned a response EMMA could not use. Try again, or choose a different model.',
     STEP_LIMIT_REACHED: 'The task used up its allowed number of steps before finishing. Try a smaller request.',
@@ -93,10 +98,11 @@ function getRequestOrigin(req) {
   return `${proto}://${host}`;
 }
 
-export async function createApp({ home, publicDir = resolve('public'), host = '127.0.0.1', port = 3000, allowRemote = false, adapter, agentProvider = null, store: providedStore } = {}) {
+export async function createApp({ home, agentRoot = null, publicDir = resolve('public'), host = '127.0.0.1', port = 3000, allowRemote = false, adapter, agentProvider = null, store: providedStore } = {}) {
   const remote = !['127.0.0.1', '::1', 'localhost'].includes(host);
   if (remote && !allowRemote) throw new Error('Non-loopback bind refused. Set EMMA_ALLOW_REMOTE=1 only behind trusted authentication and TLS.');
   const actualHome = home || process.env.EMMA_HOME || resolve(process.env.HOME || '.', '.emma');
+  const actualAgentRoot = agentRoot ? resolveHomePath(agentRoot) : process.env.EMMA_AGENT_ROOT ? resolveHomePath(process.env.EMMA_AGENT_ROOT) : home ? resolve(actualHome, 'workspace') : resolveHomePath('~/emma');
   const store = providedStore || await new Store(resolve(actualHome, 'data', 'emma.sqlite')).open();
   let agent;
   const sendSafeReply = async (chatId, text, correlationId) => {
@@ -118,7 +124,23 @@ export async function createApp({ home, publicDir = resolve('public'), host = '1
     if (!agent || !selectedAdapter?.sendText) return;
     try { await selectedAdapter.sendTyping?.(message.chatId, 'composing'); }
     catch (error) { store.diagnostic({ level: 'warn', code: error.code || 'WHATSAPP_TYPING_FAILED', summary: 'The agent could not start the WhatsApp typing indicator.', correlationId: message.messageId }); }
-    const task = await agent.createTask({ goal: message.text, actorId: `whatsapp:${senderNumber}`, actorRole: 'unknown-user', conversationId: message.chatId, initialMessage: { role: 'user', content: message.text } });
+    let progressCount = 0;
+    let lastProgressAt = 0;
+    const task = await agent.createTask({
+      goal: message.text,
+      actorId: `whatsapp:${senderNumber}`,
+      actorRole: 'unknown-user',
+      conversationId: message.chatId,
+      initialMessage: { role: 'user', content: message.text },
+      onProgress: async (text, taskId) => {
+        const now = Date.now();
+        if (progressCount >= 3 || now - lastProgressAt < 8_000) return;
+        if (!(store.getSetting('whatsapp.allowedNumbers') || []).includes(senderNumber)) return;
+        progressCount += 1;
+        lastProgressAt = now;
+        await sendSafeReply(message.chatId, `Update: ${text}`, taskId);
+      }
+    });
     const deadline = Date.now() + 120_000;
     while (Date.now() < deadline) {
       const current = store.getTask(task.id);
@@ -132,11 +154,6 @@ export async function createApp({ home, publicDir = resolve('public'), host = '1
         const failure = store.getTaskFailure(task.id);
         store.diagnostic({ level: 'error', code: current.errorCode || 'WHATSAPP_AGENT_FAILED', summary: `Agent task failed before a WhatsApp reply could be sent${failure?.message ? `: ${failure.message}` : '.'}`, correlationId: task.id, details: failure?.details || {} });
         if ((store.getSetting('whatsapp.allowedNumbers') || []).includes(senderNumber)) await sendSafeReply(message.chatId, agentFailureReply(current.errorCode, task.id, failure?.details), task.id);
-        return;
-      }
-      if (current?.status === 'waiting_for_approval') {
-        store.diagnostic({ level: 'warn', code: 'WHATSAPP_AGENT_NEEDS_APPROVAL', summary: 'Agent task is waiting for an approval action that is not available in WhatsApp.', correlationId: task.id });
-        if ((store.getSetting('whatsapp.allowedNumbers') || []).includes(senderNumber)) await sendSafeReply(message.chatId, 'That request needs approval before I can continue. Please use the local EMMA dashboard to approve it.', task.id);
         return;
       }
       await new Promise(resolveSleep => setTimeout(resolveSleep, 250));
@@ -168,7 +185,7 @@ export async function createApp({ home, publicDir = resolve('public'), host = '1
     store.diagnostic({ level: 'warn', code: 'UNSUPPORTED_PROVIDER_RESET', summary: 'Saved settings selected a provider that is no longer implemented. Runtime settings were reset to the OpenAI default; configure a supported provider to use the agent.' });
     store.audit({ action: 'settings.unsupported-provider-reset', details: { provider: 'unsupported', resetTo: settings.provider } });
   }
-  agent = new AgentRuntime({ store, settings, workspace: resolve(actualHome, 'workspace'), provider: agentProvider });
+  agent = new AgentRuntime({ store, settings, workspace: actualAgentRoot, provider: agentProvider });
   const server = httpCreateServer(async (req, res) => {
     const correlationId = randomUUID();
     try {
@@ -254,12 +271,12 @@ export async function createApp({ home, publicDir = resolve('public'), host = '1
       return res.end(data);
     } catch (error) {
       const normalized = safeError(error);
-      const statusByCode = { PAIRING_STATE_CONFLICT: 409, SESSION_NOT_PAIRED: 409, INVALID_STATE_TRANSITION: 409, PAIRING_EXPIRED: 410, PAIRING_CODE_INVALID: 400, UNSUPPORTED_OPERATION: 400, ENV_KEY_NOT_ALLOWED: 400, ENV_VALUE_INVALID: 400, TASK_INVALID: 400, TASK_NOT_FOUND: 404, TASK_NOT_APPROVABLE: 409, APPROVAL_MISMATCH: 409, APPROVAL_REQUIRED: 409, PERMISSION_DENIED: 403, PROVIDER_NOT_CONFIGURED: 503 };
+      const statusByCode = { PAIRING_STATE_CONFLICT: 409, SESSION_NOT_PAIRED: 409, INVALID_STATE_TRANSITION: 409, PAIRING_EXPIRED: 410, PAIRING_CODE_INVALID: 400, UNSUPPORTED_OPERATION: 400, ENV_KEY_NOT_ALLOWED: 400, ENV_VALUE_INVALID: 400, TASK_INVALID: 400, TASK_NOT_FOUND: 404, PROVIDER_NOT_CONFIGURED: 503 };
       const status = error.status || (error instanceof TypeError ? 400 : statusByCode[error.code] || 500);
       const safeSummary = ({ PAIRING_STATE_CONFLICT: 'A session is already active. Reconnect or reset it explicitly first.', SESSION_NOT_PAIRED: 'There is no connected WhatsApp session to reconnect.', INVALID_STATE_TRANSITION: 'That pairing state change is not allowed.' })[error.code] || normalized.summary;
       store.diagnostic({ level: status >= 500 ? 'error' : 'warn', code: normalized.code, summary: normalized.summary, correlationId, details: { diagnostic: normalized.diagnostic } });
       return send(res, status, { error: { code: normalized.code, summary: safeSummary, retryable: Boolean(error.retryable || normalized.retryable), correlationId } });
     }
   });
-  return { server, store, pairing, host, port, remote, close: async () => { await new Promise((resolveClose, rejectClose) => server.close(error => error ? rejectClose(error) : resolveClose())); await selectedAdapter.shutdown?.(); store.close(); } };
+  return { server, store, pairing, host, port, remote, agentRoot: actualAgentRoot, close: async () => { await new Promise((resolveClose, rejectClose) => server.close(error => error ? rejectClose(error) : resolveClose())); await selectedAdapter.shutdown?.(); store.close(); } };
 }

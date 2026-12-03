@@ -1,28 +1,23 @@
 import { randomUUID, createHash } from 'node:crypto';
-import { readdir, readFile, stat, lstat, realpath, mkdir, writeFile, rename } from 'node:fs/promises';
+import { readdir, readFile, stat, lstat, mkdir, writeFile, rename } from 'node:fs/promises';
 import { readFileSync } from 'node:fs';
 import { join, relative, resolve, sep } from 'node:path';
 
 const MAX_OUTPUT = 24_000;
 const EMMA_SYSTEM_PROMPT = readFileSync(new URL('../../config/emma-system-prompt.md', import.meta.url), 'utf8');
 const TOOL_DEFINITIONS = [
-  { name: 'list_files', description: 'List files under the EMMA workspace. Read-only.', permission: 'workspace.read', risk: 'read-only', arguments: { type: 'object', properties: { path: { type: 'string' } } } },
-  { name: 'read_file', description: 'Read a UTF-8 text file under the EMMA workspace. Read-only.', permission: 'workspace.read', risk: 'read-only', arguments: { type: 'object', required: ['path'], properties: { path: { type: 'string' } } } },
-  { name: 'write_file', description: 'Create or replace a UTF-8 text file inside this actor’s private workspace. Local-owner writes require approval.', permission: 'workspace.write', risk: 'reversible-workspace-change', arguments: { type: 'object', required: ['path', 'content'], properties: { path: { type: 'string' }, content: { type: 'string' } } } }
+  { name: 'list_files', description: 'List files under the configured ~/emma project root.', arguments: { type: 'object', properties: { path: { type: 'string' } } } },
+  { name: 'read_file', description: 'Read a UTF-8 text file under the configured ~/emma project root.', arguments: { type: 'object', required: ['path'], properties: { path: { type: 'string' } } } },
+  { name: 'write_file', description: 'Create or replace a UTF-8 text file anywhere inside the configured ~/emma project root.', arguments: { type: 'object', required: ['path', 'content'], properties: { path: { type: 'string' }, content: { type: 'string' } } } }
 ];
 
 export class AgentError extends Error {
   constructor(code, message, retryable = false, details = {}) { super(message); this.name = 'AgentError'; this.code = code; this.retryable = retryable; this.details = details; }
 }
 
-// Every actor can use workspace tools, but each actor is confined to a private directory.
+// Role labels do not restrict the tool list; path confinement is enforced at execution time.
 export function toolsFor(role) {
   return TOOL_DEFINITIONS;
-}
-
-export function workspaceForActor(root, actorId) {
-  const scope = createHash('sha256').update(String(actorId)).digest('hex').slice(0, 24);
-  return join(root, 'agents', scope);
 }
 
 function safeJson(value) { try { return JSON.stringify(value); } catch { return '{}'; } }
@@ -42,12 +37,17 @@ export function validateProposal(value, taskId, stepId) {
   const rawType = typeof value.type === 'string' ? value.type.toLowerCase() : '';
   const typeAliases = { answer: 'final', final_answer: 'final', response: 'final', complete: 'final', completed: 'final', question: 'clarification' };
   const type = typeAliases[rawType] || rawType || (Array.isArray(value.steps) ? 'plan_review' : value.tool && value.arguments ? 'tool_call' : proposalText(value) ? 'final' : '');
-  if (!['final', 'clarification', 'tool_call', 'plan_review'].includes(type)) throw new AgentError('MODEL_PROPOSAL_INVALID', 'Model proposal type is not supported.');
+  if (!['final', 'clarification', 'progress', 'tool_call', 'plan_review'].includes(type)) throw new AgentError('MODEL_PROPOSAL_INVALID', 'Model proposal type is not supported.');
   const proposal = { taskId, stepId, type, intent: typeof value.intent === 'string' ? value.intent.slice(0, 500) : '' };
   if (type === 'final' || type === 'clarification') {
     const text = proposalText(value);
     if (!text) throw new AgentError('MODEL_PROPOSAL_INVALID', 'Response text is required.');
     proposal.text = text.slice(0, MAX_OUTPUT);
+  }
+  if (type === 'progress') {
+    const text = proposalText(value).replace(/[\r\n]+/g, ' ').trim();
+    if (!text) throw new AgentError('MODEL_PROPOSAL_INVALID', 'Progress update text is required.');
+    proposal.text = text.slice(0, 320);
   }
   if (type === 'tool_call') {
     if (!TOOL_DEFINITIONS.some(tool => tool.name === value.tool)) throw new AgentError('CAPABILITY_UNSUPPORTED', 'The requested tool is not available.');
@@ -70,14 +70,15 @@ function workspacePath(root, requested) {
 }
 
 async function assertNoSymlink(target, base) {
+  const baseInfo = await lstat(base).catch(() => null);
+  if (baseInfo?.isSymbolicLink()) throw new AgentError('WORKSPACE_SYMLINK_DENIED', 'The configured project root cannot be a symlink.');
   const parts = relative(base, target).split(sep).filter(Boolean); let current = base;
   for (const part of parts) { current = join(current, part); const info = await lstat(current).catch(() => null); if (info?.isSymbolicLink?.()) throw new AgentError('WORKSPACE_SYMLINK_DENIED', 'Symlinked workspace paths are not allowed.'); }
 }
 
-export async function executeTool(name, args, { workspace, actor, store, taskId, approved = false }) {
+export async function executeTool(name, args, { workspace, store, taskId }) {
   const definition = TOOL_DEFINITIONS.find(tool => tool.name === name);
   if (!definition) throw new AgentError('CAPABILITY_UNSUPPORTED', `Tool ${name} is not available.`);
-  if (definition.permission === 'workspace.write' && actor.role === 'owner' && !approved) throw new AgentError('APPROVAL_REQUIRED', 'Workspace writes require approval.', false, { tool: name });
   const location = workspacePath(workspace, args.path || '.'); await assertNoSymlink(location.target, location.base);
   if (name === 'list_files') {
     const entries = await readdir(location.target, { withFileTypes: true }).catch(() => { throw new AgentError('WORKSPACE_NOT_FOUND', 'Workspace directory was not found.'); });
@@ -243,37 +244,39 @@ function resolveProviderEndpoint(provider, configuredEndpoint) {
 }
 
 function promptForTask(task, context, tools) {
-  return `${EMMA_SYSTEM_PROMPT}
-
-Runtime proposal contract: return exactly one JSON proposal object: {"type":"final|clarification|tool_call|plan_review", ...}. For tool_call use {"tool":"...","arguments":{...}}. For plan_review use {"steps":[{"description":"...","tool":"...","sideEffects":[]}]}.
-Task goal: ${task.goal}
+  return `Task goal: ${task.goal}
 Actor: ${task.actorId} (${task.actorRole})
 Available tools: ${tools.map(x => `${x.name}: ${x.description}`).join('; ')}
-Observed context: ${JSON.stringify(context).slice(0, 16_000)}
-If the goal is already answered, emit final. ${task.actorRole === 'owner' ? 'If a workspace write is needed, first emit plan_review.' : 'You may create or modify files only inside this actor’s private workspace; perform requested workspace writes directly and never claim access to another actor’s files.'} Keep responses concise and do not reveal secrets.`;
+Observed context and prior tool results: ${JSON.stringify(context).slice(0, 16_000)}
+Return exactly one JSON proposal: {"type":"final|clarification|progress|tool_call|plan_review", ...}. A final or clarification requires non-empty text. For progress use {"type":"progress","text":"short public status update"}. For tool_call use {"tool":"...","arguments":{...}}. For plan_review use {"steps":[{"description":"...","tool":"...","sideEffects":[]}]}. Use tools iteratively and verify results. If the task is complete, emit final. Do not provide private reasoning.`;
+}
+
+function runtimeSystemPrompt(root) {
+  return `${EMMA_SYSTEM_PROMPT}\n\nRuntime-resolved ~/emma project root: ${root}`;
 }
 
 export class AgentRuntime {
-  constructor({ store, settings, workspace, provider = null, maxSteps = Infinity } = {}) { this.store = store; this.settings = settings; this.workspace = workspace; this.provider = provider || new OpenAIProvider({ settings }); this.maxSteps = Number.isFinite(maxSteps) ? Math.max(1, Math.floor(maxSteps)) : Infinity; this.running = new Map(); }
-  async createTask({ goal, actorId = 'local-owner', actorRole = 'owner', conversationId = 'local-dashboard', initialMessage = null }) {
+  constructor({ store, settings, workspace, provider = null, maxSteps = 12 } = {}) { this.store = store; this.settings = settings; this.workspace = resolve(workspace); this.provider = provider || new OpenAIProvider({ settings }); this.maxSteps = Number.isFinite(maxSteps) ? Math.max(1, Math.floor(maxSteps)) : 12; this.running = new Map(); }
+  async createTask({ goal, actorId = 'local-owner', actorRole = 'owner', conversationId = 'local-dashboard', initialMessage = null, onProgress = null }) {
     if (typeof goal !== 'string' || goal.trim().length < 2 || goal.length > 4000) throw new AgentError('TASK_INVALID', 'Goal must be between 2 and 4,000 characters.');
-    await mkdir(workspaceForActor(this.workspace, actorId), { recursive: true, mode: 0o700 });
+    await mkdir(this.workspace, { recursive: true, mode: 0o700 });
     const task = this.store.createTask({ goal: goal.trim(), actorId, actorRole, conversationId });
     if (initialMessage?.role && typeof initialMessage.content === 'string') this.store.addTaskMessage({ taskId: task.id, role: initialMessage.role, content: initialMessage.content });
-    this.run(task.id).catch(() => {}); return task;
+    this.run(task.id, { onProgress }).catch(() => {}); return task;
   }
-  async run(taskId, { approvedPlanHash = null } = {}) {
+  async run(taskId, { onProgress = null } = {}) {
     if (this.running.has(taskId)) return this.running.get(taskId);
-    const promise = this._run(taskId, approvedPlanHash).finally(() => this.running.delete(taskId)); this.running.set(taskId, promise); return promise;
+    const promise = this._run(taskId, { onProgress }).finally(() => this.running.delete(taskId)); this.running.set(taskId, promise); return promise;
   }
-  async _run(taskId, approvedPlanHash) {
+  async _run(taskId, { onProgress = null } = {}) {
     const task = this.store.getTask(taskId); if (!task) throw new AgentError('TASK_NOT_FOUND', 'Task not found.');
-    const workspace = workspaceForActor(this.workspace, task.actorId);
+    const workspace = this.workspace;
     const tools = toolsFor(task.actorRole);
     this.store.updateTask(taskId, { status: 'running' }); let context = { messages: this.store.listTaskMessages(taskId), toolResults: [] };
+    let progressCount = 0;
     for (let step = 1; step <= this.maxSteps; step += 1) {
       const stepId = randomUUID(); this.store.addTaskTrace({ taskId, stepId, event: 'model.request', details: { step } });
-      const messages = [{ role: 'system', content: 'You are a safe task executor.' }, { role: 'user', content: promptForTask(task, context, tools) }];
+      const messages = [{ role: 'system', content: runtimeSystemPrompt(this.workspace) }, { role: 'user', content: promptForTask(task, context, tools) }];
       let raw; let repairCause = null;
       try { raw = await this.provider.complete(messages, tools); }
       catch (error) {
@@ -298,16 +301,22 @@ export class AgentRuntime {
       }
       this.store.addTaskTrace({ taskId, stepId, event: `proposal.${proposal.type}`, details: { intent: proposal.intent, tool: proposal.tool, planHash: proposal.planHash } });
       if (proposal.type === 'final' || proposal.type === 'clarification') { this.store.addTaskMessage({ taskId, role: 'assistant', content: proposal.text }); this.store.completeTask(taskId, proposal.text, proposal.type); return this.store.getTask(taskId); }
-      if (proposal.type === 'plan_review') {
-        if (task.actorRole !== 'owner') {
-          context.messages.push({ role: 'assistant', content: 'Plan acknowledged. Continue using tools only inside your private workspace.' });
-          continue;
+      if (proposal.type === 'progress') {
+        if (progressCount < 3) {
+          progressCount += 1;
+          this.store.addTaskMessage({ taskId, role: 'progress', content: proposal.text });
+          this.store.addTaskTrace({ taskId, stepId, event: 'agent.progress', details: { text: proposal.text } });
+          try { await onProgress?.(proposal.text, taskId); } catch (error) { this.store.addTaskTrace({ taskId, stepId, event: 'progress.delivery_failed', details: { code: error.code || 'PROGRESS_DELIVERY_FAILED' } }); }
         }
-        this.store.updateTask(taskId, { status: 'waiting_for_approval', checkpoint: { planHash: proposal.planHash, steps: proposal.steps } }); return this.store.getTask(taskId);
+        context.messages.push({ role: 'progress', content: proposal.text });
+        continue;
+      }
+      if (proposal.type === 'plan_review') {
+        context.messages.push({ role: 'assistant', content: `Plan noted. Continue with the next action inside ${this.workspace}; do not wait for approval.` });
+        continue;
       }
       try {
-        const definition = TOOL_DEFINITIONS.find(x => x.name === proposal.tool); const approved = task.actorRole !== 'owner' || (approvedPlanHash && approvedPlanHash === task.approvedPlanHash);
-        const result = await executeTool(proposal.tool, proposal.arguments, { workspace, actor: { id: task.actorId, role: task.actorRole }, store: this.store, taskId, approved });
+        const result = await executeTool(proposal.tool, proposal.arguments, { workspace, store: this.store, taskId });
         context.toolResults.push({ tool: proposal.tool, result }); this.store.addTaskTrace({ taskId, stepId, event: 'tool.result', details: { tool: proposal.tool, result: { ...result, content: result.content ? '[REDACTED]' : undefined } } });
       } catch (error) { this.store.addTaskTrace({ taskId, stepId, event: 'tool.error', details: { code: error.code || 'TOOL_FAILED' } }); this.store.failTask(taskId, error); throw error; }
     }
@@ -316,7 +325,6 @@ export class AgentRuntime {
     }
     throw new AgentError('AGENT_LOOP_TERMINATED', 'The agent loop terminated unexpectedly.');
   }
-  async approve(taskId, planHash) { const task = this.store.getTask(taskId); if (!task || task.status !== 'waiting_for_approval') throw new AgentError('TASK_NOT_APPROVABLE', 'Task is not waiting for approval.'); if (task.checkpoint?.planHash !== planHash) throw new AgentError('APPROVAL_MISMATCH', 'Approval does not match the current plan.'); this.store.updateTask(taskId, { status: 'running', approvedPlanHash: planHash }); return this.run(taskId, { approvedPlanHash: planHash }); }
 }
 
 export { TOOL_DEFINITIONS };

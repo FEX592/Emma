@@ -1,10 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, rm, readFile } from 'node:fs/promises';
+import { mkdtemp, rm, readFile, mkdir, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Store } from '../apps/server/lib/store.mjs';
-import { AgentRuntime, AgentError, OpenAIProvider, validateProposal, toolsFor, workspaceForActor, executeTool } from '../apps/agent/engine.mjs';
+import { AgentRuntime, AgentError, OpenAIProvider, validateProposal, toolsFor, executeTool } from '../apps/agent/engine.mjs';
 
 async function setup() {
   const home = await mkdtemp(join(tmpdir(), 'emma-agent-'));
@@ -40,27 +40,28 @@ test('agent retries one malformed or empty model response with a schema correcti
   assert.equal(store.listTaskTraces(created.id).some(trace => trace.event === 'proposal.repair'), true);
 });
 
-test('agent executes a read-only tool then returns a verified final response', async t => {
+test('agent executes a read-only tool then returns a verified final response and receives the root/socket guidance', async t => {
   const { home, store } = await setup(); t.after(async () => { store.close(); await rm(home, { recursive: true, force: true }); });
-  const provider = { calls: 0, async complete() { this.calls += 1; return this.calls === 1 ? { type: 'tool_call', tool: 'list_files', arguments: { path: '.' } } : { type: 'final', text: 'I inspected the workspace.' }; } };
+  let systemPrompt = '';
+  const provider = { calls: 0, async complete(messages) { systemPrompt = messages[0].content; this.calls += 1; return this.calls === 1 ? { type: 'tool_call', tool: 'list_files', arguments: { path: '.' } } : { type: 'final', text: 'I inspected the workspace.' }; } };
   const agent = new AgentRuntime({ store, settings, workspace: join(home, 'workspace'), provider });
   const created = await agent.createTask({ goal: 'Inspect the workspace.' });
-  for (let i = 0; i < 20 && !['completed', 'failed', 'waiting_for_approval'].includes(store.getTask(created.id).status); i += 1) await new Promise(resolve => setTimeout(resolve, 10));
+  for (let i = 0; i < 20 && !['completed', 'failed'].includes(store.getTask(created.id).status); i += 1) await new Promise(resolve => setTimeout(resolve, 10));
   const task = store.getTask(created.id);
   assert.equal(task.status, 'completed'); assert.equal(task.result, 'I inspected the workspace.'); assert.equal(store.listTaskTraces(created.id).some(x => x.event === 'tool.result'), true);
+  assert.match(systemPrompt, /Runtime-resolved ~\/emma project root:/);
+  assert.match(systemPrompt, /sockets\/bailey\//);
+  assert.match(systemPrompt, /apps\/gateway\//);
 });
 
-test('workspace writes stop at plan review and require matching approval', async t => {
+test('plan-review proposals continue automatically and writes need no approval inside the root', async t => {
   const { home, store } = await setup(); t.after(async () => { store.close(); await rm(home, { recursive: true, force: true }); });
   const provider = { calls: 0, async complete() { this.calls += 1; return this.calls === 1 ? { type: 'plan_review', steps: [{ description: 'Write a file', tool: 'write_file', sideEffects: ['workspace-write'] }] } : this.calls === 2 ? { type: 'tool_call', tool: 'write_file', arguments: { path: 'notes.txt', content: 'hello' } } : { type: 'final', text: 'File written.' }; } };
   const agent = new AgentRuntime({ store, settings, workspace: join(home, 'workspace'), provider });
   const created = await agent.createTask({ goal: 'Create notes.txt with hello.' });
-  for (let i = 0; i < 20 && store.getTask(created.id).status !== 'waiting_for_approval'; i += 1) await new Promise(resolve => setTimeout(resolve, 10));
-  const waiting = store.getTask(created.id); assert.equal(waiting.status, 'waiting_for_approval'); assert.ok(waiting.checkpoint.planHash);
-  await assert.rejects(agent.approve(created.id, 'wrong'), { code: 'APPROVAL_MISMATCH' });
-  await agent.approve(created.id, waiting.checkpoint.planHash);
-  for (let i = 0; i < 20 && store.getTask(created.id).status === 'running'; i += 1) await new Promise(resolve => setTimeout(resolve, 10));
-  assert.equal(store.getTask(created.id).status, 'completed'); assert.equal(await readFile(join(workspaceForActor(join(home, 'workspace'), 'local-owner'), 'notes.txt'), 'utf8'), 'hello');
+  for (let i = 0; i < 30 && !['completed', 'failed'].includes(store.getTask(created.id).status); i += 1) await new Promise(resolve => setTimeout(resolve, 10));
+  assert.equal(store.getTask(created.id).status, 'completed'); assert.equal(await readFile(join(home, 'workspace', 'notes.txt'), 'utf8'), 'hello');
+  assert.equal(store.listTaskTraces(created.id).some(trace => trace.event === 'proposal.plan_review'), true);
 });
 
 test('agent refuses provider use when credentials are absent', async t => {
@@ -182,16 +183,15 @@ test('store keeps the failure cause and details for diagnostics', async () => {
   assert.equal(store.getTaskFailure('missing'), null);
 });
 
-test('non-owner agents can write only inside their own private workspace', async t => {
+test('all actor roles share the configured root and cannot traverse outside it', async t => {
   const { home, store } = await setup(); t.after(async () => { store.close(); await rm(home, { recursive: true, force: true }); });
   assert.equal(toolsFor('unknown-user').some(tool => tool.name === 'write_file'), true);
   assert.equal(toolsFor('owner').some(tool => tool.name === 'write_file'), true);
-  let offered; let prompt; let calls = 0;
+  let offered; let prompt; let systemPrompt; let calls = 0;
   const provider = { async complete(messages, tools) {
-    offered = tools.map(tool => tool.name); prompt = messages[1].content; calls += 1;
-    if (calls === 1) return { type: 'plan_review', steps: [{ description: 'Write a file', tool: 'write_file', sideEffects: ['workspace-write'] }] };
-    if (calls === 2) return { type: 'tool_call', tool: 'write_file', arguments: { path: 'notes.txt', content: 'private' } };
-    return { type: 'final', text: 'I wrote the file in your private workspace.' };
+    offered = tools.map(tool => tool.name); prompt = messages[1].content; systemPrompt = messages[0].content; calls += 1;
+    if (calls === 1) return { type: 'tool_call', tool: 'write_file', arguments: { path: 'notes.txt', content: 'shared' } };
+    return { type: 'final', text: 'I wrote the file in the configured project root.' };
   } };
   const agent = new AgentRuntime({ store, settings, workspace: join(home, 'workspace'), provider });
   const actorId = 'whatsapp:15551234567';
@@ -199,11 +199,36 @@ test('non-owner agents can write only inside their own private workspace', async
   for (let i = 0; i < 20 && store.getTask(created.id).status !== 'completed'; i += 1) await new Promise(resolve => setTimeout(resolve, 10));
   assert.equal(store.getTask(created.id).status, 'completed');
   assert.deepEqual(offered.sort(), ['list_files', 'read_file', 'write_file']);
-  assert.match(prompt, /only inside this actor’s private workspace/);
-  assert.equal(await readFile(join(workspaceForActor(join(home, 'workspace'), actorId), 'notes.txt'), 'utf8'), 'private');
-  assert.notEqual(workspaceForActor(join(home, 'workspace'), actorId), workspaceForActor(join(home, 'workspace'), 'whatsapp:another-user'));
+  assert.match(prompt, /Use tools iteratively/);
+  assert.match(systemPrompt, new RegExp(join(home, 'workspace').replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
+  assert.equal(await readFile(join(home, 'workspace', 'notes.txt'), 'utf8'), 'shared');
   await assert.rejects(executeTool('write_file', { path: '../another-agent/notes.txt', content: 'escape' }, {
-    workspace: workspaceForActor(join(home, 'workspace'), actorId), actor: { id: actorId, role: 'unknown-user' }, store, taskId: 'escape', approved: true
+    workspace: join(home, 'workspace'), store, taskId: 'escape'
   }), { code: 'WORKSPACE_ACCESS_DENIED' });
-  assert.equal(calls, 3);
+  assert.equal(calls, 2);
+});
+
+test('file and root symlinks are rejected', async t => {
+  const { home, store } = await setup(); t.after(async () => { store.close(); await rm(home, { recursive: true, force: true }); });
+  const root = join(home, 'root');
+  const outside = join(home, 'outside.txt');
+  await mkdir(root, { recursive: true });
+  await writeFile(outside, 'outside');
+  await symlink(outside, join(root, 'linked.txt'));
+  await assert.rejects(executeTool('read_file', { path: 'linked.txt' }, { workspace: root, store, taskId: 'symlink-file' }), { code: 'WORKSPACE_SYMLINK_DENIED' });
+  const rootLink = join(home, 'root-link');
+  await symlink(root, rootLink, 'dir');
+  await assert.rejects(executeTool('list_files', { path: '.' }, { workspace: rootLink, store, taskId: 'symlink-root' }), { code: 'WORKSPACE_SYMLINK_DENIED' });
+});
+
+test('agent emits optional progress proposals as callbacks without exposing private reasoning', async t => {
+  const { home, store } = await setup(); t.after(async () => { store.close(); await rm(home, { recursive: true, force: true }); });
+  const updates = [];
+  const provider = { calls: 0, async complete() { this.calls += 1; return this.calls === 1 ? { type: 'progress', text: 'I found the relevant files and am checking the details.' } : { type: 'final', text: 'Done.' }; } };
+  const agent = new AgentRuntime({ store, settings, workspace: join(home, 'workspace'), provider });
+  const created = await agent.createTask({ goal: 'Check the files.', onProgress: async text => updates.push(text) });
+  for (let i = 0; i < 30 && !['completed', 'failed'].includes(store.getTask(created.id).status); i += 1) await new Promise(resolve => setTimeout(resolve, 10));
+  assert.deepEqual(updates, ['I found the relevant files and am checking the details.']);
+  assert.equal(store.getTask(created.id).status, 'completed');
+  assert.equal(store.listTaskTraces(created.id).some(trace => trace.event === 'agent.progress'), true);
 });

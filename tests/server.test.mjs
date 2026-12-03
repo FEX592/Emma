@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, rm, readFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createApp } from '../apps/server/server.mjs';
@@ -22,10 +22,10 @@ class LiveAdapterFixture {
   async receive(message) { return this.onMessage?.(message); }
 }
 
-async function serve(t, { agentProvider = null } = {}) {
+async function serve(t, { agentProvider = null, agentRoot = null } = {}) {
   const home = await mkdtemp(join(tmpdir(), 'emma-api-'));
   const adapter = new LiveAdapterFixture();
-  const app = await createApp({ home, host: '127.0.0.1', port: 0, adapter, agentProvider });
+  const app = await createApp({ home, agentRoot, host: '127.0.0.1', port: 0, adapter, agentProvider });
   await new Promise(resolve => app.server.listen(0, '127.0.0.1', resolve));
   const port = app.server.address().port;
   const base = `http://127.0.0.1:${port}`;
@@ -174,21 +174,39 @@ test('WhatsApp failure reply includes the HTTP status, URL and model so the owne
   assert.equal(event.details.model, 'my-model');
 });
 
-test('authorized WhatsApp agents can write inside their own workspace', async t => {
+test('authorized WhatsApp agents can write anywhere inside the configured project root', async t => {
   let calls = 0;
   const agentProvider = { complete: async () => {
     calls += 1;
     return calls === 1
       ? { type: 'tool_call', tool: 'write_file', arguments: { path: 'a.txt', content: 'x' } }
-      : { type: 'final', text: 'Created a.txt in your private workspace.' };
+      : { type: 'final', text: 'Created a.txt in the project root.' };
   } };
   const { call, adapter, app } = await serve(t, { agentProvider });
   const number = '15551234567';
   await call('/api/whatsapp/allowlist', { method: 'PUT', body: { numbers: [number] } });
   await adapter.receive({ senderJid: `${number}@s.whatsapp.net`, chatId: `${number}@s.whatsapp.net`, text: 'Create a.txt' });
-  assert.equal(adapter.sent[0].text, 'Created a.txt in your private workspace.');
+  assert.equal(adapter.sent[0].text, 'Created a.txt in the project root.');
   assert.equal(calls, 2);
   assert.equal(app.store.listDiagnostics().some(item => item.code === 'PERMISSION_DENIED'), false);
+  assert.equal(await readFile(join(app.agentRoot, 'a.txt'), 'utf8'), 'x');
+});
+
+test('WhatsApp receives concise progress proposals before the final reply', async t => {
+  let calls = 0;
+  const agentProvider = { complete: async () => {
+    calls += 1;
+    return calls === 1
+      ? { type: 'progress', text: 'I found the relevant files and am checking them.' }
+      : { type: 'final', text: 'The task is complete.' };
+  } };
+  const { call, adapter } = await serve(t, { agentProvider });
+  const number = '15551234567';
+  await call('/api/whatsapp/allowlist', { method: 'PUT', body: { numbers: [number] } });
+  await adapter.receive({ senderJid: `${number}@s.whatsapp.net`, chatId: `${number}@s.whatsapp.net`, text: 'Inspect files' });
+  assert.equal(adapter.sent.length, 2);
+  assert.match(adapter.sent[0].text, /^Update: I found the relevant files/);
+  assert.equal(adapter.sent[1].text, 'The task is complete.');
 });
 
 test('provider key can be saved and removed without returning its value', async t => {
