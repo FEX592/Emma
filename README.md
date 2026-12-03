@@ -1,11 +1,11 @@
 # EMMA
 
-EMMA is a local-first autonomous-agent control plane. The current repository provides a working bounded Node.js agent runtime, a browser dashboard, a persistent task store, a safe project workspace, and a WhatsApp gateway that requires the documented `plogme` live adapter at runtime.
+EMMA is a local-first WhatsApp agent with a private local control dashboard. The current repository provides a bounded Node.js agent runtime, persistent task storage, a controlled project workspace, and a live WhatsApp gateway that requires the documented `plogme` adapter at runtime. Agent tasks can only be started by direct WhatsApp messages from explicitly authorized phone numbers; the dashboard does not submit or approve agent tasks.
 
 EMMA is designed around a larger hybrid architecture:
 
 ```text
-WhatsApp / local dashboard
+Authorized WhatsApp / local dashboard
           |
           v
   Node.js gateway  --->  authenticated local IPC  --->  Rust core
@@ -32,6 +32,9 @@ The current build includes:
 - Workspace traversal and symlink protection.
 - Output, file-size, and action-step limits.
 - Same-origin local dashboard protection and loopback-first binding.
+- Deny-by-default WhatsApp reply access controlled by an explicit phone-number allowlist.
+- Direct-chat-only sender checks; groups and unlisted numbers are ignored.
+- No browser agent-task submission or approval routes.
 - Secret storage in a private `.env` file with `0600` permissions.
 - A live `plogme@2.2.17` WhatsApp adapter with pairing-code authentication, auth persistence, reconnect handling, inbound text normalization, and outbound text dispatch.
 - A versioned EMMA operating prompt loaded by the agent runtime.
@@ -207,11 +210,15 @@ Remote binding is not safe for public exposure. The dashboard has no authenticat
 
 ## Dashboard
 
-The dashboard contains four main areas.
+The dashboard contains five main areas.
 
 ### Overview and diagnostics
 
 Shows service health, gateway state, recent redacted diagnostics, and audit activity. Secret values and raw provider responses are not displayed.
+
+### Authorized WhatsApp numbers
+
+The local dashboard manages the allowlist of phone numbers EMMA may answer. Enter numbers with country code, using 8–15 digits and up to 50 entries. An empty list denies all replies. Only direct one-to-one chats with a sender matching a listed phone number can start an agent task. Group chats, unsupported identity formats, and unlisted senders are ignored. Removing a number also prevents a response from being sent for a task that is still running. Allowlisting grants only WhatsApp reply access; it does not grant shell, sudo, or administrator privileges.
 
 ### WhatsApp gateway
 
@@ -219,17 +226,17 @@ Enter the WhatsApp phone number with country code and digits only, start pairing
 
 The adapter must confirm a linked session before EMMA reports WhatsApp connectivity. Automated tests use mocked adapter behavior where account credentials or live WhatsApp access are unavailable.
 
-### Agent workspace
+### WhatsApp agent
 
-Submit a natural-language goal. The agent selects from validated tools and stores the task state in SQLite.
+Send a natural-language message to EMMA from an authorized direct WhatsApp chat. The agent selects from validated tools and stores task state in SQLite. The local dashboard is for pairing, allowlist, settings, and diagnostics only; no browser task submission, task inspection, or task approval endpoints are exposed.
 
-Available tools:
+Available agent tools:
 
 - `list_files`: list entries within the EMMA workspace.
 - `read_file`: read a bounded UTF-8 file within the workspace.
-- `write_file`: write a bounded UTF-8 file after approval.
+- `write_file`: write a bounded UTF-8 file after approval; unavailable to WhatsApp actors, who do not have the required owner role.
 
-Tasks that require a workspace write pause at `waiting_for_approval`. The approval is bound to the exact plan hash. A model cannot authorize its own write.
+The current workspace-write tool requires an `owner` actor and an exact approval bound to the plan hash. WhatsApp senders are assigned the `unknown-user` role, so an allowlisted sender cannot approve or perform workspace writes through the WhatsApp agent. A model cannot authorize its own write.
 
 ### Runtime settings and provider keys
 
@@ -261,30 +268,9 @@ The runtime loads [`config/emma-system-prompt.md`](config/emma-system-prompt.md)
 
 The runtime contract reinforces the prompt with code-level validation. Prompt instructions are not used as a substitute for authorization, path checks, limits, or approval enforcement.
 
-## Agent API
+## Agent task state
 
-The local same-origin API exposes the following task routes:
-
-```text
-POST /api/agent/tasks
-GET  /api/agent/tasks
-GET  /api/agent/tasks/:id
-POST /api/agent/tasks/:id/approve
-```
-
-Create a task:
-
-```sh
-curl -X POST http://127.0.0.1:3000/api/agent/tasks \
-  -H 'Content-Type: application/json' \
-  -H 'Origin: http://127.0.0.1:3000' \
-  -H 'Cookie: emma.local=<dashboard-session>' \
-  -d '{"goal":"List the files in the workspace and summarize them."}'
-```
-
-The browser dashboard obtains the local session cookie automatically. Mutating requests require the same-origin header and the local HttpOnly session cookie.
-
-Task states include:
+Agent tasks are created only from authorized WhatsApp messages. Task state and bounded execution traces are stored internally in SQLite; task submission, inspection, and approval are not exposed as browser routes. Task states include:
 
 ```text
 queued
@@ -334,6 +320,8 @@ Security boundaries currently enforced include:
 
 - Loopback binding by default.
 - Same-origin mutation checks.
+- Deny-by-default WhatsApp sender allowlist with direct-chat and exact sender/chat-number matching.
+- Reauthorization before sending an agent response; listed numbers do not receive owner or system privileges.
 - HttpOnly, SameSite local session cookie.
 - Request body-size limits.
 - Allowlisted environment variable names.

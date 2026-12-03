@@ -4,73 +4,87 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="dark">
-  <title>EMMA — Control Plane</title>
+  <meta name="description" content="Local EMMA WhatsApp gateway controls, authorized sender list, runtime settings, and diagnostics.">
+  <title>EMMA — WhatsApp control</title>
   <link rel="stylesheet" href="/styles.css">
   <script type="module" src="/app.js"></script>
 </head>
 <body>
+  <a class="skip-link" href="#main">Skip to main content</a>
   <div class="shell">
     <aside class="rail" aria-label="Main navigation">
-      <a class="brand" href="#overview" aria-label="EMMA overview"><span class="brand-mark"><i></i><i></i><i></i></span><span>EMMA<span class="brand-caption">LOCAL CONTROL</span></span></a>
-      <div class="rail-label">WORKSPACE</div>
-      <a class="nav-item active" href="#overview"><span class="nav-icon">◉</span> Overview</a>
-      <a class="nav-item" href="#pairing"><span class="nav-icon">⌁</span> WhatsApp gateway</a>
-      <a class="nav-item" href="#agent"><span class="nav-icon">◆</span> Agent workspace</a>
-      <a class="nav-item" href="#settings"><span class="nav-icon">⚙</span> Runtime settings</a>
-      <a class="nav-item" href="#diagnostics"><span class="nav-icon">⌁</span> Diagnostics</a>
-      <div class="rail-bottom"><span class="tiny-dot"></span><span>RUNNING LOCALLY</span><span class="version">v0.1.0</span></div>
+      <a class="brand" href="#overview" aria-label="EMMA overview"><span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i></span><span>EMMA<span class="brand-caption">WhatsApp control</span></span></a>
+      <div class="rail-label">Control</div>
+      <a class="nav-item active" href="#overview">Overview</a>
+      <a class="nav-item" href="#gateway">Gateway</a>
+      <a class="nav-item" href="#access">Authorized numbers</a>
+      <a class="nav-item" href="#settings">Settings</a>
+      <a class="nav-item" href="#activity">Activity</a>
+      <div class="rail-bottom"><span class="tiny-dot"></span><span>Local service</span><span class="version">v0.1.0</span></div>
     </aside>
 
-    <main class="main" id="overview">
-      <header class="topbar"><div class="crumb">EMMA <span>/</span> CONTROL PLANE</div><div class="host-label"><span class="tiny-dot"></span> LOCAL SERVICE <code id="host-label">127.0.0.1</code></div></header>
-      <div class="content">
-        <section class="page-head"><div><div class="eyebrow">SYSTEM OVERVIEW <span id="current-time"></span></div><h1>Control plane</h1><p class="lede">Gateway, pairing lifecycle, and local runtime configuration.</p></div><div class="service-badge"><span class="beacon" id="service-beacon"></span><span><strong id="service-status">Checking</strong><small>CONTROL SERVICE</small></span></div></section>
+    <main class="main" id="main">
+      <header class="topbar"><div class="crumb">EMMA <span>/</span> WhatsApp control</div><div class="host-label"><span class="tiny-dot"></span> Private service <code id="host-label">127.0.0.1</code></div></header>
+      <div class="content" id="overview">
+        <section class="page-head">
+          <div><div class="eyebrow">Local operations <span id="current-time"></span></div><h1>WhatsApp control</h1><p class="lede">Manage the live connection and choose exactly which numbers EMMA may answer.</p></div>
+          <div class="service-badge"><span class="beacon" id="service-beacon"></span><span><strong id="service-status">Checking service</strong><small>Control plane</small></span></div>
+        </section>
         <div id="alert-stack" class="alert-stack" aria-live="polite"></div>
 
         <section class="status-strip" aria-label="System status">
-          <div class="status-item"><span class="status-label">GATEWAY</span><strong id="gateway-status">BAILEYS</strong><small id="gateway-sub">WhatsApp adapter starting</small></div>
-          <div class="status-item"><span class="status-label">SESSION</span><strong id="session-status">UNPAIRED</strong><small id="session-updated">—</small></div>
-          <div class="status-item"><span class="status-label">MODEL ROUTE</span><strong id="model-status">OPENAI</strong><small id="model-sub">Settings only · not connected</small></div>
-          <div class="status-item"><span class="status-label">LOCAL DATA</span><strong>SQLITE</strong><small>Private runtime directory</small></div>
+          <div class="status-item"><span class="status-label">WhatsApp</span><strong id="session-status">Not paired</strong><small id="session-updated">Live gateway</small></div>
+          <div class="status-item"><span class="status-label">Authorized numbers</span><strong id="allow-count">0</strong><small>Zero means replies are disabled</small></div>
+          <div class="status-item"><span class="status-label">Model provider</span><strong id="model-status">OpenAI</strong><small id="model-sub">Configure in settings</small></div>
         </section>
 
-        <section class="pairing-layout" id="pairing">
-          <article class="panel pairing-panel">
-            <div class="panel-top"><div><div class="eyebrow">WHATSAPP GATEWAY <span class="live-tag"><span class="tiny-dot"></span> WHATSAPP LIVE</span></div><h2>Pairing lifecycle</h2></div><button class="icon-button" id="refresh-button" title="Refresh status" aria-label="Refresh status">↻</button></div>
-            <div class="pairing-content">
-              <div class="pair-visual" id="pair-visual"><div class="orbit orbit-a"></div><div class="orbit orbit-b"></div><div class="pair-core"><span class="brand-mark large"><i></i><i></i><i></i></span><span>EMMA</span></div><span class="orbit-node node-a"></span><span class="orbit-node node-b"></span></div>
-              <div class="pair-details"><div class="state-line"><span class="beacon" id="pair-beacon"></span><span id="pair-state-label">Not paired</span><span class="state-pill" id="state-pill">UNPAIRED</span></div><h3 id="pair-title">No linked session</h3><p id="pair-copy">Link EMMA to WhatsApp with your phone number and pairing code.</p><label id="phone-number-wrap" class="pair-phone" hidden>PHONE NUMBER WITH COUNTRY CODE<input id="phone-number" inputmode="numeric" autocomplete="tel" placeholder="15551234567" maxlength="15"></label><div id="pair-code-wrap" class="pair-code-wrap" hidden><div class="pair-code-label">PAIRING CODE · KEEP PRIVATE</div><code id="pair-code"></code><span id="pair-expiry"></span></div><div class="action-row"><button class="button primary" id="pair-start">Start pairing <span>→</span></button><button class="button secondary" id="pair-reconnect" hidden>Reconnect session</button><button class="button danger" id="pair-reset" hidden>Reset session</button></div></div>
+        <section class="gateway-layout" id="gateway" aria-labelledby="gateway-heading">
+          <article class="panel gateway-panel">
+            <div class="panel-top"><div><div class="eyebrow">Live transport <span class="live-tag"><span class="tiny-dot"></span> Required</span></div><h2 id="gateway-heading">WhatsApp gateway</h2></div><button class="icon-button" id="refresh-button" type="button" title="Refresh status" aria-label="Refresh status">↻</button></div>
+            <div class="gateway-content">
+              <div class="connection-diagram" id="connection-diagram" role="img" aria-label="Connection from the local EMMA service to WhatsApp on your phone"><span class="connection-node"><span class="brand-mark large" aria-hidden="true"><i></i><i></i><i></i></span><span>EMMA</span><small>This device</small></span><span class="connection-link" aria-hidden="true"><i></i></span><span class="connection-node phone-node"><span class="phone-glyph" aria-hidden="true"><svg viewBox="0 0 18 22"><rect x="3" y="1.5" width="12" height="19" rx="2"></rect><path d="M7 4h4M8 17.5h2"></path></svg></span><span>WhatsApp</span><small>Your phone</small></span></div>
+              <div class="gateway-details"><div class="state-line"><span class="beacon" id="pair-beacon"></span><span id="pair-state-label">Not paired</span><span class="state-pill" id="state-pill">Not paired</span></div><h3 id="pair-title">No linked session</h3><p id="pair-copy">Link the live WhatsApp device. No messages receive replies until you authorize numbers below.</p>
+                <label id="phone-number-wrap" class="pair-phone" hidden>Phone number with country code<input id="phone-number" inputmode="numeric" autocomplete="tel" placeholder="15551234567" maxlength="15"></label>
+                <div id="pair-code-wrap" class="pair-code-wrap" hidden><span class="pair-code-label">Pairing code · keep private</span><code id="pair-code"></code><span id="pair-expiry"></span></div>
+                <div class="action-row"><button class="button primary" id="pair-start" type="button">Start pairing <span aria-hidden="true">→</span></button><button class="button secondary" id="pair-reconnect" type="button" hidden>Reconnect</button><button class="button danger" id="pair-reset" type="button" hidden>Reset session</button></div>
+              </div>
             </div>
-            <div class="notice"><span class="notice-icon">i</span><p><strong>Secrets stay local.</strong> The gateway stores plogme auth state under <code>EMMA_HOME/auth</code>. Never paste QR strings, pairing codes, tokens, keys, or auth files into chat, prompts, logs, or Git.</p></div>
+            <div class="notice"><span class="notice-icon" aria-hidden="true">i</span><p><strong>Credentials stay local.</strong> WhatsApp auth is stored under <code>EMMA_HOME/auth</code>. Keep pairing codes and auth files private.</p></div>
           </article>
-          <aside class="panel side-panel"><div class="eyebrow">CONNECTION DETAILS</div><h3>Gateway health</h3><dl class="detail-list"><div><dt>Adapter</dt><dd id="detail-adapter">baileys</dd></div><div><dt>WhatsApp transport</dt><dd id="detail-live">Starting</dd></div><div><dt>Retry policy</dt><dd>Bounded · transient only</dd></div><div><dt>Session storage</dt><dd>Outside database</dd></div><div><dt>Last transition</dt><dd id="detail-updated">—</dd></div></dl><div class="side-note"><span class="tiny-dot amber"></span><span>The gateway never sends auth state or raw socket objects to the browser.</span></div></aside>
+          <aside class="panel detail-panel"><div class="eyebrow">Connection details</div><h3>Gateway health</h3><dl class="detail-list"><div><dt>Adapter</dt><dd id="detail-adapter">baileys</dd></div><div><dt>Transport</dt><dd id="detail-live">Starting</dd></div><div><dt>Retry policy</dt><dd>Transient only</dd></div><div><dt>Session storage</dt><dd>Private local files</dd></div><div><dt>Last transition</dt><dd id="detail-updated">—</dd></div></dl><p class="side-note"><span class="tiny-dot amber"></span><span>The browser never receives auth state or raw socket data.</span></p></aside>
         </section>
 
-        <section class="settings-layout" id="settings">
-          <article class="panel settings-panel"><div class="panel-top"><div><div class="eyebrow">MODEL PROVIDER</div><h2>Runtime settings</h2></div><span class="section-index">01 / CONFIG</span></div><p class="panel-intro">These values configure the active provider adapter used by Agent workspace tasks.</p>
+        <section class="access-layout" id="access" aria-labelledby="access-heading">
+          <article class="panel access-panel">
+            <div class="panel-top"><div><div class="eyebrow">Reply access <span class="access-tag">Deny by default</span></div><h2 id="access-heading">Authorized WhatsApp numbers</h2></div><span class="section-index">Access settings</span></div>
+            <p class="panel-intro">Only the phone numbers listed here can start an agent task and receive a reply. An empty list means EMMA answers nobody.</p>
+            <form id="allowlist-form" class="allowlist-form">
+              <label for="allow-numbers">One phone number per line, including country code</label>
+              <textarea id="allow-numbers" name="numbers" rows="5" maxlength="850" spellcheck="false" autocomplete="off" placeholder="15551234567&#10;+442071838750" aria-describedby="allow-help"></textarea>
+              <div class="form-footer"><span id="allow-help">8–15 digits per number · up to 50 numbers · direct chats only</span><button class="button primary" type="submit">Save access list <span aria-hidden="true">→</span></button></div>
+              <p class="inline-status" id="allow-message" role="status">No numbers are authorized.</p>
+            </form>
+            <div class="policy-note"><span class="policy-icon" aria-hidden="true">!</span><p><strong>Reply access is not system privilege.</strong> These numbers are allowlisted to use the WhatsApp agent; this does not grant shell, sudo, or administrator powers. Group chats and unlisted senders are ignored.</p></div>
+          </article>
+          <aside class="panel policy-panel"><div class="eyebrow">Message policy</div><h3>WhatsApp only</h3><ul class="policy-list"><li><p>Requests enter through the live WhatsApp connection.</p></li><li><p>The sender must match a saved phone number exactly.</p></li><li><p>Only one-to-one phone-number chats receive replies.</p></li><li><p>Browser task submission is not available.</p></li></ul></aside>
+        </section>
+
+        <section class="settings-layout" id="settings" aria-labelledby="settings-heading">
+          <article class="panel settings-panel"><div class="panel-top"><div><div class="eyebrow">Model provider</div><h2 id="settings-heading">Runtime settings</h2></div><span class="section-index">Provider settings</span></div><p class="panel-intro">Choose the model provider used to answer authorized WhatsApp messages.</p>
             <form id="settings-form" class="settings-form">
               <label>Provider<select name="provider"><option value="openai">OpenAI</option><option value="anthropic">Anthropic</option><option value="custom">Custom OpenAI-compatible</option></select></label>
               <label>Model ID<input name="model" maxlength="128" required placeholder="e.g. gpt-4o-mini"></label>
-              <label class="wide">API endpoint <span class="optional">optional · no credentials in URL</span><input name="endpoint" maxlength="512" type="url" placeholder="https://api.example.com/v1"></label>
+              <label class="wide">API endpoint <span class="optional">Optional · no credentials in URL</span><input name="endpoint" maxlength="512" type="url" placeholder="https://api.example.com/v1"></label>
               <label>Request timeout <span class="optional">1,000–120,000 ms</span><input name="requestTimeoutMs" type="number" min="1000" max="120000" step="1000"></label>
-              <label>Retry limit <span class="optional">transient errors only</span><input name="maxRetries" type="number" min="0" max="5" step="1"></label>
-              <div class="form-footer wide"><span id="settings-message" role="status"></span><button class="button primary" type="submit">Save settings <span>→</span></button></div>
+              <label>Retry limit <span class="optional">Transient errors only</span><input name="maxRetries" type="number" min="0" max="5" step="1"></label>
+              <div class="form-footer wide"><span id="settings-message" role="status"></span><button class="button primary" type="submit">Save settings <span aria-hidden="true">→</span></button></div>
             </form>
           </article>
-          <article class="panel secrets-panel"><div class="panel-top"><div><div class="eyebrow">LOCAL ENVIRONMENT</div><h2>Provider keys</h2></div><span class="lock-icon">▣</span></div><p class="panel-intro">Only presence is shown. Values stay in the private environment file and are never returned to this page.</p><div id="secret-list" class="secret-list"></div><form id="secret-form" class="secret-form"><label>Set or replace a key<select name="name" id="secret-name"></select></label><label>Secret value<input name="value" type="password" autocomplete="new-password" minlength="1" maxlength="4096" required placeholder="Paste a provider key"></label><div class="secret-footer"><span id="secret-message" role="status">Saved to the local runtime directory.</span><button class="button secondary" type="submit">Save key</button></div></form><div class="security-footnote"><span>●</span> Never shown again after saving · file permissions 0600</div></article>
+          <article class="panel secrets-panel"><div class="panel-top"><div><div class="eyebrow">Local environment</div><h2>Provider keys</h2></div><span class="lock-icon" aria-hidden="true">▣</span></div><p class="panel-intro">Only configured status is shown. Secret values are never returned to this page.</p><div id="secret-list" class="secret-list"></div><form id="secret-form" class="secret-form"><label>Set or replace a key<select name="name" id="secret-name"></select></label><label>Secret value<input name="value" type="password" autocomplete="new-password" minlength="1" maxlength="4096" required placeholder="Paste a provider key"></label><div class="secret-footer"><span id="secret-message" role="status">Saved to the local runtime directory.</span><button class="button secondary" type="submit">Save key</button></div></form><div class="security-footnote"><span>●</span> Not shown again after saving · file permissions 0600</div></article>
         </section>
 
-        <section class="agent-layout" id="agent">
-          <article class="panel agent-panel"><div class="panel-top"><div><div class="eyebrow">EMMA CORE <span class="live-tag"><span class="tiny-dot"></span> ACTIVE</span></div><h2>Agent workspace</h2></div><span class="section-index">02 / TASKS</span></div>
-            <p class="panel-intro">Describe an outcome in natural language. EMMA selects only validated local tools, stays inside the private workspace, and pauses for approval before writes.</p>
-            <form id="agent-form" class="agent-form"><label>Goal<textarea name="goal" rows="4" maxlength="4000" required placeholder="e.g. List the files in the workspace and summarize what is present."></textarea></label><div class="form-footer"><span id="agent-message" role="status"></span><button class="button primary" type="submit">Run agent <span>→</span></button></div></form>
-            <div class="agent-task-head"><span>RECENT TASKS</span><button class="text-button" id="agent-refresh">Refresh ↻</button></div><div id="agent-task-list" class="agent-task-list"><div class="empty-state">No tasks submitted yet.</div></div>
-          </article>
-          <aside class="panel side-panel"><div class="eyebrow">EXECUTION POLICY</div><h3>Bounded by default</h3><dl class="detail-list"><div><dt>Tools</dt><dd>Read files · write with approval</dd></div><div><dt>Workspace</dt><dd>Private EMMA directory</dd></div><div><dt>Action steps</dt><dd>Maximum 8 per task</dd></div><div><dt>Provider</dt><dd>Configured key only</dd></div></dl><div class="side-note"><span class="tiny-dot amber"></span><span>Model output is a proposal, never an authorization decision.</span></div></aside>
-        </section>
-
-        <section class="panel diagnostics-panel" id="diagnostics"><div class="panel-top"><div><div class="eyebrow">SIDE <span class="muted">OPERATIONS &amp; DIAGNOSTICS</span></div><h2>Recent activity</h2></div><button class="text-button" id="diagnostics-refresh">Refresh log ↻</button></div><div class="event-head"><span>EVENT</span><span>DETAIL</span><span>TIME</span></div><div id="event-list" class="event-list"><div class="empty-state">No events recorded yet.</div></div><div class="diagnostics-footer"><span>Redacted local telemetry · capped retention · no message content stored</span><span id="event-count">0 EVENTS</span></div></section>
-        <footer><span>EMMA CONTROL PLANE <span class="muted">· LOCAL FIRST</span></span><span>WhatsApp credentials stay on this machine.</span></footer>
+        <section class="panel activity-panel" id="activity" aria-labelledby="activity-heading"><div class="panel-top"><div><div class="eyebrow">Local audit trail</div><h2 id="activity-heading">Recent activity</h2></div><button class="text-button" id="activity-refresh" type="button">Refresh</button></div><div class="event-head"><span>Event</span><span>Detail</span><span>Time</span></div><div id="event-list" class="event-list"><div class="empty-state">No events recorded yet</div></div><div class="activity-footer"><span>Redacted local diagnostics and access-list changes</span><span id="event-count">0 events</span></div></section>
+        <footer><span>EMMA <span class="muted">· WhatsApp first</span></span><span>Only authorized senders receive agent replies.</span></footer>
       </div>
     </main>
   </div>

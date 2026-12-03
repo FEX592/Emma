@@ -8,10 +8,26 @@ import { Store } from './lib/store.mjs';
 import { redact, safeError, newSessionSecret, cookieValue, constantTimeEqual } from './lib/security.mjs';
 import { recoverStoredSettings, validateSettings } from './lib/settings.mjs';
 import { SECRET_KEYS, secretStatuses, setSecret, unsetSecret } from './lib/env.mjs';
-import { AgentRuntime, AgentError } from '../agent/engine.mjs';
+import { AgentRuntime } from '../agent/engine.mjs';
 
 const TYPES = { '.html':'text/html; charset=utf-8','.css':'text/css; charset=utf-8','.js':'text/javascript; charset=utf-8','.json':'application/json; charset=utf-8','.svg':'image/svg+xml' };
 const MAX_BODY = 16 * 1024;
+const MAX_ALLOWED_NUMBERS = 50;
+
+function phoneNumberFromJid(jid) {
+  if (typeof jid !== 'string') return null;
+  const [user, domain, ...rest] = jid.split('@');
+  if (rest.length || !['s.whatsapp.net', 'c.us'].includes(domain)) return null;
+  const number = user.split(':')[0];
+  return /^[1-9]\d{7,14}$/.test(number) ? number : null;
+}
+
+function validateAllowedNumbers(input) {
+  if (!Array.isArray(input) || input.length > MAX_ALLOWED_NUMBERS) throw new TypeError(`Provide up to ${MAX_ALLOWED_NUMBERS} WhatsApp phone numbers.`);
+  const numbers = input.map(value => typeof value === 'string' ? value.trim() : '');
+  if (numbers.some(value => !/^\+?[1-9]\d{7,14}$/.test(value))) throw new TypeError('Each allowed number must include its country code and contain 8–15 digits.');
+  return [...new Set(numbers.map(value => value.replace(/^\+/, '')))];
+}
 
 function send(res, code, body, headers = {}) {
   const data = Buffer.from(typeof body === 'string' ? body : JSON.stringify(body));
@@ -39,19 +55,31 @@ function getRequestOrigin(req) {
   return `${proto}://${host}`;
 }
 
-export async function createApp({ home, publicDir = resolve('public'), host = '127.0.0.1', port = 3000, allowRemote = false, adapter, store: providedStore } = {}) {
+export async function createApp({ home, publicDir = resolve('public'), host = '127.0.0.1', port = 3000, allowRemote = false, adapter, agentProvider = null, store: providedStore } = {}) {
   const remote = !['127.0.0.1', '::1', 'localhost'].includes(host);
   if (remote && !allowRemote) throw new Error('Non-loopback bind refused. Set EMMA_ALLOW_REMOTE=1 only behind trusted authentication and TLS.');
   const actualHome = home || process.env.EMMA_HOME || resolve(process.env.HOME || '.', '.emma');
   const store = providedStore || await new Store(resolve(actualHome, 'data', 'emma.sqlite')).open();
   let agent;
   const handleInbound = async message => {
+    const senderNumber = phoneNumberFromJid(message?.senderJid);
+    const chatNumber = phoneNumberFromJid(message?.chatId);
+    const allowedNumbers = store.getSetting('whatsapp.allowedNumbers') || [];
+    if (!senderNumber || senderNumber !== chatNumber || !allowedNumbers.includes(senderNumber)) {
+      store.diagnostic({ level: 'warn', code: 'WHATSAPP_SENDER_BLOCKED', summary: senderNumber && senderNumber === chatNumber ? 'Inbound WhatsApp message ignored because its sender is not on the authorized-number list.' : 'Inbound WhatsApp message ignored; only authorized direct phone-number chats are supported.' });
+      return;
+    }
     if (!agent || !selectedAdapter?.sendText) return;
-    const task = await agent.createTask({ goal: message.text, actorId: `whatsapp:${message.senderJid}`, actorRole: 'unknown-user', conversationId: message.chatId, initialMessage: { role: 'user', content: message.text } });
+    const task = await agent.createTask({ goal: message.text, actorId: `whatsapp:${senderNumber}`, actorRole: 'unknown-user', conversationId: message.chatId, initialMessage: { role: 'user', content: message.text } });
     const deadline = Date.now() + 120_000;
     while (Date.now() < deadline) {
       const current = store.getTask(task.id);
-      if (current?.status === 'completed') { await selectedAdapter.sendText(message.chatId, current.result); return; }
+      if (current?.status === 'completed') {
+        const currentAllowlist = store.getSetting('whatsapp.allowedNumbers') || [];
+        if (currentAllowlist.includes(senderNumber)) await selectedAdapter.sendText(message.chatId, current.result);
+        else store.diagnostic({ level: 'warn', code: 'WHATSAPP_REPLY_WITHHELD', summary: 'Agent reply withheld because the sender was removed from the authorized-number list.', correlationId: task.id });
+        return;
+      }
       if (['failed', 'waiting_for_approval'].includes(current?.status)) return;
       await new Promise(resolveSleep => setTimeout(resolveSleep, 250));
     }
@@ -81,7 +109,7 @@ export async function createApp({ home, publicDir = resolve('public'), host = '1
     store.diagnostic({ level: 'warn', code: 'UNSUPPORTED_PROVIDER_RESET', summary: 'Saved settings selected a provider that is no longer implemented. Runtime settings were reset to the OpenAI default; configure a supported provider to use the agent.' });
     store.audit({ action: 'settings.unsupported-provider-reset', details: { provider: 'unsupported', resetTo: settings.provider } });
   }
-  agent = new AgentRuntime({ store, settings, workspace: resolve(actualHome, 'workspace') });
+  agent = new AgentRuntime({ store, settings, workspace: resolve(actualHome, 'workspace'), provider: agentProvider });
   const server = httpCreateServer(async (req, res) => {
     const correlationId = randomUUID();
     try {
@@ -98,20 +126,14 @@ export async function createApp({ home, publicDir = resolve('public'), host = '1
         if (!constantTimeEqual(cookie, localSession)) return send(res, 403, { error: { code: 'LOCAL_SESSION_REQUIRED', summary: 'Open the dashboard first.' } });
       }
       if (req.method === 'GET' && url.pathname === '/api/health') return send(res, 200, { ok: true, service: 'emma-control-plane', version: '0.1.0', storage: 'sqlite', pairingAdapter: pairing.adapter.kind, liveIntegration: Boolean(pairing.adapter.liveIntegration), host, port, remoteBindWarning: remote });
-      if (isApi && req.method === 'GET' && url.pathname === '/api/status') return send(res, 200, { service: 'healthy', pairing: pairing.state(), settingsUpdatedAt: store.getSetting('runtimeUpdatedAt') || null, capabilities: [{ id: 'whatsapp.pair', availability: 'live', effects: ['whatsapp-account-link', 'whatsapp-messaging'] }, { id: 'agent.tasks', availability: 'local-provider-dependent', effects: ['workspace-read', 'workspace-write-with-approval'] }, { id: 'provider.configure', availability: 'settings-only' }], warnings: ['WhatsApp auth state stays on this machine and is never returned by the API.', remote ? 'Remote bind is enabled; do not expose this server publicly.' : null].filter(Boolean) });
-      if (isApi && req.method === 'GET' && url.pathname === '/api/agent/tasks') return send(res, 200, { tasks: store.listTasks() });
-      if (isApi && req.method === 'POST' && url.pathname === '/api/agent/tasks') {
-        const body = await bodyJson(req); const task = await agent.createTask({ goal: body.goal, actorId: body.actorId || 'local-owner', actorRole: body.actorRole || 'owner', conversationId: body.conversationId || 'local-dashboard' });
-        return send(res, 202, { task });
-      }
-      const taskMatch = url.pathname.match(/^\/api\/agent\/tasks\/([^/]+)$/);
-      if (isApi && req.method === 'GET' && taskMatch) {
-        const task = store.getTask(taskMatch[1]); if (!task) return send(res, 404, { error: { code: 'TASK_NOT_FOUND', summary: 'Task not found.' } });
-        return send(res, 200, { task, traces: store.listTaskTraces(task.id), messages: store.listTaskMessages(task.id) });
-      }
-      const approveMatch = url.pathname.match(/^\/api\/agent\/tasks\/([^/]+)\/approve$/);
-      if (isApi && req.method === 'POST' && approveMatch) {
-        const body = await bodyJson(req); const task = await agent.approve(approveMatch[1], String(body.planHash || '')); return send(res, 202, { task });
+      if (isApi && req.method === 'GET' && url.pathname === '/api/status') return send(res, 200, { service: 'healthy', pairing: pairing.state(), settingsUpdatedAt: store.getSetting('runtimeUpdatedAt') || null, allowedNumberCount: (store.getSetting('whatsapp.allowedNumbers') || []).length, capabilities: [{ id: 'whatsapp.pair', availability: 'live', effects: ['whatsapp-account-link', 'whatsapp-messaging'] }, { id: 'whatsapp.agent', availability: 'allowlist-gated', effects: ['authorized-direct-message-replies'] }, { id: 'provider.configure', availability: 'settings-only' }], warnings: ['Only configured phone numbers receive replies; group chats are ignored.', 'WhatsApp auth state stays on this machine and is never returned by the API.', remote ? 'Remote bind is enabled; do not expose this server publicly.' : null].filter(Boolean) });
+      if (isApi && req.method === 'GET' && url.pathname === '/api/whatsapp/allowlist') return send(res, 200, { numbers: store.getSetting('whatsapp.allowedNumbers') || [], maxNumbers: MAX_ALLOWED_NUMBERS });
+      if (isApi && req.method === 'PUT' && url.pathname === '/api/whatsapp/allowlist') {
+        const body = await bodyJson(req);
+        const numbers = validateAllowedNumbers(body.numbers);
+        store.setSetting('whatsapp.allowedNumbers', numbers);
+        store.audit({ action: 'whatsapp.allowlist.update', correlationId, details: { numberCount: numbers.length } });
+        return send(res, 200, { numbers, maxNumbers: MAX_ALLOWED_NUMBERS, saved: true });
       }
       if (isApi && req.method === 'GET' && url.pathname === '/api/pairing') return send(res, 200, { ...pairing.state(), pairing: pairing.pendingPairingState() });
       if (isApi && req.method === 'POST' && url.pathname === '/api/pairing/start') {

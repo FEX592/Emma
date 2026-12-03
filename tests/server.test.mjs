@@ -8,71 +8,155 @@ import { Store } from '../apps/server/lib/store.mjs';
 import { DEFAULT_SETTINGS } from '../apps/server/lib/settings.mjs';
 
 class LiveAdapterFixture {
-  kind='baileys'; liveIntegration=true;
-  async initialize() { return {state:'unpaired'}; }
-  async startFreshPairing() { return {code:'ABCD1234',expiresAt:new Date(Date.now()+60_000).toISOString(),mode:this.kind}; }
+  kind = 'baileys';
+  liveIntegration = true;
+  onMessage = null;
+  sent = [];
+  async initialize() { return { state: 'unpaired' }; }
+  async startFreshPairing() { return { code: 'ABCD1234', expiresAt: new Date(Date.now() + 60_000).toISOString(), mode: this.kind }; }
   pendingPairingState() { return null; }
-  async reconnect() { return {sessionHint:'WhatsApp session reconnected.'}; }
+  async reconnect() { return { sessionHint: 'WhatsApp session reconnected.' }; }
   async disconnect() {}
+  async sendText(chatId, text) { this.sent.push({ chatId, text }); }
+  async receive(message) { return this.onMessage?.(message); }
 }
 
-async function serve(t) {
-  const home=await mkdtemp(join(tmpdir(),'emma-api-'));
-  const app=await createApp({home,host:'127.0.0.1',port:0,adapter:new LiveAdapterFixture()});
-  await new Promise(resolve=>app.server.listen(0,'127.0.0.1',resolve));
-  const port=app.server.address().port; const base=`http://127.0.0.1:${port}`;
-  const page=await fetch(base); const cookie=page.headers.get('set-cookie').split(';')[0];
-  t.after(async()=>{await new Promise(resolve=>app.server.close(resolve));app.store.close();await rm(home,{recursive:true,force:true});});
-  const call=(path,{method='GET',body}={})=>fetch(`${base}${path}`,{method,headers:{cookie,origin:base,...(body===undefined?{}:{'content-type':'application/json'})},body:body===undefined?undefined:JSON.stringify(body)});
-  return {base,cookie,call};
+async function serve(t, { agentProvider = null } = {}) {
+  const home = await mkdtemp(join(tmpdir(), 'emma-api-'));
+  const adapter = new LiveAdapterFixture();
+  const app = await createApp({ home, host: '127.0.0.1', port: 0, adapter, agentProvider });
+  await new Promise(resolve => app.server.listen(0, '127.0.0.1', resolve));
+  const port = app.server.address().port;
+  const base = `http://127.0.0.1:${port}`;
+  const page = await fetch(base);
+  const cookie = page.headers.get('set-cookie').split(';')[0];
+  t.after(async () => { await app.close(); await rm(home, { recursive: true, force: true }); });
+  const call = (path, { method = 'GET', body } = {}) => fetch(`${base}${path}`, {
+    method,
+    headers: { cookie, origin: base, ...(body === undefined ? {} : { 'content-type': 'application/json' }) },
+    body: body === undefined ? undefined : JSON.stringify(body)
+  });
+  return { base, cookie, call, app, adapter };
 }
 
-test('startup migrates an unsupported saved provider to working defaults', async t=>{
-  const home=await mkdtemp(join(tmpdir(),'emma-legacy-settings-'));
-  const store=await new Store(join(home,'data','emma.sqlite')).open();
-  store.setSetting('runtime',{provider:'google',model:'gemini-pro'});
-  const app=await createApp({home,host:'127.0.0.1',port:0,adapter:new LiveAdapterFixture(),store});
-  t.after(async()=>{store.close();await rm(home,{recursive:true,force:true});});
-  assert.deepEqual(store.getSetting('runtime'),DEFAULT_SETTINGS);
-  assert.equal(store.getSetting('runtimeUpdatedAt') !== undefined,true);
-  assert.equal(store.listDiagnostics().some(event=>event.code==='UNSUPPORTED_PROVIDER_RESET'),true);
+test('startup migrates an unsupported saved provider to working defaults', async t => {
+  const home = await mkdtemp(join(tmpdir(), 'emma-legacy-settings-'));
+  const store = await new Store(join(home, 'data', 'emma.sqlite')).open();
+  store.setSetting('runtime', { provider: 'google', model: 'gemini-pro' });
+  const app = await createApp({ home, host: '127.0.0.1', port: 0, adapter: new LiveAdapterFixture(), store });
+  t.after(async () => { store.close(); await rm(home, { recursive: true, force: true }); });
+  assert.deepEqual(store.getSetting('runtime'), DEFAULT_SETTINGS);
+  assert.equal(store.getSetting('runtimeUpdatedAt') !== undefined, true);
+  assert.equal(store.listDiagnostics().some(event => event.code === 'UNSUPPORTED_PROVIDER_RESET'), true);
 });
 
-test('health is readable; dashboard data requires local session; cross-origin changes fail',async t=>{
-  const {base,cookie,call}=await serve(t);
-  assert.equal((await fetch(`${base}/api/health`)).status,200);
-  assert.equal((await fetch(`${base}/api/settings`)).status,403);
-  assert.equal((await call('/api/settings')).status,200);
-  const response=await fetch(`${base}/api/settings`,{method:'PUT',headers:{cookie,origin:'https://attacker.example','content-type':'application/json'},body:'{}'});
-  assert.equal(response.status,403);
+test('health is readable; dashboard data requires local session; cross-origin changes fail', async t => {
+  const { base, cookie, call } = await serve(t);
+  assert.equal((await fetch(`${base}/api/health`)).status, 200);
+  assert.equal((await fetch(`${base}/api/settings`)).status, 403);
+  assert.equal((await call('/api/settings')).status, 200);
+  const response = await fetch(`${base}/api/settings`, { method: 'PUT', headers: { cookie, origin: 'https://attacker.example', 'content-type': 'application/json' }, body: '{}' });
+  assert.equal(response.status, 403);
 });
 
-test('pairing API uses live adapter and reset requires exact confirmation',async t=>{
-  const {call}=await serve(t);
-  const start=await call('/api/pairing/start',{method:'POST',body:{phoneNumber:'15551234567'}}); assert.equal(start.status,200);
-  const pairing=await start.json(); assert.equal(pairing.pairing.mode,'baileys');
-  const refreshed=await call('/api/pairing');
-  assert.equal((await refreshed.json()).pairing.code,pairing.pairing.code);
-  const badReset=await call('/api/pairing',{method:'DELETE',body:{confirm:'yes'}}); assert.equal(badReset.status,400);
-  const goodReset=await call('/api/pairing',{method:'DELETE',body:{confirm:'RESET SESSION'}}); assert.equal(goodReset.status,200);
-  assert.equal((await goodReset.json()).state,'unpaired');
+test('pairing API uses live adapter and reset requires exact confirmation', async t => {
+  const { call } = await serve(t);
+  const start = await call('/api/pairing/start', { method: 'POST', body: { phoneNumber: '15551234567' } });
+  assert.equal(start.status, 200);
+  const pairing = await start.json();
+  assert.equal(pairing.pairing.mode, 'baileys');
+  const refreshed = await call('/api/pairing');
+  assert.equal((await refreshed.json()).pairing.code, pairing.pairing.code);
+  const badReset = await call('/api/pairing', { method: 'DELETE', body: { confirm: 'yes' } });
+  assert.equal(badReset.status, 400);
+  const goodReset = await call('/api/pairing', { method: 'DELETE', body: { confirm: 'RESET SESSION' } });
+  assert.equal(goodReset.status, 200);
+  assert.equal((await goodReset.json()).state, 'unpaired');
 });
 
-test('provider key can be saved and removed without returning its value',async t=>{
-  const {call}=await serve(t);
-  const testValue='integration-secret-value-123456';
-  const response=await call('/api/env/OPENAI_API_KEY',{method:'PUT',body:{value:testValue}});
-  assert.equal(response.status,200);
-  const result=await response.json();
-  assert.equal(result.configured,true);
-  assert.equal(result.value,'[REDACTED]');
-  const environment=await call('/api/env');
-  const body=await environment.text();
-  assert.doesNotMatch(body,new RegExp(testValue));
-  const removal=await call('/api/env/OPENAI_API_KEY',{method:'DELETE'});
-  assert.equal(removal.status,200);
-  assert.deepEqual(await removal.json(),{name:'OPENAI_API_KEY',configured:false,removed:true});
-  const afterRemoval=await call('/api/env');
-  const statuses=(await afterRemoval.json()).secrets;
-  assert.equal(statuses.find(x=>x.name==='OPENAI_API_KEY').configured,false);
+test('authorized-number list is private, validated, normalized, deduplicated, and deny-by-default', async t => {
+  const { call } = await serve(t);
+  const initial = await call('/api/whatsapp/allowlist');
+  assert.equal(initial.status, 200);
+  assert.deepEqual((await initial.json()).numbers, []);
+  const update = await call('/api/whatsapp/allowlist', { method: 'PUT', body: { numbers: ['+15551234567', '15551234567', '442071838750'] } });
+  assert.equal(update.status, 200);
+  assert.deepEqual((await update.json()).numbers, ['15551234567', '442071838750']);
+  const status = await call('/api/status');
+  assert.equal((await status.json()).allowedNumberCount, 2);
+  const invalid = await call('/api/whatsapp/allowlist', { method: 'PUT', body: { numbers: ['555'] } });
+  assert.equal(invalid.status, 400);
+  const tooMany = await call('/api/whatsapp/allowlist', { method: 'PUT', body: { numbers: Array.from({ length: 51 }, (_, i) => `1${String(i + 1).padStart(10, '0')}`) } });
+  assert.equal(tooMany.status, 400);
+  const clear = await call('/api/whatsapp/allowlist', { method: 'PUT', body: { numbers: [] } });
+  assert.equal(clear.status, 200);
+  assert.deepEqual((await clear.json()).numbers, []);
+});
+
+test('only authorized direct WhatsApp senders reach the agent; browser task routes are absent', async t => {
+  const previousKey = process.env.OPENAI_API_KEY;
+  delete process.env.OPENAI_API_KEY;
+  try {
+    const { call, app, adapter } = await serve(t);
+    const authorized = '15551234567';
+    await adapter.receive({ senderJid: `${authorized}@s.whatsapp.net`, chatId: `${authorized}@s.whatsapp.net`, text: 'Hello EMMA' });
+    assert.equal(app.store.listTasks().length, 0, 'empty allowlist must reject messages');
+
+    const saved = await call('/api/whatsapp/allowlist', { method: 'PUT', body: { numbers: [authorized] } });
+    assert.equal(saved.status, 200);
+    await adapter.receive({ senderJid: `${authorized}@s.whatsapp.net`, chatId: `${authorized}@s.whatsapp.net`, text: 'Hello EMMA' });
+    const acceptedTasks = app.store.listTasks();
+    assert.equal(acceptedTasks.length, 1, 'an authorized direct sender may start a task');
+    assert.equal(acceptedTasks[0].actorRole, 'unknown-user', 'allowlisting must not grant owner privileges');
+    assert.equal(acceptedTasks[0].status, 'failed', 'provider call must stop because the test has no configured key');
+    await adapter.receive({ senderJid: `${authorized}@s.whatsapp.net`, chatId: `${authorized}@g.us`, text: 'Group message' });
+    await adapter.receive({ senderJid: '15557654321@s.whatsapp.net', chatId: '15557654321@s.whatsapp.net', text: 'Unlisted message' });
+    assert.equal(app.store.listTasks().length, 1, 'groups and unlisted numbers must not start additional tasks');
+    assert.deepEqual(adapter.sent, []);
+
+    for (const path of ['/api/agent/tasks', '/api/agent/tasks/example', '/api/agent/tasks/example/approve']) {
+      const response = await call(path);
+      assert.equal(response.status, 404, `${path} must not expose browser agent access`);
+    }
+  } finally {
+    if (previousKey === undefined) delete process.env.OPENAI_API_KEY;
+    else process.env.OPENAI_API_KEY = previousKey;
+  }
+});
+
+test('an in-flight reply is withheld if its sender is removed from the allowlist', async t => {
+  let finishModel;
+  let markStarted;
+  const started = new Promise(resolve => { markStarted = resolve; });
+  const waitingForModel = new Promise(resolve => { finishModel = resolve; });
+  const agentProvider = { complete: async () => { markStarted(); return waitingForModel; } };
+  const { call, app, adapter } = await serve(t, { agentProvider });
+  const number = '15551234567';
+  await call('/api/whatsapp/allowlist', { method: 'PUT', body: { numbers: [number] } });
+  const inbound = adapter.receive({ senderJid: `${number}@s.whatsapp.net`, chatId: `${number}@s.whatsapp.net`, text: 'Prepare a response' });
+  await started;
+  await call('/api/whatsapp/allowlist', { method: 'PUT', body: { numbers: [] } });
+  finishModel({ type: 'final', text: 'This response must not be sent.' });
+  await inbound;
+  assert.deepEqual(adapter.sent, []);
+  assert.equal(app.store.listDiagnostics().some(event => event.code === 'WHATSAPP_REPLY_WITHHELD'), true);
+});
+
+test('provider key can be saved and removed without returning its value', async t => {
+  const { call } = await serve(t);
+  const testValue = 'integration-secret-value-123456';
+  const response = await call('/api/env/OPENAI_API_KEY', { method: 'PUT', body: { value: testValue } });
+  assert.equal(response.status, 200);
+  const result = await response.json();
+  assert.equal(result.configured, true);
+  assert.equal(result.value, '[REDACTED]');
+  const environment = await call('/api/env');
+  const body = await environment.text();
+  assert.doesNotMatch(body, new RegExp(testValue));
+  const removal = await call('/api/env/OPENAI_API_KEY', { method: 'DELETE' });
+  assert.equal(removal.status, 200);
+  assert.deepEqual(await removal.json(), { name: 'OPENAI_API_KEY', configured: false, removed: true });
+  const afterRemoval = await call('/api/env');
+  const statuses = (await afterRemoval.json()).secrets;
+  assert.equal(statuses.find(x => x.name === 'OPENAI_API_KEY').configured, false);
 });
