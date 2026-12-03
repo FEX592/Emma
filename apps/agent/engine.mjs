@@ -72,19 +72,91 @@ function safeJson(value) { try { return JSON.stringify(value); } catch { return 
 function hashPlan(plan) { return createHash('sha256').update(safeJson(plan)).digest('hex'); }
 
 function proposalText(value) {
-  for (const key of ['text', 'answer', 'content', 'response', 'output_text']) {
+  for (const key of ['text', 'answer', 'content', 'response', 'output_text', 'reply', 'message', 'final', 'summary', 'output', 'result', 'value']) {
     const candidate = value?.[key];
-    const text = typeof candidate === 'string' ? candidate : Array.isArray(candidate) ? normalizeContent(candidate) : normalizeContent(candidate?.text ?? candidate?.content);
+    const text = typeof candidate === 'string' ? candidate
+      : Array.isArray(candidate) ? normalizeContent(candidate)
+      : candidate && typeof candidate === 'object' ? normalizeContent(candidate.text ?? candidate.content ?? candidate.value ?? candidate.message ?? candidate.output_text)
+      : '';
     if (text.trim()) return text.trim();
   }
   return '';
 }
 
-export function validateProposal(value, taskId, stepId, availableTools = TOOL_DEFINITIONS) {
+function unwrapProposalContainer(raw) {
+  let value = raw;
+  if (Array.isArray(value) && value.length > 0 && value[0] && typeof value[0] === 'object') value = value[0];
+  if (value && typeof value === 'object' && !Array.isArray(value)) {
+    for (const key of ['proposal', 'data']) {
+      if (value[key] && typeof value[key] === 'object' && !Array.isArray(value[key]) && looksLikeProposalObject(value[key])) {
+        value = value[key];
+        break;
+      }
+    }
+    if (value.response && typeof value.response === 'object' && !Array.isArray(value.response) && looksLikeProposalObject(value.response)) {
+      value = value.response;
+    }
+  }
+  return value;
+}
+
+function normalizeToolCallFields(value) {
+  const fnObj = value?.function && typeof value.function === 'object' ? value.function : null;
+  const toolName = typeof value?.tool === 'string' ? value.tool.trim()
+    : typeof value?.name === 'string' ? value.name.trim()
+    : typeof fnObj?.name === 'string' ? fnObj.name.trim()
+    : typeof value?.function === 'string' ? value.function.trim()
+    : typeof value?.action === 'string' ? value.action.trim()
+    : '';
+  let rawArgs = value?.arguments !== undefined ? value.arguments
+    : value?.args !== undefined ? value.args
+    : value?.parameters !== undefined ? value.parameters
+    : value?.params !== undefined ? value.params
+    : value?.input !== undefined ? value.input
+    : fnObj?.arguments;
+  if (typeof rawArgs === 'string') {
+    const trimmed = rawArgs.trim();
+    if (!trimmed) rawArgs = {};
+    else {
+      const parsed = tryParseJsonObject(trimmed);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) rawArgs = parsed;
+    }
+  } else if (rawArgs === undefined || rawArgs === null) {
+    if (toolName && TOOL_DEFINITIONS.some(tool => tool.name === toolName)) rawArgs = {};
+  }
+  return { toolName, rawArgs };
+}
+
+function looksLikeProposalObject(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  if (typeof value.shouldReply === 'boolean') return true;
+  if (typeof value.type === 'string' && value.type.trim()) return true;
+  if (Array.isArray(value.steps) && value.steps.length > 0) return true;
+  if (Array.isArray(value.tool_calls) && value.tool_calls.length > 0) return true;
+  const { toolName } = normalizeToolCallFields(value);
+  if (toolName && (TOOL_DEFINITIONS.some(tool => tool.name === toolName) || value.arguments !== undefined || value.args !== undefined || value.parameters !== undefined || value.input !== undefined)) return true;
+  return Boolean(proposalText(value));
+}
+
+export function validateProposal(rawValue, taskId, stepId, availableTools = TOOL_DEFINITIONS) {
+  const value = unwrapProposalContainer(rawValue);
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new AgentError('MODEL_PROPOSAL_INVALID', 'Model returned an invalid proposal.');
-  const rawType = typeof value.type === 'string' ? value.type.toLowerCase() : '';
-  const typeAliases = { answer: 'final', final_answer: 'final', response: 'final', complete: 'final', completed: 'final', question: 'clarification' };
-  const type = typeAliases[rawType] || rawType || (Array.isArray(value.steps) ? 'plan_review' : value.tool && value.arguments ? 'tool_call' : proposalText(value) ? 'final' : '');
+  if (Array.isArray(value.tool_calls) && value.tool_calls.length > 0) {
+    const first = value.tool_calls[0];
+    const normalized = parseToolCallObject(first);
+    if (normalized) return validateProposal(normalized, taskId, stepId, availableTools);
+  }
+  const rawType = typeof value.type === 'string' ? value.type.trim().toLowerCase() : '';
+  const typeAliases = {
+    answer: 'final', final_answer: 'final', response: 'final', complete: 'final', completed: 'final',
+    reply: 'final', message: 'final', assistant: 'final', text: 'final', output: 'final', done: 'final',
+    question: 'clarification', clarify: 'clarification', ask: 'clarification',
+    status: 'progress', update: 'progress',
+    plan: 'plan_review',
+    function_call: 'tool_call', tool: 'tool_call', call: 'tool_call', action: 'tool_call'
+  };
+  const { toolName, rawArgs } = normalizeToolCallFields(value);
+  const type = typeAliases[rawType] || rawType || (Array.isArray(value.steps) ? 'plan_review' : toolName ? 'tool_call' : proposalText(value) ? 'final' : '');
   if (!['final', 'clarification', 'progress', 'tool_call', 'plan_review'].includes(type)) throw new AgentError('MODEL_PROPOSAL_INVALID', 'Model proposal type is not supported.');
   const proposal = { taskId, stepId, type, intent: typeof value.intent === 'string' ? value.intent.slice(0, 500) : '' };
   if (type === 'final' || type === 'clarification') {
@@ -98,13 +170,13 @@ export function validateProposal(value, taskId, stepId, availableTools = TOOL_DE
     proposal.text = text.slice(0, 320);
   }
   if (type === 'tool_call') {
-    if (!availableTools.some(tool => tool.name === value.tool)) throw new AgentError('CAPABILITY_UNSUPPORTED', 'The requested tool is not available.');
-    if (!value.arguments || typeof value.arguments !== 'object' || Array.isArray(value.arguments)) throw new AgentError('MODEL_PROPOSAL_INVALID', 'Tool arguments must be an object.');
-    proposal.tool = value.tool; proposal.arguments = value.arguments;
+    if (!toolName || !availableTools.some(tool => tool.name === toolName)) throw new AgentError('CAPABILITY_UNSUPPORTED', 'The requested tool is not available.');
+    if (!rawArgs || typeof rawArgs !== 'object' || Array.isArray(rawArgs)) throw new AgentError('MODEL_PROPOSAL_INVALID', 'Tool arguments must be an object.');
+    proposal.tool = toolName; proposal.arguments = rawArgs;
   }
   if (type === 'plan_review') {
     if (!Array.isArray(value.steps) || value.steps.length < 1) throw new AgentError('MODEL_PROPOSAL_INVALID', 'A plan must contain at least one step.');
-    proposal.steps = value.steps.map((step, index) => ({ order: index + 1, description: String(step.description || '').slice(0, 500), tool: step.tool ? String(step.tool) : null, sideEffects: Array.isArray(step.sideEffects) ? step.sideEffects.map(String).slice(0, 8) : [] }));
+    proposal.steps = value.steps.map((step, index) => ({ order: index + 1, description: String(step?.description || step || '').slice(0, 500), tool: step?.tool ? String(step.tool) : null, sideEffects: Array.isArray(step?.sideEffects) ? step.sideEffects.map(String).slice(0, 8) : [] }));
     proposal.planHash = hashPlan(proposal.steps);
   }
   return proposal;
@@ -412,49 +484,155 @@ export class OpenAIProvider {
     const endpoint = resolveProviderEndpoint(provider, this.settings.endpoint);
     const base = { provider, endpoint: safeEndpoint(endpoint), model: this.settings.model };
     const target = `${provider} provider at ${base.endpoint} using model ${base.model}`;
-    const controller = new AbortController(); const timer = setTimeout(() => controller.abort(), this.settings.requestTimeoutMs);
-    try {
-      const body = provider === 'anthropic'
-        ? { model: this.settings.model, max_tokens: 1800, system: messages.filter(m => m.role === 'system').map(m => m.content).join('\n\n'), messages: messages.filter(m => m.role === 'user' || m.role === 'assistant'), temperature: 0.2 }
-        : openAIRequestBody(this.settings.model, messages, tools, true);
-      const headers = { 'content-type': 'application/json', authorization: `Bearer ${key}` }; if (provider === 'anthropic') { headers['x-api-key'] = key; headers['anthropic-version'] = '2023-06-01'; delete headers.authorization; }
-      let response = await this.fetch(endpoint, { method: 'POST', headers, body: JSON.stringify(body), signal: controller.signal });
-      let payload = await response.json().catch(() => ({}));
-      if (provider === 'custom' && !response.ok && (response.status === 400 || response.status === 404 || response.status === 422)) {
-        response = await this.fetch(endpoint, { method: 'POST', headers, body: JSON.stringify(openAIRequestBody(this.settings.model, messages, tools, false)), signal: controller.signal });
-        payload = await response.json().catch(() => ({}));
+    const maxRetries = Number.isInteger(this.settings?.maxRetries) ? Math.max(0, Math.min(5, this.settings.maxRetries)) : 0;
+    const headers = { 'content-type': 'application/json', authorization: `Bearer ${key}` };
+    if (provider === 'anthropic') { headers['x-api-key'] = key; headers['anthropic-version'] = '2023-06-01'; delete headers.authorization; }
+
+    const attemptRequest = async () => {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), this.settings.requestTimeoutMs);
+      try {
+        const sendOnce = async body => {
+          const response = await this.fetch(endpoint, { method: 'POST', headers, body: JSON.stringify(body), signal: controller.signal });
+          const payload = await readProviderPayload(response);
+          return { response, payload };
+        };
+
+        if (provider === 'anthropic') {
+          const body = { model: this.settings.model, max_tokens: 1800, system: messages.filter(m => m.role === 'system').map(m => m.content).join('\n\n'), messages: messages.filter(m => m.role === 'user' || m.role === 'assistant'), temperature: 0.2 };
+          const { response, payload } = await sendOnce(body);
+          if (!response.ok || payload?.error) throw buildProviderHttpError(response, payload, target, base);
+          const text = payload.content?.find(x => x.type === 'text')?.text || '';
+          return parseProposalText(text);
+        }
+
+        let includeTools = Boolean(tools?.length);
+        let omitTemperature = false;
+        let inlineSystem = false;
+        let { response, payload } = await sendOnce(openAIRequestBody(this.settings.model, messages, tools, { includeTools, omitTemperature, inlineSystem }));
+
+        if ((!response.ok || payload?.error) && [400, 404, 422].includes(response.status)) {
+          const detail = providerErrorDetail(payload);
+          const canRetryWithoutTools = includeTools && (provider === 'custom' || /tool|function|schema|tool_choice|unsupported/i.test(detail));
+          const shouldOmitTemp = /temperature/i.test(detail);
+          const shouldInlineSystem = /system|developer|role/i.test(detail);
+          const shouldFallbackCustom = provider === 'custom' && (response.status === 400 || response.status === 422 || (response.status === 404 && includeTools));
+          if (canRetryWithoutTools || shouldOmitTemp || shouldInlineSystem || shouldFallbackCustom) {
+            if (canRetryWithoutTools || shouldFallbackCustom) includeTools = false;
+            if (shouldOmitTemp) omitTemperature = true;
+            if (shouldInlineSystem) inlineSystem = true;
+            ({ response, payload } = await sendOnce(openAIRequestBody(this.settings.model, messages, tools, { includeTools, omitTemperature, inlineSystem })));
+          }
+        }
+
+        if (!response.ok || payload?.error) throw buildProviderHttpError(response, payload, target, base);
+        return parseOpenAIProposal(payload);
+      } catch (error) {
+        if (error.name === 'AbortError') throw new AgentError('PROVIDER_TIMEOUT', `The ${target} did not respond within ${this.settings.requestTimeoutMs} ms.`, true, failureDetails({ ...base, timeoutMs: this.settings.requestTimeoutMs }));
+        if (error instanceof AgentError) { if (!error.details || !Object.keys(error.details).length) error.details = failureDetails(base); throw error; }
+        const networkCode = error?.cause?.code || error?.code;
+        if (error instanceof TypeError && (networkCode || /fetch failed/i.test(error.message))) throw new AgentError('PROVIDER_UNREACHABLE', `Could not connect to the ${target} (${networkCode || 'fetch failed'}).`, true, failureDetails({ ...base, networkError: networkCode || 'fetch failed' }));
+        throw new AgentError('PROVIDER_RESPONSE_INVALID', `The response from the ${target} could not be used.`, false, failureDetails({ ...base, reason: String(error?.message || error).slice(0, 200) }));
+      } finally {
+        clearTimeout(timer);
       }
-      if (!response.ok) {
-        const status = response.status;
-        const transient = status === 408 || status === 425 || status === 429 || status >= 500;
-        const providerDetail = providerErrorDetail(payload);
-        const modelUnavailable = (status === 404 || status === 410) && /model|not found|does not exist|unavailable|end of life|retired/i.test(providerDetail);
-        const code = status === 401 || status === 403 ? 'PROVIDER_AUTH_FAILED'
-          : modelUnavailable ? 'PROVIDER_MODEL_UNAVAILABLE'
-          : status === 404 || status === 410 ? 'PROVIDER_ENDPOINT_OR_MODEL_NOT_FOUND'
-          : status === 402 ? 'PROVIDER_QUOTA_OR_PAYMENT'
-          : status === 400 || status === 422 ? 'PROVIDER_BAD_REQUEST'
-          : transient ? 'PROVIDER_TRANSIENT' : 'PROVIDER_REQUEST_FAILED';
-        // Auth failures can echo key fragments, so the provider's text is never kept for them.
-        const shownDetail = code === 'PROVIDER_AUTH_FAILED' ? '' : providerDetail;
-        const details = failureDetails({ ...base, status, providerDetail: shownDetail, contentType: response.headers?.get?.('content-type') });
-        const message = code === 'PROVIDER_AUTH_FAILED' ? `The ${target} returned HTTP ${status}.`
-          : code === 'PROVIDER_ENDPOINT_OR_MODEL_NOT_FOUND'
-          ? `The ${target} returned HTTP ${status} (${providerDetail}). Verify the endpoint route and the exact currently supported model ID.`
-          : `The ${target} returned HTTP ${status}: ${providerDetail}.`;
-        throw new AgentError(code, message, transient, details);
+    };
+
+    let lastError;
+    for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
+      try {
+        return await attemptRequest();
+      } catch (error) {
+        lastError = error;
+        const canRetry = error instanceof AgentError && error.retryable && ['PROVIDER_TRANSIENT', 'PROVIDER_TIMEOUT', 'PROVIDER_UNREACHABLE'].includes(error.code);
+        if (!canRetry || attempt >= maxRetries) throw error;
+        const delayMs = Math.min(400 * (2 ** attempt), 3000);
+        await new Promise(resolveWait => setTimeout(resolveWait, delayMs));
       }
-      if (provider === 'anthropic') { const text = payload.content?.find(x => x.type === 'text')?.text || ''; return parseProposalText(text); }
-      return parseOpenAIProposal(payload);
-    } catch (error) {
-      if (error.name === 'AbortError') throw new AgentError('PROVIDER_TIMEOUT', `The ${target} did not respond within ${this.settings.requestTimeoutMs} ms.`, true, failureDetails({ ...base, timeoutMs: this.settings.requestTimeoutMs }));
-      if (error instanceof AgentError) { if (!error.details || !Object.keys(error.details).length) error.details = failureDetails(base); throw error; }
-      const networkCode = error?.cause?.code || error?.code;
-      if (error instanceof TypeError && (networkCode || /fetch failed/i.test(error.message))) throw new AgentError('PROVIDER_UNREACHABLE', `Could not connect to the ${target} (${networkCode || 'fetch failed'}).`, true, failureDetails({ ...base, networkError: networkCode || 'fetch failed' }));
-      throw new AgentError('PROVIDER_RESPONSE_INVALID', `The response from the ${target} could not be used.`, false, failureDetails({ ...base, reason: String(error?.message || error).slice(0, 200) }));
     }
-    finally { clearTimeout(timer); }
+    throw lastError;
   }
+}
+
+function buildProviderHttpError(response, payload, target, base) {
+  const status = Number(payload?.error?.code) || response.status || 500;
+  const transient = status === 408 || status === 425 || status === 429 || status >= 500;
+  const providerDetail = providerErrorDetail(payload);
+  const modelUnavailable = (status === 404 || status === 410) && /model|not found|does not exist|unavailable|end of life|retired/i.test(providerDetail);
+  const code = status === 401 || status === 403 ? 'PROVIDER_AUTH_FAILED'
+    : modelUnavailable ? 'PROVIDER_MODEL_UNAVAILABLE'
+    : status === 404 || status === 410 ? 'PROVIDER_ENDPOINT_OR_MODEL_NOT_FOUND'
+    : status === 402 ? 'PROVIDER_QUOTA_OR_PAYMENT'
+    : status === 400 || status === 422 ? 'PROVIDER_BAD_REQUEST'
+    : transient ? 'PROVIDER_TRANSIENT' : 'PROVIDER_REQUEST_FAILED';
+  // Auth failures can echo key fragments, so the provider's text is never kept for them.
+  const shownDetail = code === 'PROVIDER_AUTH_FAILED' ? '' : providerDetail;
+  const details = failureDetails({ ...base, status, providerDetail: shownDetail, contentType: response.headers?.get?.('content-type') });
+  const message = code === 'PROVIDER_AUTH_FAILED' ? `The ${target} returned HTTP ${status}.`
+    : code === 'PROVIDER_ENDPOINT_OR_MODEL_NOT_FOUND'
+    ? `The ${target} returned HTTP ${status} (${providerDetail}). Verify the endpoint route and the exact currently supported model ID.`
+    : `The ${target} returned HTTP ${status}: ${providerDetail}.`;
+  return new AgentError(code, message, transient, details);
+}
+
+async function readProviderPayload(response) {
+  let rawText = '';
+  if (typeof response.text === 'function') {
+    rawText = await response.text().catch(() => '');
+  } else if (typeof response.json === 'function') {
+    return await response.json().catch(() => ({}));
+  }
+  const trimmed = String(rawText || '').replace(/^\uFEFF/, '').trim();
+  if (!trimmed) return {};
+  const contentType = String(response.headers?.get?.('content-type') || '').toLowerCase();
+  if (contentType.includes('text/event-stream') || /^data:\s*/m.test(trimmed)) {
+    const sse = parseSSEPayload(trimmed);
+    if (sse) return sse;
+  }
+  try {
+    return JSON.parse(trimmed);
+  } catch {
+    if (response.ok && !/^<(?:!doctype|html|head|body)\b/i.test(trimmed)) {
+      return { choices: [{ message: { role: 'assistant', content: trimmed } }] };
+    }
+    if (!response.ok) return { message: trimmed.slice(0, 240) };
+    return {};
+  }
+}
+
+function parseSSEPayload(rawText) {
+  const contentParts = [];
+  const toolMap = new Map();
+  let lastError = null;
+  let sawEvent = false;
+  for (const line of rawText.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed.startsWith('data:')) continue;
+    const data = trimmed.slice(5).trim();
+    if (!data || data === '[DONE]') continue;
+    let chunk;
+    try { chunk = JSON.parse(data); } catch { continue; }
+    sawEvent = true;
+    if (chunk?.error) lastError = chunk.error;
+    const choice = chunk?.choices?.[0];
+    const delta = choice?.delta || choice?.message;
+    if (typeof delta?.content === 'string') contentParts.push(delta.content);
+    else if (typeof choice?.text === 'string') contentParts.push(choice.text);
+    if (Array.isArray(delta?.tool_calls)) {
+      for (const tc of delta.tool_calls) {
+        const idx = Number.isInteger(tc?.index) ? tc.index : 0;
+        const current = toolMap.get(idx) || { id: tc?.id || '', type: 'function', function: { name: '', arguments: '' } };
+        if (tc?.function?.name) current.function.name += tc.function.name;
+        if (typeof tc?.function?.arguments === 'string') current.function.arguments += tc.function.arguments;
+        toolMap.set(idx, current);
+      }
+    }
+  }
+  if (!sawEvent) return null;
+  if (lastError) return { error: lastError };
+  const message = { role: 'assistant', content: contentParts.join('') };
+  if (toolMap.size > 0) message.tool_calls = [...toolMap.entries()].sort((a, b) => a[0] - b[0]).map(([, entry]) => entry);
+  return { choices: [{ message }] };
 }
 
 function safeEndpoint(endpoint) {
@@ -467,62 +645,162 @@ function failureDetails(fields) {
 }
 
 function providerErrorDetail(payload) {
-  const raw = payload?.error?.message || payload?.detail || payload?.message || payload?.title || '';
+  const raw = payload?.error?.message || payload?.error?.error?.message || (typeof payload?.error === 'string' ? payload.error : '') || payload?.detail || payload?.message || payload?.title || '';
   return String(raw).replace(/Bearer\s+[A-Za-z0-9._-]+/gi, 'Bearer [redacted]').replace(/[A-Za-z0-9_-]{32,}/g, '[redacted]').replace(/\s+/g, ' ').trim().slice(0, 240) || 'no provider error detail was returned';
 }
 
-function openAIRequestBody(model, messages, tools, includeTools) {
-  const body = { model, messages, temperature: 0.2 };
-  if (includeTools && tools.length) {
+function openAIRequestBody(model, messages, tools, options = true) {
+  const { includeTools = true, omitTemperature = false, inlineSystem = false } = typeof options === 'boolean'
+    ? { includeTools: options }
+    : options;
+  let preparedMessages = messages;
+  if (inlineSystem) {
+    const sysText = messages.filter(m => m.role === 'system').map(m => m.content).join('\n\n');
+    const rest = messages.filter(m => m.role !== 'system');
+    if (sysText && rest.length > 0 && rest[0].role === 'user') {
+      preparedMessages = [{ ...rest[0], content: `${sysText}\n\n${rest[0].content}` }, ...rest.slice(1)];
+    } else if (sysText) {
+      preparedMessages = [{ role: 'user', content: sysText }, ...rest];
+    }
+  }
+  const body = { model, messages: preparedMessages };
+  if (!omitTemperature) body.temperature = 0.2;
+  if (includeTools && tools?.length) {
     body.tools = tools.map(tool => ({ type: 'function', function: { name: tool.name, description: tool.description, parameters: tool.arguments } }));
     body.tool_choice = 'auto';
   } else {
-    body.messages = messages.map(message => message.role === 'system'
+    body.messages = body.messages.map((message, idx) => (message.role === 'system' || (inlineSystem && idx === 0))
       ? { ...message, content: `${message.content}\nReturn exactly one JSON proposal object. Do not use markdown fences or citations outside the JSON.` }
       : message);
   }
   return body;
 }
 
-function parseOpenAIProposal(payload) {
-  const message = payload?.choices?.[0]?.message || {};
-  const call = message.tool_calls?.[0];
-  const argumentsValue = call?.function?.arguments ?? message.function_call?.arguments;
-  if (argumentsValue !== undefined) {
-    const parsed = parseProposalText(argumentsValue);
-    const name = call?.function?.name || message.function_call?.name;
-    if (name && name !== 'emit_proposal' && TOOL_DEFINITIONS.some(tool => tool.name === name)) return { type: 'tool_call', tool: name, arguments: parsed };
-    return parsed;
+function parseToolArguments(argumentsValue) {
+  if (argumentsValue === undefined || argumentsValue === null) return {};
+  if (typeof argumentsValue === 'object' && !Array.isArray(argumentsValue)) return argumentsValue;
+  const text = normalizeContent(argumentsValue);
+  if (!text) return {};
+  const parsed = tryParseJsonObject(text);
+  if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) return parsed;
+  throw new AgentError('MODEL_RESPONSE_INVALID', 'The provider returned malformed JSON in tool arguments.');
+}
+
+function parseToolCallObject(call) {
+  if (!call || typeof call !== 'object') return null;
+  const name = call?.function?.name || call?.name;
+  const argsRaw = call?.function?.arguments ?? call?.arguments ?? call?.input;
+  if (!name && argsRaw === undefined) return null;
+  const parsed = parseToolArguments(argsRaw);
+  if (name && name !== 'emit_proposal') {
+    if (parsed && typeof parsed === 'object' && parsed.tool === name && parsed.arguments && typeof parsed.arguments === 'object') {
+      return { type: 'tool_call', tool: name, arguments: parsed.arguments };
+    }
+    return { type: 'tool_call', tool: name, arguments: parsed };
   }
-  const content = normalizeContent(message.content ?? payload?.choices?.[0]?.text);
+  return parsed;
+}
+
+function extractOpenAIMessage(payload) {
+  const root = payload?.data?.choices ? payload.data : payload?.result?.choices ? payload.result : payload;
+  const choice = root?.choices?.[0];
+  if (choice?.message) return { message: choice.message, fallbackText: choice.text };
+  if (choice?.delta) return { message: choice.delta, fallbackText: choice.text };
+  if (choice?.text !== undefined) return { message: {}, fallbackText: choice.text };
+  if (root?.message) return { message: root.message, fallbackText: root.response };
+  if (typeof root?.output_text === 'string') return { message: { content: root.output_text } };
+  if (Array.isArray(root?.output)) {
+    const toolItem = root.output.find(item => item?.type === 'function_call');
+    if (toolItem) return { message: { function_call: { name: toolItem.name, arguments: toolItem.arguments } } };
+    const msgItem = root.output.find(item => item?.type === 'message' || Array.isArray(item?.content));
+    if (msgItem) return { message: { content: msgItem.content } };
+  }
+  if (typeof root?.response === 'string') return { message: { content: root.response } };
+  return { message: {}, fallbackText: undefined };
+}
+
+function parseOpenAIProposal(payload) {
+  const { message, fallbackText } = extractOpenAIMessage(payload);
+  const call = Array.isArray(message.tool_calls) ? message.tool_calls[0] : message.function_call ? { function: message.function_call } : null;
+  if (call) {
+    const parsedCall = parseToolCallObject(call);
+    if (parsedCall) return parsedCall;
+  }
+  const content = normalizeContent(message.content ?? fallbackText ?? message.refusal);
   if (!content) throw new AgentError('MODEL_RESPONSE_INVALID', 'The provider returned neither a tool call nor message content.');
-  const parsed = tryParseJson(content);
-  return parsed || { type: 'final', text: cleanModelText(content).slice(0, MAX_OUTPUT) };
+  return parseProposalText(content);
 }
 
 function parseProposalText(value) {
   if (value && typeof value === 'object') return value;
-  const text = normalizeContent(value);
-  const parsed = tryParseJson(text);
-  if (parsed) return parsed;
-  if (text) return { type: 'final', text: cleanModelText(text).slice(0, MAX_OUTPUT) };
-  throw new AgentError('MODEL_RESPONSE_INVALID', 'The provider returned an empty response.');
+  const raw = normalizeContent(value);
+  if (!raw) throw new AgentError('MODEL_RESPONSE_INVALID', 'The provider returned an empty response.');
+
+  const withoutThinking = raw
+    .replace(/<(think|thinking|reasoning|thought)>[\s\S]*?<\/\1>/gi, '')
+    .replace(/<(think|thinking|reasoning|thought)>[\s\S]*$/gi, '')
+    .trim();
+
+  // Extract XML-style <tool_call>...</tool_call> or <function_call>...</function_call> emitted by some OSS models.
+  const xmlToolMatch = withoutThinking.match(/<(?:tool_call|function_call|invoke)\b[^>]*>([\s\S]*?)<\/(?:tool_call|function_call|invoke)>/i);
+  if (xmlToolMatch) {
+    const embedded = tryParseJsonObject(xmlToolMatch[1]);
+    if (embedded && looksLikeProposalObject(embedded)) return embedded;
+  }
+
+  const cleaned = cleanModelText(withoutThinking);
+  if (!cleaned) throw new AgentError('MODEL_RESPONSE_INVALID', 'The provider returned an empty response after reasoning tags.');
+
+  const direct = tryParseJsonObject(cleaned);
+  if (direct && looksLikeProposalObject(direct)) return direct;
+
+  // Check fenced JSON blocks inside prose (e.g. "Let me check.\n```json\n{...}\n```").
+  for (const fence of cleaned.matchAll(/```(?:json)?\s*([\s\S]*?)\s*```/gi)) {
+    const candidate = tryParseJsonObject(fence[1]);
+    if (candidate && looksLikeProposalObject(candidate)) return candidate;
+  }
+
+  // Only treat an embedded {...} inside prose as a proposal if it actually looks like a proposal/tool call;
+  // otherwise keep the full prose (which may legitimately discuss a JSON/code snippet!).
+  const embedded = extractFirstJsonObject(cleaned);
+  if (embedded && looksLikeProposalObject(embedded)) return embedded;
+
+  return { type: 'final', text: cleaned.slice(0, MAX_OUTPUT) };
 }
 
 function normalizeContent(value) {
   if (typeof value === 'string') return value.trim();
-  if (Array.isArray(value)) return value.map(part => typeof part === 'string' ? part : part?.text || '').join('').trim();
+  if (Array.isArray(value)) {
+    return value.map(part => {
+      if (typeof part === 'string') return part;
+      if (part?.type === 'thinking' || part?.type === 'reasoning') return '';
+      return part?.text ?? part?.content ?? part?.output_text ?? '';
+    }).join('').trim();
+  }
+  if (value && typeof value === 'object') return String(value.text ?? value.content ?? value.output_text ?? '').trim();
   return '';
 }
 
 function cleanModelText(value) {
-  return String(value).replace(/<think>[\s\S]*?<\/think>/gi, '').replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/i, '').trim();
+  return String(value)
+    .replace(/<(think|thinking|reasoning|thought)>[\s\S]*?<\/\1>/gi, '')
+    .replace(/<(think|thinking|reasoning|thought)>[\s\S]*$/gi, '')
+    .replace(/^```(?:json)?\s*/i, '')
+    .replace(/\s*```$/i, '')
+    .trim();
 }
 
-function tryParseJson(value) {
-  const text = cleanModelText(normalizeContent(value));
-  if (!text) return null;
-  try { return JSON.parse(text); } catch {}
+function tryParseJsonObject(text) {
+  const cleaned = cleanModelText(normalizeContent(text));
+  if (!cleaned) return null;
+  try {
+    const parsed = JSON.parse(cleaned);
+    if (parsed && typeof parsed === 'object') return parsed;
+  } catch {}
+  return null;
+}
+
+function extractFirstJsonObject(text) {
   const start = text.indexOf('{');
   if (start < 0) return null;
   let depth = 0; let quoted = false; let escaped = false;
@@ -531,7 +809,13 @@ function tryParseJson(value) {
     if (quoted) { if (escaped) escaped = false; else if (character === '\\') escaped = true; else if (character === '"') quoted = false; continue; }
     if (character === '"') quoted = true;
     else if (character === '{') depth += 1;
-    else if (character === '}' && --depth === 0) { try { return JSON.parse(text.slice(start, index + 1)); } catch { return null; } }
+    else if (character === '}' && --depth === 0) {
+      try {
+        const parsed = JSON.parse(text.slice(start, index + 1));
+        if (parsed && typeof parsed === 'object') return parsed;
+        return null;
+      } catch { return null; }
+    }
   }
   return null;
 }
@@ -542,7 +826,7 @@ function resolveProviderEndpoint(provider, configuredEndpoint) {
   const path = url.pathname.replace(/\/+$/, '');
   if (provider === 'anthropic') {
     if (!path.endsWith('/messages')) url.pathname = `${path || '/v1'}/messages`;
-  } else if (!path.endsWith('/chat/completions')) {
+  } else if (!path.endsWith('/chat/completions') && !path.endsWith('/responses')) {
     url.pathname = path ? `${path}/chat/completions` : '/v1/chat/completions';
   }
   return url.toString();
@@ -582,6 +866,9 @@ export class AgentRuntime {
       return { shouldReply: true, reply };
     }
     if (result?.type === 'final' && typeof result.text === 'string' && result.text.trim()) {
+      const embedded = tryParseJsonObject(result.text) || extractFirstJsonObject(result.text);
+      if (embedded?.shouldReply === false) return { shouldReply: false, reply: '' };
+      if (embedded?.shouldReply === true) return { shouldReply: true, reply: typeof embedded.reply === 'string' ? embedded.reply.trim() : '' };
       return { shouldReply: true, reply: result.text.trim() };
     }
     return { shouldReply: false, reply: '', invalid: true };

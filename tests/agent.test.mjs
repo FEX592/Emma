@@ -230,6 +230,81 @@ test('network failures are reported as PROVIDER_UNREACHABLE, not as an unusable 
   await assert.rejects(provider.complete([], []), error => error.code === 'PROVIDER_UNREACHABLE' && error.retryable === true && error.details.networkError === 'ENOTFOUND' && error.message.includes('ENOTFOUND'));
 });
 
+test('custom provider handles SSE streams, reasoning tags, XML tool calls, prose with JSON snippets, and temperature/system fallbacks', async () => {
+  // 1. SSE stream with chunked tool call + empty arguments string
+  const sseProvider = new OpenAIProvider({
+    settings: { provider: 'custom', model: 'sse-model', endpoint: 'https://provider.example/v1', requestTimeoutMs: 1000 },
+    env: { CUSTOM_API_KEY: 'test' },
+    fetchImpl: async () => new Response(
+      'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"list_files","arguments":"{\\"path\\":"}}]}}]}\n\n' +
+      'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\\".\\"}"}}]}}]}\n\n' +
+      'data: [DONE]\n\n',
+      { status: 200, headers: { 'content-type': 'text/event-stream' } }
+    )
+  });
+  assert.deepEqual(await sseProvider.complete([], []), { type: 'tool_call', tool: 'list_files', arguments: { path: '.' } });
+
+  // 2. Reasoning tags + <tool_call> XML wrapper
+  const xmlToolProvider = new OpenAIProvider({
+    settings: { provider: 'custom', model: 'qwen-model', endpoint: 'https://provider.example/v1', requestTimeoutMs: 1000 },
+    env: { CUSTOM_API_KEY: 'test' },
+    fetchImpl: async () => new Response(JSON.stringify({
+      choices: [{ message: { content: '<think>deciding which tool to run</think>\n<tool_call>{"name":"search_memory","arguments":{"query":"prefs"}}</tool_call>' } }]
+    }), { status: 200 })
+  });
+  const xmlParsed = validateProposal(await xmlToolProvider.complete([], []), 't', 's');
+  assert.equal(xmlParsed.type, 'tool_call');
+  assert.equal(xmlParsed.tool, 'search_memory');
+  assert.deepEqual(xmlParsed.arguments, { query: 'prefs' });
+
+  // 3. Prose containing non-proposal JSON snippet must not fail MODEL_PROPOSAL_INVALID
+  const proseWithJsonProvider = new OpenAIProvider({
+    settings: { provider: 'custom', model: 'chat-model', endpoint: 'https://provider.example/v1', requestTimeoutMs: 1000 },
+    env: { CUSTOM_API_KEY: 'test' },
+    fetchImpl: async () => new Response(JSON.stringify({
+      choices: [{ message: { content: 'Use this config: {"port": 3000, "host": "127.0.0.1"}' } }]
+    }), { status: 200 })
+  });
+  const proseParsed = validateProposal(await proseWithJsonProvider.complete([], []), 't', 's');
+  assert.equal(proseParsed.type, 'final');
+  assert.match(proseParsed.text, /"port": 3000/);
+
+  // 4. Fallback omitting temperature and inlining system prompt when provider returns HTTP 400
+  const bodies = [];
+  const compatProvider = new OpenAIProvider({
+    settings: { provider: 'custom', model: 'reasoning-model', endpoint: 'https://provider.example/v1', requestTimeoutMs: 1000 },
+    env: { CUSTOM_API_KEY: 'test' },
+    fetchImpl: async (_url, options) => {
+      const reqBody = JSON.parse(options.body);
+      bodies.push(reqBody);
+      if (reqBody.temperature !== undefined || reqBody.messages.some(m => m.role === 'system')) {
+        return new Response(JSON.stringify({ error: { message: 'Unsupported parameter: temperature and system role are not allowed' } }), { status: 400 });
+      }
+      return new Response(JSON.stringify({ output_text: '{"reply":"Compatible response"}' }), { status: 200 });
+    }
+  });
+  const compatParsed = validateProposal(await compatProvider.complete([{ role: 'system', content: 'sys' }, { role: 'user', content: 'hi' }], []), 't', 's');
+  assert.equal(compatParsed.type, 'final');
+  assert.equal(compatParsed.text, 'Compatible response');
+  assert.equal(bodies.length, 2);
+  assert.equal(bodies[1].temperature, undefined);
+  assert.equal(bodies[1].messages.some(m => m.role === 'system'), false);
+
+  // 5. Transient 503 retried up to maxRetries
+  let transientCalls = 0;
+  const retryProvider = new OpenAIProvider({
+    settings: { provider: 'custom', model: 'retry-model', endpoint: 'https://provider.example/v1', requestTimeoutMs: 1000, maxRetries: 1 },
+    env: { CUSTOM_API_KEY: 'test' },
+    fetchImpl: async () => {
+      transientCalls += 1;
+      if (transientCalls === 1) return new Response(JSON.stringify({ error: { message: 'overloaded' } }), { status: 503 });
+      return new Response(JSON.stringify({ message: { content: 'Recovered after 503' } }), { status: 200 });
+    }
+  });
+  assert.deepEqual(await retryProvider.complete([{ role: 'user', content: 'hi' }], []), { type: 'final', text: 'Recovered after 503' });
+  assert.equal(transientCalls, 2);
+});
+
 test('store keeps the failure cause and details for diagnostics', async () => {
   const { store } = await setup();
   const task = store.createTask({ conversationId: 'c', actorId: 'a', actorRole: 'owner', goal: 'g' });
