@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { BaileysAdapter } from '../apps/gateway/baileys.mjs';
+import { BaileysAdapter, typingDelayMs } from '../apps/gateway/baileys.mjs';
 
 class Events {
   constructor() { this.handlers = new Map(); }
@@ -20,7 +20,7 @@ async function setup({ registered = false, onMessage = null } = {}) {
     onMessage,
     authStateLoader: async () => ({ state: { creds: { registered }, keys: {} }, saveCreds: async () => { saved += 1; } }),
     socketFactory: () => {
-      socket = { ev: events, requestPairingCode: async () => '1234-5678', sendMessage: async (jid, content) => ({ key: { id: 'outbound-1', remoteJid: jid }, content }), logout: async () => {}, end() { this.ended = true; } };
+      socket = { ev: events, presence: [], requestPairingCode: async () => '1234-5678', sendPresenceUpdate: async (state, jid) => { socket.presence.push({ state, jid }); }, sendMessage: async (jid, content) => ({ key: { id: 'outbound-1', remoteJid: jid }, content }), logout: async () => {}, end() { this.ended = true; } };
       queueMicrotask(() => events.emit('connection.update', { qr: 'redacted-qr' }));
       return socket;
     }
@@ -76,4 +76,14 @@ test('live adapter sends only through validated text dispatch', async t => {
   assert.deepEqual(await fixture.adapter.sendText('chat', 'safe response'), { messageId: 'outbound-1', accepted: true });
   await fixture.adapter.disconnect();
   await assert.rejects(fixture.adapter.sendText('chat', 'too late'), { code: 'SESSION_NOT_PAIRED' });
+});
+
+test('live adapter shows typing and pauses for a length-based duration before sending', async t => {
+  const fixture = await setup(); t.after(() => rm(fixture.home, { recursive: true, force: true }));
+  await fixture.adapter.initialize();
+  await fixture.adapter.connect();
+  fixture.adapter.status = 'paired';
+  assert.equal(typingDelayMs('short') < typingDelayMs('a'.repeat(100)), true);
+  await fixture.adapter.sendTextWithTyping('chat', 'safe response');
+  assert.deepEqual(fixture.socket.presence, [{ state: 'composing', jid: 'chat' }, { state: 'paused', jid: 'chat' }]);
 });

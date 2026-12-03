@@ -17,6 +17,7 @@ class LiveAdapterFixture {
   pendingPairingState() { return null; }
   async reconnect() { return { sessionHint: 'WhatsApp session reconnected.' }; }
   async disconnect() {}
+  async sendTyping() {}
   async sendText(chatId, text) { this.sent.push({ chatId, text }); }
   async receive(message) { return this.onMessage?.(message); }
 }
@@ -112,7 +113,10 @@ test('only authorized direct WhatsApp senders reach the agent; browser task rout
     await adapter.receive({ senderJid: `${authorized}@s.whatsapp.net`, chatId: `${authorized}@g.us`, text: 'Group message' });
     await adapter.receive({ senderJid: '15557654321@s.whatsapp.net', chatId: '15557654321@s.whatsapp.net', text: 'Unlisted message' });
     assert.equal(app.store.listTasks().length, 1, 'groups and unlisted numbers must not start additional tasks');
-    assert.deepEqual(adapter.sent, []);
+    assert.equal(adapter.sent.length, 1);
+    assert.equal(adapter.sent[0].chatId, `${authorized}@s.whatsapp.net`);
+    assert.match(adapter.sent[0].text, /No model provider API key is configured/);
+    assert.match(adapter.sent[0].text, /Reference: [a-f0-9]{8}\./);
 
     for (const path of ['/api/agent/tasks', '/api/agent/tasks/example', '/api/agent/tasks/example/approve']) {
       const response = await call(path);
@@ -152,6 +156,10 @@ test('provider failures create a safe diagnostic visible to the local dashboard'
   assert.ok(event);
   assert.match(event.summary, /failed before a WhatsApp reply could be sent/);
   assert.doesNotMatch(event.summary, /Please answer|CUSTOM_API_KEY|test-nim-key/);
+  assert.equal(adapter.sent.length, 1);
+  assert.match(adapter.sent[0].text, /The model provider rejected the request/);
+  assert.match(adapter.sent[0].text, /Check the selected model and endpoint settings/);
+  assert.match(adapter.sent[0].text, /Reference: [a-f0-9]{8}\./);
 });
 
 test('provider key can be saved and removed without returning its value', async t => {

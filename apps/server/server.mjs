@@ -29,6 +29,22 @@ function validateAllowedNumbers(input) {
   return [...new Set(numbers.map(value => value.replace(/^\+/, '')))];
 }
 
+function agentFailureReply(errorCode, taskId) {
+  const details = {
+    PROVIDER_NOT_CONFIGURED: 'No model provider API key is configured. Add the required key in the EMMA dashboard.',
+    PROVIDER_ENDPOINT_NOT_CONFIGURED: 'The custom model provider endpoint is missing. Configure the endpoint in the EMMA dashboard.',
+    PROVIDER_AUTH_FAILED: 'The model provider rejected the API key. Check the configured key and provider account.',
+    PROVIDER_ENDPOINT_NOT_FOUND: 'The configured model provider endpoint was not found. Check the endpoint URL and model provider settings.',
+    PROVIDER_QUOTA_OR_PAYMENT: 'The model provider reported a quota or payment problem. Check the provider account and billing status.',
+    PROVIDER_BAD_REQUEST: 'The model provider rejected the request. Check the selected model and endpoint settings.',
+    PROVIDER_TIMEOUT: 'The model provider did not respond before the timeout. Check connectivity or increase the request timeout.',
+    PROVIDER_TRANSIENT: 'The model provider is temporarily unavailable. Check its status and try again shortly.',
+    MODEL_RESPONSE_INVALID: 'The model provider returned an unsupported response. Check the selected model and endpoint compatibility.',
+    PROVIDER_RESPONSE_INVALID: 'EMMA could not read the model provider response. Check the endpoint and provider compatibility.'
+  }[errorCode] || `EMMA stopped because of an internal agent error (${errorCode || 'UNKNOWN_ERROR'}).`;
+  return `I could not complete that request. Problem: ${details} Reference: ${String(taskId).slice(0, 8)}.`;
+}
+
 function send(res, code, body, headers = {}) {
   const data = Buffer.from(typeof body === 'string' ? body : JSON.stringify(body));
   res.writeHead(code, { 'content-type': typeof body === 'string' ? 'text/plain; charset=utf-8' : 'application/json; charset=utf-8', 'content-length': data.length, 'cache-control': 'no-store', 'x-content-type-options': 'nosniff', 'referrer-policy': 'no-referrer', 'permissions-policy': 'camera=(), microphone=(), geolocation=()', ...headers });
@@ -61,6 +77,14 @@ export async function createApp({ home, publicDir = resolve('public'), host = '1
   const actualHome = home || process.env.EMMA_HOME || resolve(process.env.HOME || '.', '.emma');
   const store = providedStore || await new Store(resolve(actualHome, 'data', 'emma.sqlite')).open();
   let agent;
+  const sendSafeReply = async (chatId, text, correlationId) => {
+    try {
+      if (selectedAdapter.sendTextWithTyping) await selectedAdapter.sendTextWithTyping(chatId, text);
+      else await selectedAdapter.sendText(chatId, text);
+    } catch (error) {
+      store.diagnostic({ level: 'error', code: error.code || 'WHATSAPP_REPLY_FAILED', summary: 'The agent result was ready, but WhatsApp could not send the reply.', correlationId });
+    }
+  };
   const handleInbound = async message => {
     const senderNumber = phoneNumberFromJid(message?.senderJid);
     const chatNumber = phoneNumberFromJid(message?.chatId);
@@ -70,27 +94,32 @@ export async function createApp({ home, publicDir = resolve('public'), host = '1
       return;
     }
     if (!agent || !selectedAdapter?.sendText) return;
+    try { await selectedAdapter.sendTyping?.(message.chatId, 'composing'); }
+    catch (error) { store.diagnostic({ level: 'warn', code: error.code || 'WHATSAPP_TYPING_FAILED', summary: 'The agent could not start the WhatsApp typing indicator.', correlationId: message.messageId }); }
     const task = await agent.createTask({ goal: message.text, actorId: `whatsapp:${senderNumber}`, actorRole: 'unknown-user', conversationId: message.chatId, initialMessage: { role: 'user', content: message.text } });
     const deadline = Date.now() + 120_000;
     while (Date.now() < deadline) {
       const current = store.getTask(task.id);
       if (current?.status === 'completed') {
         const currentAllowlist = store.getSetting('whatsapp.allowedNumbers') || [];
-        if (currentAllowlist.includes(senderNumber)) await selectedAdapter.sendText(message.chatId, current.result);
+        if (currentAllowlist.includes(senderNumber)) await sendSafeReply(message.chatId, current.result, task.id);
         else store.diagnostic({ level: 'warn', code: 'WHATSAPP_REPLY_WITHHELD', summary: 'Agent reply withheld because the sender was removed from the authorized-number list.', correlationId: task.id });
         return;
       }
       if (current?.status === 'failed') {
         store.diagnostic({ level: 'error', code: current.errorCode || 'WHATSAPP_AGENT_FAILED', summary: 'Agent task failed before a WhatsApp reply could be sent.', correlationId: task.id });
+        if ((store.getSetting('whatsapp.allowedNumbers') || []).includes(senderNumber)) await sendSafeReply(message.chatId, agentFailureReply(current.errorCode, task.id), task.id);
         return;
       }
       if (current?.status === 'waiting_for_approval') {
         store.diagnostic({ level: 'warn', code: 'WHATSAPP_AGENT_NEEDS_APPROVAL', summary: 'Agent task is waiting for an approval action that is not available in WhatsApp.', correlationId: task.id });
+        if ((store.getSetting('whatsapp.allowedNumbers') || []).includes(senderNumber)) await sendSafeReply(message.chatId, 'That request needs approval before I can continue. Please use the local EMMA dashboard to approve it.', task.id);
         return;
       }
       await new Promise(resolveSleep => setTimeout(resolveSleep, 250));
     }
     store.diagnostic({ level: 'warn', code: 'WHATSAPP_AGENT_TIMEOUT', summary: 'An inbound WhatsApp task exceeded the response wait limit.', correlationId: task.id });
+    if ((store.getSetting('whatsapp.allowedNumbers') || []).includes(senderNumber)) await sendSafeReply(message.chatId, 'I am still working on that request, but it is taking longer than expected. Please try again later.', task.id);
   };
   const onGatewayState = snapshot => {
     if (!snapshot?.state || !['unpaired', 'reconnecting', 'paired', 'logged_out', 'failed'].includes(snapshot.state)) return;
