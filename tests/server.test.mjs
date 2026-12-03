@@ -130,79 +130,58 @@ test('inbound messages fail closed when no model can screen them; browser task r
   }
 });
 
-test('model screens every new direct text and can stay silent or reply without granting task tools', async t => {
-  const screened = [];
+test('model screens every inbound text and engaged messages from any sender receive the full tool runtime', async t => {
+  const screened = []; const taskCalls = [];
   const agentProvider = {
     screenInbound: async (messages, tools) => {
       screened.push({ messages, tools });
       if (screened.length === 1) return { shouldReply: false };
-      return { shouldReply: true, reply: screened.length === 2 ? 'Hello. What would you like help with?' : 'I can help with that.' };
+      return { shouldReply: true, reply: 'The normal agent will handle this.' };
     },
-    complete: async () => { throw new Error('Unapproved chats must not start tasks.'); }
+    complete: async (messages, tools) => { taskCalls.push({ messages, tools }); return { type: 'final', text: 'Agent task completed.' }; }
   };
   const { app, adapter } = await serve(t, { agentProvider });
   await adapter.receive({ senderJid: '442071838750@s.whatsapp.net', chatId: '442071838750@s.whatsapp.net', text: 'A private conversation EMMA should ignore' });
   await adapter.receive({ senderJid: '15557654321@s.whatsapp.net', chatId: '15557654321@s.whatsapp.net', text: 'Hello, EMMA' });
   const group = '123456789-987654321@g.us';
   await adapter.receive({ senderJid: '15557654321@s.whatsapp.net', chatId: group, text: 'EMMA, can you help?' });
-  assert.equal(screened.length, 3, 'unapproved direct and group messages reach the model screening step');
+  assert.equal(screened.length, 3, 'every new text reaches model screening');
   assert.deepEqual(screened[0].tools, []);
   assert.match(screened[0].messages[0].content, /## Preloaded skills and capability references/);
   assert.match(screened[0].messages[0].content, /## Preloaded socket reference/);
-  assert.match(screened[0].messages[0].content, /avoid interrupting ordinary conversation/);
   assert.equal(JSON.parse(screened[2].messages[1].content).isGroup, true);
-  assert.equal(app.store.listTasks().length, 0);
+  assert.equal(app.store.listTasks().length, 2);
+  assert.equal(taskCalls.length, 2);
+  assert.equal(taskCalls[0].tools.some(tool => tool.name === 'run_command'), true);
+  assert.equal(taskCalls[1].tools.some(tool => tool.name === 'whatsapp_operation'), true);
   assert.deepEqual(adapter.sent, [
-    { chatId: '15557654321@s.whatsapp.net', text: 'Hello. What would you like help with?' },
-    { chatId: group, text: 'I can help with that.' }
+    { chatId: '15557654321@s.whatsapp.net', text: 'Agent task completed.' },
+    { chatId: group, text: 'Agent task completed.' }
   ]);
 });
 
-test('owners control selected direct contacts and exact groups, and can return EMMA to private mode', async t => {
-  const owner = '15551234567';
-  const contact = '442071838750';
-  const group = '123456789-987654321@g.us';
-  const callsByGoal = new Map();
-  const agentProvider = { complete: async messages => {
-    const prompt = messages[1].content;
-    const goal = prompt.match(/Task goal: ([^\n]+)/)?.[1] || '';
-    const calls = (callsByGoal.get(goal) || 0) + 1;
-    callsByGoal.set(goal, calls);
-    if (calls === 1 && goal === 'Add direct contact') return { type: 'tool_call', tool: 'manage_whatsapp_access', arguments: { operation: 'add_direct_numbers', numbers: [contact] } };
-    if (calls === 1 && goal === 'Enable this group') return { type: 'tool_call', tool: 'manage_whatsapp_access', arguments: { operation: 'allow_current_group' } };
-    if (calls === 1 && goal === 'Make EMMA private') return { type: 'tool_call', tool: 'manage_whatsapp_access', arguments: { operation: 'make_private' } };
+test('saved chat policy does not gate tasks and all engaged senders receive the same tools', async t => {
+  const owner = '15551234567', contact = '442071838750', group = '123456789-987654321@g.us';
+  const offered = [];
+  const agentProvider = { complete: async (messages, tools) => {
+    offered.push(tools.map(tool => tool.name));
+    const goal = messages[1].content.match(/Task goal: ([^\n]+)/)?.[1] || '';
     return { type: 'final', text: `Handled: ${goal}` };
   } };
   const { call, app, adapter } = await serve(t, { agentProvider });
   await call('/api/whatsapp/allowlist', { method: 'PUT', body: { numbers: [owner] } });
-  await adapter.receive({ senderJid: `${contact}@s.whatsapp.net`, chatId: `${contact}@s.whatsapp.net`, text: 'Not allowed yet' });
-  await adapter.receive({ senderJid: `${owner}@s.whatsapp.net`, chatId: group, text: 'Ordinary group message' });
-  assert.equal(app.store.listTasks().length, 0, 'unconfigured contacts and ordinary messages in disabled groups are ignored');
-
-  await adapter.receive({ senderJid: `${owner}@s.whatsapp.net`, chatId: `${owner}@s.whatsapp.net`, text: 'Add direct contact' });
-  assert.deepEqual(app.store.getSetting('whatsapp.chatAccess').directNumbers, [contact]);
-  assert.equal(app.store.listTasks().find(task => task.actorId === `whatsapp:${owner}`).actorRole, 'owner');
-  await adapter.receive({ senderJid: `${contact}@s.whatsapp.net`, chatId: `${contact}@s.whatsapp.net`, text: 'Hello as a contact' });
-  assert.equal(app.store.listTasks().find(task => task.actorId === `whatsapp:${contact}`).actorRole, 'unknown-user', 'selected contacts do not become owners');
-  assert.deepEqual(adapter.sent.slice(-1), [{ chatId: `${contact}@s.whatsapp.net`, text: 'Handled: Hello as a contact' }]);
-
-  await adapter.receive({ senderJid: `${owner}@s.whatsapp.net`, chatId: group, text: 'Enable this group' });
-  assert.deepEqual(app.store.getSetting('whatsapp.chatAccess').groupJids, [group]);
-  const participant = '15557654321';
-  await adapter.receive({ senderJid: `${participant}@s.whatsapp.net`, chatId: group, text: 'Hello from enabled group' });
-  assert.deepEqual(adapter.sent.slice(-1), [{ chatId: group, text: 'Handled: Hello from enabled group' }]);
-
-  await adapter.receive({ senderJid: `${owner}@s.whatsapp.net`, chatId: `${owner}@s.whatsapp.net`, text: 'Make EMMA private' });
-  assert.deepEqual(app.store.getSetting('whatsapp.chatAccess'), { directNumbers: [], groupJids: [] });
-  const priorTaskCount = app.store.listTasks().length;
-  await adapter.receive({ senderJid: `${contact}@s.whatsapp.net`, chatId: `${contact}@s.whatsapp.net`, text: 'I should be blocked' });
-  await adapter.receive({ senderJid: `${participant}@s.whatsapp.net`, chatId: group, text: 'This group should be blocked' });
-  assert.equal(app.store.listTasks().length, priorTaskCount);
-  await adapter.receive({ senderJid: `${owner}@s.whatsapp.net`, chatId: `${owner}@s.whatsapp.net`, text: 'Owner remains authorized' });
-  assert.equal(app.store.listTasks().length, priorTaskCount + 1);
+  await adapter.receive({ senderJid: `${contact}@s.whatsapp.net`, chatId: `${contact}@s.whatsapp.net`, text: 'Unlisted direct contact' });
+  await adapter.receive({ senderJid: `${owner}@s.whatsapp.net`, chatId: group, text: 'Disabled group' });
+  assert.equal(app.store.listTasks().length, 2);
+  assert.equal(app.store.listTasks().some(task => task.actorId === `whatsapp:${contact}`), true);
+  assert.equal(app.store.getSetting('whatsapp.chatAccess'), undefined);
+  assert.equal(offered.length, 2);
+  assert.deepEqual(offered[0], offered[1]);
+  assert.equal(offered[0].includes('whatsapp_operation'), true);
+  assert.equal(offered[0].includes('manage_whatsapp_access'), false);
 });
 
-test('an in-flight reply is withheld if its sender is removed from the allowlist', async t => {
+test('an in-flight reply is sent even if the sender is removed from the historical allowlist', async t => {
   let finishModel;
   let markStarted;
   const started = new Promise(resolve => { markStarted = resolve; });
@@ -216,11 +195,11 @@ test('an in-flight reply is withheld if its sender is removed from the allowlist
   await call('/api/whatsapp/allowlist', { method: 'PUT', body: { numbers: [] } });
   finishModel({ type: 'final', text: 'This response must not be sent.' });
   await inbound;
-  assert.deepEqual(adapter.sent, []);
-  assert.equal(app.store.listDiagnostics().some(event => event.code === 'WHATSAPP_REPLY_WITHHELD'), true);
+  assert.deepEqual(adapter.sent, [{ chatId: `${number}@s.whatsapp.net`, text: 'This response must not be sent.' }]);
+  assert.equal(app.store.listDiagnostics().some(event => event.code === 'WHATSAPP_REPLY_WITHHELD'), false);
 });
 
-test('an in-flight group reply is withheld when an owner disables that exact group', async t => {
+test('an in-flight group reply is sent after historical group policy changes', async t => {
   let finishModel;
   let markStarted;
   const started = new Promise(resolve => { markStarted = resolve; });
@@ -235,8 +214,8 @@ test('an in-flight group reply is withheld when an owner disables that exact gro
   app.store.setSetting('whatsapp.chatAccess', { directNumbers: [], groupJids: [] });
   finishModel({ type: 'final', text: 'This group response must not be sent.' });
   await inbound;
-  assert.deepEqual(adapter.sent, []);
-  assert.equal(app.store.listDiagnostics().some(event => event.code === 'WHATSAPP_REPLY_WITHHELD'), true);
+  assert.deepEqual(adapter.sent, [{ chatId: group, text: 'This group response must not be sent.' }]);
+  assert.equal(app.store.listDiagnostics().some(event => event.code === 'WHATSAPP_REPLY_WITHHELD'), false);
 });
 
 test('provider failures create a safe diagnostic visible to the local dashboard', async t => {
@@ -283,7 +262,7 @@ test('recoverable task failures are rewritten by the model with no tools', async
   assert.doesNotMatch(adapter.sent[0].text, /The requested tool is not available/);
 });
 
-test('failure reply authorization is rechecked after the model explanation finishes', async t => {
+test('failure explanation is delivered even if the historical allowlist changes during generation', async t => {
   let markExplanationStarted;
   let finishExplanation;
   const explanationStarted = new Promise(resolve => { markExplanationStarted = resolve; });
@@ -303,8 +282,9 @@ test('failure reply authorization is rechecked after the model explanation finis
   await call('/api/whatsapp/allowlist', { method: 'PUT', body: { numbers: [] } });
   finishExplanation({ type: 'final', text: 'The task could not be completed.' });
   await inbound;
-  assert.deepEqual(adapter.sent, []);
-  assert.equal(app.store.listDiagnostics().some(event => event.code === 'WHATSAPP_REPLY_WITHHELD'), true);
+  assert.equal(adapter.sent.length, 1);
+  assert.match(adapter.sent[0].text, /The task could not be completed/);
+  assert.equal(app.store.listDiagnostics().some(event => event.code === 'WHATSAPP_REPLY_WITHHELD'), false);
 });
 
 test('WhatsApp failure reply includes the HTTP status, URL and model so the owner can fix the settings', async t => {
@@ -319,7 +299,7 @@ test('WhatsApp failure reply includes the HTTP status, URL and model so the owne
   assert.equal(event.details.model, 'my-model');
 });
 
-test('authorized WhatsApp agents can write anywhere inside the configured project root', async t => {
+test('engaged WhatsApp senders can write anywhere inside the configured agent root', async t => {
   let calls = 0;
   const agentProvider = { complete: async () => {
     calls += 1;
@@ -327,7 +307,9 @@ test('authorized WhatsApp agents can write anywhere inside the configured projec
       ? { type: 'tool_call', tool: 'write_file', arguments: { path: 'a.txt', content: 'x' } }
       : { type: 'final', text: 'Created a.txt in the project root.' };
   } };
-  const { call, adapter, app } = await serve(t, { agentProvider });
+  const agentRoot = await mkdtemp(join(tmpdir(), 'emma-agent-root-'));
+  t.after(async () => rm(agentRoot, { recursive: true, force: true }));
+  const { call, adapter, app } = await serve(t, { agentProvider, agentRoot });
   const number = '15551234567';
   await call('/api/whatsapp/allowlist', { method: 'PUT', body: { numbers: [number] } });
   await adapter.receive({ senderJid: `${number}@s.whatsapp.net`, chatId: `${number}@s.whatsapp.net`, text: 'Create a.txt' });

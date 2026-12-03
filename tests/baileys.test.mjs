@@ -20,7 +20,7 @@ async function setup({ registered = false, onMessage = null } = {}) {
     onMessage,
     authStateLoader: async () => ({ state: { creds: { registered }, keys: {} }, saveCreds: async () => { saved += 1; } }),
     socketFactory: () => {
-      socket = { ev: events, presence: [], requestPairingCode: async () => '1234-5678', sendPresenceUpdate: async (state, jid) => { socket.presence.push({ state, jid }); }, sendMessage: async (jid, content) => ({ key: { id: 'outbound-1', remoteJid: jid }, content }), logout: async () => {}, end() { this.ended = true; } };
+      socket = { ev: events, presence: [], sent: [], requestPairingCode: async () => '1234-5678', sendPresenceUpdate: async (state, jid) => { socket.presence.push({ state, jid }); }, sendMessage: async (jid, content) => { socket.sent.push({ jid, content }); return { key: { id: 'outbound-1', remoteJid: jid }, content }; }, groupMetadata: async jid => ({ id: jid, subject: 'Test group' }), groupFetchAllParticipating: async () => ({ 'group@g.us': { id: 'group@g.us', subject: 'Test group', participants: [{ id: '123@s.whatsapp.net', admin: 'admin' }] } }), onWhatsApp: async (...numbers) => numbers.map(jid => ({ jid, exists: true })), profilePictureUrl: async jid => `https://example.test/${jid}.jpg`, groupParticipantsUpdate: async (jid, participants, action) => ({ jid, participants, action }), logout: async () => {}, end() { this.ended = true; } };
       queueMicrotask(() => events.emit('connection.update', { qr: 'redacted-qr' }));
       return socket;
     }
@@ -105,4 +105,24 @@ test('live adapter still sends text when WhatsApp presence updates fail', async 
   fixture.adapter.status = 'paired';
   fixture.socket.sendPresenceUpdate = async () => { throw Object.assign(new Error('presence unavailable'), { code: 'PRESENCE_UNAVAILABLE' }); };
   assert.deepEqual(await fixture.adapter.sendTextWithTyping('chat', 'reply despite presence failure'), { messageId: 'outbound-1', accepted: true });
+});
+
+
+test('gateway advertises and dispatches supported media, contact and group operations without exposing socket', async t => {
+  const fixture = await setup(); t.after(() => rm(fixture.home, { recursive: true, force: true }));
+  await fixture.adapter.initialize(); await fixture.adapter.connect(); fixture.adapter.status = 'paired';
+  const capabilities = await fixture.adapter.executeOperation({ operation:'discover' });
+  for (const method of ['sendMessage','groupMetadata','groupFetchAllParticipating','onWhatsApp','profilePictureUrl','groupParticipantsUpdate','send_media']) assert.equal(capabilities.includes(method), true, `missing ${method}`);
+  assert.deepEqual(await fixture.adapter.executeOperation({ operation:'send_text', jid:'123@s.whatsapp.net', text:'Hi' }), { messageId:'outbound-1', accepted:true });
+  const media = join(fixture.home,'picture.png'); const { writeFile } = await import('node:fs/promises'); await writeFile(media, Buffer.from([1,2,3]));
+  assert.deepEqual(await fixture.adapter.executeOperation({ operation:'send_media', jid:'123@s.whatsapp.net', mediaType:'image', path:media, caption:'Look' }), { messageId:'outbound-1', accepted:true, mediaType:'image' });
+  assert.deepEqual(Buffer.from(fixture.socket.sent.at(-1).content.image), Buffer.from([1,2,3]));
+  assert.equal(fixture.socket.sent.at(-1).content.caption, 'Look');
+  assert.deepEqual(await fixture.adapter.executeOperation({ operation:'sendMessage', socketArgs:['123@s.whatsapp.net', { text:'via generic socket method' }] }), { key:{ id:'outbound-1', remoteJid:'123@s.whatsapp.net' }, content:{ text:'via generic socket method' } });
+  assert.deepEqual(await fixture.adapter.executeOperation({ operation:'group_metadata', jid:'group@g.us' }), { id:'group@g.us', subject:'Test group' });
+  assert.deepEqual(await fixture.adapter.executeOperation({ operation:'list_groups' }), [{ id:'group@g.us', subject:'Test group', participants:[{ id:'123@s.whatsapp.net', admin:'admin' }] }]);
+  assert.deepEqual(await fixture.adapter.executeOperation({ operation:'contact_lookup', numbers:['12345678'] }), [{ jid:'12345678', exists:true }]);
+  assert.deepEqual(await fixture.adapter.executeOperation({ operation:'profile_picture', jid:'123@s.whatsapp.net' }), { url:'https://example.test/123@s.whatsapp.net.jpg' });
+  assert.deepEqual(await fixture.adapter.executeOperation({ operation:'group_participants', jid:'group@g.us', numbers:['12345678'], participantAction:'add' }), { jid:'group@g.us', participants:['12345678'], action:'add' });
+  await assert.rejects(fixture.adapter.executeOperation({ operation:'not-exposed' }), { code:'WHATSAPP_OPERATION_UNSUPPORTED' });
 });

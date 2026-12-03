@@ -1,4 +1,4 @@
-import { mkdir, chmod, rm } from 'node:fs/promises';
+import { mkdir, chmod, rm, readFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import makeWASocket, { DisconnectReason, useMultiFileAuthState } from 'plogme';
@@ -20,6 +20,17 @@ function messageText(message) {
   return content?.conversation || content?.extendedTextMessage?.text || content?.imageMessage?.caption || content?.videoMessage?.caption || '';
 }
 export function typingDelayMs(text) { return Math.min(5000, Math.max(600, [...String(text || '')].length * 18)); }
+
+function sanitizeSocketResult(value, seen = new WeakSet()) {
+  if (value === null || value === undefined || ['string','number','boolean'].includes(typeof value)) return value;
+  if (Buffer.isBuffer(value) || value instanceof Uint8Array) return { type: 'binary', bytes: value.byteLength };
+  if (typeof value === 'function') return '[function]';
+  if (typeof value !== 'object') return String(value);
+  if (seen.has(value)) return '[circular]';
+  seen.add(value);
+  if (Array.isArray(value)) return value.map(item => sanitizeSocketResult(item, seen));
+  return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, sanitizeSocketResult(item, seen)]));
+}
 
 export class BaileysAdapter {
   constructor({ home, onMessage = null, onState = null, logger = undefined, socketFactory = makeWASocket, authStateLoader = useMultiFileAuthState } = {}) {
@@ -89,7 +100,7 @@ export class BaileysAdapter {
       const jid = rawJid?.endsWith('@lid') && alternateJid ? alternateJid : rawJid;
       const senderJid = message?.key?.participantPn || message?.key?.participant || alternateJid || jid;
       if (!text || !jid || message?.key?.fromMe) continue;
-      await this.onMessage?.({ messageId: message.key.id || randomUUID(), chatId: jid, senderJid, text, timestamp: message.messageTimestamp || Math.floor(Date.now() / 1000), rawType: type });
+      Promise.resolve(this.onMessage?.({ messageId: message.key.id || randomUUID(), chatId: jid, senderJid, text, timestamp: message.messageTimestamp || Math.floor(Date.now() / 1000), rawType: type })).catch(error => this.logger?.error?.({ errorCode: error?.code || 'INBOUND_HANDLER_FAILED' }, 'Inbound message handling failed'));
     }
   }
 
@@ -107,6 +118,58 @@ export class BaileysAdapter {
   async reconnect() { this.stopped = false; await this.connect(); await this.waitForConnection(); return { sessionHint: 'WhatsApp session reconnected.' }; }
   async sendTyping(jid, state) { if (!this.sock || this.status !== 'paired') throw Object.assign(new Error('Baileys session is not connected.'), { code: 'SESSION_NOT_PAIRED' }); if (!['composing', 'paused'].includes(state)) throw Object.assign(new Error('Unsupported typing state.'), { code: 'PRESENCE_STATE_INVALID' }); await this.sock.sendPresenceUpdate(state, jid); }
   async sendText(jid, text) { if (!this.sock || this.status !== 'paired') throw Object.assign(new Error('Baileys session is not connected.'), { code: 'SESSION_NOT_PAIRED' }); const result = await this.sock.sendMessage(jid, { text }); return { messageId: result?.key?.id || null, accepted: true }; }
+  capabilities() {
+    const names = new Set();
+    for (let current = this.sock; current && current !== Object.prototype; current = Object.getPrototypeOf(current)) {
+      for (const name of Object.getOwnPropertyNames(current)) {
+        if (name === 'constructor') continue;
+        try { if (typeof this.sock[name] === 'function') names.add(name); } catch {}
+      }
+    }
+    return [...new Set(['discover', 'send_text', 'send_media', ...names])].sort();
+  }
+
+  async executeOperation({ operation, jid, text, mediaType, path, caption = '', filename, mimetype, numbers, participantAction, socketArgs = [] } = {}) {
+    if (!this.sock || this.status !== 'paired') throw Object.assign(new Error('Baileys session is not connected.'), { code: 'SESSION_NOT_PAIRED' });
+    const requireJid = () => { if (typeof jid !== 'string' || !jid.includes('@')) throw Object.assign(new Error('A WhatsApp JID is required.'), { code: 'WHATSAPP_JID_INVALID' }); return jid; };
+    if (operation === 'discover') return this.capabilities();
+    if (operation === 'send_text') return this.sendText(requireJid(), String(text || ''));
+    if (operation === 'send_media') {
+      requireJid();
+      if (!['image', 'video', 'audio', 'document', 'sticker'].includes(mediaType)) throw Object.assign(new Error('Unsupported media type.'), { code: 'WHATSAPP_MEDIA_TYPE_INVALID' });
+      if (typeof path !== 'string' || !path) throw Object.assign(new Error('A media file path is required.'), { code: 'WHATSAPP_MEDIA_PATH_INVALID' });
+      const content = { [mediaType]: await readFile(path) };
+      if (caption) content.caption = caption;
+      if (filename) content.fileName = filename;
+      if (mimetype) content.mimetype = mimetype;
+      if (mediaType === 'audio') content.ptt = false;
+      const sent = await this.sock.sendMessage(jid, content);
+      return { messageId: sent?.key?.id || null, accepted: true, mediaType };
+    }
+    if (operation === 'group_metadata') return this.sock.groupMetadata(requireJid());
+    if (operation === 'list_groups') {
+      const groups = await this.sock.groupFetchAllParticipating();
+      return Object.values(groups || {}).map(group => ({ id: group.id, subject: group.subject, participants: group.participants?.map(participant => ({ id: participant.id, admin: participant.admin || null })) || [] }));
+    }
+    if (operation === 'contact_lookup') {
+      const values = Array.isArray(numbers) ? numbers : typeof numbers === 'string' ? [numbers] : [];
+      if (!values.length) throw Object.assign(new Error('Provide one or more phone numbers.'), { code: 'WHATSAPP_CONTACTS_REQUIRED' });
+      return this.sock.onWhatsApp(...values.map(value => String(value).replace(/\D/g, '')));
+    }
+    if (operation === 'profile_picture') return { url: await this.sock.profilePictureUrl(requireJid(), 'image').catch(() => null) };
+    if (operation === 'group_participants') {
+      requireJid();
+      if (!Array.isArray(numbers) || !numbers.length) throw Object.assign(new Error('Provide participant phone numbers.'), { code: 'WHATSAPP_CONTACTS_REQUIRED' });
+      if (!['add', 'remove', 'promote', 'demote'].includes(participantAction)) throw Object.assign(new Error('Unsupported participant action.'), { code: 'WHATSAPP_GROUP_ACTION_INVALID' });
+      return this.sock.groupParticipantsUpdate(jid, numbers.map(value => String(value).replace(/\D/g, '')), participantAction);
+    }
+    if (typeof operation === 'string' && typeof this.sock[operation] === 'function' && operation !== 'constructor') {
+      if (!Array.isArray(socketArgs)) throw Object.assign(new Error('socketArgs must be an array.'), { code: 'WHATSAPP_SOCKET_ARGUMENTS_INVALID' });
+      const result = await this.sock[operation](...socketArgs);
+      return sanitizeSocketResult(result);
+    }
+    throw Object.assign(new Error(`Unsupported WhatsApp operation: ${String(operation || '')}`), { code: 'WHATSAPP_OPERATION_UNSUPPORTED' });
+  }
   async sendTextWithTyping(jid, text) { try { await this.sendTyping(jid, 'composing'); } catch {} await new Promise(resolve => setTimeout(resolve, typingDelayMs(text))); try { await this.sendTyping(jid, 'paused'); } catch {} return this.sendText(jid, text); }
   async shutdown() { this.stopped = true; clearTimeout(this.reconnectTimer); this.reconnectTimer = null; this.settleConnectionWaiters(Object.assign(new Error('The EMMA process is shutting down.'), { code: 'SHUTTING_DOWN' })); const socket = this.sock; this.sock = null; if (socket) { try { socket.end(); } catch {} } this.status = this.authState?.creds?.registered ? 'reconnecting' : 'unpaired'; }
   async disconnect() { this.stopped = true; clearTimeout(this.reconnectTimer); this.reconnectTimer = null; this.settleConnectionWaiters(Object.assign(new Error('WhatsApp session was reset.'), { code: 'LOGGED_OUT' })); if (this.sock) { try { await this.sock.logout(); } catch {} } this.sock = null; await rm(this.authDir, { recursive: true, force: true }); await mkdir(this.authDir, { recursive: true, mode: 0o700 }); await chmod(this.authDir, 0o700).catch(() => {}); this.authState = null; this.saveCreds = null; this.pendingPairing = null; this.status = 'logged_out'; }

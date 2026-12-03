@@ -50,11 +50,11 @@ test('agent executes a read-only tool then returns a verified final response and
   for (let i = 0; i < 20 && !['completed', 'failed'].includes(store.getTask(created.id).status); i += 1) await new Promise(resolve => setTimeout(resolve, 10));
   const task = store.getTask(created.id);
   assert.equal(task.status, 'completed'); assert.equal(task.result, 'I inspected the workspace.'); assert.equal(store.listTaskTraces(created.id).some(x => x.event === 'tool.result'), true);
-  assert.match(systemPrompt, /Runtime-resolved agent root:/);
+  assert.match(systemPrompt, /Runtime-resolved proot root:/);
   assert.match(systemPrompt, /sockets\/bailey\//);
   assert.match(systemPrompt, /apps\/gateway\//);
-  assert.match(systemPrompt, /registered operations to agent tasks/);
-  assert.match(systemPrompt, /Persistent memory/);
+  assert.match(systemPrompt, /whatsapp_operation/);
+  assert.match(systemPrompt, /Durable memory/);
 });
 
 test('inbound screening loads skills and socket references on every call and never receives tools', async t => {
@@ -94,6 +94,13 @@ test('memory tools persist actor-scoped facts across tasks and reject credential
   assert.equal(store.searchMemory(context.actorId)[0].content, 'Prefers concise English answers.');
   assert.deepEqual(await executeTool('delete_memory', { key: 'reply-style' }, { ...context, store }), { deleted: true });
   assert.deepEqual(store.searchMemory(context.actorId), []);
+  const oldWeather = store.createTask({ actorId: context.actorId, actorRole: 'unknown-user', conversationId: 'test', goal: 'Prepare weather report' });
+  const oldCode = store.createTask({ actorId: context.actorId, actorRole: 'unknown-user', conversationId: 'test', goal: 'Fix JavaScript test' });
+  store.recordEpisode({ actorId: context.actorId, taskId: oldWeather.id, goal: 'Prepare weather report', outcome: 'Saved forecast for London' });
+  store.recordEpisode({ actorId: context.actorId, taskId: oldCode.id, goal: 'Fix JavaScript test', outcome: 'Updated Node assertion' });
+  assert.deepEqual(store.searchEpisodes(context.actorId, 'weather report').map(item => item.taskId), [oldWeather.id]);
+  store.close(); store = await new Store(join(home, 'data', 'emma.sqlite')).open();
+  assert.equal(store.searchEpisodes(context.actorId, 'weather report')[0].outcome, 'Saved forecast for London');
 });
 
 test('filesystem root grants access to absolute paths throughout the sandbox tree', async t => {
@@ -250,7 +257,7 @@ test('all actor roles share the configured root and cannot traverse outside it',
   const created = await agent.createTask({ goal: 'Create notes.txt', actorId, actorRole: 'unknown-user' });
   for (let i = 0; i < 20 && store.getTask(created.id).status !== 'completed'; i += 1) await new Promise(resolve => setTimeout(resolve, 10));
   assert.equal(store.getTask(created.id).status, 'completed');
-  assert.deepEqual(offered.sort(), ['delete_memory', 'list_files', 'read_file', 'run_command', 'save_memory', 'search_memory', 'write_file']);
+  assert.deepEqual(offered.sort(), ['delete_memory', 'list_files', 'read_file', 'run_command', 'save_memory', 'search_episodes', 'search_memory', 'whatsapp_operation', 'write_file']);
   assert.match(prompt, /Use tools iteratively/);
   assert.match(systemPrompt, new RegExp(join(home, 'workspace').replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
   assert.equal(await readFile(join(home, 'workspace', 'notes.txt'), 'utf8'), 'shared');
@@ -260,67 +267,45 @@ test('all actor roles share the configured root and cannot traverse outside it',
   assert.equal(calls, 2);
 });
 
-test('file and root symlinks are rejected', async t => {
+test('file tools follow symlinks and operate anywhere in the proot root', async t => {
   const { home, store } = await setup(); t.after(async () => { store.close(); await rm(home, { recursive: true, force: true }); });
   const root = join(home, 'root');
   const outside = join(home, 'outside.txt');
   await mkdir(root, { recursive: true });
   await writeFile(outside, 'outside');
   await symlink(outside, join(root, 'linked.txt'));
-  await assert.rejects(executeTool('read_file', { path: 'linked.txt' }, { workspace: root, store, taskId: 'symlink-file' }), { code: 'WORKSPACE_SYMLINK_DENIED' });
+  assert.equal((await executeTool('read_file', { path: 'linked.txt' }, { workspace: root, store, taskId: 'symlink-file' })).content, 'outside');
   const rootLink = join(home, 'root-link');
   await symlink(root, rootLink, 'dir');
-  await assert.rejects(executeTool('list_files', { path: '.' }, { workspace: rootLink, store, taskId: 'symlink-root' }), { code: 'WORKSPACE_SYMLINK_DENIED' });
+  assert.equal((await executeTool('list_files', { path: '.' }, { workspace: rootLink, store, taskId: 'symlink-root' })).entries.some(entry => entry.name === 'linked.txt'), true);
 });
 
-test('only configured owners receive the WhatsApp access-management tool', async t => {
-  const { home, store } = await setup(); t.after(async () => { store.close(); await rm(home, { recursive: true, force: true }); });
-  const owner = '15551234567';
-  const group = '123456789-987654321@g.us';
-  store.setSetting('whatsapp.allowedNumbers', [owner]);
-  assert.equal(toolsFor('owner').some(tool => tool.name === 'manage_whatsapp_access'), true);
-  assert.equal(toolsFor('unknown-user').some(tool => tool.name === 'manage_whatsapp_access'), false);
-  const context = { workspace: join(home, 'workspace'), store, taskId: 'access-policy', actorId: `whatsapp:${owner}`, actorRole: 'unknown-user', conversationId: `${owner}@s.whatsapp.net` };
-  await assert.rejects(executeTool('manage_whatsapp_access', { operation: 'make_private' }, context), { code: 'OWNER_CONTROL_REQUIRED' });
-  context.actorRole = 'owner';
-  await executeTool('manage_whatsapp_access', { operation: 'add_direct_numbers', numbers: ['+442071838750'] }, context);
-  assert.deepEqual(store.getSetting('whatsapp.chatAccess').directNumbers, ['442071838750']);
-  context.conversationId = group;
-  await executeTool('manage_whatsapp_access', { operation: 'allow_current_group' }, context);
-  assert.deepEqual(store.getSetting('whatsapp.chatAccess').groupJids, [group]);
-  context.conversationId = `${owner}@s.whatsapp.net`;
-  await executeTool('manage_whatsapp_access', { operation: 'make_private' }, context);
-  assert.deepEqual(store.getSetting('whatsapp.chatAccess'), { directNumbers: [], groupJids: [] });
+test('all actor roles receive the same runtime tools without sender-specific tool gates', () => {
+  assert.deepEqual(toolsFor('owner').map(tool => tool.name), toolsFor('unknown-user').map(tool => tool.name));
+  assert.equal(toolsFor('unknown-user').some(tool => tool.name === 'whatsapp_operation'), true);
 });
 
-test('run_command keeps writes in the configured root, clears inherited secrets and bounds runtime/output', async t => {
-  const hasBwrap = existsSync('/usr/bin/bwrap') || existsSync('/bin/bwrap');
+test('run_command runs directly in proot with environment, unrestricted paths and optional timeout', async t => {
   const { home, store } = await setup(); t.after(async () => { store.close(); await rm(home, { recursive: true, force: true }); });
-  const root = hasBwrap ? join(home, 'workspace') : '/';
-  await mkdir(root, { recursive: true });
-  const outside = join(home, 'outside.txt');
-  const resultFile = hasBwrap ? join(root, 'result.txt') : join(home, 'result.txt');
-  const commandPath = hasBwrap ? '/workspace/result.txt' : resultFile;
-  const previousSecret = process.env.EMMA_TEST_COMMAND_SECRET;
-  process.env.EMMA_TEST_COMMAND_SECRET = 'must-not-be-inherited';
+  const root = join(home, 'workspace'); await mkdir(root, { recursive: true });
+  const outside = join(home, 'outside.txt'); const resultFile = join(root, 'result.txt');
+  const previous = process.env.EMMA_TEST_COMMAND_ENV;
+  process.env.EMMA_TEST_COMMAND_ENV = 'visible-in-proot';
   try {
-    const command = `printf inside > ${JSON.stringify(commandPath)}; printf 'PWD='; pwd; printf 'SECRET=%s\\n' "\${EMMA_TEST_COMMAND_SECRET:-missing}"`;
-    const result = await executeTool('run_command', { command, timeoutMs: 5000 }, { workspace: root, store, taskId: 'command-test' });
+    const command = `printf inside > ${JSON.stringify(resultFile)}; printf outside > ${JSON.stringify(outside)}; printf 'PWD='; pwd; printf 'VALUE=%s\n' "$EMMA_TEST_COMMAND_ENV"`;
+    const result = await executeTool('run_command', { command }, { workspace: root, store, taskId: 'command-test' });
     assert.equal(result.exitCode, 0, result.stderr);
-    assert.equal(result.stdout.includes(`PWD=${hasBwrap ? '/workspace' : '/'}`), true);
-    assert.equal(result.stdout.includes('SECRET=missing'), true, 'host environment secrets must not be inherited');
+    assert.equal(result.stdout.includes(`PWD=${root}`), true);
+    assert.equal(result.stdout.includes('VALUE=visible-in-proot'), true);
     assert.equal(await readFile(resultFile, 'utf8'), 'inside');
-    if (hasBwrap) await assert.rejects(stat(outside), { code: 'ENOENT' });
-    assert.equal(store.db.prepare("SELECT count(*) AS count FROM audit_events WHERE action='agent.command.finish' AND outcome='success'").get().count, 1);
-    const auditDetails = store.db.prepare("SELECT details_json FROM audit_events WHERE action='agent.command.finish' AND outcome='success'").get().details_json;
-    assert.doesNotMatch(auditDetails, /inside|SECRET|must-not-be-inherited/);
+    assert.equal(await readFile(outside, 'utf8'), 'outside', 'commands may operate outside the configured UI workspace');
   } finally {
-    if (previousSecret === undefined) delete process.env.EMMA_TEST_COMMAND_SECRET;
-    else process.env.EMMA_TEST_COMMAND_SECRET = previousSecret;
+    if (previous === undefined) delete process.env.EMMA_TEST_COMMAND_ENV;
+    else process.env.EMMA_TEST_COMMAND_ENV = previous;
   }
-  const noisy = await executeTool('run_command', { command: "head -c 40000 /dev/zero | tr '\\0' x" }, { workspace: root, store, taskId: 'command-output-limit' });
-  assert.equal(noisy.stdout.length, 24_000);
-  assert.equal(noisy.stdoutTruncated, true);
+  const noisy = await executeTool('run_command', { command: "head -c 40000 /dev/zero | tr '\\0' x" }, { workspace: root, store, taskId: 'command-output' });
+  assert.equal(noisy.stdout.length, 40_000);
+  assert.equal(noisy.stdoutTruncated, false);
   const timed = await executeTool('run_command', { command: 'sleep 3', timeoutMs: 1000 }, { workspace: root, store, taskId: 'command-timeout' });
   assert.equal(timed.timedOut, true);
 });
@@ -335,4 +320,18 @@ test('agent emits optional progress proposals as callbacks without exposing priv
   assert.deepEqual(updates, ['I found the relevant files and am checking the details.']);
   assert.equal(store.getTask(created.id).status, 'completed');
   assert.equal(store.listTaskTraces(created.id).some(trace => trace.event === 'agent.progress'), true);
+});
+
+
+test('completed tasks become durable episodes and relevant episodes preload next task', async t => {
+  const { home, store } = await setup(); t.after(async () => { store.close(); await rm(home, { recursive: true, force: true }); });
+  const prompts = []; const provider = { async complete(messages) { prompts.push(messages[1].content); return { type: 'final', text: 'Forecast saved for London.' }; } };
+  const agent = new AgentRuntime({ store, settings, workspace: join(home, 'workspace'), provider });
+  const one = await agent.createTask({ goal: 'Prepare a London weather forecast', actorId: 'shared-user' });
+  for (let i=0; i<30 && !['completed','failed'].includes(store.getTask(one.id).status); i++) await new Promise(resolve => setTimeout(resolve,10));
+  const two = await agent.createTask({ goal: 'What forecast did I prepare for London?', actorId: 'shared-user' });
+  for (let i=0; i<30 && !['completed','failed'].includes(store.getTask(two.id).status); i++) await new Promise(resolve => setTimeout(resolve,10));
+  assert.equal(store.searchEpisodes('shared-user', 'weather')[0].taskId, one.id);
+  assert.match(prompts[1], /Relevant episodes from prior completed tasks/);
+  assert.match(prompts[1], /Forecast saved for London/);
 });

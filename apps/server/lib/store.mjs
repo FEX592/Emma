@@ -3,6 +3,16 @@ import { dirname } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { redact } from './security.mjs';
 
+function searchTerms(query) {
+  return [...new Set(String(query || '').toLowerCase().match(/[\p{L}\p{N}]{2,}/gu) || [])]
+    .filter(term => !['the','and','for','with','that','this','from','into','then','please','emma','about','what','when','where','how','can','could','would','should','have','has','was','are','you','your'].includes(term));
+}
+function relevance(text, terms) {
+  if (!terms.length) return 0;
+  const value = text.toLowerCase();
+  return terms.reduce((score, term) => score + (value.includes(term) ? Math.min(5, 1 + term.length / 8) : 0), 0);
+}
+
 export class Store {
   constructor(dbPath) {
     this.dbPath = dbPath;
@@ -80,6 +90,15 @@ export class Store {
         updated_at TEXT NOT NULL,
         PRIMARY KEY(actor_id, memory_key)
       );
+      CREATE TABLE IF NOT EXISTS agent_episodes (
+        id TEXT PRIMARY KEY,
+        actor_id TEXT NOT NULL,
+        task_id TEXT NOT NULL UNIQUE REFERENCES tasks(id) ON DELETE CASCADE,
+        goal TEXT NOT NULL,
+        outcome TEXT NOT NULL,
+        completed_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS agent_episodes_actor_completed ON agent_episodes(actor_id, completed_at DESC);
       INSERT OR IGNORE INTO pairing_state(singleton,state,mode,updated_at,session_hint,last_error_code)
       VALUES (1,'unpaired','baileys',datetime('now'),'No WhatsApp session is paired.',NULL);
     `);
@@ -157,7 +176,7 @@ export class Store {
     this.db.prepare(`UPDATE tasks SET ${fields.join(',')} WHERE id=?`).run(...values); return this.getTask(id);
   }
 
-  completeTask(id, result, status = 'final') { return this.updateTask(id, { status: 'completed', result: String(result).slice(0, 24000), errorCode: null }); }
+  completeTask(id, result, status = 'final') { return this.updateTask(id, { status: 'completed', result: String(result), errorCode: null }); }
   failTask(id, error) {
     const task = this.updateTask(id, { status: 'failed', errorCode: error.code || 'TASK_FAILED', result: null });
     // Keep the human-readable cause and structured facts (status, endpoint, model...) for diagnostics; values are redacted by addTaskTrace.
@@ -172,7 +191,7 @@ export class Store {
     return { code, message, details };
   }
 
-  addTaskMessage({ taskId, role, content }) { this.db.prepare(`INSERT INTO task_messages(id,task_id,role,content,created_at) VALUES(?,?,?,?,?)`).run(crypto.randomUUID(), taskId, role, String(content).slice(0, 24000), new Date().toISOString()); }
+  addTaskMessage({ taskId, role, content }) { this.db.prepare(`INSERT INTO task_messages(id,task_id,role,content,created_at) VALUES(?,?,?,?,?)`).run(crypto.randomUUID(), taskId, role, String(content), new Date().toISOString()); }
   listTaskMessages(taskId) { return this.db.prepare(`SELECT role,content,created_at AS createdAt FROM task_messages WHERE task_id=? ORDER BY created_at ASC LIMIT 100`).all(taskId); }
   addTaskTrace({ taskId, stepId = null, event, details = {} }) { this.db.prepare(`INSERT INTO task_traces(id,task_id,step_id,event,details_json,created_at) VALUES(?,?,?,?,?,?)`).run(crypto.randomUUID(), taskId, stepId, event, JSON.stringify(Object.fromEntries(Object.entries(details).map(([k, v]) => [redact(k), redact(v)]))), new Date().toISOString()); }
   listTaskTraces(taskId) { return this.db.prepare(`SELECT id,step_id AS stepId,event,details_json AS detailsJson,created_at AS createdAt FROM task_traces WHERE task_id=? ORDER BY created_at ASC LIMIT 200`).all(taskId).map(row => ({ ...row, details: JSON.parse(row.detailsJson), detailsJson: undefined })); }
@@ -184,9 +203,26 @@ export class Store {
   }
 
   searchMemory(actorId, query = '') {
-    const rows = this.db.prepare('SELECT memory_key AS key,content,updated_at AS updatedAt FROM agent_memory WHERE actor_id=? ORDER BY updated_at DESC LIMIT 100').all(String(actorId).slice(0, 160));
-    const terms = String(query).toLowerCase().split(/\s+/).filter(Boolean);
-    return rows.filter(row => !terms.length || terms.every(term => `${row.key} ${row.content}`.toLowerCase().includes(term))).slice(0, 20);
+    const rows = this.db.prepare('SELECT memory_key AS key,content,updated_at AS updatedAt FROM agent_memory WHERE actor_id=?').all(String(actorId).slice(0, 160));
+    const terms = searchTerms(query);
+    return rows.map(row => ({ row, score: relevance(`${row.key} ${row.content}`, terms), time: Date.parse(row.updatedAt) || 0 }))
+      .filter(item => !terms.length || item.score > 0).sort((a, b) => b.score - a.score || b.time - a.time)
+      .slice(0, 20).map(item => item.row);
+  }
+
+  recordEpisode({ actorId, taskId, goal, outcome }) {
+    this.db.prepare(`INSERT INTO agent_episodes(id,actor_id,task_id,goal,outcome,completed_at) VALUES(?,?,?,?,?,?)
+      ON CONFLICT(task_id) DO UPDATE SET actor_id=excluded.actor_id,goal=excluded.goal,outcome=excluded.outcome,completed_at=excluded.completed_at`)
+      .run(crypto.randomUUID(), String(actorId).slice(0, 160), taskId, redact(goal), redact(outcome), new Date().toISOString());
+  }
+
+  searchEpisodes(actorId, query = '', limit = 8) {
+    const rows = this.db.prepare('SELECT task_id AS taskId,goal,outcome,completed_at AS completedAt FROM agent_episodes WHERE actor_id=?')
+      .all(String(actorId).slice(0, 160));
+    const terms = searchTerms(query);
+    return rows.map(row => ({ row, score: relevance(`${row.goal} ${row.outcome}`, terms), time: Date.parse(row.completedAt) || 0 }))
+      .filter(item => !terms.length || item.score > 0).sort((a, b) => b.score - a.score || b.time - a.time)
+      .slice(0, Math.max(1, Math.min(20, limit))).map(item => item.row);
   }
 
   deleteMemory(actorId, key) {

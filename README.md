@@ -1,23 +1,23 @@
 # EMMA
 
-EMMA is a local-first WhatsApp agent with a private local control dashboard. The current repository provides a bounded Node.js agent runtime, persistent task storage, a controlled project workspace, and a live WhatsApp gateway that requires the documented `plogme` adapter at runtime. Every new inbound text notification is sent to the configured model for a reply-or-ignore decision. Only configured owners, their selected direct contacts, and members of explicitly enabled groups can start tool-using agent tasks; the dashboard does not submit or approve agent tasks.
+EMMA is a local-first WhatsApp agent with a private local control dashboard. The Node.js runtime uses persistent task, memory, and episode storage; preloads `skills/` and `sockets/` references; and connects to WhatsApp through the live `plogme` gateway. Every new inbound text notification is screened by the configured model. When screening engages, any valid WhatsApp sender can start a full-tool task; there are no sender-role or contact-allowlist gates on tools. The dashboard does not submit or approve tasks.
 
 EMMA is designed around a larger hybrid architecture:
 
 ```text
-Authorized WhatsApp / local dashboard
+WhatsApp / local dashboard
           |
           v
   Node.js gateway  --->  authenticated local IPC  --->  Rust core
           |                                             |
    live socket ownership                    agent, identity, tasks, memory
           |
-   validated capabilities
+   dynamic gateway operations
           |
-   controlled workspace and workers
+   dedicated Linux/proot environment
 ```
 
-The hybrid Rust core, authenticated IPC, supervisor, full identity enrollment, isolated generated-code workers, memory system, voice, and self-repair are not yet complete. The live WhatsApp transport is implemented in the Node gateway and required at runtime; the larger autonomous identity and supervision architecture is not yet production-ready.
+The Rust core, authenticated IPC, independent supervisor, isolated generated-code workers, and voice remain future work. Persistent semantic memories and completed-task episodes are implemented in SQLite. The live WhatsApp transport is owned by the Node gateway; live account operation still requires pairing and has not been validated by mocked tests.
 
 ## Current capabilities
 
@@ -26,15 +26,15 @@ The current build includes:
 - An autonomous-agent loop with typed model proposals and observable task traces.
 - OpenAI, Anthropic, and custom OpenAI-compatible provider adapters.
 - SQLite persistence for settings, tasks, messages, traces, diagnostics, and audit events.
-- A configured agent root at `/` by default, covering the entire filesystem visible inside the surrounding sandbox, including the user's home.
-- Tools for listing, reading, and writing within the configured root, plus `run_command` in bubblewrap. Set `EMMA_AGENT_ROOT` to a narrower path if desired.
+- Direct filesystem and shell access throughout the environment visible to EMMA's Linux/proot process; production configures the agent root as `/`.
+- Tools for unbounded listing, reading, writing, deleting, moving, and shell-command execution within the process-visible filesystem. There is no bubblewrap layer, app-level role gate, fixed step ceiling, or default command timeout.
 - Iterative model/tool turns, with automatic continuation after plan proposals.
 - Optional concise WhatsApp progress updates for meaningful milestones.
-- Workspace traversal and symlink protection, including rejection of a symlinked project root.
-- Output and file-size limits.
+- Dynamically preloaded `skills/` and `sockets/` references on each model call; the two directories remain separate.
+- Persistent actor-scoped memories and completed-task episodes retrieved by relevance.
 - Same-origin local dashboard protection and loopback-first binding.
 - Model screening of every new inbound WhatsApp text notification, including messages from unlisted contacts and disabled groups; old history and media-only messages are not screened.
-- Owner-controlled direct contacts and exact group JIDs continue to govern tool-using tasks. Other chats can receive only a model-selected, same-chat text reply with no agent tools.
+- Model screening remains the engagement decision for inbound text; an engaged sender receives the full agent runtime and WhatsApp gateway operations.
 - No browser agent-task submission or approval routes.
 - Secret storage in a private `.env` file with `0600` permissions.
 - A live `plogme@2.2.17` WhatsApp adapter with pairing-code authentication, auth persistence, reconnect handling, inbound text normalization, and outbound text dispatch.
@@ -45,7 +45,7 @@ The current build includes:
 
 The exact dependency documented by the supplied EMMA material is installed and pinned as `plogme@2.2.17`. The live gateway is a required runtime dependency: EMMA uses the dashboard's phone-number pairing flow, receives new inbound WhatsApp text notifications, sends each to the configured model for a reply-or-ignore decision, and dispatches validated outbound text responses. Mocked adapters may be used for deterministic tests; those tests do not establish account-side connectivity.
 
-The live adapter owns the socket and auth files. It never returns the raw socket, auth state, QR data, or private keys to the agent, model, browser API, SQLite diagnostics, or logs. The review and exact integrity are recorded in [`docs/live-pairing-review.md`](docs/live-pairing-review.md) and [`config/accepted-library-behaviors.json`](config/accepted-library-behaviors.json). A changed package version requires a new review.
+The live adapter owns the socket and auth files and does not return the raw socket object to the model. The agent can ask the gateway to discover and invoke public methods exposed by the installed socket, in addition to convenience operations for text and path-based media. Gateway tests use mocks; no live WhatsApp account is exercised by this implementation pass. Package review and integrity are recorded in [`docs/live-pairing-review.md`](docs/live-pairing-review.md) and [`config/accepted-library-behaviors.json`](config/accepted-library-behaviors.json).
 
 ## Secrets: never expose or share them
 
@@ -53,15 +53,7 @@ Provider API keys, WhatsApp authentication files, QR strings, pairing codes, ses
 
 **Never put a secret in a chat message, prompt, model context, generated code, workspace file, README, issue, screenshot, terminal transcript, diagnostic report, or Git commit.**
 
-EMMA follows these rules:
-
-- Provider keys are entered through a masked field and stored locally. The saved value is never shown again by the dashboard.
-- API responses expose only whether a key is configured. They never return the key.
-- Diagnostics, audit records, task traces, logs, prompts, and tool results must be redacted before storage or display.
-- Provider keys belong in `$EMMA_HOME/.env` or an approved external secret store, never in the repository or workspace.
-- WhatsApp auth state belongs only in the private `$EMMA_HOME/auth` directory. It must never be served to the browser or copied into SQLite diagnostics.
-- EMMA must not send secrets to a model, generated worker, external website, or unapproved integration.
-- If a secret is accidentally exposed, revoke or rotate it immediately and remove the exposed copy from the affected system.
+Dashboard/API protections mask configured provider values and keep auth files out of ordinary UI responses. **Those protections do not isolate the autonomous agent.** Agent shell and filesystem tools run with the environment and filesystem available to the EMMA process; an engaged WhatsApp sender can ask the model to read, alter, or transmit accessible data. Model screening is not authorization or a security boundary. Do not place valuable credentials or private data in the same environment unless you accept that exposure risk. Keep the host/device isolated, use a disposable proot with only necessary data, and rotate any credential that may have been exposed. These are operational cautions, not added runtime permission gates.
 
 Secret names such as `OPENAI_API_KEY` may appear in configuration and status output. Secret values must remain private on the machine.
 
@@ -74,7 +66,6 @@ Requirements:
 - Node.js 22.13.0 or newer.
 - Git.
 - pnpm 11.25.0 (installed directly with npm).
-- Linux `bubblewrap` (`bwrap`) and working unprivileged user namespaces for the optional `run_command` capability; command execution fails closed when unavailable.
 - A configured provider key for live model tasks.
 
 ### Install prerequisites on native Linux
@@ -83,7 +74,7 @@ The system package version of Node.js is often too old for EMMA. The following e
 
 ```sh
 sudo apt update
-sudo apt install -y git curl ca-certificates build-essential bubblewrap
+sudo apt install -y git curl ca-certificates build-essential
 curl -fsSL https://raw.githubusercontent.com/nvm-sh/nvm/v0.40.3/install.sh | bash
 source "$HOME/.nvm/nvm.sh"
 nvm install 22.13.0
@@ -108,7 +99,7 @@ Open the installed Ubuntu distribution and run this complete block inside the WS
 
 ```sh
 sudo apt update
-sudo apt install -y git curl ca-certificates build-essential bubblewrap
+sudo apt install -y git curl ca-certificates build-essential
 curl -fsSL https://raw.githubusercontent.com/nvm-sh/nvm/v0.40.3/install.sh | bash
 source "$HOME/.nvm/nvm.sh"
 nvm install 22.13.0
@@ -138,7 +129,7 @@ After entering the Ubuntu shell, run this complete block. It installs Git, Node.
 
 ```sh
 apt update
-apt install -y git curl ca-certificates build-essential bubblewrap
+apt install -y git curl ca-certificates build-essential
 curl -fsSL https://raw.githubusercontent.com/nvm-sh/nvm/v0.40.3/install.sh | bash
 source "$HOME/.nvm/nvm.sh"
 nvm install 22.13.0
@@ -203,7 +194,6 @@ Open the local dashboard, enter the phone number with country code and digits on
 Supported runtime variables:
 
 - `EMMA_HOME`: private runtime directory; defaults to `~/.emma`.
-- `EMMA_AGENT_ROOT`: root the agent can inspect and modify; defaults to `~/emma`.
 - `EMMA_PORT`: port from `1024` through `65535`; defaults to `3000`.
 - `EMMA_HOST`: bind host; defaults to `127.0.0.1`.
 - `EMMA_ALLOW_REMOTE=1`: explicitly permits non-loopback binding.
@@ -221,29 +211,28 @@ Shows service health, gateway state, recent redacted diagnostics, and audit acti
 
 ### Agent owner numbers
 
-The dashboard's saved numbers are agent owners (up to 50, with country code and 8–15 digits). Owners may ask EMMA to become private, set/add/remove selected direct contacts, or enable/remove the exact group where the owner made the request. The owner/contact/group policy controls which senders can start tool-using tasks; an empty owner list does not turn off AI screening or no-tool conversational replies. Messages from all other chats still go to the configured provider, which can choose silence or a concise reply in that same chat, but those senders cannot use agent tools or change access settings. Adding a contact does not make that person an owner or grant access-policy control. Before enablement, a group accepts only a clear access-management request from an owner for tool-using access; after enablement, group participants may use EMMA's task tools in that specific group. Removing an owner, contact, or group prevents any still-running task from sending progress or a task reply to that sender/chat. The legacy `whatsapp.allowedNumbers` setting and `/api/whatsapp/allowlist` route are retained for data/API compatibility; they now represent owners.
+The dashboard retains legacy owner-number settings for configuration compatibility. **They do not authorize or restrict inbound agent tasks or tool use.** Any sender whose message screening chooses to engage may invoke the full runtime. Do not rely on these settings to protect the agent or its data.
 
 ### WhatsApp gateway
 
-Enter the WhatsApp phone number with country code and digits only, start pairing, and enter the displayed pairing code in WhatsApp on the phone. EMMA persists the session under `$EMMA_HOME/auth/baileys`, reconnects recoverable sessions, ignores history backfill for the inbound agent path, and exposes only normalized text and validated outbound operations across the gateway boundary. Every new text notification is sent to the configured model, including messages from people or groups not on the task allowlist; media-only messages, old history, and the account's own messages are not included.
+Enter the WhatsApp phone number with country code and digits only, start pairing, and enter the displayed pairing code in WhatsApp on the phone. EMMA persists the session under `$EMMA_HOME/auth/baileys` and reconnects recoverable sessions. New text notifications are screened; history backfill, media-only messages, and the account's own messages are excluded from this path.
 
 The adapter must confirm a linked session before EMMA reports WhatsApp connectivity. Automated tests use mocked adapter behavior where account credentials or live WhatsApp access are unavailable.
 
 ### WhatsApp agent
 
-Every new incoming text notification is screened by the configured model. In direct chats, EMMA engages when a reply seems useful or the message is addressed to it; in groups it avoids interrupting unless addressed, asked, or directly useful. If the model chooses to engage, an owner, selected contact, or participant in an enabled group can start a normal tool-using task. For other chats, EMMA can send only the model's concise same-chat reply, with no filesystem, command, memory, or access-management tools. If the provider is unavailable or the screening response is invalid, EMMA sends no reply. Tool-using tasks iterate between model proposals and validated tool results, store task state in SQLite, and may send brief progress updates before the final response. The local dashboard is for pairing, owner numbers, settings, and diagnostics only; no browser task submission, task inspection, or task approval endpoints are exposed.
+Every new incoming text notification is screened by the configured model. If it chooses engagement, the message starts a normal tool-using task regardless of sender role, contact, or group settings. The provider/model is therefore the only engagement filter, not an authorization boundary. Tasks can access the process-visible filesystem and execute commands, manage persistent memory, and use the gateway operations available to the connected WhatsApp socket. Provider failure or invalid screening produces no reply. The local dashboard has no browser task submission, inspection, or approval endpoints.
 
 Available agent tools:
 
-- `list_files`: list entries within the configured agent root.
-- `read_file`: read a bounded UTF-8 file within the configured agent root.
-- `write_file`: create or replace a bounded UTF-8 file within the configured agent root.
-- `run_command`: execute a command with the configured root as its working directory and writable host filesystem mount.
-- `manage_whatsapp_access` (verified owners only): make EMMA private, change selected direct contacts, or allow/remove the current group.
+- Filesystem tools for listing, reading, writing, moving, and deleting files available to the process.
+- `run_command`: invoke shell commands directly in EMMA's configured Linux environment.
+- Persistent memory tools for saving, searching, and deleting actor-scoped facts; completed tasks are also stored as searchable episodes.
+- `whatsapp_operation`: discover public methods from the installed connected socket and invoke them through the gateway; convenience actions include text/media sending and common group/contact operations.
 
-Task actors with owner/contact/enabled-group authorization use the same configured root; actor role controls access-management authority, not filesystem or command tools. Messages from other chats never start tasks and receive no tools. There is no owner-approval gate for in-root writes or commands. By default, `EMMA_AGENT_ROOT=/` gives EMMA access across the complete filesystem visible inside its surrounding sandbox, including the user's home; set it to a narrower path to reduce scope. `run_command` uses Linux bubblewrap when available, mounting the configured root writable at `/workspace`; if bubblewrap is unavailable and the configured root is `/`, commands run directly inside the existing outer sandbox. Narrower roots still require bubblewrap. Both modes clear inherited environment variables and cap runtime/output. This does not change the app process's host UID or escape the outer sandbox.
+Agent tasks share the same process-visible filesystem and environment. Production configures `/` as the root. Commands run directly through `/bin/sh -c`, inherit the process environment, and have no default timeout or output truncation; the agent loop has no fixed step ceiling. The actual boundary is the enclosing Linux/proot/container and process OS privileges: this does not grant Android-host root or escape the enclosing environment. Any sender engaged by screening can exercise these capabilities, so this mode is intentionally high-risk.
 
-For WhatsApp-related requests, the agent is instructed to inspect `sockets/bailey/` and the actual gateway implementation in `apps/gateway/`. Normal task, inbound-screening, and failure-explanation model calls all receive the preloaded skill and socket references on every call. This helps the model distinguish documented socket operations from the small set the gateway currently implements. The live socket itself is never exposed to the model. Current WhatsApp actions available through the runtime are inbound text, same-chat screening/conversational replies, task progress/final responses, and gateway-owned pairing/reconnect controls; the agent does not receive general access to those control operations.
+For WhatsApp-related requests, each task call receives dynamically loaded skill and socket Markdown references. `skills/` contains reusable task guidance; `sockets/` contains technical integration references, including `sockets/bailey/`. The gateway keeps ownership of the raw socket but exposes discoverable public method calls through `whatsapp_operation`; the installed package defines what methods exist.
 
 ### Runtime settings and provider keys
 
@@ -270,14 +259,14 @@ The runtime loads [`config/emma-system-prompt.md`](config/emma-system-prompt.md)
 - Use the Node gateway as the sole owner of a live JavaScript socket.
 - Treat socket documentation as reference material, not executable permission.
 - Verify outcomes before claiming completion.
-- Keep tasks bounded, observable, and independent.
+- Keep tasks observable and independent; continue without an arbitrary step ceiling.
 - Never expose provider keys, session credentials, private identity data, or raw stack traces.
 
-The runtime contract validates proposals and enforces the configured project-root boundary, symlink rejection, and file/output limits. The tool list remains the agent's capability boundary.
+Runtime proposal parsing and tool schemas provide structure, not a security boundary. Filesystem and process access are constrained only by the enclosing environment and operating-system permissions.
 
 ## Agent task state
 
-Tool-using tasks are created only after the model screens an authorized WhatsApp message and chooses to engage. Other inbound texts are screened but do not create tasks. Task state and bounded execution traces are stored internally in SQLite; task submission, inspection, and approval are not exposed as browser routes. Task states include:
+Tool-using tasks are created when the model screens an inbound text and chooses to engage; no sender authorization is applied. Task state, traces, and completed-task episodes are stored internally in SQLite; task submission, inspection, and approval are not exposed as browser routes. Task states include:
 
 ```text
 queued
@@ -286,11 +275,11 @@ completed
 failed
 ```
 
-Every task has an ID, actor, conversation ID, goal, timestamps, result or error code, and trace records. The runtime allows up to 12 model/tool turns by default; an embedding caller can set a different `maxSteps`. File, request, and output sizes remain bounded.
+Every task has an ID, actor, conversation ID, goal, timestamps, result or error code, and trace records. The runtime has no fixed model/tool turn ceiling or default command timeout. Genuine provider, operating-system, or infrastructure limits can still stop a task.
 
 ## Socket documentation
 
-The `sockets/` directory is EMMA's technical reference library. It is separate from skills, executable capabilities, and runtime adapters.
+The `sockets/` directory is the technical reference library and remains separate from reusable task guidance in `skills/`. Both directories are dynamically preloaded for agent calls. Executable WhatsApp operations are mediated by the Node gateway.
 
 Start with [`sockets/README.md`](sockets/README.md), then read [`sockets/bailey/version-compatibility.md`](sockets/bailey/version-compatibility.md) before using any Baileys reference.
 
@@ -307,7 +296,7 @@ The Baileys library covers:
 - Media, presence, and message management.
 - Utilities, types, examples, version compatibility, and limitations.
 
-Documentation does not make an operation executable. A future operation must be implemented behind a gateway adapter and capability manifest with an input schema, permission, risk class, version, health status, and verification result. The live JavaScript socket must never cross into the agent, Rust core, generated code, or model context.
+Documentation helps EMMA reason about integration capabilities; the live gateway discovers methods from the installed socket and invokes requested methods without exposing the socket object itself. Results are normalized before returning to the agent.
 
 ## Storage and security
 
@@ -319,38 +308,35 @@ $EMMA_HOME/
 ├── data/emma.sqlite    settings, tasks, traces, diagnostics, audit
 ├── auth/                private plogme auth state; never commit or serve
 ├── logs/                reserved for private runtime logs
-└── (separate) ~/emma/   agent project root, configurable with EMMA_AGENT_ROOT
+└── skills/ + sockets/   dynamically preloaded guidance and integration references
 ```
 
 Security boundaries currently enforced include:
 
 - Loopback binding by default.
 - Same-origin mutation checks.
-- Inbound screening sends every new text notification to the configured model; model/provider failure is fail-closed (no reply).
-- Dynamic owner/contact/exact-group authorization for tool-using tasks; other chats get no tools and can receive only a same-chat model reply.
-- Screening can disclose message content from unlisted direct contacts and group participants to the configured model provider; it does not load history or media-only messages.
-- Reauthorization before progress, failure, timeout, or final replies; selected contacts do not receive owner access-control authority.
+- Inbound screening sends every new text notification to the configured model; model/provider failure produces no reply.
+- Model-selected engagement starts full agent tasks for any sender; owner/contact settings do not restrict tools.
+- Message text is disclosed to the configured model provider; history and media-only messages are excluded from this screening path.
+- **No application-level authorization or approval boundary protects agent tools.**
 - HttpOnly, SameSite local session cookie.
 - Request body-size limits.
 - Allowlisted environment variable names.
 - Secret redaction in API responses and diagnostics.
 - Private environment-file permissions.
-- Workspace path canonicalization.
-- Workspace traversal rejection.
-- Symlink rejection for workspace access.
-- Bubblewrap command sandbox with a writable project-root mount; if bubblewrap is unavailable and the configured root is `/`, commands run inside the existing outer sandbox, while narrower roots fail closed.
-- Provider and tool proposal validation.
-- A shared configured root for all actors; there is no actor-private workspace or owner-approval gate.
-- Bounded agent steps, command runtime, file sizes, and output sizes.
+- Loopback binding by default and same-origin mutation checks for the local dashboard.
+- Secret values are not returned by dashboard status APIs; auth files remain outside SQLite.
+- These dashboard protections do **not** constrain agent tools. Agent commands run directly as the EMMA process, inherit its environment, and can use network access available to the enclosing environment.
+- There is no bubblewrap command sandbox, command timeout by default, fixed agent-step limit, sender-role restriction, or replacement approval layer. The containing proot/container and OS remain the actual boundary; proot is not Android-host root.
 
-The command sandbox restricts writable host filesystem access but does not disable external networking; do not give the model secrets in its environment or workspace. Bubblewrap and working user namespaces are required; Termux `proot-distro` may not support nested namespaces, in which case `run_command` stays unavailable rather than running unsandboxed.
+This is a deliberately unrestricted and potentially dangerous agent configuration. Keep EMMA's environment disposable and avoid storing credentials/data that should not be readable or transmissible by the agent.
 
 ## Project structure
 
 ```text
 emma/
 ├── apps/
-│   ├── agent/              bounded Node agent runtime
+│   ├── agent/              Node agent runtime and persistent memory
 │   ├── gateway/            required live plogme adapter and pairing coordinator
 │   └── server/             HTTP control plane and persistence
 ├── config/
@@ -358,6 +344,7 @@ emma/
 │   └── emma-system-prompt.md
 ├── sockets/
 │   └── bailey/             Baileys technical references
+├── skills/                 reusable task guidance, separate from sockets/
 ├── public/                 dashboard client
 ├── tests/                  automated tests
 ├── scripts/                install and health helpers
@@ -377,8 +364,9 @@ pnpm test
 The current suite covers (live adapter tests use mocks where live account access is unavailable):
 
 - Agent proposal validation.
-- Read-only workspace execution.
-- In-root writes without approval and rejection of traversal/symlinks.
+- Direct command execution and process-visible filesystem operations.
+- Relevance-ranked persistent memory and completed-task episode retrieval.
+- Dynamic skill/socket preloading and gateway operation dispatch.
 - Iterative plan/tool turns and optional progress callbacks.
 - Provider-not-configured handling.
 - Pairing lifecycle and live-adapter behavior using mocked adapter dependencies where live account access is unavailable.
@@ -397,9 +385,9 @@ When adding an integration or capability:
 1. Read the relevant documentation under `sockets/` or the applicable reference library.
 2. Confirm the exact installed dependency version and exported API.
 3. Keep live integration ownership in the correct gateway or adapter.
-4. Add a machine-readable capability contract and permission boundary.
-5. Validate model proposals in runtime code.
-6. Add tests for success, failure, authorization, redaction, and recovery.
+4. Expose gateway methods through a discoverable operation interface; keep the raw socket owned by the gateway.
+5. Validate model proposal shapes and test success/failure behavior.
+6. Avoid claiming the application is a security boundary; document actual environment limits.
 7. Update `README.md`, `ARCHITECTURE.md`, `plan.md`, and `TODO.md` when behavior changes.
 8. Never commit credentials, auth state, private runtime files, or unreviewed dependencies.
 
@@ -419,4 +407,4 @@ Each milestone must be tested and documented before it is described as complete.
 
 ## Project status
 
-EMMA is a functioning local autonomous-agent foundation with a real WhatsApp transport required at runtime. The Node agent and live WhatsApp integration are a bounded local slice, not a production-complete autonomous system. Rust/IPC, trusted identity enrollment, OS-level isolation, supervision, durable memory, and voice remain incomplete. Mocked adapter tests are not runtime functionality.
+EMMA is a functioning local autonomous-agent foundation with a required live WhatsApp transport, persistent memory, and episode retrieval. Rust/IPC, trusted identity enrollment, OS-level worker isolation, supervision, and voice remain incomplete. Gateway tests use mocks and do not verify live WhatsApp account behavior.

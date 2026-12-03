@@ -11,4 +11,4 @@ Baileys is a TypeScript/JavaScript WebSocket library for interacting with WhatsA
 - Presence and message state: `presence.md`, `message-management.md`
 - Surface area and safety: `utilities.md`, `types-and-interfaces.md`, `version-compatibility.md`, `limitations.md`
 
-Every executable operation must be exposed through a validated gateway capability with a schema, permission, risk class, adapter version, and verification result.
+The gateway can enumerate callable public methods on the installed socket and invoke them by operation name with JSON arguments. The tool also has convenience wrappers for text/media and common group/contact actions. The raw socket object remains private to the gateway; generic operations can still trigger consequential WhatsApp actions.

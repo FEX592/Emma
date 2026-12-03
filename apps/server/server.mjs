@@ -52,9 +52,10 @@ function isAuthorizedChat({ senderNumber, chatId, text = '', ownerNumbers, polic
 }
 
 function isReplyDestination({ senderNumber, chatId }) {
-  if (!senderNumber) return false;
+  if (isGroupJid(chatId)) return true;
+  if (typeof chatId !== 'string' || !/^[A-Za-z0-9._:-]+@(s\.whatsapp\.net|c\.us|lid)$/.test(chatId)) return false;
   const chatNumber = phoneNumberFromJid(chatId);
-  return chatNumber === senderNumber || isGroupJid(chatId);
+  return !chatNumber || !senderNumber || chatNumber === senderNumber;
 }
 
 function validateAllowedNumbers(input) {
@@ -138,7 +139,7 @@ export async function createApp({ home, agentRoot = null, publicDir = resolve('p
   const remote = !['127.0.0.1', '::1', 'localhost'].includes(host);
   if (remote && !allowRemote) throw new Error('Non-loopback bind refused. Set EMMA_ALLOW_REMOTE=1 only behind trusted authentication and TLS.');
   const actualHome = home || process.env.EMMA_HOME || resolve(process.env.HOME || '.', '.emma');
-  const actualAgentRoot = agentRoot ? resolveHomePath(agentRoot) : process.env.EMMA_AGENT_ROOT ? resolveHomePath(process.env.EMMA_AGENT_ROOT) : home ? resolve(actualHome, 'workspace') : resolve('/');
+  const actualAgentRoot = agentRoot ? resolveHomePath(agentRoot) : resolve('/');
   const store = providedStore || await new Store(resolve(actualHome, 'data', 'emma.sqlite')).open();
   let agent;
   const sendSafeReply = async (chatId, text, correlationId) => {
@@ -152,8 +153,7 @@ export async function createApp({ home, agentRoot = null, publicDir = resolve('p
   const handleInbound = async message => {
     const senderNumber = phoneNumberFromJid(message?.senderJid);
     if (!agent || !selectedAdapter?.sendText) return;
-    const initialOwnerNumbers = store.getSetting('whatsapp.allowedNumbers') || [];
-    const mayStartAgentTask = isAuthorizedChat({ senderNumber, chatId: message?.chatId, text: message?.text, ownerNumbers: initialOwnerNumbers, policy: chatAccessPolicy(store) });
+    const mayStartAgentTask = true;
     let screening;
     try {
       screening = await agent.screenInboundMessage({ text: message?.text, isGroup: isGroupJid(message?.chatId), mayStartAgentTask });
@@ -162,38 +162,29 @@ export async function createApp({ home, agentRoot = null, publicDir = resolve('p
       return;
     }
     if (!screening?.shouldReply) return;
-    const ownerNumbers = store.getSetting('whatsapp.allowedNumbers') || [];
-    const accessPolicy = chatAccessPolicy(store);
-    const authorizedNow = isAuthorizedChat({ senderNumber, chatId: message?.chatId, text: message?.text, ownerNumbers, policy: accessPolicy });
-    if (!authorizedNow) {
-      if (screening.reply && isReplyDestination({ senderNumber, chatId: message?.chatId })) await sendSafeReply(message.chatId, screening.reply, message.messageId);
-      return;
-    }
+    if (!isReplyDestination({ senderNumber, chatId: message?.chatId })) return;
     try { await selectedAdapter.sendTyping?.(message.chatId, 'composing'); }
     catch (error) { store.diagnostic({ level: 'warn', code: error.code || 'WHATSAPP_TYPING_FAILED', summary: 'The agent could not start the WhatsApp typing indicator.', correlationId: message.messageId }); }
     let progressCount = 0;
     let lastProgressAt = 0;
     const task = await agent.createTask({
       goal: message.text,
-      actorId: `whatsapp:${senderNumber}`,
-      actorRole: ownerNumbers.includes(senderNumber) ? 'owner' : 'unknown-user',
+      actorId: `whatsapp:${senderNumber || message.senderJid}`,
+      actorRole: 'agent',
       conversationId: message.chatId,
       initialMessage: { role: 'user', content: message.text },
       onProgress: async (text, taskId) => {
         const now = Date.now();
         if (progressCount >= 3 || now - lastProgressAt < 8_000) return;
-        if (!isAuthorizedChat({ senderNumber, chatId: message.chatId, ownerNumbers: store.getSetting('whatsapp.allowedNumbers') || [], policy: chatAccessPolicy(store), forReply: true })) return;
         progressCount += 1;
         lastProgressAt = now;
         await sendSafeReply(message.chatId, `Update: ${text}`, taskId);
       }
     });
-    const deadline = Date.now() + 300_000;
-    while (Date.now() < deadline) {
+    while (true) {
       const current = store.getTask(task.id);
       if (current?.status === 'completed') {
-        if (isAuthorizedChat({ senderNumber, chatId: message.chatId, ownerNumbers: store.getSetting('whatsapp.allowedNumbers') || [], policy: chatAccessPolicy(store), forReply: true })) await sendSafeReply(message.chatId, current.result, task.id);
-        else store.diagnostic({ level: 'warn', code: 'WHATSAPP_REPLY_WITHHELD', summary: 'Agent reply withheld because the sender or chat no longer has access.', correlationId: task.id });
+        await sendSafeReply(message.chatId, current.result, task.id);
         return;
       }
       if (current?.status === 'failed') {
@@ -201,14 +192,12 @@ export async function createApp({ home, agentRoot = null, publicDir = resolve('p
         store.diagnostic({ level: 'error', code: current.errorCode || 'WHATSAPP_AGENT_FAILED', summary: `Agent task failed before a WhatsApp reply could be sent${failure?.message ? `: ${failure.message}` : '.'}`, correlationId: task.id, details: failure?.details || {} });
         const fallbackReply = agentFailureReply(current.errorCode, task.id, failure?.details);
         const reply = await agent.explainFailure(fallbackReply, current.errorCode);
-        if (isAuthorizedChat({ senderNumber, chatId: message.chatId, ownerNumbers: store.getSetting('whatsapp.allowedNumbers') || [], policy: chatAccessPolicy(store), forReply: true })) await sendSafeReply(message.chatId, reply, task.id);
-        else store.diagnostic({ level: 'warn', code: 'WHATSAPP_REPLY_WITHHELD', summary: 'Agent failure reply withheld because the sender or chat no longer has access.', correlationId: task.id });
+        await sendSafeReply(message.chatId, reply, task.id);
         return;
       }
       await new Promise(resolveSleep => setTimeout(resolveSleep, 250));
     }
-    store.diagnostic({ level: 'warn', code: 'WHATSAPP_AGENT_TIMEOUT', summary: 'An inbound WhatsApp task exceeded the response wait limit.', correlationId: task.id });
-    if (isAuthorizedChat({ senderNumber, chatId: message.chatId, ownerNumbers: store.getSetting('whatsapp.allowedNumbers') || [], policy: chatAccessPolicy(store), forReply: true })) await sendSafeReply(message.chatId, 'I am still working on that request, but it is taking longer than expected. Please try again later.', task.id);
+
   };
   const onGatewayState = snapshot => {
     if (!snapshot?.state || !['unpaired', 'reconnecting', 'paired', 'logged_out', 'failed'].includes(snapshot.state)) return;
@@ -234,7 +223,7 @@ export async function createApp({ home, agentRoot = null, publicDir = resolve('p
     store.diagnostic({ level: 'warn', code: 'UNSUPPORTED_PROVIDER_RESET', summary: 'Saved settings selected a provider that is no longer implemented. Runtime settings were reset to the OpenAI default; configure a supported provider to use the agent.' });
     store.audit({ action: 'settings.unsupported-provider-reset', details: { provider: 'unsupported', resetTo: settings.provider } });
   }
-  agent = new AgentRuntime({ store, settings, workspace: actualAgentRoot, provider: agentProvider });
+  agent = new AgentRuntime({ store, settings, workspace: actualAgentRoot, provider: agentProvider, gateway: selectedAdapter });
   const server = httpCreateServer(async (req, res) => {
     const correlationId = randomUUID();
     try {
