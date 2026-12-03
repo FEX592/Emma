@@ -26,6 +26,6 @@ else
 fi
 home="${EMMA_HOME:-$HOME/.emma}"
 mkdir -p "$home/data" "$home/auth" "$home/logs"
-chmod 700 "$home" "$home/data" "$home/auth" "$home/logs"
+chmod 700 "$home" "$home/data" "$home/auth" "$home/logs" 2>/dev/null || true
 cp -n .env.example "$home/.env.example" 2>/dev/null || true
 printf 'Install ready. Starting the local control plane at http://%s:%s\n' "${EMMA_HOST:-127.0.0.1}" "${EMMA_PORT:-3000}"

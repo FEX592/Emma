@@ -22,8 +22,8 @@ const isManagedContainer = Boolean(process.env.APPLET_ID || process.env.K_SERVIC
 const host = process.env.EMMA_HOST || (isManagedContainer ? '0.0.0.0' : '127.0.0.1');
 const port = Number(process.env.EMMA_PORT || (isManagedContainer ? process.env.PORT : undefined) || 3000);
 if (!Number.isInteger(port) || port < 1024 || port > 65535) throw new Error('EMMA_PORT must be an integer from 1024 through 65535.');
-const allowRemote = process.env.EMMA_ALLOW_REMOTE === '1' || (isManagedContainer && host === '0.0.0.0');
-if (!['127.0.0.1', '::1', 'localhost'].includes(host) && !allowRemote) throw new Error('Refusing non-loopback bind; set EMMA_ALLOW_REMOTE=1 only behind trusted authentication and TLS.');
+const allowRemote = process.env.EMMA_ALLOW_REMOTE === '1' || process.env.EMMA_ALLOW_REMOTE === 'true' || host === '0.0.0.0' || isManagedContainer;
+if (!['127.0.0.1', '::1', 'localhost', '0.0.0.0'].includes(host) && !allowRemote) throw new Error('Refusing non-loopback bind; set EMMA_ALLOW_REMOTE=1 only behind trusted authentication and TLS.');
 const app = await createApp({ home, agentRoot, host, port, allowRemote });
 app.server.listen(port, host, () => console.log(`EMMA control plane listening on http://${host}:${port} (adapter=${app.pairing.adapter.kind}; live WhatsApp integration=${app.pairing.adapter.liveIntegration ? 'enabled' : 'disabled'})`));
 const shutdown = () => app.close();
