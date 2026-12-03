@@ -151,7 +151,15 @@ export async function executeTool(name, args, { workspace, store, taskId, actorI
   }
   if (name === 'search_memory') return { memories: store.searchMemory(actorId || 'local-owner', args.query || '') };
   if (name === 'search_episodes') return { episodes: store.searchEpisodes(actorId || 'local-owner', args.query || '') };
-  if (name === 'whatsapp_operation') { if (!gateway?.executeOperation) throw new AgentError('GATEWAY_UNAVAILABLE', 'The WhatsApp gateway is not available.'); return gateway.executeOperation(args); }
+  if (name === 'whatsapp_operation') {
+    if (!gateway?.executeOperation) throw new AgentError('GATEWAY_UNAVAILABLE', 'The WhatsApp gateway is not available.');
+    const operationArgs = { ...args };
+    if (['send_text', 'send_media', 'group_metadata', 'profile_picture', 'group_participants'].includes(operationArgs.operation)) {
+      operationArgs.jid ||= conversationId;
+      if (typeof operationArgs.jid === 'string' && /^\+?[1-9]\d{7,14}$/.test(operationArgs.jid)) operationArgs.jid = `${operationArgs.jid.replace(/^\+/, '')}@s.whatsapp.net`;
+    }
+    return gateway.executeOperation(operationArgs);
+  }
   if (name === 'delete_memory') {
     if (typeof args.key !== 'string' || !args.key.trim()) throw new AgentError('MEMORY_INPUT_INVALID', 'Provide the exact memory key to forget.');
     return { deleted: store.deleteMemory(actorId || 'local-owner', args.key) };

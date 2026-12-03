@@ -335,3 +335,14 @@ test('completed tasks become durable episodes and relevant episodes preload next
   assert.match(prompts[1], /Relevant episodes from prior completed tasks/);
   assert.match(prompts[1], /Forecast saved for London/);
 });
+
+
+test('WhatsApp convenience operations default to current chat and normalize bare phone JIDs', async () => {
+  const calls = [];
+  const gateway = { async executeOperation(args) { calls.push(args); return { accepted: true }; } };
+  const context = { workspace: '/', store: {}, taskId: 'jid-test', conversationId: '15551234567@s.whatsapp.net', gateway };
+  await executeTool('whatsapp_operation', { operation: 'send_text', text: 'reply' }, context);
+  await executeTool('whatsapp_operation', { operation: 'send_media', jid: '442071838750', mediaType: 'image', path: '/tmp/photo.jpg' }, context);
+  assert.equal(calls[0].jid, '15551234567@s.whatsapp.net');
+  assert.equal(calls[1].jid, '442071838750@s.whatsapp.net');
+});
