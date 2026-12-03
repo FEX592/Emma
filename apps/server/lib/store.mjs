@@ -110,7 +110,19 @@ export class Store {
         outcome TEXT NOT NULL,
         completed_at TEXT NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS conversation_messages (
+        id TEXT PRIMARY KEY,
+        conversation_id TEXT NOT NULL,
+        sender_id TEXT NOT NULL,
+        sender_name TEXT,
+        sender_role TEXT NOT NULL,
+        role TEXT NOT NULL,
+        content TEXT NOT NULL,
+        message_id TEXT,
+        created_at TEXT NOT NULL
+      );
       CREATE INDEX IF NOT EXISTS agent_episodes_actor_completed ON agent_episodes(actor_id, completed_at DESC);
+      CREATE INDEX IF NOT EXISTS conversation_messages_conv_created ON conversation_messages(conversation_id, created_at DESC);
       INSERT OR IGNORE INTO pairing_state(singleton,state,mode,updated_at,session_hint,last_error_code)
       VALUES (1,'unpaired','baileys',datetime('now'),'No WhatsApp session is paired.',NULL);
     `);
@@ -136,9 +148,10 @@ export class Store {
       use_count: 'INTEGER NOT NULL DEFAULT 0'
     });
     this.db.exec("UPDATE agent_memory SET created_at = updated_at WHERE created_at IS NULL");
-    this.ensureColumns('agent_episodes', { status: "TEXT NOT NULL DEFAULT 'completed'", error_code: 'TEXT' });
+    this.ensureColumns('agent_episodes', { status: "TEXT NOT NULL DEFAULT 'completed'", error_code: 'TEXT', conversation_id: 'TEXT' });
     this.db.exec(`
       CREATE INDEX IF NOT EXISTS agent_memory_actor_kind ON agent_memory(actor_id, kind);
+      CREATE INDEX IF NOT EXISTS agent_episodes_conv_completed ON agent_episodes(conversation_id, completed_at DESC);
       CREATE INDEX IF NOT EXISTS tasks_conversation_created ON tasks(conversation_id, created_at DESC);
       CREATE INDEX IF NOT EXISTS tasks_status ON tasks(status);
       CREATE INDEX IF NOT EXISTS task_traces_task_created ON task_traces(task_id, created_at);
@@ -235,41 +248,60 @@ export class Store {
   addTaskTrace({ taskId, stepId = null, event, details = {} }) { this.db.prepare(`INSERT INTO task_traces(id,task_id,step_id,event,details_json,created_at) VALUES(?,?,?,?,?,?)`).run(crypto.randomUUID(), taskId, stepId, event, JSON.stringify(Object.fromEntries(Object.entries(details).map(([k, v]) => [redact(k), redact(v)]))), new Date().toISOString()); }
   listTaskTraces(taskId) { return this.db.prepare(`SELECT id,step_id AS stepId,event,details_json AS detailsJson,created_at AS createdAt FROM task_traces WHERE task_id=? ORDER BY created_at ASC LIMIT 200`).all(taskId).map(row => ({ ...row, details: JSON.parse(row.detailsJson), detailsJson: undefined })); }
 
-  saveMemory(actorId, key, content, { kind = 'fact', importance = 3, pinned = false, source = 'agent' } = {}) {
-    const actor = String(actorId).slice(0, 160); const cleanKey = String(key).trim().slice(0, 80); const text = redact(content);
+  resolveMemoryTarget(actorId, { scope = 'actor', conversationId = null } = {}) {
+    if (scope === 'global') return GLOBAL_ACTOR;
+    if (scope === 'chat' && conversationId) return `chat:${String(conversationId).slice(0, 150)}`;
+    return String(actorId || 'local-owner').slice(0, 160);
+  }
+
+  saveMemory(actorId, key, content, { kind = 'fact', importance = 3, pinned = false, source = 'agent', scope = 'actor', conversationId = null } = {}) {
+    const targetActor = this.resolveMemoryTarget(actorId, { scope, conversationId });
+    const cleanKey = String(key).trim().slice(0, 80); const text = redact(content);
     const safeKind = MEMORY_KINDS.includes(kind) ? kind : 'fact';
     const safeImportance = Math.max(1, Math.min(5, Number.isInteger(importance) ? importance : 3));
     const now = new Date().toISOString();
-    // Same fact under a different key: update that record instead of storing a near-duplicate.
-    const duplicate = this.db.prepare('SELECT memory_key AS key FROM agent_memory WHERE actor_id=? AND memory_key<>?').all(actor, cleanKey)
-      .find(row => normalizeText(this.db.prepare('SELECT content FROM agent_memory WHERE actor_id=? AND memory_key=?').get(actor, row.key)?.content) === normalizeText(text));
+    // Same fact under a different key in the same scope: update that record instead of storing a near-duplicate.
+    const duplicate = this.db.prepare('SELECT memory_key AS key FROM agent_memory WHERE actor_id=? AND memory_key<>?').all(targetActor, cleanKey)
+      .find(row => normalizeText(this.db.prepare('SELECT content FROM agent_memory WHERE actor_id=? AND memory_key=?').get(targetActor, row.key)?.content) === normalizeText(text));
     const targetKey = duplicate?.key || cleanKey;
     this.db.prepare(`INSERT INTO agent_memory(actor_id,memory_key,content,updated_at,kind,importance,pinned,source,created_at) VALUES(?,?,?,?,?,?,?,?,?)
       ON CONFLICT(actor_id,memory_key) DO UPDATE SET content=excluded.content,updated_at=excluded.updated_at,kind=excluded.kind,importance=excluded.importance,pinned=excluded.pinned,source=excluded.source`)
-      .run(actor, targetKey, text, now, safeKind, safeImportance, pinned ? 1 : 0, source, now);
-    return { key: targetKey, merged: Boolean(duplicate), kind: safeKind, importance: safeImportance, pinned: Boolean(pinned) };
+      .run(targetActor, targetKey, text, now, safeKind, safeImportance, pinned ? 1 : 0, source, now);
+    const resolvedScope = targetActor === GLOBAL_ACTOR ? 'global' : targetActor.startsWith('chat:') ? 'chat' : 'actor';
+    return { key: targetKey, scope: resolvedScope, merged: Boolean(duplicate), kind: safeKind, importance: safeImportance, pinned: Boolean(pinned) };
   }
 
-  memoryRows(actorId) {
-    const actor = String(actorId).slice(0, 160);
-    return this.db.prepare(`SELECT actor_id AS actorId,memory_key AS key,content,kind,importance,pinned,source,updated_at AS updatedAt,last_used_at AS lastUsedAt,use_count AS useCount
-      FROM agent_memory WHERE actor_id IN (?,?)`).all(actor, GLOBAL_ACTOR).map(row => ({ ...row, pinned: Boolean(row.pinned), scope: row.actorId === GLOBAL_ACTOR ? 'global' : 'actor' }));
+  memoryRows(actorId, conversationId = null) {
+    const actor = String(actorId || 'local-owner').slice(0, 160);
+    const chatActor = conversationId ? `chat:${String(conversationId).slice(0, 150)}` : null;
+    const rows = chatActor
+      ? this.db.prepare(`SELECT actor_id AS actorId,memory_key AS key,content,kind,importance,pinned,source,updated_at AS updatedAt,last_used_at AS lastUsedAt,use_count AS useCount
+          FROM agent_memory WHERE actor_id IN (?,?,?)`).all(actor, chatActor, GLOBAL_ACTOR)
+      : this.db.prepare(`SELECT actor_id AS actorId,memory_key AS key,content,kind,importance,pinned,source,updated_at AS updatedAt,last_used_at AS lastUsedAt,use_count AS useCount
+          FROM agent_memory WHERE actor_id IN (?,?)`).all(actor, GLOBAL_ACTOR);
+    return rows.map(row => ({
+      ...row,
+      pinned: Boolean(row.pinned),
+      scope: row.actorId === GLOBAL_ACTOR ? 'global' : row.actorId.startsWith('chat:') ? 'chat' : 'actor'
+    }));
   }
 
   // Standing preferences, rules, pinned items and important lessons: injected into every task whether or not the words overlap the request.
-  coreMemories(actorId, limit = 12) {
-    return this.memoryRows(actorId)
+  coreMemories(actorId, limit = 16, conversationId = null) {
+    return this.memoryRows(actorId, conversationId)
       .filter(row => row.pinned || row.kind === 'preference' || row.kind === 'rule' || (row.kind === 'lesson' && row.importance >= 4))
       .sort((a, b) => Number(b.pinned) - Number(a.pinned) || b.importance - a.importance || (Date.parse(b.updatedAt) || 0) - (Date.parse(a.updatedAt) || 0))
       .slice(0, limit);
   }
 
-  searchMemory(actorId, query = '', { limit = 20, kind = null, touch = false } = {}) {
+  searchMemory(actorId, query = '', { limit = 20, kind = null, touch = false, conversationId = null, scope = null } = {}) {
     const terms = searchTerms(query);
-    const ranked = this.memoryRows(actorId).filter(row => !kind || row.kind === kind)
+    const ranked = this.memoryRows(actorId, conversationId)
+      .filter(row => (!kind || row.kind === kind) && (!scope || row.scope === scope))
       .map(row => {
         const match = relevance(`${row.key} ${row.content} ${row.kind}`, terms);
-        const weight = row.importance * 0.4 + (row.pinned ? 3 : 0) + recencyBonus(row.updatedAt) + Math.min(1, row.useCount / 10);
+        const scopeBoost = row.scope === 'chat' ? 0.5 : row.scope === 'global' ? 0.25 : 0;
+        const weight = row.importance * 0.4 + (row.pinned ? 3 : 0) + recencyBonus(row.updatedAt) + Math.min(1, row.useCount / 10) + scopeBoost;
         return { row, match, score: (terms.length ? match * 2 : 0) + weight };
       })
       .filter(item => !terms.length || item.match > 0)
@@ -285,18 +317,29 @@ export class Store {
     for (const row of rows) statement.run(now, row.actorId, row.key);
   }
 
-  // Memory the task should start with: standing core memories first, then whatever matches the request, without duplicates.
-  memoryContext(actorId, goal = '') {
-    const core = this.coreMemories(actorId);
+  // Memory the task should start with: standing core memories first (global + chat + actor), then whatever matches the request, bounded stably.
+  memoryContext(actorIdOrOpts, maybeGoal = '') {
+    const opts = actorIdOrOpts && typeof actorIdOrOpts === 'object'
+      ? actorIdOrOpts
+      : { actorId: actorIdOrOpts, goal: maybeGoal, conversationId: null };
+    const { actorId, conversationId = null, goal = '', maxChars = 8000 } = opts;
+    const core = this.coreMemories(actorId, 16, conversationId);
     const seen = new Set(core.map(row => `${row.actorId}:${row.key}`));
-    const relevant = this.searchMemory(actorId, goal, { limit: 12 }).filter(row => !seen.has(`${row.actorId}:${row.key}`));
-    const all = [...core, ...relevant];
-    this.touchMemories(all);
-    return all.map(({ key, content, kind, importance, pinned, scope, updatedAt }) => ({ key, content, kind, importance, pinned, scope, updatedAt }));
+    const relevant = this.searchMemory(actorId, goal, { limit: 16, conversationId }).filter(row => !seen.has(`${row.actorId}:${row.key}`));
+    const selected = [];
+    let usedChars = 0;
+    for (const row of [...core, ...relevant]) {
+      const size = String(row.key).length + String(row.content).length + 40;
+      if (selected.length > 0 && usedChars + size > maxChars) continue;
+      selected.push(row);
+      usedChars += size;
+    }
+    this.touchMemories(selected);
+    return selected.map(({ key, content, kind, importance, pinned, scope, updatedAt }) => ({ key, content, kind, importance, pinned, scope, updatedAt }));
   }
 
-  memoryStats(actorId = null) {
-    const rows = actorId ? this.memoryRows(actorId) : this.db.prepare('SELECT actor_id AS actorId,memory_key AS key,content,kind FROM agent_memory').all();
+  memoryStats(actorId = null, conversationId = null) {
+    const rows = actorId ? this.memoryRows(actorId, conversationId) : this.db.prepare('SELECT actor_id AS actorId,memory_key AS key,content,kind FROM agent_memory').all();
     const byKind = {}; for (const row of rows) byKind[row.kind || 'fact'] = (byKind[row.kind || 'fact'] || 0) + 1;
     return { total: rows.length, byKind };
   }
@@ -315,19 +358,58 @@ export class Store {
     return { removed };
   }
 
-  recordEpisode({ actorId, taskId, goal, outcome, status = 'completed', errorCode = null }) {
-    this.db.prepare(`INSERT INTO agent_episodes(id,actor_id,task_id,goal,outcome,completed_at,status,error_code) VALUES(?,?,?,?,?,?,?,?)
-      ON CONFLICT(task_id) DO UPDATE SET actor_id=excluded.actor_id,goal=excluded.goal,outcome=excluded.outcome,completed_at=excluded.completed_at,status=excluded.status,error_code=excluded.error_code`)
-      .run(crypto.randomUUID(), String(actorId).slice(0, 160), taskId, redact(goal), redact(String(outcome).slice(0, 2000)), new Date().toISOString(), status, errorCode);
+  recordEpisode({ actorId, taskId, goal, outcome, status = 'completed', errorCode = null, conversationId = null }) {
+    const resolvedConvId = conversationId || this.getTask(taskId)?.conversationId || null;
+    this.db.prepare(`INSERT INTO agent_episodes(id,actor_id,task_id,goal,outcome,completed_at,status,error_code,conversation_id) VALUES(?,?,?,?,?,?,?,?,?)
+      ON CONFLICT(task_id) DO UPDATE SET actor_id=excluded.actor_id,goal=excluded.goal,outcome=excluded.outcome,completed_at=excluded.completed_at,status=excluded.status,error_code=excluded.error_code,conversation_id=COALESCE(excluded.conversation_id,agent_episodes.conversation_id)`)
+      .run(crypto.randomUUID(), String(actorId).slice(0, 160), taskId, redact(goal), redact(String(outcome).slice(0, 2000)), new Date().toISOString(), status, errorCode, resolvedConvId);
   }
 
-  searchEpisodes(actorId, query = '', limit = 8) {
-    const rows = this.db.prepare('SELECT task_id AS taskId,goal,outcome,completed_at AS completedAt,status,error_code AS errorCode FROM agent_episodes WHERE actor_id=?')
-      .all(String(actorId).slice(0, 160));
+  searchEpisodes(actorIdOrOpts, query = '', limit = 8, conversationId = null) {
+    let actorId = actorIdOrOpts;
+    if (actorIdOrOpts && typeof actorIdOrOpts === 'object') {
+      actorId = actorIdOrOpts.actorId;
+      query = actorIdOrOpts.query ?? '';
+      limit = actorIdOrOpts.limit ?? 8;
+      conversationId = actorIdOrOpts.conversationId ?? null;
+    }
+    const actor = String(actorId || '').slice(0, 160);
+    const rows = conversationId
+      ? this.db.prepare('SELECT task_id AS taskId,actor_id AS actorId,conversation_id AS conversationId,goal,outcome,completed_at AS completedAt,status,error_code AS errorCode FROM agent_episodes WHERE actor_id=? OR conversation_id=?')
+          .all(actor, String(conversationId))
+      : this.db.prepare('SELECT task_id AS taskId,actor_id AS actorId,conversation_id AS conversationId,goal,outcome,completed_at AS completedAt,status,error_code AS errorCode FROM agent_episodes WHERE actor_id=?')
+          .all(actor);
     const terms = searchTerms(query);
-    return rows.map(row => ({ row, score: relevance(`${row.goal} ${row.outcome}`, terms), time: Date.parse(row.completedAt) || 0 }))
+    return rows.map(row => ({ row, score: relevance(`${row.goal} ${row.outcome}`, terms) + (conversationId && row.conversationId === conversationId ? 0.5 : 0), time: Date.parse(row.completedAt) || 0 }))
       .filter(item => !terms.length || item.score > 0).sort((a, b) => b.score - a.score || b.time - a.time)
       .slice(0, Math.max(1, Math.min(20, limit))).map(item => item.row);
+  }
+
+  addConversationMessage({ conversationId, senderId, senderName = null, senderRole = 'user', role = 'user', content, messageId = null }) {
+    if (!conversationId || typeof content !== 'string' || !content.trim()) return null;
+    const id = crypto.randomUUID();
+    const conv = String(conversationId).slice(0, 200);
+    this.db.prepare(`INSERT INTO conversation_messages(id,conversation_id,sender_id,sender_name,sender_role,role,content,message_id,created_at) VALUES(?,?,?,?,?,?,?,?,?)`)
+      .run(id, conv, String(senderId || 'unknown').slice(0, 160), senderName ? redact(String(senderName).slice(0, 80)) : null, String(senderRole || 'user').slice(0, 40), String(role || 'user').slice(0, 20), redact(content).slice(0, 2000), messageId ? String(messageId).slice(0, 120) : null, new Date().toISOString());
+    this.db.prepare(`DELETE FROM conversation_messages WHERE conversation_id=? AND id NOT IN (SELECT id FROM conversation_messages WHERE conversation_id=? ORDER BY created_at DESC LIMIT 250)`).run(conv, conv);
+    return id;
+  }
+
+  listConversationMessages(conversationId, { limit = 20, maxChars = 6000 } = {}) {
+    if (!conversationId) return [];
+    const rows = this.db.prepare(`SELECT sender_id AS senderId,sender_name AS senderName,sender_role AS senderRole,role,content,created_at AS createdAt
+      FROM conversation_messages WHERE conversation_id=? ORDER BY created_at DESC LIMIT ?`)
+      .all(String(conversationId).slice(0, 200), Math.max(1, Math.min(50, limit))).reverse();
+    const selected = [];
+    let used = 0;
+    for (let i = rows.length - 1; i >= 0; i -= 1) {
+      const row = rows[i];
+      const size = row.content.length + 60;
+      if (selected.length > 0 && used + size > maxChars) break;
+      selected.unshift(row);
+      used += size;
+    }
+    return selected;
   }
 
   // The last few tasks in this chat, including failures and why they failed, so a follow-up like "why did it fail?" has something to work from.
@@ -370,8 +452,9 @@ export class Store {
     return { ok: result.length === 1 && result[0] === 'ok', result: result.slice(0, 5) };
   }
 
-  deleteMemory(actorId, key) {
-    return this.db.prepare('DELETE FROM agent_memory WHERE actor_id=? AND memory_key=?').run(String(actorId).slice(0, 160), String(key).trim().slice(0, 80)).changes > 0;
+  deleteMemory(actorId, key, { scope = 'actor', conversationId = null } = {}) {
+    const targetActor = this.resolveMemoryTarget(actorId, { scope, conversationId });
+    return this.db.prepare('DELETE FROM agent_memory WHERE actor_id=? AND memory_key=?').run(targetActor, String(key).trim().slice(0, 80)).changes > 0;
   }
 
   close() { try { this.db?.close(); } catch {} }

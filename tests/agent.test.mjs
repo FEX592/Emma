@@ -242,10 +242,13 @@ test('store keeps the failure cause and details for diagnostics', async () => {
   assert.equal(store.getTaskFailure('missing'), null);
 });
 
-test('all actor roles share the configured root and cannot traverse outside it', async t => {
+test('owners receive full runtime tools including manage_chat_access while non-owners default to chat/memory tools unless granted full access', async t => {
   const { home, store } = await setup(); t.after(async () => { store.close(); await rm(home, { recursive: true, force: true }); });
-  assert.equal(toolsFor('unknown-user').some(tool => tool.name === 'write_file'), true);
-  assert.equal(toolsFor('owner').some(tool => tool.name === 'write_file'), true);
+  assert.deepEqual(toolsFor('unknown-user').map(tool => tool.name), ['save_memory', 'search_memory', 'delete_memory', 'search_episodes']);
+  assert.equal(toolsFor('unknown-user', { nonOwnerTools: 'full' }).some(tool => tool.name === 'write_file'), true);
+  assert.equal(toolsFor('unknown-user', { nonOwnerTools: 'full' }).some(tool => tool.name === 'manage_chat_access'), false);
+  assert.equal(toolsFor('owner').some(tool => tool.name === 'manage_chat_access'), true);
+
   let offered; let prompt; let systemPrompt; let calls = 0;
   const provider = { async complete(messages, tools) {
     offered = tools.map(tool => tool.name); prompt = messages[1].content; systemPrompt = messages[0].content; calls += 1;
@@ -254,10 +257,10 @@ test('all actor roles share the configured root and cannot traverse outside it',
   } };
   const agent = new AgentRuntime({ store, settings, workspace: join(home, 'workspace'), provider });
   const actorId = 'whatsapp:15551234567';
-  const created = await agent.createTask({ goal: 'Create notes.txt', actorId, actorRole: 'unknown-user' });
+  const created = await agent.createTask({ goal: 'Create notes.txt', actorId, actorRole: 'owner' });
   for (let i = 0; i < 20 && store.getTask(created.id).status !== 'completed'; i += 1) await new Promise(resolve => setTimeout(resolve, 10));
   assert.equal(store.getTask(created.id).status, 'completed');
-  assert.deepEqual(offered.sort(), ['delete_memory', 'diagnose', 'list_files', 'read_file', 'repair', 'run_command', 'save_memory', 'search_episodes', 'search_memory', 'whatsapp_operation', 'write_file']);
+  assert.deepEqual(offered.sort(), ['delete_memory', 'diagnose', 'list_files', 'manage_chat_access', 'read_file', 'repair', 'run_command', 'save_memory', 'search_episodes', 'search_memory', 'whatsapp_operation', 'write_file']);
   assert.match(prompt, /Use tools iteratively/);
   assert.match(systemPrompt, new RegExp(join(home, 'workspace').replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
   assert.equal(await readFile(join(home, 'workspace', 'notes.txt'), 'utf8'), 'shared');
@@ -280,9 +283,54 @@ test('file tools follow symlinks and operate anywhere in the proot root', async 
   assert.equal((await executeTool('list_files', { path: '.' }, { workspace: rootLink, store, taskId: 'symlink-root' })).entries.some(entry => entry.name === 'linked.txt'), true);
 });
 
-test('all actor roles receive the same runtime tools without sender-specific tool gates', () => {
-  assert.deepEqual(toolsFor('owner').map(tool => tool.name), toolsFor('unknown-user').map(tool => tool.name));
-  assert.equal(toolsFor('unknown-user').some(tool => tool.name === 'whatsapp_operation'), true);
+test('plain-text OpenAI provider responses do not throw ReferenceError and truncate safely', async () => {
+  const longText = 'Hello! '.repeat(3000);
+  const provider = new OpenAIProvider({
+    settings: { provider: 'custom', model: 'plain-model', endpoint: 'https://provider.example/v1', requestTimeoutMs: 1000 },
+    env: { CUSTOM_API_KEY: 'test' },
+    fetchImpl: async () => new Response(JSON.stringify({ choices: [{ message: { content: longText } }] }), { status: 200 })
+  });
+  const reply = await provider.complete([{ role: 'user', content: 'Hi' }], []);
+  assert.equal(reply.type, 'final');
+  assert.equal(reply.text.length <= 16_000, true);
+});
+
+test('3-tier memory scopes isolate actor facts, share chat facts, and restrict global writes to owners', async t => {
+  const { home, store } = await setup(); t.after(async () => { store.close(); await rm(home, { recursive: true, force: true }); });
+  const group = '120363025246125486@g.us';
+  const aliceCtx = { workspace: home, store, taskId: 't1', actorId: 'whatsapp:15551111111', actorRole: 'participant', conversationId: group };
+  const bobCtx = { workspace: home, store, taskId: 't2', actorId: 'whatsapp:15552222222', actorRole: 'participant', conversationId: group };
+  const ownerCtx = { workspace: home, store, taskId: 't3', actorId: 'whatsapp:15559999999', actorRole: 'owner', conversationId: '15559999999@s.whatsapp.net' };
+
+  await executeTool('save_memory', { key: 'alice.drink', content: 'Likes espresso', scope: 'actor' }, aliceCtx);
+  await executeTool('save_memory', { key: 'group.topic', content: 'Planning Lagos meetup for Friday', scope: 'chat', pinned: true }, aliceCtx);
+  await assert.rejects(executeTool('save_memory', { key: 'org.rule', content: 'Always greet warmly', scope: 'global' }, aliceCtx), { code: 'ACCESS_DENIED' });
+  await executeTool('save_memory', { key: 'org.rule', content: 'Always greet warmly', scope: 'global', kind: 'rule', pinned: true }, ownerCtx);
+
+  const bobContext = store.memoryContext({ actorId: bobCtx.actorId, conversationId: group, goal: 'Friday meetup' });
+  assert.equal(bobContext.some(item => item.key === 'group.topic'), true, 'Bob shares chat memory');
+  assert.equal(bobContext.some(item => item.key === 'org.rule'), true, 'Bob sees global rule');
+  assert.equal(bobContext.some(item => item.key === 'alice.drink'), false, 'Bob does not see Alice personal actor memory');
+
+  const sharedTask = store.createTask({ actorId: aliceCtx.actorId, actorRole: 'participant', conversationId: group, goal: 'Pick Friday restaurant' });
+  store.recordEpisode({ actorId: aliceCtx.actorId, conversationId: group, taskId: sharedTask.id, goal: 'Pick Friday restaurant', outcome: 'Selected Terra Kulture' });
+  const bobEpisodes = store.searchEpisodes(bobCtx.actorId, 'Friday restaurant', 8, group);
+  assert.equal(bobEpisodes.some(item => item.outcome === 'Selected Terra Kulture'), true, 'group participants share chat episodes');
+});
+
+test('manage_chat_access tool is owner-only and persists chat access rules', async t => {
+  const { home, store } = await setup(); t.after(async () => { store.close(); await rm(home, { recursive: true, force: true }); });
+  const nonOwner = { workspace: home, store, taskId: 'a1', actorId: 'whatsapp:15551111111', actorRole: 'participant' };
+  const owner = { workspace: home, store, taskId: 'a2', actorId: 'whatsapp:15559999999', actorRole: 'owner' };
+  await assert.rejects(executeTool('manage_chat_access', { action: 'mute_group', target: '120363025246125486@g.us' }, nonOwner), { code: 'ACCESS_DENIED' });
+  await executeTool('manage_chat_access', { action: 'set_policy', dmPolicy: 'allowlist', nonOwnerTools: 'full' }, owner);
+  await executeTool('manage_chat_access', { action: 'allow_contact', target: '+15552223333' }, owner);
+  await executeTool('manage_chat_access', { action: 'mute_group', target: '120363025246125486@g.us' }, owner);
+  const policy = store.getSetting('whatsapp.chatAccess');
+  assert.equal(policy.dmPolicy, 'allowlist');
+  assert.equal(policy.nonOwnerTools, 'full');
+  assert.deepEqual(policy.directNumbers, ['15552223333']);
+  assert.deepEqual(policy.blockedGroupJids, ['120363025246125486@g.us']);
 });
 
 test('run_command runs directly in proot with environment, unrestricted paths and optional timeout', async t => {

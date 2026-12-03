@@ -3,21 +3,40 @@ import { resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import makeWASocket, { DisconnectReason, useMultiFileAuthState } from 'plogme';
 
-const TRANSIENT_CODES = new Set([DisconnectReason.connectionClosed, DisconnectReason.connectionLost, DisconnectReason.timedOut, DisconnectReason.restartRequired, DisconnectReason.unavailableService]);
+const TERMINAL_CODES = new Set([DisconnectReason.loggedOut, DisconnectReason.connectionReplaced, DisconnectReason.forbidden, DisconnectReason.multideviceMismatch]);
 
 function statusCode(error) { return Number(error?.output?.statusCode || error?.statusCode || error?.data?.statusCode || 0); }
 function unwrapMessage(message) {
   let content = message?.message;
-  for (let depth = 0; depth < 3; depth += 1) {
-    const wrapped = content?.ephemeralMessage || content?.viewOnceMessage || content?.viewOnceMessageV2 || content?.documentWithCaptionMessage;
+  for (let depth = 0; depth < 4; depth += 1) {
+    const wrapped = content?.ephemeralMessage || content?.viewOnceMessage || content?.viewOnceMessageV2 || content?.viewOnceMessageV2Extension || content?.documentWithCaptionMessage || content?.editedMessage || content?.botInvokeMessage;
     if (!wrapped?.message) break;
     content = wrapped.message;
   }
   return content;
 }
+function extractContextInfo(content) {
+  return content?.extendedTextMessage?.contextInfo
+    || content?.imageMessage?.contextInfo
+    || content?.videoMessage?.contextInfo
+    || content?.documentMessage?.contextInfo
+    || null;
+}
 function messageText(message) {
   const content = unwrapMessage(message);
-  return content?.conversation || content?.extendedTextMessage?.text || content?.imageMessage?.caption || content?.videoMessage?.caption || '';
+  return content?.conversation
+    || content?.extendedTextMessage?.text
+    || content?.imageMessage?.caption
+    || content?.videoMessage?.caption
+    || content?.documentMessage?.caption
+    || content?.buttonsResponseMessage?.selectedDisplayText
+    || content?.listResponseMessage?.title
+    || content?.templateButtonReplyMessage?.selectedDisplayText
+    || '';
+}
+function jidUser(jid) {
+  if (typeof jid !== 'string') return '';
+  return jid.split('@')[0].split(':')[0];
 }
 export function typingDelayMs(text) { return Math.min(5000, Math.max(600, [...String(text || '')].length * 18)); }
 
@@ -34,7 +53,7 @@ function sanitizeSocketResult(value, seen = new WeakSet()) {
 
 export class BaileysAdapter {
   constructor({ home, onMessage = null, onState = null, logger = undefined, socketFactory = makeWASocket, authStateLoader = useMultiFileAuthState } = {}) {
-    this.kind = 'baileys'; this.liveIntegration = true; this.home = resolve(home); this.authDir = resolve(this.home, 'auth', 'baileys'); this.onMessage = onMessage; this.onState = onState; this.logger = logger; this.socketFactory = socketFactory; this.authStateLoader = authStateLoader; this.sock = null; this.authState = null; this.saveCreds = null; this.status = 'unpaired'; this.lastErrorCode = null; this.pendingPairing = null; this.connecting = null; this.reconnectTimer = null; this.connectionWaiters = new Set(); this.stopped = false;
+    this.kind = 'baileys'; this.liveIntegration = true; this.home = resolve(home); this.authDir = resolve(this.home, 'auth', 'baileys'); this.onMessage = onMessage; this.onState = onState; this.logger = logger; this.socketFactory = socketFactory; this.authStateLoader = authStateLoader; this.sock = null; this.authState = null; this.saveCreds = null; this.status = 'unpaired'; this.lastErrorCode = null; this.pendingPairing = null; this.connecting = null; this.reconnectTimer = null; this.reconnectAttempt = 0; this.lidToPhone = new Map(); this.connectionWaiters = new Set(); this.stopped = false;
   }
 
   async initialize() {
@@ -47,13 +66,26 @@ export class BaileysAdapter {
   state() { return { state: this.status, adapter: this.kind, liveIntegration: true, registered: Boolean(this.authState?.creds?.registered), lastErrorCode: this.lastErrorCode }; }
   emitState() { this.onState?.(this.state()); }
 
+  rememberContacts(contacts = []) {
+    for (const contact of contacts || []) {
+      const lid = typeof contact?.lid === 'string' && contact.lid.endsWith('@lid') ? contact.lid : (typeof contact?.id === 'string' && contact.id.endsWith('@lid') ? contact.id : null);
+      const pn = typeof contact?.phoneNumber === 'string' ? contact.phoneNumber : (typeof contact?.id === 'string' && contact.id.endsWith('@s.whatsapp.net') ? contact.id : null);
+      if (lid && pn) this.lidToPhone.set(lid, pn.includes('@') ? pn : `${pn}@s.whatsapp.net`);
+    }
+  }
+
   async connect() {
     if (this.stopped) return this.state(); if (this.connecting) return this.connecting;
     this.connecting = (async () => {
-      this.sock = this.socketFactory({ auth: this.authState, markOnlineOnConnect: false, syncFullHistory: false, printQRInTerminal: false, ...(this.logger ? { logger: this.logger } : {}) });
-      this.sock.ev.on('creds.update', this.saveCreds);
-      this.sock.ev.on('connection.update', update => this.handleConnection(update));
-      this.sock.ev.on('messages.upsert', event => this.handleMessages(event));
+      const previous = this.sock;
+      const sock = this.socketFactory({ auth: this.authState, markOnlineOnConnect: false, syncFullHistory: false, printQRInTerminal: false, ...(this.logger ? { logger: this.logger } : {}) });
+      this.sock = sock;
+      if (previous && previous !== sock) { try { previous.end?.(); } catch {} }
+      sock.ev.on('creds.update', (...args) => { if (sock === this.sock) this.saveCreds?.(...args); });
+      sock.ev.on('contacts.upsert', contacts => { if (sock === this.sock) this.rememberContacts(contacts); });
+      sock.ev.on('contacts.update', contacts => { if (sock === this.sock) this.rememberContacts(contacts); });
+      sock.ev.on('connection.update', update => { if (sock === this.sock) this.handleConnection(update); });
+      sock.ev.on('messages.upsert', event => { if (sock === this.sock) this.handleMessages(event); });
       this.status = 'reconnecting';
       return this.state();
     })().finally(() => { this.connecting = null; });
@@ -64,12 +96,17 @@ export class BaileysAdapter {
     if (qr && this.pendingPairing && !this.pendingPairing.code && this.pendingPairing.phoneNumber) {
       try { this.pendingPairing.code = await this.sock.requestPairingCode(this.pendingPairing.phoneNumber); this.pendingPairing.expiresAt = new Date(Date.now() + 120_000).toISOString(); } catch (error) { this.lastErrorCode = 'PAIRING_CODE_REQUEST_FAILED'; this.status = 'failed'; }
     }
-    if (connection === 'open') { this.status = 'paired'; this.lastErrorCode = null; if (this.pendingPairing) this.pendingPairing = null; this.settleConnectionWaiters(null, this.state()); }
+    if (connection === 'open') { this.status = 'paired'; this.lastErrorCode = null; this.reconnectAttempt = 0; if (this.pendingPairing) this.pendingPairing = null; this.settleConnectionWaiters(null, this.state()); }
     if (connection === 'close') {
       if (this.stopped) { this.status = this.authState?.creds?.registered ? 'reconnecting' : 'unpaired'; this.emitState(); return; }
-      const code = statusCode(lastDisconnect?.error); this.lastErrorCode = code === DisconnectReason.loggedOut ? 'LOGGED_OUT' : `BAILEYS_${code || 'CONNECTION_CLOSED'}`;
-      if (code === DisconnectReason.loggedOut || code === DisconnectReason.connectionReplaced || code === DisconnectReason.forbidden) this.status = 'logged_out';
-      else { this.status = 'reconnecting'; if (!this.stopped && TRANSIENT_CODES.has(code)) this.scheduleReconnect(); else this.status = 'failed'; }
+      const code = statusCode(lastDisconnect?.error);
+      this.lastErrorCode = code === DisconnectReason.loggedOut ? 'LOGGED_OUT' : `BAILEYS_${code || 'CONNECTION_CLOSED'}`;
+      if (TERMINAL_CODES.has(code)) {
+        this.status = code === DisconnectReason.multideviceMismatch ? 'failed' : 'logged_out';
+      } else {
+        this.status = 'reconnecting';
+        if (!this.stopped) this.scheduleReconnect();
+      }
       this.settleConnectionWaiters(Object.assign(new Error('WhatsApp connection closed before becoming ready.'), { code: this.lastErrorCode, retryable: this.status === 'reconnecting' }));
     }
     if (connection === 'open' || connection === 'close') this.emitState();
@@ -89,18 +126,48 @@ export class BaileysAdapter {
     });
   }
 
-  scheduleReconnect() { clearTimeout(this.reconnectTimer); this.reconnectTimer = setTimeout(() => { this.reconnectTimer = null; this.connect().catch(() => {}); }, 1000); }
+  scheduleReconnect() {
+    clearTimeout(this.reconnectTimer);
+    const delayMs = Math.min(15_000, 1000 * (2 ** Math.min(4, this.reconnectAttempt)));
+    this.reconnectAttempt += 1;
+    this.reconnectTimer = setTimeout(() => { this.reconnectTimer = null; this.connect().catch(() => {}); }, delayMs);
+    this.reconnectTimer.unref?.();
+  }
 
   async handleMessages({ messages, type }) {
     if (type !== 'notify') return;
+    const botUser = jidUser(this.sock?.user?.id || this.authState?.creds?.me?.id || '');
+    const botLid = jidUser(this.sock?.user?.lid || this.authState?.creds?.me?.lid || '');
     for (const message of messages || []) {
       const text = messageText(message);
       const rawJid = message?.key?.remoteJid;
       const alternateJid = message?.key?.remoteJidAlt;
-      const jid = rawJid?.endsWith('@lid') && alternateJid ? alternateJid : rawJid;
-      const senderJid = message?.key?.participantPn || message?.key?.participant || alternateJid || jid;
+      if (rawJid?.endsWith('@lid') && alternateJid) this.lidToPhone.set(rawJid, alternateJid);
+      if (message?.key?.participant?.endsWith('@lid') && message?.key?.participantPn) this.lidToPhone.set(message.key.participant, message.key.participantPn);
+      const jid = rawJid?.endsWith('@lid') ? (alternateJid || this.lidToPhone.get(rawJid) || rawJid) : rawJid;
+      const rawSender = message?.key?.participantPn || message?.key?.participant || alternateJid || jid;
+      const senderJid = rawSender?.endsWith('@lid') ? (this.lidToPhone.get(rawSender) || rawSender) : rawSender;
       if (!text || !jid || message?.key?.fromMe) continue;
-      Promise.resolve(this.onMessage?.({ messageId: message.key.id || randomUUID(), chatId: jid, senderJid, text, timestamp: message.messageTimestamp || Math.floor(Date.now() / 1000), rawType: type })).catch(error => this.logger?.error?.({ errorCode: error?.code || 'INBOUND_HANDLER_FAILED' }, 'Inbound message handling failed'));
+      const unwrapped = unwrapMessage(message);
+      const contextInfo = extractContextInfo(unwrapped);
+      const mentionedJids = Array.isArray(contextInfo?.mentionedJid) ? contextInfo.mentionedJid : [];
+      const mentionedSelf = Boolean((botUser || botLid) && mentionedJids.some(item => { const u = jidUser(item); return (botUser && u === botUser) || (botLid && u === botLid); }));
+      const quotedParticipant = jidUser(contextInfo?.participant || '');
+      const repliedToSelf = Boolean(quotedParticipant && ((botUser && quotedParticipant === botUser) || (botLid && quotedParticipant === botLid)));
+      const quotedText = contextInfo?.quotedMessage ? messageText({ message: contextInfo.quotedMessage }) : '';
+      const payload = { messageId: message.key.id || randomUUID(), chatId: jid, senderJid, text, timestamp: message.messageTimestamp || Math.floor(Date.now() / 1000), rawType: type };
+      Object.defineProperty(payload, 'meta', {
+        value: {
+          pushName: typeof message?.pushName === 'string' ? message.pushName.trim() : '',
+          senderLid: message?.key?.participant?.endsWith('@lid') ? message.key.participant : (rawJid?.endsWith('@lid') ? rawJid : null),
+          quotedText: quotedText ? String(quotedText).slice(0, 500) : '',
+          mentionedSelf,
+          repliedToSelf,
+          botNumber: botUser || null
+        },
+        enumerable: false
+      });
+      Promise.resolve(this.onMessage?.(payload)).catch(error => this.logger?.error?.({ errorCode: error?.code || 'INBOUND_HANDLER_FAILED' }, 'Inbound message handling failed'));
     }
   }
 

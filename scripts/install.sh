@@ -15,29 +15,17 @@ if (( node_major < 22 || (node_major == 22 && node_minor < 13) )); then
   exit 1
 fi
 
-required_pnpm="11.25.0"
-pnpm_version=""
 if command -v pnpm >/dev/null 2>&1; then
-  pnpm_version="$(pnpm --version 2>/dev/null || true)"
+  if [[ -f pnpm-lock.yaml ]]; then
+    pnpm install --frozen-lockfile
+  else
+    pnpm install
+  fi
+else
+  npm install
 fi
-
-# Corepack may expose a pnpm shim even when its signature metadata is stale.
-# Validate the shim, then use npm's direct package install if it is broken.
-if [[ "$pnpm_version" != "$required_pnpm" ]] && command -v npm >/dev/null 2>&1; then
-  echo "Installing pinned pnpm ${required_pnpm} directly with npm (bypassing Corepack)." >&2
-  npm install --global --force "pnpm@${required_pnpm}"
-  hash -r
-  pnpm_version="$(pnpm --version 2>/dev/null || true)"
-fi
-
-if [[ "$pnpm_version" != "$required_pnpm" ]]; then
-  echo "EMMA requires pnpm ${required_pnpm}; found ${pnpm_version:-unavailable}. Install it directly with: npm install --global --force pnpm@${required_pnpm}" >&2
-  exit 1
-fi
-
-pnpm install --frozen-lockfile
 home="${EMMA_HOME:-$HOME/.emma}"
 mkdir -p "$home/data" "$home/auth" "$home/logs"
 chmod 700 "$home" "$home/data" "$home/auth" "$home/logs"
 cp -n .env.example "$home/.env.example" 2>/dev/null || true
-printf 'Install ready. Starting the local control plane at http://127.0.0.1:%s\n' "${EMMA_PORT:-3000}"
+printf 'Install ready. Starting the local control plane at http://%s:%s\n' "${EMMA_HOST:-127.0.0.1}" "${EMMA_PORT:-3000}"

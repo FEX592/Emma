@@ -130,58 +130,122 @@ test('inbound messages fail closed when no model can screen them; browser task r
   }
 });
 
-test('model screens every inbound text and engaged messages from any sender receive the full tool runtime', async t => {
-  const screened = []; const taskCalls = [];
+test('chat access API allows configuring DM, group, and non-owner tool policies and rejects invalid inputs', async t => {
+  const { call } = await serve(t);
+  const initial = await (await call('/api/whatsapp/access')).json();
+  assert.equal(initial.dmPolicy, 'all');
+  assert.equal(initial.groupPolicy, 'all');
+  assert.equal(initial.nonOwnerTools, 'chat');
+
+  const updated = await call('/api/whatsapp/access', {
+    method: 'PUT',
+    body: {
+      dmPolicy: 'allowlist',
+      groupPolicy: 'allowlist',
+      nonOwnerTools: 'full',
+      directNumbers: ['+15557654321'],
+      blockedNumbers: ['15550001111'],
+      groupJids: ['120363025246125486@g.us'],
+      blockedGroupJids: ['120363999999999999@g.us']
+    }
+  });
+  assert.equal(updated.status, 200);
+  const saved = await updated.json();
+  assert.equal(saved.dmPolicy, 'allowlist');
+  assert.deepEqual(saved.directNumbers, ['15557654321']);
+  assert.deepEqual(saved.groupJids, ['120363025246125486@g.us']);
+
+  const bad = await call('/api/whatsapp/access', { method: 'PUT', body: { dmPolicy: 'everyone' } });
+  assert.equal(bad.status, 400);
+});
+
+test('DMs engage directly once an owner is configured, and modern @g.us group chats share transcripts under owner control', async t => {
+  const screened = [];
+  const taskPrompts = [];
+  const taskTools = [];
   const agentProvider = {
     screenInbound: async (messages, tools) => {
       screened.push({ messages, tools });
-      if (screened.length === 1) return { shouldReply: false };
-      return { shouldReply: true, reply: 'The normal agent will handle this.' };
+      return screened.length === 1
+        ? { shouldReply: false }
+        : { shouldReply: true, reply: 'Joining in.' };
     },
-    complete: async (messages, tools) => { taskCalls.push({ messages, tools }); return { type: 'final', text: 'Agent task completed.' }; }
+    complete: async (messages, tools) => {
+      taskPrompts.push(messages[1].content);
+      taskTools.push(tools.map(tool => tool.name));
+      return { type: 'final', text: 'Agent reply.' };
+    }
   };
-  const { app, adapter } = await serve(t, { agentProvider });
-  await adapter.receive({ senderJid: '442071838750@s.whatsapp.net', chatId: '442071838750@s.whatsapp.net', text: 'A private conversation EMMA should ignore' });
-  await adapter.receive({ senderJid: '15557654321@s.whatsapp.net', chatId: '15557654321@s.whatsapp.net', text: 'Hello, EMMA' });
-  const group = '123456789-987654321@g.us';
-  await adapter.receive({ senderJid: '15557654321@s.whatsapp.net', chatId: group, text: 'EMMA, can you help?' });
-  assert.equal(screened.length, 3, 'every new text reaches model screening');
-  assert.deepEqual(screened[0].tools, []);
-  assert.match(screened[0].messages[0].content, /## Preloaded skills and capability references/);
-  assert.match(screened[0].messages[0].content, /## Preloaded socket reference/);
-  assert.equal(JSON.parse(screened[2].messages[1].content).isGroup, true);
-  assert.equal(app.store.listTasks().length, 2);
-  assert.equal(taskCalls.length, 2);
-  assert.equal(taskCalls[0].tools.some(tool => tool.name === 'run_command'), true);
-  assert.equal(taskCalls[1].tools.some(tool => tool.name === 'whatsapp_operation'), true);
-  assert.deepEqual(adapter.sent, [
-    { chatId: '15557654321@s.whatsapp.net', text: 'Agent task completed.' },
-    { chatId: group, text: 'Agent task completed.' }
-  ]);
-});
-
-test('saved chat policy does not gate tasks and all engaged senders receive the same tools', async t => {
-  const owner = '15551234567', contact = '442071838750', group = '123456789-987654321@g.us';
-  const offered = [];
-  const agentProvider = { complete: async (messages, tools) => {
-    offered.push(tools.map(tool => tool.name));
-    const goal = messages[1].content.match(/Task goal: ([^\n]+)/)?.[1] || '';
-    return { type: 'final', text: `Handled: ${goal}` };
-  } };
   const { call, app, adapter } = await serve(t, { agentProvider });
+  const owner = '15551234567';
+  const contact = '15557654321';
+  const modernGroup = '120363025246125486@g.us';
+
   await call('/api/whatsapp/allowlist', { method: 'PUT', body: { numbers: [owner] } });
-  await adapter.receive({ senderJid: `${contact}@s.whatsapp.net`, chatId: `${contact}@s.whatsapp.net`, text: 'Unlisted direct contact' });
-  await adapter.receive({ senderJid: `${owner}@s.whatsapp.net`, chatId: group, text: 'Disabled group' });
-  assert.equal(app.store.listTasks().length, 2);
-  assert.equal(app.store.listTasks().some(task => task.actorId === `whatsapp:${contact}`), true);
-  assert.equal(app.store.getSetting('whatsapp.chatAccess'), undefined);
-  assert.equal(offered.length, 2);
-  assert.deepEqual(offered[0], offered[1]);
-  assert.equal(offered[0].includes('whatsapp_operation'), true);
-  assert.equal(offered[0].includes('manage_whatsapp_access'), false);
+
+  // DM engages directly without blind screening
+  await adapter.receive({ senderJid: `${contact}@s.whatsapp.net`, chatId: `${contact}@s.whatsapp.net`, text: 'Hello EMMA' });
+  assert.equal(screened.length, 0, 'DMs must engage directly without screening drop-offs');
+  assert.equal(taskTools[0].includes('save_memory'), true);
+  assert.equal(taskTools[0].includes('run_command'), false, 'non-owner defaults to chat/memory tools only');
+
+  // Group ambient message 1 (screened out, but saved in shared conversation transcript!)
+  await adapter.receive({ senderJid: `${contact}@s.whatsapp.net`, chatId: modernGroup, text: 'We are deploying build 42 tonight', meta: { pushName: 'Sam' } });
+  // Group direct mention by owner (skips screening, sees Sam's un-replied message in transcript, gets full + manage_chat_access tools!)
+  await adapter.receive({ senderJid: `${owner}@s.whatsapp.net`, chatId: modernGroup, text: 'EMMA what build are we deploying?', meta: { pushName: 'Alex' } });
+
+  assert.equal(screened.length, 1);
+  assert.deepEqual(screened[0].tools, []);
+  assert.match(taskPrompts[1], /We are deploying build 42 tonight/);
+  assert.match(taskPrompts[1], /Sam/);
+  assert.equal(taskTools[1].includes('run_command'), true, 'owners get full tools');
+  assert.equal(taskTools[1].includes('manage_chat_access'), true, 'owners get chat access management tool');
+  assert.deepEqual(adapter.sent, [
+    { chatId: `${contact}@s.whatsapp.net`, text: 'Agent reply.' },
+    { chatId: modernGroup, text: 'Agent reply.' }
+  ]);
+  assert.equal(app.store.listConversationMessages(modernGroup).length, 3);
 });
 
-test('an in-flight reply is sent even if the sender is removed from the historical allowlist', async t => {
+test('owner access policies gate DMs, blocked numbers, muted groups, and non-owner tools', async t => {
+  const owner = '15551234567', approved = '442071838750', stranger = '15559990000', group = '120363433178942289@g.us';
+  const offeredByActor = [];
+  const agentProvider = {
+    complete: async (messages, tools) => {
+      offeredByActor.push(tools.map(tool => tool.name));
+      return { type: 'final', text: 'Handled.' };
+    }
+  };
+  const { call, adapter } = await serve(t, { agentProvider });
+  await call('/api/whatsapp/allowlist', { method: 'PUT', body: { numbers: [owner] } });
+  await call('/api/whatsapp/access', {
+    method: 'PUT',
+    body: {
+      dmPolicy: 'allowlist',
+      groupPolicy: 'all',
+      nonOwnerTools: 'chat',
+      directNumbers: [approved],
+      blockedNumbers: [stranger],
+      groupJids: [],
+      blockedGroupJids: [group]
+    }
+  });
+
+  // Stranger rejected by allowlist DM policy
+  await adapter.receive({ senderJid: `${stranger}@s.whatsapp.net`, chatId: `${stranger}@s.whatsapp.net`, text: 'Stranger DM' });
+  // Approved DM accepted with chat-only tools
+  await adapter.receive({ senderJid: `${approved}@s.whatsapp.net`, chatId: `${approved}@s.whatsapp.net`, text: 'Approved DM' });
+  // Non-owner in muted group is ignored
+  await adapter.receive({ senderJid: `${approved}@s.whatsapp.net`, chatId: group, text: 'EMMA hello in muted group' });
+  // Owner sending an access command in muted group still gets through
+  await adapter.receive({ senderJid: `${owner}@s.whatsapp.net`, chatId: group, text: 'EMMA unmute this group' });
+
+  assert.equal(adapter.sent.length, 2);
+  assert.deepEqual(offeredByActor[0].sort(), ['delete_memory', 'save_memory', 'search_episodes', 'search_memory']);
+  assert.equal(offeredByActor[1].includes('manage_chat_access'), true);
+});
+
+test('an in-flight reply is sent even if the owner list changes during generation', async t => {
   let finishModel;
   let markStarted;
   const started = new Promise(resolve => { markStarted = resolve; });
@@ -193,28 +257,28 @@ test('an in-flight reply is sent even if the sender is removed from the historic
   const inbound = adapter.receive({ senderJid: `${number}@s.whatsapp.net`, chatId: `${number}@s.whatsapp.net`, text: 'Prepare a response' });
   await started;
   await call('/api/whatsapp/allowlist', { method: 'PUT', body: { numbers: [] } });
-  finishModel({ type: 'final', text: 'This response must not be sent.' });
+  finishModel({ type: 'final', text: 'Completed in-flight reply.' });
   await inbound;
-  assert.deepEqual(adapter.sent, [{ chatId: `${number}@s.whatsapp.net`, text: 'This response must not be sent.' }]);
+  assert.deepEqual(adapter.sent, [{ chatId: `${number}@s.whatsapp.net`, text: 'Completed in-flight reply.' }]);
   assert.equal(app.store.listDiagnostics().some(event => event.code === 'WHATSAPP_REPLY_WITHHELD'), false);
 });
 
-test('an in-flight group reply is sent after historical group policy changes', async t => {
+test('an in-flight group reply is sent after group policy changes', async t => {
   let finishModel;
   let markStarted;
   const started = new Promise(resolve => { markStarted = resolve; });
   const waitingForModel = new Promise(resolve => { finishModel = resolve; });
   const agentProvider = { complete: async () => { markStarted(); return waitingForModel; } };
   const { app, adapter } = await serve(t, { agentProvider });
-  const owner = '15551234567'; const participant = '15557654321'; const group = '123456789-987654321@g.us';
+  const owner = '15551234567'; const participant = '15557654321'; const group = '120363025246125486@g.us';
   app.store.setSetting('whatsapp.allowedNumbers', [owner]);
-  app.store.setSetting('whatsapp.chatAccess', { directNumbers: [], groupJids: [group] });
-  const inbound = adapter.receive({ senderJid: `${participant}@s.whatsapp.net`, chatId: group, text: 'Prepare a group reply' });
+  app.store.setSetting('whatsapp.chatAccess', { dmPolicy: 'all', groupPolicy: 'allowlist', nonOwnerTools: 'chat', directNumbers: [], blockedNumbers: [], groupJids: [group], blockedGroupJids: [] });
+  const inbound = adapter.receive({ senderJid: `${participant}@s.whatsapp.net`, chatId: group, text: 'EMMA prepare a group reply' });
   await started;
-  app.store.setSetting('whatsapp.chatAccess', { directNumbers: [], groupJids: [] });
-  finishModel({ type: 'final', text: 'This group response must not be sent.' });
+  app.store.setSetting('whatsapp.chatAccess', { dmPolicy: 'all', groupPolicy: 'allowlist', nonOwnerTools: 'chat', directNumbers: [], blockedNumbers: [], groupJids: [], blockedGroupJids: [] });
+  finishModel({ type: 'final', text: 'Completed group reply.' });
   await inbound;
-  assert.deepEqual(adapter.sent, [{ chatId: group, text: 'This group response must not be sent.' }]);
+  assert.deepEqual(adapter.sent, [{ chatId: group, text: 'Completed group reply.' }]);
   assert.equal(app.store.listDiagnostics().some(event => event.code === 'WHATSAPP_REPLY_WITHHELD'), false);
 });
 

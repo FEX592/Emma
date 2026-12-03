@@ -129,3 +129,41 @@ test('gateway advertises and dispatches supported media, contact and group opera
   assert.deepEqual(await fixture.adapter.executeOperation({ operation:'group_participants', jid:'group@g.us', numbers:['12345678'], participantAction:'add' }), { jid:'group@g.us', participants:['12345678'], action:'add' });
   await assert.rejects(fixture.adapter.executeOperation({ operation:'not-exposed' }), { code:'WHATSAPP_OPERATION_UNSUPPORTED' });
 });
+
+test('live adapter schedules reconnect on close code 0 and maps LIDs from contact updates', async t => {
+  const received = [];
+  const home = await mkdtemp(join(tmpdir(), 'emma-baileys-reconnect-'));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  let connections = 0;
+  let events;
+  const adapter = new BaileysAdapter({
+    home,
+    onMessage: message => received.push(message),
+    authStateLoader: async () => ({ state: { creds: { registered: true, me: { id: '15550001111:1@s.whatsapp.net', lid: '999999@lid' } }, keys: {} }, saveCreds: async () => {} }),
+    socketFactory: () => {
+      connections += 1;
+      events = new Events();
+      return { ev: events, end() { this.ended = true; } };
+    }
+  });
+  await adapter.initialize();
+  assert.equal(connections, 1);
+
+  await events.emit('contacts.upsert', [{ id: '15551234567@s.whatsapp.net', lid: '555666@lid' }]);
+  await adapter.handleMessages({
+    type: 'notify',
+    messages: [{
+      key: { remoteJid: '120363025246125486@g.us', participant: '555666@lid', id: 'm1' },
+      pushName: 'Sam',
+      message: { extendedTextMessage: { text: '@emma check this', contextInfo: { mentionedJid: ['15550001111@s.whatsapp.net'], stanzaId: 'q1', participant: '999999@lid' } } }
+    }]
+  });
+  assert.equal(received[0].senderJid, '15551234567@s.whatsapp.net');
+  assert.equal(received[0].meta.pushName, 'Sam');
+  assert.equal(received[0].meta.mentionedSelf, true);
+  assert.equal(received[0].meta.repliedToSelf, true);
+
+  await events.emit('connection.update', { connection: 'close', lastDisconnect: { error: { output: { statusCode: 0 } } } });
+  assert.equal(adapter.state().state, 'reconnecting');
+  await adapter.shutdown();
+});

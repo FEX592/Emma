@@ -99,6 +99,26 @@ async function refreshAllowlist() {
   } catch (error) { say(error.message, true); }
 }
 
+function linesFromValue(value) {
+  return String(value || '').split(/\r?\n/).map(item => item.trim()).filter(Boolean);
+}
+
+async function refreshAccessPolicy() {
+  try {
+    const data = await api('/api/whatsapp/access');
+    $('#dm-policy').value = data.dmPolicy || 'all';
+    $('#group-policy').value = data.groupPolicy || 'all';
+    $('#non-owner-tools').value = data.nonOwnerTools || 'chat';
+    $('#direct-numbers').value = (data.directNumbers || []).join('\n');
+    $('#blocked-numbers').value = (data.blockedNumbers || []).join('\n');
+    $('#group-jids').value = (data.groupJids || []).join('\n');
+    $('#blocked-group-jids').value = (data.blockedGroupJids || []).join('\n');
+    $('#access-policy-message').textContent = data.ownerCount
+      ? `Active: DMs=${data.dmPolicy}, groups=${data.groupPolicy}, non-owner tools=${data.nonOwnerTools}`
+      : 'Add at least one owner number above to enable WhatsApp chatting.';
+  } catch (error) { say(error.message, true); }
+}
+
 function updateEndpointField() {
   const form = $('#settings-form');
   const isCustom = form.elements.provider.value === 'custom';
@@ -241,12 +261,34 @@ $('#pair-reset').addEventListener('click', () => {
 $('#allowlist-form').addEventListener('submit', event => {
   event.preventDefault();
   withAction(async () => {
-    const numbers = $('#allow-numbers').value.split(/\r?\n/).map(value => value.trim()).filter(Boolean);
+    const numbers = linesFromValue($('#allow-numbers').value);
     const result = await api('/api/whatsapp/allowlist', { method: 'PUT', body: JSON.stringify({ numbers }) });
     $('#allow-numbers').value = result.numbers.join('\n');
     $('#allow-count').textContent = String(result.numbers.length);
     $('#allow-message').textContent = result.numbers.length ? `${result.numbers.length} agent owner${result.numbers.length === 1 ? '' : 's'} configured` : 'No owners are configured. EMMA will answer nobody.';
+    await refreshAccessPolicy();
     say('Agent owners saved');
+  });
+});
+$('#access-policy-form').addEventListener('submit', event => {
+  event.preventDefault();
+  withAction(async () => {
+    const payload = {
+      dmPolicy: $('#dm-policy').value,
+      groupPolicy: $('#group-policy').value,
+      nonOwnerTools: $('#non-owner-tools').value,
+      directNumbers: linesFromValue($('#direct-numbers').value),
+      blockedNumbers: linesFromValue($('#blocked-numbers').value),
+      groupJids: linesFromValue($('#group-jids').value),
+      blockedGroupJids: linesFromValue($('#blocked-group-jids').value)
+    };
+    const result = await api('/api/whatsapp/access', { method: 'PUT', body: JSON.stringify(payload) });
+    $('#direct-numbers').value = result.directNumbers.join('\n');
+    $('#blocked-numbers').value = result.blockedNumbers.join('\n');
+    $('#group-jids').value = result.groupJids.join('\n');
+    $('#blocked-group-jids').value = result.blockedGroupJids.join('\n');
+    await refreshAccessPolicy();
+    say('Chat access policy saved');
   });
 });
 $('#settings-form').addEventListener('submit', event => {
@@ -273,9 +315,9 @@ $('#secret-form').addEventListener('submit', event => {
     say('Key stored locally');
   });
 });
-$('#refresh-button').addEventListener('click', () => Promise.all([refreshStatus(), refreshAllowlist(), refreshSettings(), refreshSecrets(), refreshActivity()]));
+$('#refresh-button').addEventListener('click', () => Promise.all([refreshStatus(), refreshAllowlist(), refreshAccessPolicy(), refreshSettings(), refreshSecrets(), refreshActivity()]));
 $('#activity-refresh').addEventListener('click', refreshActivity);
 $('#current-time').textContent = new Date().toLocaleDateString(undefined, { weekday: 'short', month: 'short', day: 'numeric' });
-await Promise.all([refreshStatus(), refreshAllowlist(), refreshSettings(), refreshSecrets(), refreshActivity()]);
+await Promise.all([refreshStatus(), refreshAllowlist(), refreshAccessPolicy(), refreshSettings(), refreshSecrets(), refreshActivity()]);
 setInterval(refreshStatus, 8000);
 setInterval(refreshActivity, 8000);

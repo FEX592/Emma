@@ -52,3 +52,19 @@ test('secret write and removal are allowlisted, masked by status, and private on
   assert.equal((await stat(file)).mode & 0o777,0o600);
   await assert.rejects(unsetSecret(file,'PATH'),{code:'ENV_KEY_NOT_ALLOWED'});
 });
+
+test('chat access validator normalizes numbers, accepts modern @g.us group IDs, and rejects invalid policies', async () => {
+  const { validateChatAccess, DEFAULT_CHAT_ACCESS } = await import('../apps/server/lib/settings.mjs');
+  assert.deepEqual(validateChatAccess({}), DEFAULT_CHAT_ACCESS);
+  const valid = validateChatAccess({
+    dmPolicy: 'allowlist',
+    groupPolicy: 'allowlist',
+    nonOwnerTools: 'full',
+    directNumbers: ['+15551234567', '15551234567'],
+    groupJids: ['120363025246125486@g.us', '123-456@g.us']
+  });
+  assert.deepEqual(valid.directNumbers, ['15551234567']);
+  assert.deepEqual(valid.groupJids, ['120363025246125486@g.us', '123-456@g.us']);
+  assert.throws(() => validateChatAccess({ dmPolicy: 'invalid' }), /dmPolicy/);
+  assert.throws(() => validateChatAccess({ groupJids: ['not-a-group'] }), /Invalid group JID/);
+});

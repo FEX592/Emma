@@ -33,3 +33,63 @@ export function recoverStoredSettings(input) {
   }
   return { settings: input ? validateSettings(input) : { ...DEFAULT_SETTINGS }, recovered: false };
 }
+
+export const DEFAULT_CHAT_ACCESS = Object.freeze({
+  dmPolicy: 'all',
+  groupPolicy: 'all',
+  directNumbers: [],
+  blockedNumbers: [],
+  groupJids: [],
+  blockedGroupJids: [],
+  nonOwnerTools: 'chat'
+});
+
+const DM_POLICIES = new Set(['all', 'allowlist', 'owners_only']);
+const GROUP_POLICIES = new Set(['all', 'allowlist', 'disabled']);
+const NON_OWNER_TOOLS = new Set(['chat', 'full']);
+
+function normalizePhoneList(input, fieldName) {
+  if (input === undefined) return [];
+  if (!Array.isArray(input) || input.length > 200) throw new TypeError(`${fieldName} must contain at most 200 phone numbers.`);
+  const out = [];
+  for (const raw of input) {
+    const value = typeof raw === 'string' ? raw.trim() : '';
+    if (!value) continue;
+    if (!/^\+?[1-9]\d{7,14}$/.test(value)) throw new TypeError(`Invalid phone number in ${fieldName}: include country code and 8–15 digits.`);
+    out.push(value.replace(/^\+/, ''));
+  }
+  return [...new Set(out)];
+}
+
+function normalizeGroupList(input, fieldName) {
+  if (input === undefined) return [];
+  if (!Array.isArray(input) || input.length > 200) throw new TypeError(`${fieldName} must contain at most 200 group IDs.`);
+  const out = [];
+  for (const raw of input) {
+    const value = typeof raw === 'string' ? raw.trim() : '';
+    if (!value) continue;
+    if (!/^[^@\s]+@g\.us$/i.test(value)) throw new TypeError(`Invalid group JID in ${fieldName}.`);
+    out.push(value);
+  }
+  return [...new Set(out)];
+}
+
+export function validateChatAccess(input = {}) {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) throw new TypeError('Chat access settings must be an object.');
+  const dmPolicy = input.dmPolicy ?? DEFAULT_CHAT_ACCESS.dmPolicy;
+  const groupPolicy = input.groupPolicy ?? DEFAULT_CHAT_ACCESS.groupPolicy;
+  const nonOwnerTools = input.nonOwnerTools ?? DEFAULT_CHAT_ACCESS.nonOwnerTools;
+  if (!DM_POLICIES.has(dmPolicy)) throw new TypeError('dmPolicy must be all, allowlist, or owners_only.');
+  if (!GROUP_POLICIES.has(groupPolicy)) throw new TypeError('groupPolicy must be all, allowlist, or disabled.');
+  if (!NON_OWNER_TOOLS.has(nonOwnerTools)) throw new TypeError('nonOwnerTools must be chat or full.');
+  return {
+    dmPolicy,
+    groupPolicy,
+    directNumbers: normalizePhoneList(input.directNumbers, 'directNumbers'),
+    blockedNumbers: normalizePhoneList(input.blockedNumbers, 'blockedNumbers'),
+    groupJids: normalizeGroupList(input.groupJids, 'groupJids'),
+    blockedGroupJids: normalizeGroupList(input.blockedGroupJids, 'blockedGroupJids'),
+    nonOwnerTools
+  };
+}
+

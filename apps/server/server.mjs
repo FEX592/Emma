@@ -6,7 +6,7 @@ import { PairingCoordinator } from '../gateway/pairing.mjs';
 import { BaileysAdapter } from '../gateway/baileys.mjs';
 import { Store } from './lib/store.mjs';
 import { redact, safeError, newSessionSecret, cookieValue, constantTimeEqual } from './lib/security.mjs';
-import { recoverStoredSettings, validateSettings } from './lib/settings.mjs';
+import { recoverStoredSettings, validateSettings, DEFAULT_CHAT_ACCESS, validateChatAccess } from './lib/settings.mjs';
 import { SECRET_KEYS, secretStatuses, setSecret, unsetSecret } from './lib/env.mjs';
 import { AgentRuntime } from '../agent/engine.mjs';
 
@@ -27,35 +27,59 @@ function phoneNumberFromJid(jid) {
   return /^[1-9]\d{7,14}$/.test(number) ? number : null;
 }
 
-function isGroupJid(jid) { return typeof jid === 'string' && /^\d+-\d+@g\.us$/.test(jid); }
+function isGroupJid(jid) { return typeof jid === 'string' && /^[^@\s]+@g\.us$/i.test(jid); }
 
 function chatAccessPolicy(store) {
-  const policy = store.getSetting('whatsapp.chatAccess') || {};
-  return {
-    directNumbers: Array.isArray(policy.directNumbers) ? policy.directNumbers : [],
-    groupJids: Array.isArray(policy.groupJids) ? policy.groupJids : []
-  };
+  return validateChatAccess(store.getSetting('whatsapp.chatAccess') || DEFAULT_CHAT_ACCESS);
 }
 
 function isAccessPolicyRequest(text) {
   const value = String(text || '');
-  return /\b(?:private|allow|enable|add|remove|block|disable|grant|revoke|restrict|authorize|authorized|access|manage|let|talk|chat|reply|respond|join|turn\s+on|switch\s+to|set\s+up)\b/i.test(value)
-    && /\b(?:group|groups|number|contact|people|person|chat|chats|privacy|private)\b/i.test(value);
+  return /\b(?:private|allow|enable|add|remove|block|disable|grant|revoke|restrict|authorize|authorized|access|manage|let|talk|chat|reply|respond|join|mute|unmute|turn\s+on|switch\s+to|set\s+up)\b/i.test(value)
+    && /\b(?:group|groups|number|contact|people|person|chat|chats|dm|dms|privacy|private|tools|everyone)\b/i.test(value);
 }
 
-function isAuthorizedChat({ senderNumber, chatId, text = '', ownerNumbers, policy, forReply = false }) {
-  if (!senderNumber) return false;
-  const chatNumber = phoneNumberFromJid(chatId);
-  if (chatNumber === senderNumber) return ownerNumbers.includes(senderNumber) || policy.directNumbers.includes(senderNumber);
-  if (!isGroupJid(chatId)) return false;
-  return policy.groupJids.includes(chatId) || (!forReply && ownerNumbers.includes(senderNumber) && isAccessPolicyRequest(text));
+function evaluateChatAccess({ senderNumber, chatId, text = '', ownerNumbers, policy }) {
+  if (!Array.isArray(ownerNumbers) || ownerNumbers.length === 0) {
+    return { allowed: false, isOwner: false, role: 'none', reason: 'no_owners_configured' };
+  }
+  const isOwner = Boolean(senderNumber && ownerNumbers.includes(senderNumber));
+  const isGroup = isGroupJid(chatId);
+  if (isOwner) {
+    if (isGroup && policy.blockedGroupJids.includes(chatId) && !isAccessPolicyRequest(text)) {
+      return { allowed: false, isOwner: true, role: 'owner', reason: 'group_muted' };
+    }
+    return { allowed: true, isOwner: true, role: 'owner', reason: 'owner' };
+  }
+  if (senderNumber && policy.blockedNumbers.includes(senderNumber)) {
+    return { allowed: false, isOwner: false, role: 'none', reason: 'blocked_number' };
+  }
+  if (isGroup) {
+    if (policy.blockedGroupJids.includes(chatId)) return { allowed: false, isOwner: false, role: 'none', reason: 'group_muted' };
+    if (policy.groupPolicy === 'disabled') return { allowed: false, isOwner: false, role: 'none', reason: 'groups_disabled' };
+    if (policy.groupPolicy === 'allowlist' && !policy.groupJids.includes(chatId)) {
+      return { allowed: false, isOwner: false, role: 'none', reason: 'group_not_allowed' };
+    }
+    return { allowed: true, isOwner: false, role: 'participant', reason: 'group_allowed' };
+  }
+  if (policy.dmPolicy === 'owners_only') return { allowed: false, isOwner: false, role: 'none', reason: 'owners_only' };
+  if (policy.dmPolicy === 'allowlist' && (!senderNumber || !policy.directNumbers.includes(senderNumber))) {
+    return { allowed: false, isOwner: false, role: 'none', reason: 'dm_not_allowed' };
+  }
+  return { allowed: true, isOwner: false, role: 'participant', reason: 'dm_allowed' };
 }
 
 function isReplyDestination({ senderNumber, chatId }) {
   if (isGroupJid(chatId)) return true;
-  if (typeof chatId !== 'string' || !/^[A-Za-z0-9._:-]+@(s\.whatsapp\.net|c\.us|lid)$/.test(chatId)) return false;
+  if (typeof chatId !== 'string' || !/^[A-Za-z0-9._:-]+@(s\.whatsapp\.net|c\.us|lid)$/i.test(chatId)) return false;
   const chatNumber = phoneNumberFromJid(chatId);
   return !chatNumber || !senderNumber || chatNumber === senderNumber;
+}
+
+function hasProviderCredential(settings) {
+  if (settings.provider === 'anthropic') return Boolean(process.env.ANTHROPIC_API_KEY);
+  if (settings.provider === 'custom') return Boolean(process.env.CUSTOM_API_KEY);
+  return Boolean(process.env.OPENAI_API_KEY);
 }
 
 function validateAllowedNumbers(input) {
@@ -134,8 +158,9 @@ async function bodyJson(req) {
 }
 
 function getRequestOrigin(req) {
-  const proto = String(req.headers['x-forwarded-proto'] || (req.socket.encrypted ? 'https' : 'http')).split(',')[0].trim();
   const host = String(req.headers['x-forwarded-host'] || req.headers.host || '').split(',')[0].trim();
+  const forwardedProto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim();
+  const proto = forwardedProto || (req.socket.encrypted ? 'https' : (req.headers.origin === `https://${host}` ? 'https' : 'http'));
   return `${proto}://${host}`;
 }
 
@@ -154,29 +179,80 @@ export async function createApp({ home, agentRoot = null, publicDir = resolve('p
       store.diagnostic({ level: 'error', code: error.code || 'WHATSAPP_REPLY_FAILED', summary: 'The agent result was ready, but WhatsApp could not send the reply.', correlationId });
     }
   };
-  const handleInbound = async message => {
+  const chatQueues = new Map();
+  const processInbound = async message => {
     const senderNumber = phoneNumberFromJid(message?.senderJid);
     if (!agent || !selectedAdapter?.sendText) return;
-    const mayStartAgentTask = true;
-    let screening;
-    try {
-      screening = await agent.screenInboundMessage({ text: message?.text, isGroup: isGroupJid(message?.chatId), mayStartAgentTask });
-    } catch (error) {
-      store.diagnostic({ level: 'warn', code: error.code || 'WHATSAPP_SCREENING_FAILED', summary: 'The inbound WhatsApp message could not be screened by the model; no reply was sent.', correlationId: message?.messageId, details: { retryable: Boolean(error.retryable) } });
-      return;
+    if (!message?.text || !message?.chatId) return;
+    if (!isReplyDestination({ senderNumber, chatId: message.chatId })) return;
+
+    const ownerNumbers = store.getSetting('whatsapp.allowedNumbers') || [];
+    const policy = chatAccessPolicy(store);
+    const auth = evaluateChatAccess({ senderNumber, chatId: message.chatId, text: message.text, ownerNumbers, policy });
+    if (!auth.allowed) return;
+
+    const actorId = `whatsapp:${senderNumber || message.senderJid}`;
+    const senderName = message?.meta?.pushName || (senderNumber ? `+${senderNumber}` : String(message.senderJid));
+    const isGroup = isGroupJid(message.chatId);
+    store.addConversationMessage({
+      conversationId: message.chatId,
+      senderId: actorId,
+      senderName,
+      senderRole: auth.role,
+      role: 'user',
+      content: message.text,
+      messageId: message.messageId
+    });
+
+    if (!agentProvider) {
+      if (!hasProviderCredential(settings)) {
+        store.diagnostic({ level: 'warn', code: 'PROVIDER_NOT_CONFIGURED', summary: 'No model provider API key is configured; inbound WhatsApp message was not processed.', correlationId: message?.messageId });
+        return;
+      }
+      if (settings.provider === 'custom' && !settings.endpoint) {
+        store.diagnostic({ level: 'warn', code: 'PROVIDER_ENDPOINT_NOT_CONFIGURED', summary: 'Custom provider endpoint is missing; inbound WhatsApp message was not processed.', correlationId: message?.messageId });
+        return;
+      }
     }
-    if (!screening?.shouldReply) return;
-    if (!isReplyDestination({ senderNumber, chatId: message?.chatId })) return;
+
+    if (isGroup) {
+      const directAddress = Boolean(
+        message?.meta?.mentionedSelf
+        || message?.meta?.repliedToSelf
+        || /\bemma\b/i.test(message.text)
+        || (auth.isOwner && isAccessPolicyRequest(message.text))
+      );
+      if (!directAddress) {
+        let screening;
+        try {
+          screening = await agent.screenInboundMessage({
+            text: message.text,
+            isGroup: true,
+            senderName,
+            isOwner: auth.isOwner,
+            transcript: store.listConversationMessages(message.chatId, { limit: 8 }),
+            mayStartAgentTask: true
+          });
+        } catch (error) {
+          store.diagnostic({ level: 'warn', code: error.code || 'WHATSAPP_SCREENING_FAILED', summary: 'The inbound WhatsApp group message could not be screened by the model; no reply was sent.', correlationId: message?.messageId, details: { retryable: Boolean(error.retryable) } });
+          return;
+        }
+        if (!screening?.shouldReply) return;
+      }
+    }
+
     try { await selectedAdapter.sendTyping?.(message.chatId, 'composing'); }
-    catch (error) { store.diagnostic({ level: 'warn', code: error.code || 'WHATSAPP_TYPING_FAILED', summary: 'The agent could not start the WhatsApp typing indicator.', correlationId: message.messageId }); }
+    catch { store.diagnostic({ level: 'warn', code: 'WHATSAPP_TYPING_FAILED', summary: 'The agent could not start the WhatsApp typing indicator.', correlationId: message.messageId }); }
+
     let progressCount = 0;
     let lastProgressAt = 0;
+    const taskGoal = isGroup ? `[${senderName}${auth.isOwner ? ' · owner' : ''}]: ${message.text}` : message.text;
     const task = await agent.createTask({
-      goal: message.text,
-      actorId: `whatsapp:${senderNumber || message.senderJid}`,
-      actorRole: 'agent',
+      goal: taskGoal,
+      actorId,
+      actorRole: auth.role,
       conversationId: message.chatId,
-      initialMessage: { role: 'user', content: message.text },
+      initialMessage: { role: 'user', content: taskGoal },
       onProgress: async (text, taskId) => {
         const now = Date.now();
         if (progressCount >= 3 || now - lastProgressAt < 8_000) return;
@@ -185,23 +261,38 @@ export async function createApp({ home, agentRoot = null, publicDir = resolve('p
         await sendSafeReply(message.chatId, `Update: ${text}`, taskId);
       }
     });
-    while (true) {
-      const current = store.getTask(task.id);
-      if (current?.status === 'completed') {
-        await sendSafeReply(message.chatId, current.result, task.id);
-        return;
-      }
-      if (current?.status === 'failed') {
-        const failure = store.getTaskFailure(task.id);
-        store.diagnostic({ level: 'error', code: current.errorCode || 'WHATSAPP_AGENT_FAILED', summary: `Agent task failed before a WhatsApp reply could be sent${failure?.message ? `: ${failure.message}` : '.'}`, correlationId: task.id, details: failure?.details || {} });
-        const fallbackReply = agentFailureReply(current.errorCode, task.id, failure?.details, failure?.message);
-        const reply = await agent.explainFailure(fallbackReply, current.errorCode);
-        await sendSafeReply(message.chatId, reply, task.id);
-        return;
-      }
-      await new Promise(resolveSleep => setTimeout(resolveSleep, 250));
+    const runPromise = agent.running.get(task.id);
+    if (runPromise) await runPromise.catch(() => {});
+    const current = store.getTask(task.id);
+    if (current?.status === 'completed') {
+      store.addConversationMessage({
+        conversationId: message.chatId,
+        senderId: 'emma',
+        senderName: 'EMMA',
+        senderRole: 'assistant',
+        role: 'assistant',
+        content: current.result
+      });
+      await sendSafeReply(message.chatId, current.result, task.id);
+      return;
     }
-
+    if (current?.status === 'failed') {
+      const failure = store.getTaskFailure(task.id);
+      store.diagnostic({ level: 'error', code: current.errorCode || 'WHATSAPP_AGENT_FAILED', summary: `Agent task failed before a WhatsApp reply could be sent${failure?.message ? `: ${failure.message}` : '.'}`, correlationId: task.id, details: failure?.details || {} });
+      const fallbackReply = agentFailureReply(current.errorCode, task.id, failure?.details, failure?.message);
+      const reply = await agent.explainFailure(fallbackReply, current.errorCode);
+      await sendSafeReply(message.chatId, reply, task.id);
+    }
+  };
+  const handleInbound = message => {
+    const key = String(message?.chatId || 'default');
+    const prev = chatQueues.get(key) || Promise.resolve();
+    const next = prev.then(() => processInbound(message)).catch(error => {
+      store.diagnostic({ level: 'error', code: error?.code || 'WHATSAPP_INBOUND_FAILED', summary: 'Unexpected error handling inbound WhatsApp message.', correlationId: message?.messageId });
+    });
+    chatQueues.set(key, next);
+    next.finally(() => { if (chatQueues.get(key) === next) chatQueues.delete(key); });
+    return next;
   };
   const onGatewayState = snapshot => {
     if (!snapshot?.state || !['unpaired', 'reconnecting', 'paired', 'logged_out', 'failed'].includes(snapshot.state)) return;
@@ -259,6 +350,15 @@ export async function createApp({ home, agentRoot = null, publicDir = resolve('p
         store.audit({ action: 'whatsapp.allowlist.update', correlationId, details: { numberCount: numbers.length } });
         return send(res, 200, { numbers, maxNumbers: MAX_ALLOWED_NUMBERS, saved: true });
       }
+      if (isApi && req.method === 'GET' && url.pathname === '/api/whatsapp/access') {
+        return send(res, 200, { ...chatAccessPolicy(store), ownerCount: (store.getSetting('whatsapp.allowedNumbers') || []).length });
+      }
+      if (isApi && req.method === 'PUT' && url.pathname === '/api/whatsapp/access') {
+        const nextPolicy = validateChatAccess(await bodyJson(req));
+        store.setSetting('whatsapp.chatAccess', nextPolicy);
+        store.audit({ action: 'whatsapp.chatAccess.update', correlationId, details: { dmPolicy: nextPolicy.dmPolicy, groupPolicy: nextPolicy.groupPolicy, nonOwnerTools: nextPolicy.nonOwnerTools } });
+        return send(res, 200, { ...nextPolicy, saved: true });
+      }
       if (isApi && req.method === 'GET' && url.pathname === '/api/pairing') return send(res, 200, { ...pairing.state(), pairing: pairing.pendingPairingState() });
       if (isApi && req.method === 'POST' && url.pathname === '/api/pairing/start') {
         const body = await bodyJson(req);
@@ -313,7 +413,10 @@ export async function createApp({ home, agentRoot = null, publicDir = resolve('p
       const info = await stat(file).catch(() => null);
       if (!info?.isFile()) return send(res, 404, 'Not found');
       let data = await readFile(file);
-      const headers = { 'content-type': TYPES[extname(file)] || 'application/octet-stream', 'content-security-policy': "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'", 'set-cookie': `emma.local=${encodeURIComponent(localSession)}; Path=/; HttpOnly; SameSite=Strict; Max-Age=43200${String(req.headers['x-forwarded-proto'] || '').includes('https') ? '; Secure' : ''}` };
+      const isHttps = String(req.headers['x-forwarded-proto'] || '').includes('https') || Boolean(req.socket.encrypted) || String(req.headers.referer || '').startsWith('https://') || String(req.headers.origin || '').startsWith('https://');
+      const isIframeOrManagedHttps = isHttps && (req.headers['sec-fetch-dest'] === 'iframe' || Boolean(process.env.APPLET_ID || process.env.K_SERVICE));
+      const sameSite = isIframeOrManagedHttps ? 'SameSite=None; Secure' : `SameSite=Strict${isHttps ? '; Secure' : ''}`;
+      const headers = { 'content-type': TYPES[extname(file)] || 'application/octet-stream', 'content-security-policy': "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'", 'set-cookie': `emma.local=${encodeURIComponent(localSession)}; Path=/; HttpOnly; ${sameSite}; Max-Age=43200` };
       if (req.method === 'HEAD') data = Buffer.alloc(0);
       res.writeHead(200, { ...headers, 'content-length': data.length, 'cache-control': 'no-store', 'x-content-type-options': 'nosniff', 'referrer-policy': 'no-referrer' });
       return res.end(data);
