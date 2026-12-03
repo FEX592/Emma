@@ -154,6 +154,8 @@ input::placeholder, textarea::placeholder { color: var(--faint); }
 .settings-form select, .secret-form select { cursor: pointer; }
 .wide { grid-column: 1 / -1; }
 .optional { color: var(--muted); font-size: 12px; }
+.field-help { color: var(--muted); font-size: 12px; line-height: 1.45; overflow-wrap: anywhere; }
+.field-help code { color: var(--secondary); font-family: var(--mono); }
 .form-footer.wide { padding-top: 4px; }
 .lock-icon { display: grid; width: 36px; height: 36px; place-items: center; border: 1px solid var(--line); border-radius: 8px; color: var(--accent); font-size: 16px; }
 .secret-list { display: grid; gap: 0; margin-bottom: 20px; }

@@ -108,12 +108,18 @@ function updateEndpointField() {
   form.elements.endpoint.placeholder = isCustom ? 'https://integrate.api.nvidia.com/v1' : 'https://api.example.com/v1';
 }
 
+function updateModelPreview() {
+  const value = $('#settings-form').elements.model.value.trim();
+  $('#model-value-preview').textContent = value || '—';
+}
+
 async function refreshSettings() {
   try {
     const data = await api('/api/settings');
     const form = $('#settings-form');
     for (const key of ['provider', 'model', 'endpoint', 'requestTimeoutMs', 'maxRetries']) form.elements[key].value = data[key];
     updateEndpointField();
+    updateModelPreview();
     $('#model-status').textContent = data.provider;
     $('#model-sub').textContent = data.model;
   } catch (error) { say(error.message, true); }
@@ -249,6 +255,7 @@ $('#settings-form').addEventListener('submit', event => {
   });
 });
 $('#settings-form').elements.provider.addEventListener('change', updateEndpointField);
+$('#settings-form').elements.model.addEventListener('input', updateModelPreview);
 $('#secret-form').addEventListener('submit', event => {
   event.preventDefault();
   withAction(async () => {
