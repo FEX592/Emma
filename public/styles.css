@@ -190,6 +190,30 @@ footer { display: flex; justify-content: space-between; gap: 16px; padding: 8px 
 .toast.show { opacity: 1; transform: translateY(0); }
 .toast.error { border-color: rgba(229, 72, 77, .4); }
 
+/* Session control styles */
+.sessions-layout { margin-bottom: 24px; }
+.sessions-panel { padding: 24px; }
+.session-count-badge { display: inline-block; margin-left: 8px; padding: 2px 8px; border: 1px solid var(--line); border-radius: 6px; color: var(--secondary); font-size: 12px; font-weight: 400; }
+.session-top-actions { display: flex; align-items: center; gap: 8px; }
+.sessions-container { display: grid; gap: 12px; margin-top: 16px; }
+.session-card { padding: 18px 20px; background: var(--raised); border: 1px solid var(--line); border-radius: 12px; transition: border-color 160ms var(--ease); }
+.session-card:hover { border-color: rgba(237, 237, 237, .18); }
+.session-card.is-active { border-color: rgba(139, 227, 191, .3); }
+.session-card-top { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 14px; }
+.session-title-wrap { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+.session-title { margin: 0; font-size: 16px; font-weight: 600; color: var(--text); font-family: var(--mono); }
+.session-badge { padding: 2px 8px; border-radius: 4px; font-size: 11px; font-family: var(--sans); font-weight: 500; }
+.session-badge.active { background: rgba(139, 227, 191, .15); color: var(--accent); }
+.session-badge.inactive { background: rgba(237, 237, 237, .06); color: var(--muted); }
+.session-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 12px 16px; margin: 0 0 16px; }
+.session-field { display: flex; flex-direction: column; gap: 3px; }
+.session-field dt { color: var(--muted); font-size: 12px; }
+.session-field dd { margin: 0; color: var(--secondary); font-size: 13px; word-break: break-all; }
+.session-field dd.mono { font-family: var(--mono); font-size: 12px; color: var(--text); }
+.session-card-actions { display: flex; align-items: center; justify-content: flex-end; gap: 8px; padding-top: 14px; border-top: 1px solid var(--line); }
+.button.small { min-height: 34px; padding: 4px 12px; font-size: 13px; }
+.button.danger.small { min-height: 34px; padding: 4px 12px; font-size: 13px; }
+
 @media (max-width: 1120px) {
   .rail { width: 224px; }
   .main { margin-left: 224px; }

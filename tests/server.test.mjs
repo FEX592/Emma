@@ -20,6 +20,26 @@ class LiveAdapterFixture {
   async sendTyping() {}
   async sendText(chatId, text) { this.sent.push({ chatId, text }); }
   async receive(message) { return this.onMessage?.(message); }
+  async listSessions() {
+    return [{
+      id: 'baileys',
+      path: 'auth/baileys',
+      active: true,
+      registered: true,
+      name: 'Emma',
+      phoneNumber: '+2348124076871',
+      jid: '2348124076871:89@s.whatsapp.net',
+      platform: 'smba',
+      fileCount: 42,
+      totalSize: 42000,
+      updatedAt: '2026-12-03T11:42:00.000Z',
+      status: 'paired'
+    }];
+  }
+  async deleteSession(sessionId) {
+    this.sessionDeleted = sessionId;
+    return [];
+  }
 }
 
 async function serve(t, { agentProvider = null, agentRoot = null } = {}) {
@@ -473,4 +493,30 @@ test('dashboard omits fixed chat-access form and quiet/media-only group events d
   await adapter.receive({ senderJid: `${owner}@s.whatsapp.net`, chatId: group, text: 'EMMA just watch this', messageId: 'txt-1' });
   assert.equal(adapter.sent.length, 0);
 });
+
+test('sessions API lists existing sessions and allows checking and deleting them', async t => {
+  const { call, adapter } = await serve(t);
+  const getRes = await call('/api/whatsapp/sessions');
+  assert.equal(getRes.status, 200);
+  const data = await getRes.json();
+  assert.equal(Array.isArray(data.sessions), true);
+  assert.equal(data.sessions.length, 1);
+  assert.equal(data.sessions[0].id, 'baileys');
+  assert.equal(data.sessions[0].phoneNumber, '+2348124076871');
+
+  // Check route
+  const checkRes = await call('/api/whatsapp/sessions/baileys/check', { method: 'POST', body: {} });
+  assert.equal(checkRes.status, 200);
+  const checkData = await checkRes.json();
+  assert.equal(checkData.checked, true);
+
+  // Delete route
+  const delRes = await call('/api/whatsapp/sessions/baileys', { method: 'DELETE' });
+  assert.equal(delRes.status, 200);
+  const delData = await delRes.json();
+  assert.equal(delData.ok, true);
+  assert.equal(delData.deleted, 'baileys');
+  assert.equal(adapter.sessionDeleted, 'baileys');
+});
+
 

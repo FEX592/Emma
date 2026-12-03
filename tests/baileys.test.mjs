@@ -242,3 +242,32 @@ test('gateway sends any file type (pdf, zip, script, voice audio, document) with
   assert.equal(fixture.socket.sent.at(-1).content.mimetype, 'audio/ogg; codecs=opus');
 });
 
+test('baileys adapter inspects existing session credentials on disk and deletes them cleanly', async t => {
+  const fixture = await setup({ registered: true });
+  t.after(() => rm(fixture.home, { recursive: true, force: true }));
+  await fixture.adapter.initialize();
+
+  const { writeFile, mkdir } = await import('node:fs/promises');
+  await mkdir(fixture.adapter.authDir, { recursive: true });
+  await writeFile(join(fixture.adapter.authDir, 'creds.json'), JSON.stringify({
+    registered: true,
+    me: { id: '2348124076871:89@s.whatsapp.net', name: 'Emma' },
+    platform: 'smba'
+  }));
+
+  const sessions = await fixture.adapter.listSessions();
+  assert.equal(sessions.length, 1);
+  assert.equal(sessions[0].id, 'baileys');
+  assert.equal(sessions[0].phoneNumber, '+2348124076871');
+  assert.equal(sessions[0].name, 'Emma');
+  assert.equal(sessions[0].registered, true);
+  assert.equal(sessions[0].platform, 'smba');
+  assert.equal(sessions[0].fileCount >= 1, true);
+
+  const remaining = await fixture.adapter.deleteSession('baileys');
+  assert.equal(remaining.length, 1);
+  assert.equal(fixture.adapter.state().state, 'unpaired');
+  assert.equal(fixture.adapter.state().registered, false);
+});
+
+

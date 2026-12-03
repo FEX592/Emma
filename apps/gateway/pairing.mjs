@@ -82,4 +82,48 @@ export class PairingCoordinator {
       return this.transition('unpaired', { hint: 'WhatsApp session reset. Auth files were removed by the adapter logout operation.' });
     });
   }
+
+  async listSessions() {
+    if (typeof this.adapter.listSessions === 'function') {
+      return await this.adapter.listSessions();
+    }
+    const state = this.state();
+    return [{
+      id: this.adapter.kind || 'baileys',
+      path: `auth/${this.adapter.kind || 'baileys'}`,
+      active: true,
+      registered: Boolean(state.registered),
+      name: null,
+      phoneNumber: null,
+      jid: null,
+      platform: null,
+      fileCount: 0,
+      totalSize: 0,
+      updatedAt: state.updatedAt || null,
+      status: state.state
+    }];
+  }
+
+  deleteSession(sessionId) {
+    return this.runExclusive(async () => {
+      let sessions = [];
+      if (typeof this.adapter.deleteSession === 'function') {
+        sessions = await this.adapter.deleteSession(sessionId);
+      } else {
+        await this.adapter.disconnect?.();
+      }
+      this.pendingPairing = null;
+      const current = this.store.getPairing().state;
+      if (current !== 'unpaired') {
+        try {
+          this.transition('unpaired', { hint: `Session "${sessionId}" deleted. Auth files removed.` });
+        } catch {
+          this.store.setPairing({ state: 'unpaired', mode: this.adapter.kind, sessionHint: `Session "${sessionId}" deleted. Auth files removed.`, lastErrorCode: null });
+        }
+      } else {
+        this.store.setPairing({ state: 'unpaired', mode: this.adapter.kind, sessionHint: `Session "${sessionId}" deleted. Auth files removed.`, lastErrorCode: null });
+      }
+      return { ok: true, deleted: sessionId, sessions, state: this.state() };
+    });
+  }
 }

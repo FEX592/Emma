@@ -17,6 +17,7 @@
       <div class="rail-label">Control</div>
       <a class="nav-item active" href="#overview">Overview</a>
       <a class="nav-item" href="#gateway">Gateway</a>
+      <a class="nav-item" href="#sessions">Sessions</a>
       <a class="nav-item" href="#access">Agent owners</a>
       <a class="nav-item" href="#settings">Settings</a>
       <a class="nav-item" href="#activity">Activity</a>
@@ -52,6 +53,26 @@
             <div class="notice"><span class="notice-icon" aria-hidden="true">i</span><p><strong>Credentials stay local.</strong> WhatsApp auth is stored under <code>EMMA_HOME/auth</code>. Keep pairing codes and auth files private.</p></div>
           </article>
           <aside class="panel detail-panel"><div class="eyebrow">Connection details</div><h3>Gateway health</h3><dl class="detail-list"><div><dt>Adapter</dt><dd id="detail-adapter">baileys</dd></div><div><dt>Transport</dt><dd id="detail-live">Starting</dd></div><div><dt>Retry policy</dt><dd>Transient only</dd></div><div><dt>Session storage</dt><dd>Private local files</dd></div><div><dt>Last transition</dt><dd id="detail-updated">—</dd></div></dl><p class="side-note"><span class="tiny-dot amber"></span><span>The browser never receives auth state or raw socket data.</span></p></aside>
+        </section>
+
+        <section class="sessions-layout" id="sessions" aria-labelledby="sessions-heading">
+          <article class="panel sessions-panel">
+            <div class="panel-top">
+              <div>
+                <div class="eyebrow">Session storage <span class="session-count-badge" id="session-count-badge">0 saved</span></div>
+                <h2 id="sessions-heading">Existing WhatsApp sessions</h2>
+              </div>
+              <div class="session-top-actions">
+                <button class="button secondary small" id="check-sessions-button" type="button" title="Check existing sessions on disk">
+                  <span class="icon" aria-hidden="true">↻</span> Check sessions
+                </button>
+              </div>
+            </div>
+            <p class="panel-intro">Inspect and manage WhatsApp sessions stored on this device. If a session gets stuck, desynced, or needs to be swapped, check its active status or delete it to remove auth keys and start fresh.</p>
+            <div id="sessions-container" class="sessions-container" aria-live="polite">
+              <div class="empty-state">Checking session files on disk…</div>
+            </div>
+          </article>
         </section>
 
         <section class="access-layout" id="access" aria-labelledby="access-heading">

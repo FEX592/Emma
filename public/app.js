@@ -90,6 +90,136 @@ async function refreshStatus() {
   }
 }
 
+function formatBytes(bytes) {
+  if (!bytes || bytes <= 0) return '0 B';
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+async function refreshSessions() {
+  const container = $('#sessions-container');
+  const badge = $('#session-count-badge');
+  if (!container) return;
+  try {
+    const data = await api('/api/whatsapp/sessions');
+    const sessions = Array.isArray(data.sessions) ? data.sessions : [];
+    if (badge) badge.textContent = `${sessions.length} saved`;
+    container.replaceChildren();
+
+    if (!sessions.length) {
+      const empty = document.createElement('div');
+      empty.className = 'empty-state';
+      empty.textContent = 'No WhatsApp session credentials saved on disk. Click "Start pairing" above to connect your WhatsApp device.';
+      container.append(empty);
+      return;
+    }
+
+    for (const session of sessions) {
+      const card = document.createElement('div');
+      card.className = `session-card ${session.active ? 'is-active' : ''}`;
+
+      const top = document.createElement('div');
+      top.className = 'session-card-top';
+
+      const titleWrap = document.createElement('div');
+      titleWrap.className = 'session-title-wrap';
+
+      const title = document.createElement('h3');
+      title.className = 'session-title';
+      title.textContent = session.id;
+
+      const activeBadge = document.createElement('span');
+      activeBadge.className = `session-badge ${session.active ? 'active' : 'inactive'}`;
+      activeBadge.textContent = session.active ? 'Active adapter' : 'Stored';
+
+      const statusPill = document.createElement('span');
+      const statusKey = session.status || 'unpaired';
+      statusPill.className = `state-pill ${statusKey}`;
+      statusPill.textContent = labels[statusKey] || statusKey;
+
+      titleWrap.append(title, activeBadge, statusPill);
+      top.append(titleWrap);
+
+      const grid = document.createElement('dl');
+      grid.className = 'session-grid';
+
+      const addField = (label, value, isMono = false) => {
+        const item = document.createElement('div');
+        item.className = 'session-field';
+        const dt = document.createElement('dt');
+        dt.textContent = label;
+        const dd = document.createElement('dd');
+        if (isMono) dd.className = 'mono';
+        dd.textContent = value || '—';
+        item.append(dt, dd);
+        grid.append(item);
+      };
+
+      const accountDisplay = session.phoneNumber
+        ? `${session.name ? session.name + ' · ' : ''}${session.phoneNumber}`
+        : (session.name || (session.registered ? 'Registered' : 'Unpaired'));
+
+      addField('Linked account', accountDisplay);
+      addField('Registration', session.registered ? 'Registered with WhatsApp' : 'Not registered');
+      addField('Storage', `${session.fileCount || 0} files (${formatBytes(session.totalSize)})`, true);
+      addField('Directory', session.path || `auth/${session.id}`, true);
+      addField('Platform', session.platform || 'WhatsApp Multi-Device');
+      addField('Last modified', session.updatedAt ? new Date(session.updatedAt).toLocaleString() : '—');
+
+      const actions = document.createElement('div');
+      actions.className = 'session-card-actions';
+
+      const checkBtn = document.createElement('button');
+      checkBtn.type = 'button';
+      checkBtn.className = 'button secondary small';
+      checkBtn.textContent = 'Check status';
+      checkBtn.title = `Verify files and status for session ${session.id}`;
+      checkBtn.addEventListener('click', () => withAction(async () => {
+        const res = await api(`/api/whatsapp/sessions/${encodeURIComponent(session.id)}/check`, { method: 'POST', body: '{}' });
+        await refreshSessions();
+        say(`Session "${session.id}" checked (${res.activeState || session.status})`);
+      }));
+      actions.append(checkBtn);
+
+      if (session.active && session.registered && session.status !== 'paired') {
+        const reconnectBtn = document.createElement('button');
+        reconnectBtn.type = 'button';
+        reconnectBtn.className = 'button secondary small';
+        reconnectBtn.textContent = 'Reconnect';
+        reconnectBtn.addEventListener('click', () => withAction(async () => {
+          await api('/api/pairing/reconnect', { method: 'POST', body: '{}' });
+          await refreshSessions();
+          say('Reconnecting WhatsApp session…');
+        }));
+        actions.append(reconnectBtn);
+      }
+
+      const deleteBtn = document.createElement('button');
+      deleteBtn.type = 'button';
+      deleteBtn.className = 'button danger small';
+      deleteBtn.textContent = 'Delete session';
+      deleteBtn.setAttribute('aria-label', `Delete session ${session.id}`);
+      deleteBtn.addEventListener('click', () => {
+        const targetDesc = session.phoneNumber ? `${session.id} (${session.phoneNumber})` : session.id;
+        if (!window.confirm(`Permanently delete WhatsApp session "${targetDesc}"?\n\nThis will remove all authentication keys and unlink the device.`)) return;
+        withAction(async () => {
+          await api(`/api/whatsapp/sessions/${encodeURIComponent(session.id)}`, { method: 'DELETE' });
+          await refreshSessions();
+          await refreshStatus();
+          say(`Session "${session.id}" deleted`);
+        });
+      });
+      actions.append(deleteBtn);
+
+      card.append(top, grid, actions);
+      container.append(card);
+    }
+  } catch (error) {
+    container.innerHTML = `<div class="empty-state error">Could not load sessions: ${error.message}</div>`;
+  }
+}
+
 async function refreshAllowlist() {
   try {
     const { numbers } = await api('/api/whatsapp/allowlist');
@@ -216,10 +346,16 @@ async function withAction(action) {
   setBusy(true);
   try {
     await action();
-    await Promise.all([refreshStatus(), refreshActivity()]);
+    await Promise.all([refreshStatus(), refreshSessions(), refreshActivity()]);
   } catch (error) { say(error.message, true); }
   finally { setBusy(false); }
 }
+
+$('#check-sessions-button')?.addEventListener('click', () => withAction(async () => {
+  await api('/api/whatsapp/sessions/check', { method: 'POST', body: '{}' });
+  await refreshSessions();
+  say('Sessions checked');
+}));
 
 $('#pair-start').addEventListener('click', () => withAction(async () => {
   const phoneNumber = $('#phone-number').value.replace(/\D/g, '');
@@ -277,9 +413,10 @@ $('#secret-form').addEventListener('submit', event => {
     say('Key stored locally');
   });
 });
-$('#refresh-button').addEventListener('click', () => Promise.all([refreshStatus(), refreshAllowlist(), refreshSettings(), refreshSecrets(), refreshActivity()]));
+$('#refresh-button').addEventListener('click', () => Promise.all([refreshStatus(), refreshSessions(), refreshAllowlist(), refreshSettings(), refreshSecrets(), refreshActivity()]));
 $('#activity-refresh').addEventListener('click', refreshActivity);
 $('#current-time').textContent = new Date().toLocaleDateString(undefined, { weekday: 'short', month: 'short', day: 'numeric' });
-await Promise.all([refreshStatus(), refreshAllowlist(), refreshSettings(), refreshSecrets(), refreshActivity()]);
+await Promise.all([refreshStatus(), refreshSessions(), refreshAllowlist(), refreshSettings(), refreshSecrets(), refreshActivity()]);
 setInterval(refreshStatus, 8000);
+setInterval(refreshSessions, 15000);
 setInterval(refreshActivity, 8000);

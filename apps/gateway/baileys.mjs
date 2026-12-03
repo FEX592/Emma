@@ -1,9 +1,24 @@
-import { mkdir, chmod, rm, readFile, stat } from 'node:fs/promises';
-import { basename, extname, resolve } from 'node:path';
+import { mkdir, chmod, rm, readFile, stat, readdir } from 'node:fs/promises';
+import { basename, extname, resolve, join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import makeWASocket, { DisconnectReason, useMultiFileAuthState } from 'plogme';
 
 const TERMINAL_CODES = new Set([DisconnectReason.loggedOut, DisconnectReason.connectionReplaced, DisconnectReason.forbidden, DisconnectReason.multideviceMismatch]);
+
+function createSafeLogger(custom) {
+  if (custom && typeof custom.child === 'function') return custom;
+  const noop = () => {};
+  const dummy = {
+    child: () => dummy,
+    trace: noop,
+    debug: noop,
+    info: noop,
+    warn: noop,
+    error: noop,
+    fatal: noop
+  };
+  return custom && typeof custom === 'object' ? Object.assign(dummy, custom, { child: () => dummy }) : dummy;
+}
 
 const EXTENSION_MIME_TYPES = {
   '.jpg': 'image/jpeg',
@@ -165,7 +180,7 @@ function sanitizeSocketResult(value, seen = new WeakSet()) {
 
 export class BaileysAdapter {
   constructor({ home, onMessage = null, onState = null, logger = undefined, socketFactory = makeWASocket, authStateLoader = useMultiFileAuthState } = {}) {
-    this.kind = 'baileys'; this.liveIntegration = true; this.home = resolve(home); this.authDir = resolve(this.home, 'auth', 'baileys'); this.onMessage = onMessage; this.onState = onState; this.logger = logger; this.socketFactory = socketFactory; this.authStateLoader = authStateLoader; this.sock = null; this.authState = null; this.saveCreds = null; this.status = 'unpaired'; this.lastErrorCode = null; this.pendingPairing = null; this.connecting = null; this.reconnectTimer = null; this.reconnectAttempt = 0; this.lidToPhone = new Map(); this.phoneToLid = new Map(); this.jidNames = new Map(); this.groupParticipants = new Map(); this.connectionWaiters = new Set(); this.stopped = false;
+    this.kind = 'baileys'; this.liveIntegration = true; this.home = resolve(home); this.authDir = resolve(this.home, 'auth', 'baileys'); this.onMessage = onMessage; this.onState = onState; this.logger = createSafeLogger(logger); this.socketFactory = socketFactory; this.authStateLoader = authStateLoader; this.sock = null; this.authState = null; this.saveCreds = null; this.status = 'unpaired'; this.lastErrorCode = null; this.pendingPairing = null; this.connecting = null; this.reconnectTimer = null; this.reconnectAttempt = 0; this.lidToPhone = new Map(); this.phoneToLid = new Map(); this.jidNames = new Map(); this.groupParticipants = new Map(); this.connectionWaiters = new Set(); this.stopped = false;
   }
 
   async initialize() {
@@ -660,5 +675,120 @@ export class BaileysAdapter {
   async sendTextWithTyping(jid, text, options = {}) { try { await this.sendTyping(jid, 'composing'); } catch {} await new Promise(resolve => setTimeout(resolve, typingDelayMs(text))); try { await this.sendTyping(jid, 'paused'); } catch {} return this.sendText(jid, text, options); }
   async shutdown() { this.stopped = true; clearTimeout(this.reconnectTimer); this.reconnectTimer = null; this.settleConnectionWaiters(Object.assign(new Error('The EMMA process is shutting down.'), { code: 'SHUTTING_DOWN' })); const socket = this.sock; this.sock = null; if (socket) { try { socket.end(); } catch {} } this.status = this.authState?.creds?.registered ? 'reconnecting' : 'unpaired'; }
   async disconnect() { this.stopped = true; clearTimeout(this.reconnectTimer); this.reconnectTimer = null; this.settleConnectionWaiters(Object.assign(new Error('WhatsApp session was reset.'), { code: 'LOGGED_OUT' })); if (this.sock) { try { await this.sock.logout(); } catch {} } this.sock = null; await rm(this.authDir, { recursive: true, force: true }); await mkdir(this.authDir, { recursive: true, mode: 0o700 }); await chmod(this.authDir, 0o700).catch(() => {}); this.authState = null; this.saveCreds = null; this.pendingPairing = null; this.status = 'logged_out'; }
+
+  async listSessions() {
+    const authBase = resolve(this.home, 'auth');
+    await mkdir(authBase, { recursive: true, mode: 0o700 }).catch(() => {});
+    const entries = await readdir(authBase, { withFileTypes: true }).catch(() => []);
+    const sessions = [];
+    const activeDirName = basename(this.authDir);
+
+    for (const entry of entries) {
+      if (!entry.isDirectory()) continue;
+      const dirName = entry.name;
+      const dirPath = resolve(authBase, dirName);
+      const files = await readdir(dirPath).catch(() => []);
+      let fileCount = files.length;
+      let totalSize = 0;
+      let newestMtime = 0;
+      let creds = null;
+
+      for (const file of files) {
+        try {
+          const s = await stat(resolve(dirPath, file));
+          totalSize += s.size;
+          if (s.mtimeMs > newestMtime) newestMtime = s.mtimeMs;
+          if (file === 'creds.json') {
+            const raw = await readFile(resolve(dirPath, file), 'utf8').catch(() => null);
+            if (raw) creds = JSON.parse(raw);
+          }
+        } catch {}
+      }
+
+      const isActive = dirName === activeDirName;
+      const registered = Boolean(creds?.registered || (isActive && this.authState?.creds?.registered));
+      const me = creds?.me || (isActive ? this.authState?.creds?.me : null);
+      const rawId = me?.id || '';
+      const phoneNumber = rawId ? rawId.split('@')[0].split(':')[0] : null;
+      const name = me?.name || null;
+      const platform = creds?.platform || (isActive ? this.authState?.creds?.platform : null) || null;
+
+      let status = 'unpaired';
+      if (isActive) {
+        status = this.status;
+      } else {
+        status = registered ? 'saved' : (fileCount > 0 ? 'incomplete' : 'empty');
+      }
+
+      sessions.push({
+        id: dirName,
+        path: `auth/${dirName}`,
+        active: isActive,
+        registered,
+        name,
+        phoneNumber: phoneNumber ? (phoneNumber.startsWith('+') ? phoneNumber : `+${phoneNumber}`) : null,
+        jid: rawId || null,
+        platform,
+        fileCount,
+        totalSize,
+        updatedAt: newestMtime ? new Date(newestMtime).toISOString() : null,
+        status
+      });
+    }
+
+    if (!sessions.some(s => s.active)) {
+      sessions.unshift({
+        id: activeDirName,
+        path: `auth/${activeDirName}`,
+        active: true,
+        registered: Boolean(this.authState?.creds?.registered),
+        name: this.authState?.creds?.me?.name || null,
+        phoneNumber: this.authState?.creds?.me?.id ? `+${this.authState.creds.me.id.split('@')[0].split(':')[0]}` : null,
+        jid: this.authState?.creds?.me?.id || null,
+        platform: null,
+        fileCount: 0,
+        totalSize: 0,
+        updatedAt: null,
+        status: this.status
+      });
+    }
+
+    return sessions;
+  }
+
+  async deleteSession(sessionId) {
+    if (!sessionId || typeof sessionId !== 'string' || !/^[a-zA-Z0-9._-]+$/.test(sessionId) || sessionId.includes('..')) {
+      throw Object.assign(new Error('Invalid session identifier.'), { code: 'INVALID_SESSION_ID' });
+    }
+    const authBase = resolve(this.home, 'auth');
+    const targetDir = resolve(authBase, sessionId);
+    const activeDirName = basename(this.authDir);
+    const isActive = (sessionId === activeDirName || targetDir === this.authDir);
+
+    if (isActive) {
+      this.stopped = true;
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+      this.settleConnectionWaiters(Object.assign(new Error('WhatsApp session was deleted.'), { code: 'SESSION_DELETED' }));
+      if (this.sock) {
+        try { await this.sock.logout(); } catch {}
+        try { this.sock.end(); } catch {}
+        this.sock = null;
+      }
+      await rm(targetDir, { recursive: true, force: true });
+      await mkdir(targetDir, { recursive: true, mode: 0o700 });
+      await chmod(targetDir, 0o700).catch(() => {});
+      this.authState = null;
+      this.saveCreds = null;
+      this.pendingPairing = null;
+      this.status = 'unpaired';
+      this.lastErrorCode = null;
+      this.emitState();
+    } else {
+      await rm(targetDir, { recursive: true, force: true });
+    }
+
+    return this.listSessions();
+  }
 }
 

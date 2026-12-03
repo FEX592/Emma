@@ -387,6 +387,47 @@ export async function createApp({ home, agentRoot = null, publicDir = resolve('p
         store.audit({ action: 'whatsapp.chatAccess.update', correlationId, details: { dmPolicy: nextPolicy.dmPolicy, groupPolicy: nextPolicy.groupPolicy, nonOwnerTools: nextPolicy.nonOwnerTools } });
         return send(res, 200, { ...nextPolicy, saved: true });
       }
+      if (isApi && req.method === 'GET' && url.pathname === '/api/whatsapp/sessions') {
+        const sessions = await pairing.listSessions();
+        const activeState = pairing.state();
+        return send(res, 200, {
+          sessions,
+          activeSessionId: selectedAdapter.kind || 'baileys',
+          activeState: activeState.state,
+          totalSessions: sessions.length
+        });
+      }
+      if (isApi && req.method === 'DELETE' && (url.pathname.startsWith('/api/whatsapp/sessions/') || url.pathname === '/api/whatsapp/sessions')) {
+        let sessionId = url.pathname.startsWith('/api/whatsapp/sessions/')
+          ? decodeURIComponent(url.pathname.slice('/api/whatsapp/sessions/'.length)).trim()
+          : '';
+        if (!sessionId) {
+          const body = await bodyJson(req).catch(() => ({}));
+          sessionId = String(body.id || body.sessionId || selectedAdapter.kind || 'baileys').trim();
+        }
+        if (!sessionId || sessionId.includes('/') || sessionId.includes('..') || !/^[a-zA-Z0-9._-]+$/.test(sessionId)) {
+          return send(res, 400, { error: { code: 'INVALID_SESSION_ID', summary: 'Provide a valid alphanumeric session name.' } });
+        }
+        const result = await pairing.deleteSession(sessionId);
+        store.diagnostic({ level: 'info', code: 'SESSION_DELETED', summary: `WhatsApp session "${sessionId}" deleted and auth files cleared.`, correlationId });
+        store.audit({ action: 'whatsapp.session.delete', correlationId, details: { sessionId } });
+        return send(res, 200, { ok: true, deleted: sessionId, ...result });
+      }
+      if (isApi && req.method === 'POST' && ((url.pathname.startsWith('/api/whatsapp/sessions/') && url.pathname.endsWith('/check')) || url.pathname === '/api/whatsapp/sessions/check')) {
+        const sessions = await pairing.listSessions();
+        const activeState = pairing.state();
+        return send(res, 200, {
+          checked: true,
+          sessions,
+          activeSessionId: selectedAdapter.kind || 'baileys',
+          activeState: activeState.state
+        });
+      }
+      if (isApi && req.method === 'POST' && url.pathname.startsWith('/api/whatsapp/sessions/') && url.pathname.endsWith('/reconnect')) {
+        const state = await pairing.reconnect();
+        store.audit({ action: 'pairing.reconnect', correlationId, details: { mode: pairing.adapter.kind } });
+        return send(res, 200, state);
+      }
       if (isApi && req.method === 'GET' && url.pathname === '/api/pairing') return send(res, 200, { ...pairing.state(), pairing: pairing.pendingPairingState() });
       if (isApi && req.method === 'POST' && url.pathname === '/api/pairing/start') {
         const body = await bodyJson(req);
