@@ -32,6 +32,8 @@ function validateAllowedNumbers(input) {
 function formatFailureDetails(d = {}) {
   const parts = [];
   if (d.status) parts.push(`HTTP ${d.status}`);
+  if (d.tool) parts.push(`tool ${d.tool}`);
+  if (d.requiredRole) parts.push(`needs ${d.requiredRole} role (this chat: ${d.actorRole || 'unknown-user'})`);
   if (d.networkError) parts.push(`network error ${d.networkError}`);
   if (d.endpoint) parts.push(`URL ${d.endpoint}`);
   if (d.model) parts.push(`model ${d.model}`);
@@ -50,6 +52,11 @@ function agentFailureReply(errorCode, taskId, failureDetails = {}) {
     PROVIDER_ENDPOINT_OR_MODEL_NOT_FOUND: 'The configured provider route or model ID was not found. Check that the endpoint is the provider’s OpenAI-compatible /v1/chat/completions route and that the model ID exactly matches a model available to this API key.',
     PROVIDER_QUOTA_OR_PAYMENT: 'The model provider reported a quota or payment problem. Check the provider account and billing status.',
     PROVIDER_BAD_REQUEST: 'The model provider rejected the request. Check the selected model and endpoint settings.',
+    PERMISSION_DENIED: 'That request needs a permission this chat does not have. Writing files is limited to the local owner using the EMMA dashboard, not WhatsApp.',
+    APPROVAL_REQUIRED: 'That action needs your approval before it can run. Approve it from the local EMMA dashboard.',
+    CAPABILITY_UNSUPPORTED: 'The model asked for a tool EMMA does not have. Try rephrasing the request.',
+    MODEL_PROPOSAL_INVALID: 'The model returned a response EMMA could not use. Try again, or choose a different model.',
+    STEP_LIMIT_REACHED: 'The task used up its allowed number of steps before finishing. Try a smaller request.',
     PROVIDER_UNREACHABLE: 'EMMA could not connect to the model provider. Check the endpoint host, your internet connection and DNS.',
     PROVIDER_TIMEOUT: 'The model provider did not respond before the timeout. Check connectivity or increase the request timeout.',
     PROVIDER_TRANSIENT: 'The model provider is temporarily unavailable. Check its status and try again shortly.',

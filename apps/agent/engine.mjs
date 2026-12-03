@@ -15,6 +15,11 @@ export class AgentError extends Error {
   constructor(code, message, retryable = false, details = {}) { super(message); this.name = 'AgentError'; this.code = code; this.retryable = retryable; this.details = details; }
 }
 
+// Only offer tools this actor is allowed to run, so the model never plans an action that policy will refuse.
+export function toolsFor(role) {
+  return role === 'owner' ? TOOL_DEFINITIONS : TOOL_DEFINITIONS.filter(tool => tool.permission !== 'workspace.write');
+}
+
 function safeJson(value) { try { return JSON.stringify(value); } catch { return '{}'; } }
 function hashPlan(plan) { return createHash('sha256').update(safeJson(plan)).digest('hex'); }
 
@@ -55,8 +60,8 @@ async function assertNoSymlink(target, base) {
 export async function executeTool(name, args, { workspace, actor, store, taskId, approved = false }) {
   const definition = TOOL_DEFINITIONS.find(tool => tool.name === name);
   if (!definition) throw new AgentError('CAPABILITY_UNSUPPORTED', `Tool ${name} is not available.`);
-  if (definition.permission === 'workspace.write' && actor.role !== 'owner') throw new AgentError('PERMISSION_DENIED', 'Only the local owner may write to the workspace.');
-  if (definition.permission === 'workspace.write' && !approved) throw new AgentError('APPROVAL_REQUIRED', 'Workspace writes require approval.');
+  if (definition.permission === 'workspace.write' && actor.role !== 'owner') throw new AgentError('PERMISSION_DENIED', 'Only the local owner may write to the workspace.', false, { tool: name, requiredRole: 'owner', actorRole: actor.role });
+  if (definition.permission === 'workspace.write' && !approved) throw new AgentError('APPROVAL_REQUIRED', 'Workspace writes require approval.', false, { tool: name });
   const location = workspacePath(workspace, args.path || '.'); await assertNoSymlink(location.target, location.base);
   if (name === 'list_files') {
     const entries = await readdir(location.target, { withFileTypes: true }).catch(() => { throw new AgentError('WORKSPACE_NOT_FOUND', 'Workspace directory was not found.'); });
@@ -229,7 +234,7 @@ Task goal: ${task.goal}
 Actor: ${task.actorId} (${task.actorRole})
 Available tools: ${tools.map(x => `${x.name}: ${x.description}`).join('; ')}
 Observed context: ${JSON.stringify(context).slice(0, 16_000)}
-If the goal is already answered, emit final. If a workspace write is needed, first emit plan_review. Keep responses concise and do not reveal secrets.`;
+If the goal is already answered, emit final. ${tools.some(tool => tool.permission === 'workspace.write') ? 'If a workspace write is needed, first emit plan_review.' : 'You cannot create or modify files for this user; if asked to, say so in a final response and explain that it can be done from the local EMMA dashboard.'} Keep responses concise and do not reveal secrets.`;
 }
 
 export class AgentRuntime {
@@ -247,10 +252,11 @@ export class AgentRuntime {
   }
   async _run(taskId, approvedPlanHash) {
     const task = this.store.getTask(taskId); if (!task) throw new AgentError('TASK_NOT_FOUND', 'Task not found.');
+    const tools = toolsFor(task.actorRole);
     this.store.updateTask(taskId, { status: 'running' }); let context = { messages: this.store.listTaskMessages(taskId), toolResults: [] };
     for (let step = 1; step <= this.maxSteps; step += 1) {
       const stepId = randomUUID(); this.store.addTaskTrace({ taskId, stepId, event: 'model.request', details: { step } });
-      let raw; try { raw = await this.provider.complete([{ role: 'system', content: 'You are a safe task executor.' }, { role: 'user', content: promptForTask(task, context, TOOL_DEFINITIONS) }], TOOL_DEFINITIONS); } catch (error) { this.store.failTask(taskId, error); throw error; }
+      let raw; try { raw = await this.provider.complete([{ role: 'system', content: 'You are a safe task executor.' }, { role: 'user', content: promptForTask(task, context, tools) }], tools); } catch (error) { this.store.failTask(taskId, error); throw error; }
       let proposal; try { proposal = validateProposal(raw, taskId, stepId); } catch (error) { this.store.failTask(taskId, error); throw error; }
       this.store.addTaskTrace({ taskId, stepId, event: `proposal.${proposal.type}`, details: { intent: proposal.intent, tool: proposal.tool, planHash: proposal.planHash } });
       if (proposal.type === 'final' || proposal.type === 'clarification') { this.store.addTaskMessage({ taskId, role: 'assistant', content: proposal.text }); this.store.completeTask(taskId, proposal.text, proposal.type); return this.store.getTask(taskId); }

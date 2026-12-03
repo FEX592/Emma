@@ -174,6 +174,17 @@ test('WhatsApp failure reply includes the HTTP status, URL and model so the owne
   assert.equal(event.details.model, 'my-model');
 });
 
+test('permission failures from WhatsApp explain the limit instead of reporting an internal error', async t => {
+  const agentProvider = { complete: async () => ({ type: 'tool_call', tool: 'write_file', arguments: { path: 'a.txt', content: 'x' } }) };
+  const { call, adapter } = await serve(t, { agentProvider });
+  const number = '15551234567';
+  await call('/api/whatsapp/allowlist', { method: 'PUT', body: { numbers: [number] } });
+  await adapter.receive({ senderJid: `${number}@s.whatsapp.net`, chatId: `${number}@s.whatsapp.net`, text: 'Create a.txt' });
+  assert.match(adapter.sent[0].text, /Writing files is limited to the local owner/);
+  assert.match(adapter.sent[0].text, /tool write_file · needs owner role \(this chat: unknown-user\)/);
+  assert.doesNotMatch(adapter.sent[0].text, /internal agent error/);
+});
+
 test('provider key can be saved and removed without returning its value', async t => {
   const { call } = await serve(t);
   const testValue = 'integration-secret-value-123456';
