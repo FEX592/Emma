@@ -3,7 +3,6 @@ import { readdir, readFile, stat, realpath, mkdir, writeFile, rename } from 'nod
 import { readFileSync } from 'node:fs';
 import { join, relative, resolve, sep } from 'node:path';
 
-const MAX_STEPS = 8;
 const MAX_OUTPUT = 24_000;
 const EMMA_SYSTEM_PROMPT = readFileSync(new URL('../../config/emma-system-prompt.md', import.meta.url), 'utf8');
 const TOOL_DEFINITIONS = [
@@ -34,7 +33,7 @@ export function validateProposal(value, taskId, stepId) {
     proposal.tool = value.tool; proposal.arguments = value.arguments;
   }
   if (type === 'plan_review') {
-    if (!Array.isArray(value.steps) || value.steps.length < 1 || value.steps.length > MAX_STEPS) throw new AgentError('MODEL_PROPOSAL_INVALID', 'A plan must contain between one and eight steps.');
+    if (!Array.isArray(value.steps) || value.steps.length < 1) throw new AgentError('MODEL_PROPOSAL_INVALID', 'A plan must contain at least one step.');
     proposal.steps = value.steps.map((step, index) => ({ order: index + 1, description: String(step.description || '').slice(0, 500), tool: step.tool ? String(step.tool) : null, sideEffects: Array.isArray(step.sideEffects) ? step.sideEffects.map(String).slice(0, 8) : [] }));
     proposal.planHash = hashPlan(proposal.steps);
   }
@@ -88,12 +87,12 @@ export class OpenAIProvider {
     const endpoint = resolveProviderEndpoint(provider, this.settings.endpoint);
     const controller = new AbortController(); const timer = setTimeout(() => controller.abort(), this.settings.requestTimeoutMs);
     try {
-      const body = provider === 'anthropic' ? { model: this.settings.model, max_tokens: 1800, system: messages.find(m => m.role === 'system')?.content || '', messages: messages.filter(m => m.role !== 'system'), temperature: 0.2 } : openAIRequestBody(this.settings.model, messages, true);
+      const body = provider === 'anthropic' ? { model: this.settings.model, max_tokens: 1800, system: messages.find(m => m.role === 'system')?.content || '', messages: messages.filter(m => m.role !== 'system'), temperature: 0.2 } : openAIRequestBody(this.settings.model, messages, tools, true);
       const headers = { 'content-type': 'application/json', authorization: `Bearer ${key}` }; if (provider === 'anthropic') { headers['x-api-key'] = key; headers['anthropic-version'] = '2023-06-01'; delete headers.authorization; }
       let response = await this.fetch(endpoint, { method: 'POST', headers, body: JSON.stringify(body), signal: controller.signal });
       let payload = await response.json().catch(() => ({}));
-      if (provider === 'custom' && !response.ok && (response.status === 400 || response.status === 422)) {
-        response = await this.fetch(endpoint, { method: 'POST', headers, body: JSON.stringify(openAIRequestBody(this.settings.model, messages, false)), signal: controller.signal });
+      if (provider === 'custom' && !response.ok && (response.status === 400 || response.status === 404 || response.status === 422)) {
+        response = await this.fetch(endpoint, { method: 'POST', headers, body: JSON.stringify(openAIRequestBody(this.settings.model, messages, tools, false)), signal: controller.signal });
         payload = await response.json().catch(() => ({}));
       }
       if (!response.ok) {
@@ -127,10 +126,10 @@ function providerErrorDetail(payload) {
   return String(raw).replace(/Bearer\s+[A-Za-z0-9._-]+/gi, 'Bearer [redacted]').replace(/[A-Za-z0-9_-]{32,}/g, '[redacted]').replace(/\s+/g, ' ').trim().slice(0, 240) || 'no provider error detail was returned';
 }
 
-function openAIRequestBody(model, messages, includeTools) {
+function openAIRequestBody(model, messages, tools, includeTools) {
   const body = { model, messages, temperature: 0.2 };
-  if (includeTools) {
-    body.tools = [{ type: 'function', function: { name: 'emit_proposal', description: 'Return the next typed EMMA proposal.', parameters: { type: 'object', additionalProperties: true } } }];
+  if (includeTools && tools.length) {
+    body.tools = tools.map(tool => ({ type: 'function', function: { name: tool.name, description: tool.description, parameters: tool.arguments } }));
     body.tool_choice = 'auto';
   } else {
     body.messages = messages.map(message => message.role === 'system'
@@ -142,9 +141,14 @@ function openAIRequestBody(model, messages, includeTools) {
 
 function parseOpenAIProposal(payload) {
   const message = payload?.choices?.[0]?.message || {};
-  const call = message.tool_calls?.find(item => item?.function?.name === 'emit_proposal') || message.tool_calls?.[0];
+  const call = message.tool_calls?.[0];
   const argumentsValue = call?.function?.arguments ?? message.function_call?.arguments;
-  if (argumentsValue !== undefined) return parseProposalText(argumentsValue);
+  if (argumentsValue !== undefined) {
+    const parsed = parseProposalText(argumentsValue);
+    const name = call?.function?.name || message.function_call?.name;
+    if (name && name !== 'emit_proposal' && TOOL_DEFINITIONS.some(tool => tool.name === name)) return { type: 'tool_call', tool: name, arguments: parsed };
+    return parsed;
+  }
   const content = normalizeContent(message.content ?? payload?.choices?.[0]?.text);
   if (!content) throw new AgentError('MODEL_RESPONSE_INVALID', 'The provider returned neither a tool call nor message content.');
   const parsed = tryParseJson(content);
@@ -211,7 +215,7 @@ If the goal is already answered, emit final. If a workspace write is needed, fir
 }
 
 export class AgentRuntime {
-  constructor({ store, settings, workspace, provider = null, maxSteps = MAX_STEPS } = {}) { this.store = store; this.settings = settings; this.workspace = workspace; this.provider = provider || new OpenAIProvider({ settings }); this.maxSteps = Math.min(MAX_STEPS, Math.max(1, maxSteps)); this.running = new Map(); }
+  constructor({ store, settings, workspace, provider = null, maxSteps = Infinity } = {}) { this.store = store; this.settings = settings; this.workspace = workspace; this.provider = provider || new OpenAIProvider({ settings }); this.maxSteps = Number.isFinite(maxSteps) ? Math.max(1, Math.floor(maxSteps)) : Infinity; this.running = new Map(); }
   async createTask({ goal, actorId = 'local-owner', actorRole = 'owner', conversationId = 'local-dashboard', initialMessage = null }) {
     if (typeof goal !== 'string' || goal.trim().length < 2 || goal.length > 4000) throw new AgentError('TASK_INVALID', 'Goal must be between 2 and 4,000 characters.');
     await mkdir(this.workspace, { recursive: true, mode: 0o700 });
@@ -239,7 +243,10 @@ export class AgentRuntime {
         context.toolResults.push({ tool: proposal.tool, result }); this.store.addTaskTrace({ taskId, stepId, event: 'tool.result', details: { tool: proposal.tool, result: { ...result, content: result.content ? '[REDACTED]' : undefined } } });
       } catch (error) { this.store.addTaskTrace({ taskId, stepId, event: 'tool.error', details: { code: error.code || 'TOOL_FAILED' } }); this.store.failTask(taskId, error); throw error; }
     }
-    const error = new AgentError('STEP_LIMIT_REACHED', 'The task reached its bounded action-step limit.'); this.store.failTask(taskId, error); throw error;
+    if (Number.isFinite(this.maxSteps)) {
+      const error = new AgentError('STEP_LIMIT_REACHED', 'The task reached its configured action-step limit.'); this.store.failTask(taskId, error); throw error;
+    }
+    throw new AgentError('AGENT_LOOP_TERMINATED', 'The agent loop terminated unexpectedly.');
   }
   async approve(taskId, planHash) { const task = this.store.getTask(taskId); if (!task || task.status !== 'waiting_for_approval') throw new AgentError('TASK_NOT_APPROVABLE', 'Task is not waiting for approval.'); if (task.checkpoint?.planHash !== planHash) throw new AgentError('APPROVAL_MISMATCH', 'Approval does not match the current plan.'); this.store.updateTask(taskId, { status: 'running', approvedPlanHash: planHash }); return this.run(taskId, { approvedPlanHash: planHash }); }
 }

@@ -66,7 +66,7 @@ test('custom OpenAI-compatible provider normalizes NVIDIA NIM base URLs and pars
   assert.equal(captured.options.headers.authorization, 'Bearer test-nim-key');
   const request = JSON.parse(captured.options.body);
   assert.equal(request.model, 'nvidia/model-name');
-  assert.equal(request.tool_choice, 'auto');
+  assert.equal(request.tool_choice, undefined);
   assert.deepEqual(result, { type: 'final', text: 'NIM is reachable' });
 });
 
@@ -84,6 +84,13 @@ test('custom provider accepts standard assistant content and legacy function-cal
     fetchImpl: async () => new Response(JSON.stringify({ choices: [{ message: { function_call: { arguments: '{"type":"final","text":"legacy response"}' } } }] }), { status: 200 })
   });
   assert.deepEqual(await legacyProvider.complete([], []), { type: 'final', text: 'legacy response' });
+
+  const nativeToolProvider = new OpenAIProvider({
+    settings: { provider: 'custom', model: 'tool-model', endpoint: 'https://provider.example/v1', requestTimeoutMs: 1000 },
+    env: { CUSTOM_API_KEY: 'test' },
+    fetchImpl: async () => new Response(JSON.stringify({ choices: [{ message: { tool_calls: [{ function: { name: 'list_files', arguments: '{"path":"."}' } }] } }] }), { status: 200 })
+  });
+  assert.deepEqual(await nativeToolProvider.complete([], []), { type: 'tool_call', tool: 'list_files', arguments: { path: '.' } });
 });
 
 test('custom provider retries without tools when an OpenAI-compatible endpoint rejects tool parameters', async () => {
@@ -98,7 +105,7 @@ test('custom provider retries without tools when an OpenAI-compatible endpoint r
       return new Response(JSON.stringify({ choices: [{ message: { content: '{"type":"final","text":"fallback response"}' } }] }), { status: 200 });
     }
   });
-  assert.deepEqual(await provider.complete([], []), { type: 'final', text: 'fallback response' });
+  assert.deepEqual(await provider.complete([], [{ name: 'list_files', description: 'List files', arguments: { type: 'object' } }]), { type: 'final', text: 'fallback response' });
   assert.equal(calls, 2);
 });
 
