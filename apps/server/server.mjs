@@ -187,7 +187,10 @@ export async function createApp({ home, agentRoot = null, publicDir = resolve('p
     }
   };
   const chatQueues = new Map();
+  let shuttingDown = false;
+  let closingPromise = null;
   const processInbound = async message => {
+    if (shuttingDown) return;
     const senderNumber = phoneNumberFromJid(message?.senderJid);
     if (!agent || !selectedAdapter?.sendText) return;
     const isMediaOnly = Boolean(message?.meta?.isMediaOnly && message?.meta?.mediaKind);
@@ -324,10 +327,13 @@ export async function createApp({ home, agentRoot = null, publicDir = resolve('p
     }
   };
   const handleInbound = message => {
+    if (shuttingDown) return Promise.resolve();
     const key = String(message?.chatId || 'default');
     const prev = chatQueues.get(key) || Promise.resolve();
     const next = prev.then(() => processInbound(message)).catch(error => {
-      store.diagnostic({ level: 'error', code: error?.code || 'WHATSAPP_INBOUND_FAILED', summary: 'Unexpected error handling inbound WhatsApp message.', correlationId: message?.messageId });
+      if (!shuttingDown) {
+        store.diagnostic({ level: 'error', code: error?.code || 'WHATSAPP_INBOUND_FAILED', summary: 'Unexpected error handling inbound WhatsApp message.', correlationId: message?.messageId });
+      }
     });
     chatQueues.set(key, next);
     next.finally(() => { if (chatQueues.get(key) === next) chatQueues.delete(key); });
@@ -514,5 +520,51 @@ export async function createApp({ home, agentRoot = null, publicDir = resolve('p
       return send(res, status, { error: { code: normalized.code, summary: safeSummary, retryable: Boolean(error.retryable || normalized.retryable), correlationId } });
     }
   });
-  return { server, store, pairing, host, port, remote, agentRoot: actualAgentRoot, close: async () => { await new Promise((resolveClose, rejectClose) => server.close(error => error ? rejectClose(error) : resolveClose())); await selectedAdapter.shutdown?.(); store.close(); } };
+  const close = ({ forceTimeoutMs = 3000 } = {}) => {
+    if (closingPromise) return closingPromise;
+    shuttingDown = true;
+    closingPromise = (async () => {
+      const closeServer = new Promise(resolveClose => {
+        let settled = false;
+        const finish = () => {
+          if (settled) return;
+          settled = true;
+          resolveClose();
+        };
+        if (!server.listening) {
+          server.closeIdleConnections?.();
+          return finish();
+        }
+        const forceSockets = setTimeout(() => {
+          server.closeAllConnections?.();
+          finish();
+        }, Math.min(800, Math.max(100, forceTimeoutMs)));
+        forceSockets.unref?.();
+        server.close(() => {
+          clearTimeout(forceSockets);
+          finish();
+        });
+        server.closeIdleConnections?.();
+      });
+
+      await closeServer;
+      await agent.shutdown?.({ timeoutMs: Math.min(1500, Math.max(100, forceTimeoutMs)) });
+      if (chatQueues.size > 0) {
+        let queueTimer = null;
+        await Promise.race([
+          Promise.allSettled([...chatQueues.values()]),
+          new Promise(resolveWait => {
+            queueTimer = setTimeout(resolveWait, 400);
+            queueTimer.unref?.();
+          })
+        ]);
+        if (queueTimer) clearTimeout(queueTimer);
+      }
+      await selectedAdapter.shutdown?.();
+      store.close();
+    })();
+    return closingPromise;
+  };
+
+  return { server, store, pairing, agent, host, port, remote, agentRoot: actualAgentRoot, close };
 }

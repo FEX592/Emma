@@ -458,5 +458,9 @@ export class Store {
     return this.db.prepare('DELETE FROM agent_memory WHERE actor_id=? AND memory_key=?').run(targetActor, String(key).trim().slice(0, 80)).changes > 0;
   }
 
-  close() { try { this.db?.close(); } catch {} }
+  close() {
+    try { this.db?.exec('PRAGMA wal_checkpoint(TRUNCATE);'); } catch {}
+    try { this.db?.close(); } catch {}
+    this.db = null;
+  }
 }

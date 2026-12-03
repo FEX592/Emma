@@ -4,6 +4,13 @@ This file is the authoritative inventory of EMMA's current tools available for t
 
 When adding, modifying, or removing a tool in `apps/agent/engine.mjs` (or gateway operations in `apps/gateway/baileys.mjs`), update this file to match.
 
+## CRITICAL: Exact Top-Level Tool Names Only
+
+Always check `Allowed tool names ONLY` in the task prompt before calling a tool:
+- Only the 12 tool names listed below (`list_files`, `read_file`, `write_file`, `run_command`, `save_memory`, `search_memory`, `delete_memory`, `search_episodes`, `diagnose`, `repair`, `whatsapp_operation`, `manage_chat_access`) exist as top-level tools—and non-owners with default settings only receive the 4 memory tools.
+- Never call WhatsApp operation names (`find_group`, `list_groups`, `send_text`, `send_media`, `sendMessage`, etc.) or Baileys method names as top-level tools; pass them via `whatsapp_operation` with `{"operation":"..."}`.
+- Never call skill names or Markdown filenames (`skills/...`, `sockets/...`, `index_tools.md`) as tool names; read them via `read_file` if needed, or read them directly from the preloaded system prompt.
+
 ## Tool Access by Actor Role
 
 | Actor Role | Policy (`nonOwnerTools`) | Available Tools |

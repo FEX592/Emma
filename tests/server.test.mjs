@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtemp, rm, readFile } from 'node:fs/promises';
+import { spawn } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createApp } from '../apps/server/server.mjs';
@@ -566,6 +567,70 @@ test('inbound pipeline preserves WhatsApp quoted reply context, captioned media,
   assert.equal(screened.length, 0);
   assert.equal(adapter.sent.length, 2);
 });
+
+test('app.close is idempotent and closes cleanly even with keep-alive HTTP requests', async t => {
+  let shutdownCalls = 0;
+  const home = await mkdtemp(join(tmpdir(), 'emma-close-'));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const adapter = new LiveAdapterFixture();
+  adapter.shutdown = async () => { shutdownCalls += 1; };
+  const app = await createApp({ home, adapter, port: 0, host: '127.0.0.1' });
+  await new Promise(resolve => app.server.listen(0, '127.0.0.1', resolve));
+  const addr = app.server.address();
+  const res = await fetch(`http://127.0.0.1:${addr.port}/api/health`);
+  assert.equal(res.status, 200);
+
+  await Promise.all([app.close(), app.close()]);
+  assert.equal(shutdownCalls, 1);
+  assert.equal(app.server.listening, false);
+});
+
+for (const sig of ['SIGINT', 'SIGTERM', 'SIGHUP']) {
+  test(`server entrypoint exits safely with code 0 on ${sig}`, async t => {
+    const home = await mkdtemp(join(tmpdir(), `emma-sig-${sig}-`));
+    t.after(() => rm(home, { recursive: true, force: true }));
+    const child = spawn(process.execPath, ['apps/server/index.mjs'], {
+      env: { ...process.env, EMMA_HOME: home, EMMA_HOST: '127.0.0.1', EMMA_PORT: String(31000 + Math.floor(Math.random() * 10000)), APPLET_ID: '', K_SERVICE: '' },
+      stdio: ['ignore', 'pipe', 'pipe']
+    });
+    let stdout = '';
+    let stderr = '';
+    child.stdout.on('data', chunk => { stdout += chunk.toString('utf8'); });
+    child.stderr.on('data', chunk => { stderr += chunk.toString('utf8'); });
+
+    await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error(`Server did not start in time. stdout=${stdout} stderr=${stderr}`)), 5000);
+      const check = () => {
+        if (stdout.includes('EMMA control plane listening')) {
+          clearTimeout(timer);
+          resolve();
+        }
+      };
+      child.stdout.on('data', check);
+      child.once('exit', (code) => {
+        clearTimeout(timer);
+        reject(new Error(`Server exited early (${code}): stdout=${stdout} stderr=${stderr}`));
+      });
+    });
+
+    child.kill(sig);
+    const { code, signal } = await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        try { child.kill('SIGKILL'); } catch {}
+        reject(new Error(`Server did not exit cleanly on ${sig}. stdout=${stdout} stderr=${stderr}`));
+      }, 5000);
+      child.once('exit', (exitCode, exitSignal) => {
+        clearTimeout(timer);
+        resolve({ code: exitCode, signal: exitSignal });
+      });
+    });
+
+    assert.equal(signal, null);
+    assert.equal(code, 0);
+    assert.match(stdout, new RegExp(`Received ${sig}; shutting down EMMA safely`));
+    assert.match(stdout, /EMMA stopped cleanly\./);
+  });
+}
 
 
 

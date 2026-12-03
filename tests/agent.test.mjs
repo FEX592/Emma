@@ -730,5 +730,107 @@ test('system prompt preloads index_tools.md, skills/index.md, and sockets/index.
   assert.ok(capturedSystem.indexOf('### sockets/index.md') < capturedSystem.indexOf('### sockets/bailey/README.md'));
 });
 
+test('validateProposal routes WhatsApp sub-ops, prefixes, and action replies cleanly while enforcing role restrictions', () => {
+  const ownerTools = toolsFor('owner');
+  const participantTools = toolsFor('participant');
+
+  assert.deepEqual(
+    validateProposal({ type: 'tool_call', tool: 'find_group', arguments: { query: 'Family' } }, 't', 's', ownerTools),
+    { taskId: 't', stepId: 's', type: 'tool_call', intent: '', tool: 'whatsapp_operation', arguments: { operation: 'find_group', query: 'Family' } }
+  );
+  assert.deepEqual(
+    validateProposal({ type: 'tool_call', tool: 'whatsapp_operation.list_groups', arguments: { limit: 10 } }, 't', 's', ownerTools),
+    { taskId: 't', stepId: 's', type: 'tool_call', intent: '', tool: 'whatsapp_operation', arguments: { operation: 'list_groups', limit: 10 } }
+  );
+  assert.deepEqual(
+    validateProposal({ type: 'tool_call', tool: 'functions.read_file', arguments: { path: 'README.md' } }, 't', 's', ownerTools),
+    { taskId: 't', stepId: 's', type: 'tool_call', intent: '', tool: 'read_file', arguments: { path: 'README.md' } }
+  );
+  assert.deepEqual(
+    validateProposal({ type: 'tool_call', tool: 'groupFetchAllParticipating', arguments: {} }, 't', 's', ownerTools),
+    { taskId: 't', stepId: 's', type: 'tool_call', intent: '', tool: 'whatsapp_operation', arguments: { operation: 'list_groups' } }
+  );
+  assert.deepEqual(
+    validateProposal({ type: 'tool_call', tool: 'sendMessage', arguments: { jid: '15551234567@s.whatsapp.net', text: 'Hello' } }, 't', 's', ownerTools),
+    { taskId: 't', stepId: 's', type: 'tool_call', intent: '', tool: 'whatsapp_operation', arguments: { operation: 'send_text', jid: '15551234567@s.whatsapp.net', text: 'Hello' } }
+  );
+  assert.deepEqual(
+    validateProposal({ action: 'reply', text: 'All set.' }, 't', 's', participantTools),
+    { taskId: 't', stepId: 's', type: 'final', intent: '', text: 'All set.' }
+  );
+  assert.deepEqual(
+    validateProposal({ action: 'no_reply', reason: 'side banter' }, 't', 's', participantTools),
+    { taskId: 't', stepId: 's', type: 'no_reply', intent: 'side banter' }
+  );
+
+  assert.throws(
+    () => validateProposal({ type: 'tool_call', tool: 'find_group', arguments: { query: 'Family' } }, 't', 's', participantTools),
+    error => error.code === 'CAPABILITY_UNSUPPORTED'
+      && error.details.tool === 'find_group'
+      && error.details.availableTools.includes('save_memory')
+  );
+  assert.throws(
+    () => validateProposal({ type: 'tool_call', tool: 'read_file', arguments: { path: 'README.md' } }, 't', 's', participantTools),
+    error => error.code === 'CAPABILITY_UNSUPPORTED' && error.details.tool === 'read_file'
+  );
+});
+
+test('AgentRuntime scopes active callable tools in prompts by actor role and keeps tool schemas Gemini-compatible', async t => {
+  const { home, store } = await setup(); t.after(async () => { store.close(); await rm(home, { recursive: true, force: true }); });
+  const workspace = join(home, 'workspace');
+  const seen = [];
+  const provider = {
+    async complete(messages, tools) {
+      seen.push({ system: messages[0].content, user: messages[1].content, tools });
+      return { type: 'final', text: 'Done.' };
+    }
+  };
+  const agent = new AgentRuntime({ store, settings, workspace, provider });
+
+  const ownerTask = await agent.createTask({ goal: 'Owner check', actorId: 'whatsapp:15550001111', actorRole: 'owner' });
+  for (let i = 0; i < 30 && !['completed', 'failed'].includes(store.getTask(ownerTask.id).status); i += 1) await new Promise(resolve => setTimeout(resolve, 10));
+
+  const guestTask = await agent.createTask({ goal: 'Guest check', actorId: 'whatsapp:15550002222', actorRole: 'participant' });
+  for (let i = 0; i < 30 && !['completed', 'failed'].includes(store.getTask(guestTask.id).status); i += 1) await new Promise(resolve => setTimeout(resolve, 10));
+
+  assert.equal(seen.length, 2);
+  assert.match(seen[0].system, /## Active callable tools for this task \(12\)/);
+  assert.match(seen[0].user, /Allowed tool names ONLY \(12\):/);
+  const whatsappTool = seen[0].tools.find(tool => tool.name === 'whatsapp_operation');
+  assert.equal(whatsappTool.arguments.properties.socketArgs.items.type, 'string');
+
+  assert.match(seen[1].system, /## Active callable tools for this task \(4\)/);
+  assert.match(seen[1].user, /Allowed tool names ONLY \(4\):/);
+  assert.match(seen[1].user, /Do NOT call file, shell, WhatsApp, diagnostic, or access-control tools/);
+});
+
+test('AgentRuntime.shutdown terminates running shell commands and closes interrupted tasks cleanly', async t => {
+  const { home, store } = await setup(); t.after(async () => { store.close(); await rm(home, { recursive: true, force: true }); });
+  const workspace = join(home, 'workspace');
+  let providerCalls = 0;
+  const provider = {
+    async complete() {
+      providerCalls += 1;
+      if (providerCalls === 1) return { type: 'tool_call', tool: 'run_command', arguments: { command: 'sleep 30' } };
+      return { type: 'final', text: 'Should not reach after shutdown.' };
+    }
+  };
+  const agent = new AgentRuntime({ store, settings, workspace, provider });
+  const task = await agent.createTask({ goal: 'Run a long command', actorId: 'owner', actorRole: 'owner' });
+
+  for (let i = 0; i < 40 && agent.activeChildren.size === 0; i += 1) {
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
+  assert.equal(agent.activeChildren.size, 1);
+
+  const startedAt = Date.now();
+  await agent.shutdown({ timeoutMs: 800 });
+  assert.ok(Date.now() - startedAt < 1200, 'shutdown should finish promptly without waiting 30s');
+  assert.equal(agent.activeChildren.size, 0);
+  const finished = store.getTask(task.id);
+  assert.equal(finished.status, 'failed');
+  assert.equal(finished.errorCode, 'TASK_INTERRUPTED');
+});
+
 
 

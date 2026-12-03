@@ -847,7 +847,20 @@ export class BaileysAdapter {
     throw Object.assign(new Error(`Unsupported WhatsApp operation: ${String(operation || '')}`), { code: 'WHATSAPP_OPERATION_UNSUPPORTED' });
   }
   async sendTextWithTyping(jid, text, options = {}) { try { await this.sendTyping(jid, 'composing'); } catch {} await new Promise(resolve => setTimeout(resolve, typingDelayMs(text))); try { await this.sendTyping(jid, 'paused'); } catch {} return this.sendText(jid, text, options); }
-  async shutdown() { this.stopped = true; clearTimeout(this.reconnectTimer); this.reconnectTimer = null; this.settleConnectionWaiters(Object.assign(new Error('The EMMA process is shutting down.'), { code: 'SHUTTING_DOWN' })); const socket = this.sock; this.sock = null; if (socket) { try { socket.end(); } catch {} } this.status = this.authState?.creds?.registered ? 'reconnecting' : 'unpaired'; }
+  async shutdown() {
+    this.stopped = true;
+    clearTimeout(this.reconnectTimer);
+    this.reconnectTimer = null;
+    if (!this.authState?.creds?.registered) this.pendingPairing = null;
+    this.settleConnectionWaiters(Object.assign(new Error('The EMMA process is shutting down.'), { code: 'SHUTTING_DOWN' }));
+    const socket = this.sock;
+    this.sock = null;
+    if (socket) {
+      try { socket.end?.(); } catch {}
+      try { socket.ws?.close?.(); } catch {}
+    }
+    this.status = this.authState?.creds?.registered ? 'reconnecting' : 'unpaired';
+  }
   async disconnect() {
     this.stopped = true;
     clearTimeout(this.reconnectTimer);
