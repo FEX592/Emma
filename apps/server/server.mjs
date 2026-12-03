@@ -9,6 +9,7 @@ import { redact, safeError, newSessionSecret, cookieValue, constantTimeEqual } f
 import { recoverStoredSettings, validateSettings, DEFAULT_CHAT_ACCESS, validateChatAccess } from './lib/settings.mjs';
 import { SECRET_KEYS, secretStatuses, setSecret, unsetSecret } from './lib/env.mjs';
 import { AgentRuntime } from '../agent/engine.mjs';
+import { guardOutboundText } from '../agent/outbound-guard.mjs';
 import { ChatSelector, evaluateChatAccess, isGroupJid, phoneNumberFromJid } from '../agent/chat-selector.mjs';
 
 const TYPES = { '.html':'text/html; charset=utf-8','.css':'text/css; charset=utf-8','.js':'text/javascript; charset=utf-8','.json':'application/json; charset=utf-8','.svg':'image/svg+xml' };
@@ -129,14 +130,20 @@ export async function createApp({ home, agentRoot = null, publicDir = resolve('p
   let agent;
   const sendSafeReply = async (chatId, text, correlationId, mentions = []) => {
     try {
+      const guarded = guardOutboundText(String(text || ''));
+      if (!guarded.ok) {
+        store.diagnostic({ level: 'warn', code: 'OUTBOUND_LEAK_BLOCKED', summary: `Blocked leaked internal output before sending to WhatsApp (${guarded.reason}).`, correlationId });
+        return;
+      }
+      const cleanText = guarded.text;
       const hasMentions = Array.isArray(mentions) && mentions.length > 0;
       if (selectedAdapter.sendTextWithTyping) {
-        if (hasMentions) await selectedAdapter.sendTextWithTyping(chatId, text, { mentions });
-        else await selectedAdapter.sendTextWithTyping(chatId, text);
+        if (hasMentions) await selectedAdapter.sendTextWithTyping(chatId, cleanText, { mentions });
+        else await selectedAdapter.sendTextWithTyping(chatId, cleanText);
       } else if (hasMentions) {
-        await selectedAdapter.sendText(chatId, text, { mentions });
+        await selectedAdapter.sendText(chatId, cleanText, { mentions });
       } else {
-        await selectedAdapter.sendText(chatId, text);
+        await selectedAdapter.sendText(chatId, cleanText);
       }
     } catch (error) {
       store.diagnostic({ level: 'error', code: error.code || 'WHATSAPP_REPLY_FAILED', summary: 'The agent result was ready, but WhatsApp could not send the reply.', correlationId });

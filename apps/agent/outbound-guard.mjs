@@ -1,0 +1,411 @@
+const THINKING_TAG_NAMES = '(?:think|thinking|thought|reasoning|analysis|scratchpad|reflection|inner_monologue)';
+const CLOSED_THINKING_RE = new RegExp(`<${THINKING_TAG_NAMES}\\b[^>]*>[\\s\\S]*?<\\/${THINKING_TAG_NAMES}>`, 'gi');
+const UNCLOSED_THINKING_RE = new RegExp(`<${THINKING_TAG_NAMES}\\b[^>]*>[\\s\\S]*$`, 'gi');
+const BRACKET_THINKING_RE = /\[(?:THOUGHT|THINKING|REASONING|INTERNAL)\][\s\S]*?\[\/(?:THOUGHT|THINKING|REASONING|INTERNAL)\]/gi;
+const XML_TOOL_TAG_RE = /<(tool_call|function_call|invoke)\b([^>]*)>([\s\S]*?)<\/\1>/gi;
+const BRACKET_TOOL_RE = /\[TOOL_CALL\]([\s\S]*?)\[\/TOOL_CALL\]/gi;
+
+export const EMMA_CORE_TOOLS = new Set([
+  'list_files',
+  'read_file',
+  'write_file',
+  'run_command',
+  'save_memory',
+  'search_memory',
+  'delete_memory',
+  'search_episodes',
+  'diagnose',
+  'repair',
+  'whatsapp_operation',
+  'manage_chat_access'
+]);
+
+export const TOOL_ALIASES = new Map([
+  ['bash', 'run_command'],
+  ['sh', 'run_command'],
+  ['zsh', 'run_command'],
+  ['exec', 'run_command'],
+  ['execute', 'run_command'],
+  ['execute_command', 'run_command'],
+  ['run_shell', 'run_command'],
+  ['run_bash', 'run_command'],
+  ['terminal', 'run_command'],
+  ['cmd', 'run_command'],
+  ['command', 'run_command'],
+  ['local_shell', 'run_command'],
+  ['shell_exec', 'run_command'],
+  ['run', 'run_command'],
+
+  ['read', 'read_file'],
+  ['cat', 'read_file'],
+  ['view_file', 'read_file'],
+  ['open_file', 'read_file'],
+  ['read_text_file', 'read_file'],
+  ['get_file', 'read_file'],
+  ['file_read', 'read_file'],
+
+  ['write', 'write_file'],
+  ['create_file', 'write_file'],
+  ['save_file', 'write_file'],
+  ['write_to_file', 'write_file'],
+  ['edit_file', 'write_file'],
+  ['overwrite_file', 'write_file'],
+  ['file_write', 'write_file'],
+  ['replace_file', 'write_file'],
+
+  ['ls', 'list_files'],
+  ['dir', 'list_files'],
+  ['list_dir', 'list_files'],
+  ['list_directory', 'list_files'],
+  ['find_files', 'list_files'],
+  ['glob', 'list_files'],
+  ['walk_dir', 'list_files'],
+  ['tree', 'list_files'],
+
+  ['remember', 'save_memory'],
+  ['memory_save', 'save_memory'],
+  ['store_memory', 'save_memory'],
+  ['recall', 'search_memory'],
+  ['memory_search', 'search_memory'],
+  ['find_memory', 'search_memory'],
+  ['forget', 'delete_memory'],
+  ['memory_delete', 'delete_memory'],
+  ['search_history', 'search_episodes'],
+  ['episodes_search', 'search_episodes'],
+  ['system_diagnose', 'diagnose'],
+  ['healthcheck', 'diagnose'],
+  ['inspect_failure', 'diagnose'],
+  ['system_repair', 'repair'],
+  ['chat_access', 'manage_chat_access'],
+  ['access_control', 'manage_chat_access']
+]);
+
+export const WHATSAPP_OPERATION_ALIASES = new Map([
+  ['discover', 'discover'],
+  ['send_text', 'send_text'],
+  ['send_message', 'send_text'],
+  ['sendmessage', 'send_text'],
+  ['send_whatsapp', 'send_text'],
+  ['send_media', 'send_media'],
+  ['send_file', 'send_file'],
+  ['send_image', 'send_media'],
+  ['send_photo', 'send_media'],
+  ['send_video', 'send_media'],
+  ['send_audio', 'send_media'],
+  ['send_voice', 'send_media'],
+  ['send_ptt', 'send_media'],
+  ['send_document', 'send_file'],
+  ['send_sticker', 'send_media'],
+  ['find_group', 'find_group'],
+  ['search_groups', 'find_group'],
+  ['list_groups', 'list_groups'],
+  ['get_groups', 'list_groups'],
+  ['groupfetchalloccuring', 'list_groups'],
+  ['groupfetchallparticipating', 'list_groups'],
+  ['group_metadata', 'group_metadata'],
+  ['get_group_metadata', 'group_metadata'],
+  ['groupmetadata', 'group_metadata'],
+  ['contact_lookup', 'contact_lookup'],
+  ['lookup_contact', 'contact_lookup'],
+  ['check_number', 'contact_lookup'],
+  ['onwhatsapp', 'contact_lookup'],
+  ['profile_picture', 'profile_picture'],
+  ['get_profile_picture', 'profile_picture'],
+  ['profilepictureurl', 'profile_picture'],
+  ['group_participants', 'group_participants'],
+  ['update_participants', 'group_participants'],
+  ['groupparticipantsupdate', 'group_participants'],
+  ['react', 'react'],
+  ['send_reaction', 'react'],
+  ['reaction', 'react'],
+  ['edit_message', 'edit_message'],
+  ['delete_message', 'delete_message'],
+  ['mark_read', 'mark_read'],
+  ['read_messages', 'mark_read'],
+  ['send_poll', 'send_poll'],
+  ['poll', 'send_poll'],
+  ['send_location', 'send_location'],
+  ['location', 'send_location'],
+  ['send_presence', 'send_presence'],
+  ['presence', 'send_presence'],
+  ['group_update', 'group_update'],
+  ['block_contact', 'block_contact'],
+  ['unblock_contact', 'unblock_contact']
+]);
+
+export const PROPOSAL_TYPE_SET = new Set([
+  'final', 'final_answer', 'answer', 'response', 'complete', 'completed', 'reply', 'message', 'assistant', 'text', 'output', 'done',
+  'clarification', 'question', 'clarify', 'ask',
+  'progress', 'status', 'update',
+  'plan_review', 'plan',
+  'no_reply', 'noreply', 'no-reply', 'silent', 'quiet', 'ignore', 'watch', 'pass', 'skip',
+  'tool_call', 'tool_calls', 'function_call', 'tool', 'call', 'action'
+]);
+
+export function normalizeToolKeyName(rawName) {
+  return String(rawName || '')
+    .trim()
+    .replace(/^(?:functions|tools|tool|default_api|emma|api)[.:/]/i, '')
+    .trim();
+}
+
+export function isKnownToolOrOperationKey(rawName) {
+  const name = normalizeToolKeyName(rawName);
+  if (!name) return false;
+  const lower = name.toLowerCase();
+  if (EMMA_CORE_TOOLS.has(name) || EMMA_CORE_TOOLS.has(lower)) return true;
+  if (TOOL_ALIASES.has(lower)) return true;
+  if (WHATSAPP_OPERATION_ALIASES.has(lower)) return true;
+  if (lower === 'shell' || lower === 'whatsapp' || lower === 'wa') return true;
+  if (/^whatsapp_operation[.:/][a-z0-9_]+$/i.test(name)) return true;
+  return false;
+}
+
+export function stripPrivateReasoning(value) {
+  let text = String(value || '')
+    .replace(CLOSED_THINKING_RE, '')
+    .replace(UNCLOSED_THINKING_RE, '')
+    .replace(BRACKET_THINKING_RE, '')
+    .trim();
+
+  // Strip ReAct-style leading private narration lines when followed by a real answer or JSON payload.
+  const lines = text.split(/\r?\n/);
+  while (lines.length > 1 && /^(?:thought|thinking|reasoning|internal(?:\s+note|\s+monologue)?|scratchpad|analysis|reflection)\s*:/i.test(lines[0].trim())) {
+    lines.shift();
+  }
+  text = lines.join('\n').trim();
+  return text;
+}
+
+function escapeLiteralNewlinesInStrings(jsonText) {
+  let out = '';
+  let inString = false;
+  let escaped = false;
+  for (let i = 0; i < jsonText.length; i += 1) {
+    const ch = jsonText[i];
+    if (inString) {
+      if (escaped) {
+        out += ch;
+        escaped = false;
+        continue;
+      }
+      if (ch === '\\') {
+        out += ch;
+        escaped = true;
+        continue;
+      }
+      if (ch === '"') {
+        out += ch;
+        inString = false;
+        continue;
+      }
+      if (ch === '\n') { out += '\\n'; continue; }
+      if (ch === '\r') { out += '\\r'; continue; }
+      if (ch === '\t') { out += '\\t'; continue; }
+      out += ch;
+    } else {
+      if (ch === '"') inString = true;
+      out += ch;
+    }
+  }
+  return out;
+}
+
+export function parseLooseJson(text) {
+  const cleaned = stripPrivateReasoning(text)
+    .replace(/^\uFEFF/, '')
+    .replace(/^```(?:json|tool_call)?\s*/i, '')
+    .replace(/\s*```$/i, '')
+    .trim();
+  if (!cleaned) return null;
+  try {
+    const parsed = JSON.parse(cleaned);
+    if (parsed && typeof parsed === 'object') return parsed;
+  } catch {}
+  try {
+    const repaired = escapeLiteralNewlinesInStrings(cleaned)
+      .replace(/,\s*([}\]])/g, '$1');
+    const parsed = JSON.parse(repaired);
+    if (parsed && typeof parsed === 'object') return parsed;
+  } catch {}
+  return null;
+}
+
+export function extractAllJsonObjects(text) {
+  const source = String(text || '');
+  const results = [];
+  let index = 0;
+  while (index < source.length) {
+    const openChar = source[index];
+    if (openChar !== '{' && openChar !== '[') {
+      index += 1;
+      continue;
+    }
+    const closeChar = openChar === '{' ? '}' : ']';
+    let depth = 0;
+    let quoted = false;
+    let escaped = false;
+    let end = -1;
+    for (let cursor = index; cursor < source.length; cursor += 1) {
+      const ch = source[cursor];
+      if (quoted) {
+        if (escaped) escaped = false;
+        else if (ch === '\\') escaped = true;
+        else if (ch === '"') quoted = false;
+        continue;
+      }
+      if (ch === '"') quoted = true;
+      else if (ch === openChar) depth += 1;
+      else if (ch === closeChar) {
+        depth -= 1;
+        if (depth === 0) {
+          end = cursor;
+          break;
+        }
+      }
+    }
+    if (end > index) {
+      const candidate = parseLooseJson(source.slice(index, end + 1));
+      if (candidate && typeof candidate === 'object') {
+        results.push({ value: candidate, start: index, end });
+        index = end + 1;
+        continue;
+      }
+    }
+    index += 1;
+  }
+  return results;
+}
+
+function parseXmlInvoke(attrs, body) {
+  const nameMatch = String(attrs || '').match(/\bname\s*=\s*["']([^"']+)["']/i);
+  const name = nameMatch ? nameMatch[1].trim() : '';
+  if (!name) return null;
+  const trimmedBody = String(body || '').trim();
+  const jsonBody = parseLooseJson(trimmedBody);
+  if (jsonBody && typeof jsonBody === 'object' && !Array.isArray(jsonBody)) {
+    return { type: 'tool_call', tool: name, arguments: jsonBody };
+  }
+  const args = {};
+  for (const param of trimmedBody.matchAll(/<parameter\b[^>]*\bname\s*=\s*["']([^"']+)["'][^>]*>([\s\S]*?)<\/parameter>/gi)) {
+    const key = param[1].trim();
+    const rawVal = param[2].trim();
+    if (rawVal === 'true') args[key] = true;
+    else if (rawVal === 'false') args[key] = false;
+    else if (/^-?\d+(?:\.\d+)?$/.test(rawVal) && rawVal.length < 15) args[key] = Number(rawVal);
+    else if ((rawVal.startsWith('{') && rawVal.endsWith('}')) || (rawVal.startsWith('[') && rawVal.endsWith(']'))) {
+      args[key] = parseLooseJson(rawVal) ?? rawVal;
+    } else {
+      args[key] = rawVal;
+    }
+  }
+  return { type: 'tool_call', tool: name, arguments: args };
+}
+
+export function extractXmlToolCalls(text) {
+  const source = String(text || '');
+  const extracted = [];
+  for (const match of source.matchAll(XML_TOOL_TAG_RE)) {
+    const tagName = match[1].toLowerCase();
+    const attrs = match[2] || '';
+    const inner = match[3] || '';
+    if (tagName === 'invoke') {
+      const parsed = parseXmlInvoke(attrs, inner);
+      if (parsed) extracted.push(parsed);
+    } else {
+      const parsed = parseLooseJson(inner);
+      if (parsed && typeof parsed === 'object') extracted.push(parsed);
+      else {
+        const invokeInside = inner.match(/<invoke\b([^>]*)>([\s\S]*?)<\/invoke>/i);
+        if (invokeInside) {
+          const inv = parseXmlInvoke(invokeInside[1], invokeInside[2]);
+          if (inv) extracted.push(inv);
+        }
+      }
+    }
+  }
+  for (const match of source.matchAll(BRACKET_TOOL_RE)) {
+    const parsed = parseLooseJson(match[1]);
+    if (parsed && typeof parsed === 'object') extracted.push(parsed);
+  }
+  return extracted;
+}
+
+export function extractToolKeyedCall(obj) {
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return null;
+  const keys = Object.keys(obj);
+  if (keys.length === 0 || keys.length > 2) return null;
+  if (keys.length === 2 && !keys.some(k => ['intent', 'reason', 'comment', 'thought'].includes(k.toLowerCase()))) {
+    return null;
+  }
+  for (const key of keys) {
+    if (['intent', 'reason', 'comment', 'thought'].includes(key.toLowerCase()) && keys.length === 2) continue;
+    const val = obj[key];
+    if (val && typeof val === 'object' && !Array.isArray(val)) {
+      if (isKnownToolOrOperationKey(key) || 'path' in val || 'command' in val || 'cmd' in val || 'operation' in val || 'query' in val || 'jid' in val || 'key' in val || 'scope' in val || 'action' in val) {
+        return { toolName: key, rawArgs: val };
+      }
+    }
+  }
+  return null;
+}
+
+export function isInternalAgentJsonObject(obj) {
+  if (!obj || typeof obj !== 'object') return false;
+  if (Array.isArray(obj)) {
+    return obj.length > 0 && obj.every(item => isInternalAgentJsonObject(item));
+  }
+  if (extractToolKeyedCall(obj)) return true;
+  if (typeof obj.shouldReply === 'boolean') return true;
+  if (Array.isArray(obj.tool_calls) && obj.tool_calls.length > 0) return true;
+  if (typeof obj.type === 'string' && PROPOSAL_TYPE_SET.has(obj.type.trim().toLowerCase())) return true;
+  if (typeof obj.action === 'string' && ['send', 'silent', 'rethink', 'reply', 'no_reply', 'tool_call'].includes(obj.action.trim().toLowerCase())) {
+    if ('text' in obj || 'reply' in obj || 'feedback' in obj || 'reason' in obj || 'tool' in obj || 'arguments' in obj || 'args' in obj) {
+      return true;
+    }
+  }
+  const hasToolName = typeof obj.tool === 'string' || typeof obj.tool_name === 'string' || typeof obj.recipient_name === 'string'
+    || (typeof obj.name === 'string' && (isKnownToolOrOperationKey(obj.name) || obj.arguments !== undefined || obj.args !== undefined || obj.parameters !== undefined || obj.input !== undefined || obj.tool_input !== undefined))
+    || Boolean(obj.function && typeof obj.function === 'object' && typeof obj.function.name === 'string');
+  if (hasToolName) return true;
+  return false;
+}
+
+export function detectLeakedInternalOutput(text) {
+  const raw = String(text || '');
+  const trimmed = raw.trim();
+  if (!trimmed) return { leaked: false, reason: null };
+
+  if (new RegExp(`<${THINKING_TAG_NAMES}\\b`, 'i').test(trimmed) || /\[(?:THOUGHT|THINKING|REASONING|INTERNAL)\]/i.test(trimmed)) {
+    return { leaked: true, reason: 'thinking_tag' };
+  }
+  if (/<(?:tool_call|function_call|invoke|tool_result)\b/i.test(trimmed) || /\[\/?TOOL_CALL\]/i.test(trimmed)) {
+    return { leaked: true, reason: 'tool_xml_tag' };
+  }
+  if (/^(?:thought|thinking|reasoning|internal(?:\s+note|\s+monologue)?|scratchpad|action(?:\s+input)?|observation)\s*:/im.test(trimmed)
+    && (/\n(?:action(?:\s+input)?|observation|thought)\s*:/i.test(trimmed) || /^thought\s*:/i.test(trimmed))) {
+    return { leaked: true, reason: 'react_reasoning_trace' };
+  }
+  if (/^(?:i(?:'ll| will| am going to)|let me)\s+(?:call|invoke|execute|use)\s+(?:the\s+)?(?:tool\s+)?`?[a-z0-9_.-]+`?(?:\s+with\b|\s*:)/i.test(trimmed)
+    && trimmed.includes('{')) {
+    return { leaked: true, reason: 'tool_call_narration' };
+  }
+
+  for (const { value } of extractAllJsonObjects(trimmed)) {
+    if (isInternalAgentJsonObject(value)) {
+      return { leaked: true, reason: 'internal_json_envelope' };
+    }
+  }
+
+  return { leaked: false, reason: null };
+}
+
+export function guardOutboundText(rawText) {
+  const stripped = stripPrivateReasoning(rawText);
+  if (!stripped) return { ok: false, text: '', reason: 'empty_after_strip' };
+  const leak = detectLeakedInternalOutput(stripped);
+  if (leak.leaked) {
+    return { ok: false, text: '', reason: leak.reason };
+  }
+  return { ok: true, text: stripped, reason: null };
+}

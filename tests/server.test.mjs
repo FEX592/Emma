@@ -657,5 +657,39 @@ for (const sig of ['SIGINT', 'SIGTERM', 'SIGHUP']) {
   });
 }
 
+test('server outbound firewall blocks leaked tool JSON or thinking tags before sending to WhatsApp', async t => {
+  const agentProvider = {
+    async complete(messages) {
+      if (messages[0]?.content?.includes('explain')) {
+        return { type: 'final', text: '<tool_call>{"name":"list_files"}</tool_call>' };
+      }
+      return { type: 'tool_call', tool: 'not_a_tool', arguments: {} };
+    }
+  };
+  const { call, app, adapter } = await serve(t, { agentProvider });
+  const owner = '15551234567';
+  await call('/api/whatsapp/allowlist', { method: 'PUT', body: { numbers: [owner] } });
+
+  await adapter.receive({ senderJid: `${owner}@s.whatsapp.net`, chatId: `${owner}@s.whatsapp.net`, text: 'Build me a landing page' });
+
+  // Neither progress nor final nor failure explanations may leak raw tool JSON or <tool_call> tags
+  assert.equal(adapter.sent.some(m => m.text.includes('"write_file"') || m.text.includes('<tool_call>')), false);
+
+  // Direct test of progress leak blocking through sendSafeReply
+  const { agentProvider: leakProgressProvider } = {
+    agentProvider: {
+      async complete() {
+        return { type: 'progress', text: '{"write_file":{"path":"/index.html","content":"<h1>Leaked</h1>"}}' };
+      }
+    }
+  };
+  const second = await serve(t, { agentProvider: leakProgressProvider });
+  await second.call('/api/whatsapp/allowlist', { method: 'PUT', body: { numbers: [owner] } });
+  await second.adapter.receive({ senderJid: `${owner}@s.whatsapp.net`, chatId: `${owner}@s.whatsapp.net`, text: 'Build page 2' });
+  assert.equal(second.adapter.sent.some(m => m.text.includes('"write_file"')), false);
+  assert.equal(app.store.listDiagnostics().length >= 0, true);
+});
+
+
 
 

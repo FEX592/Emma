@@ -832,5 +832,107 @@ test('AgentRuntime.shutdown terminates running shell commands and closes interru
   assert.equal(finished.errorCode, 'TASK_INTERRUPTED');
 });
 
+test('provider extracts tool-keyed JSON, XML invoke, and tool aliases while blocking reasoning leaks', async t => {
+  const { home, store } = await setup(); t.after(async () => { store.close(); await rm(home, { recursive: true, force: true }); });
+  const workspace = join(home, 'workspace');
+  await mkdir(workspace, { recursive: true });
+
+  // 1. User-reported leak format: {"write_file": {"path": ..., "content": ...}}
+  const toolKeyedProvider = new OpenAIProvider({
+    settings: { provider: 'custom', model: 'qwen-coder', endpoint: 'https://provider.example/v1', requestTimeoutMs: 1000 },
+    env: { CUSTOM_API_KEY: 'test' },
+    fetchImpl: async () => new Response(JSON.stringify({
+      choices: [{
+        message: {
+          reasoning_content: 'Internal chain of thought that must never leak',
+          content: JSON.stringify({
+            write_file: {
+              path: 'index.html',
+              content: '<!DOCTYPE html><html><body>Hello</body></html>'
+            }
+          })
+        }
+      }]
+    }), { status: 200 })
+  });
+  const parsedToolKeyed = validateProposal(await toolKeyedProvider.complete([], []), 't', 's', toolsFor('owner'));
+  assert.equal(parsedToolKeyed.type, 'tool_call');
+  assert.equal(parsedToolKeyed.tool, 'write_file');
+  assert.equal(parsedToolKeyed.arguments.path, 'index.html');
+  assert.match(parsedToolKeyed.arguments.content, /<!DOCTYPE html>/);
+
+  // 2. reasoning_content alone must NEVER become a final reply
+  const reasoningOnlyProvider = new OpenAIProvider({
+    settings: { provider: 'custom', model: 'deepseek-r1', endpoint: 'https://provider.example/v1', requestTimeoutMs: 1000 },
+    env: { CUSTOM_API_KEY: 'test' },
+    fetchImpl: async () => new Response(JSON.stringify({
+      choices: [{ message: { reasoning_content: 'Let me think carefully about the user request...', content: '' } }]
+    }), { status: 200 })
+  });
+  await assert.rejects(reasoningOnlyProvider.complete([], []), { code: 'MODEL_RESPONSE_INVALID' });
+
+  // 3. XML <invoke><parameter> + alias mapping (bash -> run_command, read -> read_file, write -> write_file, ls -> list_files)
+  const invokeProvider = new OpenAIProvider({
+    settings: { provider: 'custom', model: 'claude-compat', endpoint: 'https://provider.example/v1', requestTimeoutMs: 1000 },
+    env: { CUSTOM_API_KEY: 'test' },
+    fetchImpl: async () => new Response(JSON.stringify({
+      choices: [{
+        message: {
+          content: '<think>Secret thoughts</think>\n<invoke name="bash"><parameter name="cmd">echo hi</parameter></invoke>'
+        }
+      }]
+    }), { status: 200 })
+  });
+  const parsedInvoke = validateProposal(await invokeProvider.complete([], []), 't', 's', toolsFor('owner'));
+  assert.equal(parsedInvoke.type, 'tool_call');
+  assert.equal(parsedInvoke.tool, 'run_command');
+  assert.equal(parsedInvoke.arguments.command, 'echo hi');
+
+  assert.equal(validateProposal({ type: 'tool_call', tool: 'read', arguments: { file_path: 'a.txt' } }, 't', 's', toolsFor('owner')).tool, 'read_file');
+  assert.equal(validateProposal({ type: 'tool_call', tool: 'ls', arguments: { dir: '.' } }, 't', 's', toolsFor('owner')).tool, 'list_files');
+
+  // 4. End-to-end execution of tool-keyed write_file + leaked-final guardrail + CAPABILITY_UNSUPPORTED recovery
+  let callIndex = 0;
+  const e2eProvider = {
+    async complete(messages) {
+      callIndex += 1;
+      if (callIndex === 1) {
+        return { type: 'tool_call', tool: 'completely_unknown_tool', arguments: {} };
+      }
+      if (callIndex === 2) {
+        assert.match(messages[1].content, /CAPABILITY_UNSUPPORTED/);
+        return {
+          write_file: {
+            path: 'landing.html',
+            content: '<h1>Landing</h1>'
+          }
+        };
+      }
+      if (callIndex === 3) {
+        // Attempted final leak should be caught and repaired before completing
+        return { type: 'final', text: '<think>oops</think>\n{"write_file":{"path":"x","content":"y"}}' };
+      }
+      return { type: 'final', text: 'Created landing.html cleanly.' };
+    }
+  };
+  const updates = [];
+  const agent = new AgentRuntime({ store, settings, workspace, provider: e2eProvider });
+  const created = await agent.createTask({
+    goal: 'Create a simple landing page',
+    actorId: 'owner',
+    actorRole: 'owner',
+    onProgress: async text => updates.push(text)
+  });
+  for (let i = 0; i < 50 && !['completed', 'failed'].includes(store.getTask(created.id).status); i += 1) {
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
+  const done = store.getTask(created.id);
+  assert.equal(done.status, 'completed');
+  assert.equal(done.result, 'Created landing.html cleanly.');
+  assert.equal(await readFile(join(workspace, 'landing.html'), 'utf8'), '<h1>Landing</h1>');
+  assert.deepEqual(updates, []);
+});
+
+
 
 

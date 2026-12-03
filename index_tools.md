@@ -54,13 +54,18 @@ Always check `Allowed tool names ONLY` in the task prompt before calling a tool:
 
 ### 4. WhatsApp Gateway & Access Control
 - **`whatsapp_operation`** — Interact with the live WhatsApp gateway (`apps/gateway/baileys.mjs`) without exposing the raw socket.
-  - Arguments: `{ operation: string (required), query?: string, limit?: integer (1-50), jid?: string, text?: string, mediaType?: "image"|"video"|"audio"|"document"|"sticker", path?: string, caption?: string, filename?: string, mimetype?: string, ptt?: boolean, gifPlayback?: boolean, asDocument?: boolean, mentions?: string[], socketArgs?: any[], numbers?: string[], participantAction?: string }`
-  - Convenience operations: `discover`, `send_text`, `send_media`, `send_file`, `find_group`, `list_groups`, `group_metadata`, `contact_lookup`, `profile_picture`, `group_participants`.
+  - Arguments: `{ operation: string (required), query?: string, limit?: integer (1-50), jid?: string, text?: string, mediaType?: "image"|"video"|"audio"|"document"|"sticker", path?: string, caption?: string, filename?: string, mimetype?: string, ptt?: boolean, gifPlayback?: boolean, asDocument?: boolean, mentions?: string[], messageId?: string, messageIds?: string[], quotedMessageId?: string, emoji?: string, fromMe?: boolean, participant?: string, groupAction?: "subject"|"description"|"setting"|"invite_code"|"revoke_invite"|"leave"|"ephemeral", subject?: string, description?: string, setting?: "announcement"|"not_announcement"|"locked"|"unlocked", duration?: integer, question?: string, options?: string[], selectableCount?: integer, latitude?: number, longitude?: number, name?: string, address?: string, state?: "available"|"unavailable"|"composing"|"recording"|"paused", socketArgs?: string[], numbers?: string[], participantAction?: "add"|"remove"|"promote"|"demote" }`
+  - Convenience operations:
+    - Messaging & interactions: `discover`, `send_text` (supports `quotedMessageId` & `mentions`), `send_media`, `send_file`, `react`, `edit_message`, `delete_message`, `mark_read`, `send_poll`, `send_location`, `send_presence`
+    - Groups & contacts: `find_group`, `list_groups`, `group_metadata`, `group_participants`, `group_update`, `contact_lookup`, `profile_picture`, `block_contact`, `unblock_contact`
+    - Generic fallback: any live `plogme` socket method name discovered via `discover`, passing arguments in `socketArgs` (objects/arrays can be passed as JSON strings).
   - Tip: To reply in the current chat, emit `{"type":"final","text":"..."}` directly instead of `whatsapp_operation(send_text)`. Use `discover` to see live callable socket methods.
 - **`manage_chat_access`** *(Owner-only)* — Inspect or update DM/group access policies, group reading mode (`random` | `tagged_only` | `continuous`), contact allow/block rules, and group mute/allow lists directly from WhatsApp.
   - Arguments: `{ action: "get"|"set_policy"|"allow_contact"|"block_contact"|"unblock_contact"|"allow_group"|"mute_group"|"unmute_group" (required), dmPolicy?: "all"|"allowlist"|"owners_only", groupPolicy?: "all"|"allowlist"|"disabled", groupReadMode?: "random"|"tagged_only"|"continuous", nonOwnerTools?: "chat"|"full", phoneNumber?: string, groupJid?: string }`
 
 ## Editing & Usage Rules
 - Always rely on observed tool outputs before claiming results.
+- Never paste raw tool-call JSON (such as `{"write_file":{...}}`), `<think>` tags, `<tool_call>` blocks, or internal scratchpad reasoning into user-facing text. Use native tool calling or `{"type":"tool_call","tool":"...","arguments":{...}}`.
 - Never emit a `final` reply promising to check or run something later when a tool above can run right now.
 - Record tool additions or parameter changes here so EMMA's system prompt stays synchronized with runtime capabilities.
+

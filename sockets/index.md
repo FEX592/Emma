@@ -8,7 +8,7 @@ Whenever socket adapters, pinned library versions, gateway operations, or socket
 
 | Socket / Area | Implementation & Library | Summary |
 |---|---|---|
-| WhatsApp (`sockets/bailey/`) | `apps/gateway/baileys.mjs` (`plogme@2.2.17`) | Live WhatsApp Web socket kept private inside the Node gateway. Exposed to EMMA strictly through the `whatsapp_operation` tool (`discover` for live socket methods, plus convenience operations for messaging, media/files, groups, contacts, presence, and participants). |
+| WhatsApp (`sockets/bailey/`) | `apps/gateway/baileys.mjs` (`plogme@2.2.17`) | Live WhatsApp Web socket kept private inside the Node gateway with an enforced outbound leak firewall. Exposed to EMMA strictly through `whatsapp_operation` (`discover`, `send_text` + quoted replies, `send_media`/`send_file`, `react`, `edit_message`, `delete_message`, `mark_read`, `send_poll`, `send_location`, `send_presence`, `find_group`, `list_groups`, `group_metadata`, `group_participants`, `group_update`, `contact_lookup`, `profile_picture`, `block_contact`, `unblock_contact`, and generic socket calls). |
 
 ## Reference Files Summary
 

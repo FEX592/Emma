@@ -384,3 +384,109 @@ test('baileys adapter handles post-pairing 515 restartRequired without error and
   await adapter.shutdown();
 });
 
+test('gateway supports reactions, edits, deletes, read receipts, polls, locations, presence, group updates, quoted replies, and blocks leaked tool output', async t => {
+  const received = [];
+  const sentOps = [];
+  const presenceOps = [];
+  const readOps = [];
+  const blockOps = [];
+  const groupOps = [];
+  const home = await mkdtemp(join(tmpdir(), 'emma-baileys-protocol-'));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const events = new Events();
+  const adapter = new BaileysAdapter({
+    home,
+    onMessage: m => received.push(m),
+    authStateLoader: async () => ({ state: { creds: { registered: true }, keys: {} }, saveCreds: async () => {} }),
+    socketFactory: () => ({
+      ev: events,
+      sendPresenceUpdate: async (state, jid) => { presenceOps.push({ state, jid }); },
+      readMessages: async keys => { readOps.push(keys); },
+      updateBlockStatus: async (jid, status) => { blockOps.push({ jid, status }); },
+      groupUpdateSubject: async (jid, subject) => { groupOps.push({ op: 'subject', jid, subject }); },
+      groupUpdateDescription: async (jid, desc) => { groupOps.push({ op: 'description', jid, desc }); },
+      groupSettingUpdate: async (jid, setting) => { groupOps.push({ op: 'setting', jid, setting }); },
+      groupInviteCode: async jid => `invite-${jid}`,
+      sendMessage: async (jid, content, options) => {
+        sentOps.push({ jid, content, options });
+        return { key: { id: `out-${sentOps.length}`, remoteJid: jid, fromMe: true }, message: content };
+      },
+      end() {}
+    })
+  });
+
+  await adapter.initialize();
+  adapter.status = 'paired';
+
+  const groupJid = '120363025246125486@g.us';
+  const inboundMsg = {
+    key: { remoteJid: groupJid, participant: '15551112222@s.whatsapp.net', id: 'in-99', fromMe: false },
+    message: { conversation: 'Hi EMMA' }
+  };
+  await adapter.handleMessages({ type: 'notify', messages: [inboundMsg] });
+  assert.equal(received.length, 1);
+
+  // Quoted reply uses cached WAMessage
+  await adapter.executeOperation({ operation: 'send_text', jid: groupJid, text: 'Replying directly', quotedMessageId: 'in-99' });
+  assert.equal(sentOps.at(-1).options.quoted.key.id, 'in-99');
+
+  // React, edit, delete, mark_read
+  await adapter.executeOperation({ operation: 'react', jid: groupJid, messageId: 'in-99', emoji: '🔥' });
+  assert.deepEqual(sentOps.at(-1).content.react.text, '🔥');
+  assert.equal(sentOps.at(-1).content.react.key.id, 'in-99');
+
+  await adapter.executeOperation({ operation: 'edit_message', jid: groupJid, messageId: 'out-1', text: 'Edited reply' });
+  assert.equal(sentOps.at(-1).content.text, 'Edited reply');
+  assert.equal(sentOps.at(-1).content.edit.id, 'out-1');
+
+  await adapter.executeOperation({ operation: 'delete_message', jid: groupJid, messageId: 'out-1' });
+  assert.equal(sentOps.at(-1).content.delete.id, 'out-1');
+
+  await adapter.executeOperation({ operation: 'mark_read', jid: groupJid, messageIds: ['in-99'] });
+  assert.equal(readOps[0][0].id, 'in-99');
+
+  // Poll, location, presence
+  await adapter.executeOperation({ operation: 'send_poll', jid: groupJid, question: 'Deploy tonight?', options: ['Yes', 'No'] });
+  assert.deepEqual(sentOps.at(-1).content.poll, { name: 'Deploy tonight?', values: ['Yes', 'No'], selectableCount: 1 });
+
+  await adapter.executeOperation({ operation: 'send_location', jid: groupJid, latitude: 6.5244, longitude: 3.3792, name: 'Lagos' });
+  assert.equal(sentOps.at(-1).content.location.degreesLatitude, 6.5244);
+
+  await adapter.executeOperation({ operation: 'send_presence', jid: groupJid, state: 'recording' });
+  assert.deepEqual(presenceOps.at(-1), { state: 'recording', jid: groupJid });
+
+  // Group update + block/unblock + JSON socketArgs
+  await adapter.executeOperation({ operation: 'group_update', jid: groupJid, groupAction: 'subject', subject: 'Build Crew' });
+  await adapter.executeOperation({ operation: 'group_update', jid: groupJid, groupAction: 'setting', setting: 'announcement' });
+  const inv = await adapter.executeOperation({ operation: 'group_update', jid: groupJid, groupAction: 'invite_code' });
+  assert.equal(inv.code, `invite-${groupJid}`);
+  assert.equal(groupOps.length, 2);
+
+  await adapter.executeOperation({ operation: 'block_contact', jid: '15559990000@s.whatsapp.net' });
+  await adapter.executeOperation({ operation: 'unblock_contact', jid: '15559990000@s.whatsapp.net' });
+  assert.deepEqual(blockOps, [
+    { jid: '15559990000@s.whatsapp.net', status: 'block' },
+    { jid: '15559990000@s.whatsapp.net', status: 'unblock' }
+  ]);
+
+  await adapter.executeOperation({ operation: 'sendMessage', socketArgs: [groupJid, JSON.stringify({ text: 'JSON string parsed' })] });
+  assert.equal(sentOps.at(-1).content.text, 'JSON string parsed');
+
+  // Outbound leak firewall rejects raw tool JSON and thinking tags at the socket boundary
+  await assert.rejects(
+    adapter.sendText(groupJid, JSON.stringify({ write_file: { path: '/index.html', content: '<h1>hi</h1>' } })),
+    { code: 'OUTBOUND_LEAK_BLOCKED' }
+  );
+  await assert.rejects(
+    adapter.executeOperation({ operation: 'sendMessage', socketArgs: [groupJid, JSON.stringify({ text: '<tool_call>{"name":"list_files"}</tool_call>' })] }),
+    { code: 'OUTBOUND_LEAK_BLOCKED' }
+  );
+  await assert.rejects(
+    adapter.sendText(groupJid, '<think>Internal planning only</think>'),
+    { code: 'OUTBOUND_LEAK_BLOCKED' }
+  );
+
+  await adapter.shutdown();
+});
+
+
