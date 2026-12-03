@@ -8,6 +8,11 @@ import {
   EMMA_CORE_TOOLS,
   TOOL_ALIASES,
   WHATSAPP_OPERATION_ALIASES,
+  STORE_WHATSAPP_OPERATIONS,
+  GATEWAY_CONVENIENCE_OPERATIONS,
+  SAFE_BAILEYS_SOCKET_METHODS,
+  SUPPORTED_WHATSAPP_OPERATIONS,
+  resolveSupportedWhatsAppOperation,
   PROPOSAL_TYPE_SET,
   normalizeToolKeyName,
   stripPrivateReasoning,
@@ -91,7 +96,7 @@ const FILE_TOOL_DEFINITIONS = [
   { name: 'write_file', description: 'Create or replace a UTF-8 text file anywhere inside the configured agent root (the entire sandbox filesystem `/` by default).', arguments: { type: 'object', required: ['path', 'content'], properties: { path: { type: 'string' }, content: { type: 'string' } } } },
   { name: 'run_command', description: 'Run any shell command directly as EMMA inside its existing dedicated Linux/proot environment. Use it to explore and operate that environment, manage packages/processes/services, run programs, and create or use scripts. No nested sandbox or command allowlist is applied. timeoutMs is optional; omit it for no timeout.', arguments: { type: 'object', required: ['command'], properties: { command: { type: 'string', minLength: 1 }, timeoutMs: { type: 'integer', minimum: 1 } } } }
 ];
-const WHATSAPP_TOOL = { name: 'whatsapp_operation', description: 'Use the live WhatsApp gateway through its flexible capability interface. Set operation to discover to list methods exposed by the installed connected socket, or call a discovered public operation with socketArgs. Convenience & protocol operations: send_text (supports mentions array, @Name tags, and optional quotedMessageId), send_media / send_file (sends ANY file type from path—images, videos, audio/ptt voice notes, stickers, PDFs, archives, documents, code—auto-detecting mediaType, mimetype, and fileName when omitted; optional quotedMessageId), react (react to a messageId with emoji or "" to remove), edit_message (edit bot text messageId), delete_message (delete messageId), mark_read (mark messageIds read), read_chat_history (read stored recent/unread messages in a chat and mark them read), set_reading_priority (set a chat reading priority: high, normal, low, or muted with optional reason), get_reading_priorities (inspect stored chat reading priorities and unread counts), send_poll (question/options/selectableCount), send_location (latitude/longitude/name/address), send_presence (available|unavailable|composing|recording|paused), find_group (query = group name, returns best matches by name), list_groups (names and sizes; optional query filter), group_metadata, group_update (subject|description|settings|invite_code|revoke_invite|leave|ephemeral), contact_lookup, profile_picture, group_participants, block_contact, unblock_contact. To reply to the current chat, emit plain text directly instead of calling send_text on the same chat. Refer to groups and people by name; never show raw WhatsApp IDs to the user unless they ask for one.', arguments: { type: 'object', required: ['operation'], properties: { operation: { type: 'string' }, query: { type: 'string', description: 'Group name or search text for find_group / list_groups.' }, limit: { type: 'integer', minimum: 1, maximum: 50 }, jid: { type: 'string' }, text: { type: 'string' }, messageId: { type: 'string', description: 'Target WhatsApp message key ID for react, edit_message, delete_message, or quoted reply.' }, messageIds: { type: 'array', items: { type: 'string' }, description: 'Message IDs for mark_read.' }, quotedMessageId: { type: 'string', description: 'Optional message ID to quote/reply to when sending text or media.' }, priority: { type: 'string', enum: ['high', 'normal', 'low', 'muted'], description: 'Reading priority for set_reading_priority.' }, reason: { type: 'string', description: 'Short explanation for set_reading_priority.' }, emoji: { type: 'string', description: 'Reaction emoji (empty string removes reaction).' }, fromMe: { type: 'boolean' }, participant: { type: 'string' }, mediaType: { type: 'string', description: 'Optional: image, video, audio, document, sticker (auto-detected from path if omitted).' }, path: { type: 'string' }, caption: { type: 'string' }, filename: { type: 'string' }, mimetype: { type: 'string' }, ptt: { type: 'boolean', description: 'Send audio as a voice note (push-to-talk).' }, gifPlayback: { type: 'boolean', description: 'Play video/gif as animated GIF.' }, asDocument: { type: 'boolean', description: 'Force sending media as a downloadable document.' }, mentions: { type: 'array', items: { type: 'string' }, description: 'Optional participant names, phone numbers, or JIDs to @tag in the message.' }, socketArgs: { type: 'array', items: { type: 'string' }, description: 'Positional arguments when invoking a discovered Baileys socket method.' }, numbers: { type: 'array', items: { type: 'string' } }, participantAction: { type: 'string' }, groupAction: { type: 'string', description: 'For group_update: subject, description, settings, invite_code, revoke_invite, leave, ephemeral.' }, subject: { type: 'string' }, description: { type: 'string' }, setting: { type: 'string' }, duration: { type: 'integer', minimum: 0 }, question: { type: 'string' }, options: { type: 'array', items: { type: 'string' } }, selectableCount: { type: 'integer', minimum: 1 }, latitude: { type: 'number' }, longitude: { type: 'number' }, name: { type: 'string' }, address: { type: 'string' }, state: { type: 'string' } } } };
+const WHATSAPP_TOOL = { name: 'whatsapp_operation', description: 'Use the live WhatsApp gateway through its strict allowlisted capability interface. You have full free will to use ANY supported operation listed in operation.enum (bot store operations, gateway convenience operations, and allowlisted safe Baileys/plogme socket methods); NEVER attempt or invent any unsupported operation or internal socket method (such as logout, end, requestPairingCode, sendNode, query). Set operation to discover to inspect live callable methods on the connected socket. Supported convenience & store operations: send_text (supports mentions array, @Name tags, and optional quotedMessageId), send_media / send_file (sends ANY file type from path—images, videos, audio/ptt voice notes, stickers, PDFs, archives, documents, code—auto-detecting mediaType, mimetype, and fileName when omitted; optional quotedMessageId), react (react to a messageId with emoji or "" to remove), edit_message (edit bot text messageId), delete_message (delete messageId), mark_read (mark messageIds read), read_chat_history (read stored recent/unread messages in a chat and mark them read), set_reading_priority (set a chat reading priority: high, normal, low, or muted with optional reason), get_reading_priorities (inspect stored chat reading priorities and unread counts), send_poll (question/options/selectableCount), send_location (latitude/longitude/name/address), send_presence (available|unavailable|composing|recording|paused), find_group (query = group name, returns best matches by name), list_groups (names and sizes; optional query filter), group_metadata, group_update (subject|description|setting|invite_code|revoke_invite|leave|ephemeral), contact_lookup, profile_picture, group_participants (add|remove|promote|demote), block_contact, unblock_contact. For allowlisted safe Baileys socket methods (such as chatModify, star, groupCreate, newsletterMetadata, communityMetadata, etc.), pass operation as the exact method name and positional args in socketArgs. To reply to the current chat, emit plain text directly instead of calling send_text on the same chat. Refer to groups and people by name; never show raw WhatsApp IDs to the user unless they ask for one.', arguments: { type: 'object', required: ['operation'], properties: { operation: { type: 'string', enum: [...SUPPORTED_WHATSAPP_OPERATIONS], description: 'Exact supported bot/gateway operation or allowlisted safe Baileys socket method.' }, query: { type: 'string', description: 'Group name or search text for find_group / list_groups.' }, limit: { type: 'integer', minimum: 1, maximum: 50 }, jid: { type: 'string' }, text: { type: 'string' }, messageId: { type: 'string', description: 'Target WhatsApp message key ID for react, edit_message, delete_message, or quoted reply.' }, messageIds: { type: 'array', items: { type: 'string' }, description: 'Message IDs for mark_read.' }, quotedMessageId: { type: 'string', description: 'Optional message ID to quote/reply to when sending text or media.' }, priority: { type: 'string', enum: ['high', 'normal', 'low', 'muted'], description: 'Reading priority for set_reading_priority.' }, reason: { type: 'string', description: 'Short explanation for set_reading_priority.' }, emoji: { type: 'string', description: 'Reaction emoji (empty string removes reaction).' }, fromMe: { type: 'boolean' }, participant: { type: 'string' }, mediaType: { type: 'string', enum: ['image', 'video', 'audio', 'document', 'sticker'], description: 'Optional: image, video, audio, document, sticker (auto-detected from path if omitted).' }, path: { type: 'string' }, caption: { type: 'string' }, filename: { type: 'string' }, mimetype: { type: 'string' }, ptt: { type: 'boolean', description: 'Send audio as a voice note (push-to-talk).' }, gifPlayback: { type: 'boolean', description: 'Play video/gif as animated GIF.' }, asDocument: { type: 'boolean', description: 'Force sending media as a downloadable document.' }, mentions: { type: 'array', items: { type: 'string' }, description: 'Optional participant names, phone numbers, or JIDs to @tag in the message.' }, socketArgs: { type: 'array', items: { type: 'string' }, description: 'Positional arguments when invoking an allowlisted safe Baileys socket method.' }, numbers: { type: 'array', items: { type: 'string' } }, participantAction: { type: 'string', enum: ['add', 'remove', 'promote', 'demote'], description: 'For group_participants: add, remove, promote, demote.' }, groupAction: { type: 'string', enum: ['subject', 'description', 'setting', 'invite_code', 'revoke_invite', 'leave', 'ephemeral'], description: 'For group_update: subject, description, setting, invite_code, revoke_invite, leave, ephemeral.' }, subject: { type: 'string' }, description: { type: 'string' }, setting: { type: 'string', enum: ['announcement', 'not_announcement', 'locked', 'unlocked'], description: 'For group_update with groupAction=setting.' }, duration: { type: 'integer', minimum: 0 }, question: { type: 'string' }, options: { type: 'array', items: { type: 'string' } }, selectableCount: { type: 'integer', minimum: 1 }, latitude: { type: 'number' }, longitude: { type: 'number' }, name: { type: 'string' }, address: { type: 'string' }, state: { type: 'string', enum: ['available', 'unavailable', 'composing', 'recording', 'paused'] } } } };
 const MEMORY_TOOLS = [
   { name: 'save_memory', description: 'Remember a durable, non-secret fact across future tasks. Use a short stable key in the form topic.detail (reuse the key to correct it). scope: actor (this person), chat (shared within this group or DM conversation), or global (shared across all chats; owners only). kind: preference (how they want things done), rule (a standing instruction), fact, person, project, lesson (something learned from a mistake). Set importance 1-5 (5 = must never forget) and pinned=true for standing preferences/rules. Avoid temporary details and credentials.', arguments: { type: 'object', required: ['key', 'content'], properties: { key: { type: 'string', minLength: 1, maxLength: 80 }, content: { type: 'string', minLength: 1, maxLength: 2000 }, scope: { type: 'string', enum: ['actor', 'chat', 'global'] }, kind: { type: 'string', enum: ['preference', 'rule', 'fact', 'person', 'project', 'lesson'] }, importance: { type: 'integer', minimum: 1, maximum: 5 }, pinned: { type: 'boolean' } } } },
   { name: 'search_memory', description: 'Retrieve saved memories across actor, shared chat, and global scopes; an empty query lists the most important and recent, otherwise search by words. Optional kind and scope filters.', arguments: { type: 'object', properties: { query: { type: 'string', maxLength: 200 }, kind: { type: 'string', enum: ['preference', 'rule', 'fact', 'person', 'project', 'lesson'] }, scope: { type: 'string', enum: ['actor', 'chat', 'global'] } } } },
@@ -289,6 +294,13 @@ function resolveRequestedTool(rawName, rawArgs, availableTools = TOOL_DEFINITION
         resolvedArgs: normalizeToolArguments('whatsapp_operation', { operation: mappedOp, ...(baseArgs || {}) }, opLower)
       };
     }
+    const supportedDirect = resolveSupportedWhatsAppOperation(opCandidate);
+    if (supportedDirect.ok) {
+      return {
+        toolName: 'whatsapp_operation',
+        resolvedArgs: normalizeToolArguments('whatsapp_operation', { operation: supportedDirect.operation, ...(baseArgs || {}) }, opLower)
+      };
+    }
     if ((opLower === 'whatsapp' || opLower === 'wa') && baseArgs && typeof baseArgs.operation === 'string') {
       return {
         toolName: 'whatsapp_operation',
@@ -352,6 +364,58 @@ function normalizeToolCallFields(value) {
   return { toolName, rawArgs, inferredType: actionIsProposalType ? rawAction.toLowerCase() : '' };
 }
 
+const PROPOSAL_WRAPPER_TYPE_MAP = {
+  emit_proposal: '',
+  final: 'final',
+  final_answer: 'final',
+  answer: 'final',
+  response: 'final',
+  complete: 'final',
+  completed: 'final',
+  reply: 'final',
+  message: 'final',
+  assistant: 'final',
+  text: 'final',
+  output: 'final',
+  done: 'final',
+  clarification: 'clarification',
+  question: 'clarification',
+  clarify: 'clarification',
+  ask: 'clarification',
+  progress: 'progress',
+  status: 'progress',
+  update: 'progress',
+  plan_review: 'plan_review',
+  plan: 'plan_review',
+  no_reply: 'no_reply',
+  noreply: 'no_reply',
+  'no-reply': 'no_reply',
+  silent: 'no_reply',
+  quiet: 'no_reply',
+  ignore: 'no_reply',
+  watch: 'no_reply',
+  pass: 'no_reply',
+  skip: 'no_reply'
+};
+
+function unwrapProposalToolCall(toolName, rawArgs, fallbackIntent = '') {
+  const key = normalizeToolKeyName(toolName).toLowerCase();
+  if (!key || !(key in PROPOSAL_WRAPPER_TYPE_MAP)) return null;
+  const mappedType = PROPOSAL_WRAPPER_TYPE_MAP[key];
+  const obj = rawArgs && typeof rawArgs === 'object' && !Array.isArray(rawArgs)
+    ? { ...rawArgs }
+    : (typeof rawArgs === 'string' && rawArgs.trim() ? { text: rawArgs.trim() } : {});
+  if (key === 'emit_proposal') {
+    if (!obj.type && fallbackIntent) obj.intent = fallbackIntent;
+    return obj;
+  }
+  return {
+    ...obj,
+    type: mappedType,
+    ...(fallbackIntent && !obj.intent ? { intent: fallbackIntent } : {})
+  };
+}
+
 function looksLikeProposalObject(value) {
   if (!value || typeof value !== 'object') return false;
   if (Array.isArray(value)) return value.length > 0 && value.every(item => looksLikeProposalObject(item));
@@ -366,7 +430,137 @@ function looksLikeProposalObject(value) {
   return Boolean(proposalText(value));
 }
 
-export function validateProposal(rawValue, taskId, stepId, availableTools = TOOL_DEFINITIONS) {
+const VALID_WHATSAPP_PRIORITIES = new Set(['high', 'normal', 'low', 'muted']);
+const VALID_WHATSAPP_MEDIA_TYPES = new Set(['image', 'video', 'audio', 'document', 'sticker']);
+const VALID_PARTICIPANT_ACTIONS = new Set(['add', 'remove', 'promote', 'demote']);
+const VALID_GROUP_UPDATE_ACTIONS = new Set(['subject', 'description', 'setting', 'invite_code', 'revoke_invite', 'leave', 'ephemeral']);
+const VALID_GROUP_SETTINGS = new Set(['announcement', 'not_announcement', 'locked', 'unlocked']);
+const VALID_PRESENCE_STATES = new Set(['available', 'unavailable', 'composing', 'recording', 'paused']);
+const VALID_DIAGNOSE_SCOPES = new Set(['recent_failures', 'task', 'system']);
+const VALID_REPAIR_ACTIONS = new Set(['reconnect_whatsapp', 'dedupe_memory', 'close_stuck_tasks']);
+const VALID_CHAT_ACCESS_ACTIONS = new Set(['get', 'set_policy', 'allow_contact', 'block_contact', 'unblock_contact', 'allow_group', 'mute_group', 'unmute_group']);
+const VALID_DM_POLICIES = new Set(['all', 'allowlist', 'owners_only']);
+const VALID_GROUP_POLICIES = new Set(['all', 'allowlist', 'disabled']);
+const VALID_GROUP_READ_MODES = new Set(['adaptive', 'random', 'tagged_only', 'continuous']);
+const VALID_NON_OWNER_TOOLS = new Set(['chat', 'full']);
+const VALID_MEMORY_SCOPES = new Set(['actor', 'chat', 'global']);
+const VALID_MEMORY_KINDS = new Set(['preference', 'rule', 'fact', 'person', 'project', 'lesson']);
+
+function validateStrictToolArguments(toolName, rawArgs, { liveWhatsappCapabilities = null, fromExecute = false } = {}) {
+  const args = rawArgs && typeof rawArgs === 'object' && !Array.isArray(rawArgs) ? { ...rawArgs } : {};
+  if (toolName === 'whatsapp_operation') {
+    const check = resolveSupportedWhatsAppOperation(args.operation, liveWhatsappCapabilities);
+    if (!check.ok) {
+      const badOp = String(args.operation || '(missing)');
+      throw new AgentError(
+        fromExecute ? 'WHATSAPP_OPERATION_UNSUPPORTED' : 'CAPABILITY_UNSUPPORTED',
+        `WhatsApp operation "${badOp}" is not supported by EMMA or Baileys. Never attempt unsupported operations.`,
+        false,
+        { tool: `whatsapp_operation.${badOp}`, operation: badOp, reason: check.reason }
+      );
+    }
+    args.operation = check.operation;
+    if (args.priority !== undefined) {
+      const p = String(args.priority).trim().toLowerCase();
+      if (!VALID_WHATSAPP_PRIORITIES.has(p)) {
+        throw new AgentError('MODEL_PROPOSAL_INVALID', `Unsupported priority "${args.priority}". Use one of: high, normal, low, muted.`);
+      }
+      args.priority = p;
+    }
+    if (args.mediaType !== undefined && args.mediaType !== '') {
+      const mt = String(args.mediaType).trim().toLowerCase();
+      if (!VALID_WHATSAPP_MEDIA_TYPES.has(mt)) {
+        throw new AgentError('CAPABILITY_UNSUPPORTED', `Unsupported mediaType "${args.mediaType}". Supported media types are: image, video, audio, document, sticker.`, false, { tool: 'whatsapp_operation.send_media' });
+      }
+      args.mediaType = mt;
+    }
+    if (args.participantAction !== undefined || args.operation === 'group_participants') {
+      const pa = String(args.participantAction || '').trim().toLowerCase();
+      if (!VALID_PARTICIPANT_ACTIONS.has(pa)) {
+        throw new AgentError('CAPABILITY_UNSUPPORTED', `Unsupported participantAction "${args.participantAction || '(missing)'}". Valid actions are: add, remove, promote, demote.`, false, { tool: 'whatsapp_operation.group_participants' });
+      }
+      args.participantAction = pa;
+    }
+    if (args.groupAction !== undefined || args.operation === 'group_update') {
+      const rawAct = String(args.groupAction || '').trim().toLowerCase();
+      const normalizedAct = rawAct === 'settings' ? 'setting' : rawAct;
+      if (!VALID_GROUP_UPDATE_ACTIONS.has(normalizedAct)) {
+        throw new AgentError('CAPABILITY_UNSUPPORTED', `Unsupported groupAction "${args.groupAction || '(missing)'}". Valid actions are: subject, description, setting, invite_code, revoke_invite, leave, ephemeral.`, false, { tool: 'whatsapp_operation.group_update' });
+      }
+      args.groupAction = normalizedAct;
+      if (normalizedAct === 'setting') {
+        const settingVal = String(args.setting || '').trim().toLowerCase();
+        if (!VALID_GROUP_SETTINGS.has(settingVal)) {
+          throw new AgentError('MODEL_PROPOSAL_INVALID', `Unsupported group setting "${args.setting || '(missing)'}". Valid settings are: announcement, not_announcement, locked, unlocked.`);
+        }
+        args.setting = settingVal;
+      }
+    }
+    if (args.setting !== undefined && args.groupAction !== 'setting') {
+      const settingVal = String(args.setting).trim().toLowerCase();
+      if (!VALID_GROUP_SETTINGS.has(settingVal)) {
+        throw new AgentError('MODEL_PROPOSAL_INVALID', `Unsupported group setting "${args.setting}". Valid settings are: announcement, not_announcement, locked, unlocked.`);
+      }
+      args.setting = settingVal;
+    }
+    if (args.state !== undefined) {
+      const st = String(args.state).trim().toLowerCase();
+      if (!VALID_PRESENCE_STATES.has(st)) {
+        throw new AgentError('MODEL_PROPOSAL_INVALID', `Unsupported presence state "${args.state}". Valid states are: available, unavailable, composing, recording, paused.`);
+      }
+      args.state = st;
+    }
+    if (args.socketArgs !== undefined && !Array.isArray(args.socketArgs)) {
+      throw new AgentError('MODEL_PROPOSAL_INVALID', 'whatsapp_operation.socketArgs must be an array.');
+    }
+    return args;
+  }
+  if (toolName === 'diagnose') {
+    const scope = String(args.scope || '').trim();
+    if (!VALID_DIAGNOSE_SCOPES.has(scope)) {
+      throw new AgentError('CAPABILITY_UNSUPPORTED', `Unsupported diagnose scope "${scope || '(missing)'}". Valid scopes are: recent_failures, task, system.`, false, { tool: 'diagnose' });
+    }
+    return args;
+  }
+  if (toolName === 'repair') {
+    const action = String(args.action || '').trim();
+    if (!VALID_REPAIR_ACTIONS.has(action)) {
+      throw new AgentError('CAPABILITY_UNSUPPORTED', `Unsupported repair action "${action || '(missing)'}". Valid actions are: reconnect_whatsapp, dedupe_memory, close_stuck_tasks.`, false, { tool: 'repair' });
+    }
+    return args;
+  }
+  if (toolName === 'manage_chat_access') {
+    const action = String(args.action || '').trim();
+    if (!VALID_CHAT_ACCESS_ACTIONS.has(action)) {
+      throw new AgentError('CAPABILITY_UNSUPPORTED', `Unsupported manage_chat_access action "${action || '(missing)'}". Valid actions are: get, set_policy, allow_contact, block_contact, unblock_contact, allow_group, mute_group, unmute_group.`, false, { tool: 'manage_chat_access' });
+    }
+    if (args.dmPolicy !== undefined && !VALID_DM_POLICIES.has(args.dmPolicy)) {
+      throw new AgentError('MODEL_PROPOSAL_INVALID', `Unsupported dmPolicy "${args.dmPolicy}".`);
+    }
+    if (args.groupPolicy !== undefined && !VALID_GROUP_POLICIES.has(args.groupPolicy)) {
+      throw new AgentError('MODEL_PROPOSAL_INVALID', `Unsupported groupPolicy "${args.groupPolicy}".`);
+    }
+    if (args.groupReadMode !== undefined && !VALID_GROUP_READ_MODES.has(args.groupReadMode)) {
+      throw new AgentError('MODEL_PROPOSAL_INVALID', `Unsupported groupReadMode "${args.groupReadMode}".`);
+    }
+    if (args.nonOwnerTools !== undefined && !VALID_NON_OWNER_TOOLS.has(args.nonOwnerTools)) {
+      throw new AgentError('MODEL_PROPOSAL_INVALID', `Unsupported nonOwnerTools "${args.nonOwnerTools}".`);
+    }
+    return args;
+  }
+  if (toolName === 'save_memory' || toolName === 'search_memory' || toolName === 'delete_memory') {
+    if (args.scope !== undefined && !VALID_MEMORY_SCOPES.has(args.scope)) {
+      throw new AgentError('MODEL_PROPOSAL_INVALID', `Unsupported memory scope "${args.scope}". Valid scopes: actor, chat, global.`);
+    }
+    if (args.kind !== undefined && (toolName === 'save_memory' || toolName === 'search_memory') && !VALID_MEMORY_KINDS.has(args.kind)) {
+      throw new AgentError('MODEL_PROPOSAL_INVALID', `Unsupported memory kind "${args.kind}". Valid kinds: preference, rule, fact, person, project, lesson.`);
+    }
+    return args;
+  }
+  return args;
+}
+
+export function validateProposal(rawValue, taskId, stepId, availableTools = TOOL_DEFINITIONS, options = {}) {
   const value = unwrapProposalContainer(rawValue);
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new AgentError('MODEL_PROPOSAL_INVALID', 'Model returned an invalid proposal.');
   const rawBatch = value.type === 'tool_calls' && Array.isArray(value.calls)
@@ -376,12 +570,12 @@ export function validateProposal(rawValue, taskId, stepId, availableTools = TOOL
     if (rawBatch.length === 0) throw new AgentError('MODEL_PROPOSAL_INVALID', 'Model tool_calls list cannot be empty.');
     if (rawBatch.length === 1) {
       const normalized = parseToolCallObject(rawBatch[0]) || rawBatch[0];
-      return validateProposal(normalized, taskId, stepId, availableTools);
+      return validateProposal(normalized, taskId, stepId, availableTools, options);
     }
     const calls = [];
     for (const item of rawBatch.slice(0, 8)) {
       const normalized = item?.type === 'tool_call' ? item : (parseToolCallObject(item) || item);
-      calls.push(validateProposal(normalized, taskId, stepId, availableTools));
+      calls.push(validateProposal(normalized, taskId, stepId, availableTools, options));
     }
     return {
       taskId,
@@ -430,19 +624,27 @@ export function validateProposal(rawValue, taskId, stepId, availableTools = TOOL
     proposal.text = text.slice(0, 320);
   }
   if (type === 'tool_call') {
+    const unwrappedProposal = unwrapProposalToolCall(toolName, rawArgs, proposal.intent);
+    if (unwrappedProposal) {
+      return validateProposal(unwrappedProposal, taskId, stepId, availableTools, options);
+    }
     const resolved = resolveRequestedTool(toolName, rawArgs, availableTools);
     const allowedNames = availableTools.map(tool => tool.name);
     if (!resolved.toolName || !allowedNames.includes(resolved.toolName)) {
       throw new AgentError(
         'CAPABILITY_UNSUPPORTED',
-        `Tool "${toolName || '(missing)'}" is not available. Valid tools are: ${allowedNames.join(', ')}.`,
+        `Tool "${toolName || '(missing)'}" is not supported or allowed. Valid tools are: ${allowedNames.join(', ')}.`,
         false,
         { tool: toolName || 'unknown', availableTools: allowedNames.join(', ') }
       );
     }
     const finalArgs = resolved.resolvedArgs ?? rawArgs;
     if (!finalArgs || typeof finalArgs !== 'object' || Array.isArray(finalArgs)) throw new AgentError('MODEL_PROPOSAL_INVALID', 'Tool arguments must be an object.');
-    proposal.tool = resolved.toolName; proposal.arguments = finalArgs;
+    proposal.tool = resolved.toolName;
+    proposal.arguments = validateStrictToolArguments(resolved.toolName, finalArgs, {
+      liveWhatsappCapabilities: options?.liveWhatsappCapabilities || null,
+      fromExecute: false
+    });
   }
   if (type === 'plan_review') {
     if (!Array.isArray(value.steps) || value.steps.length < 1) throw new AgentError('MODEL_PROPOSAL_INVALID', 'A plan must contain at least one step.');
@@ -737,20 +939,33 @@ export async function executeTool(name, args, { workspace, store, taskId, actorI
   const definition = TOOL_DEFINITIONS.find(tool => tool.name === name);
   if (!definition) throw new AgentError('CAPABILITY_UNSUPPORTED', `Tool ${name} is not available.`);
   if (name === 'manage_chat_access') return manageChatAccess(args, { store, taskId, actorRole, conversationId });
+  if (actorRole !== undefined) {
+    const chatAccess = validateChatAccess(store?.getSetting?.('whatsapp.chatAccess') || DEFAULT_CHAT_ACCESS);
+    const allowedForRole = toolsFor(actorRole, { nonOwnerTools: chatAccess.nonOwnerTools });
+    if (!allowedForRole.some(tool => tool.name === name)) {
+      throw new AgentError('ACCESS_DENIED', `Tool "${name}" is not allowed for role ${actorRole}.`, false, { tool: name, actorRole });
+    }
+  }
+  const liveWhatsappCapabilities = (
+    name === 'whatsapp_operation'
+    && typeof gateway?.capabilities === 'function'
+    && gateway?.state?.()?.state === 'paired'
+  ) ? new Set(gateway.capabilities()) : null;
+  const validatedArgs = validateStrictToolArguments(name, args, { liveWhatsappCapabilities, fromExecute: true });
   if (name === 'save_memory') {
-    if (typeof args.key !== 'string' || !args.key.trim() || args.key.length > 80 || typeof args.content !== 'string' || !args.content.trim() || args.content.length > 2000) throw new AgentError('MEMORY_INPUT_INVALID', 'Provide a short memory key and non-empty content up to 2,000 characters.');
-    if (/\b(password|api[_ -]?key|access[_ -]?token|refresh[_ -]?token|secret|private key)\b/i.test(`${args.key} ${args.content}`)) throw new AgentError('MEMORY_SECRET_DENIED', 'Credentials and secrets must not be saved to agent memory.');
-    const scope = args.scope || 'actor';
+    if (typeof validatedArgs.key !== 'string' || !validatedArgs.key.trim() || validatedArgs.key.length > 80 || typeof validatedArgs.content !== 'string' || !validatedArgs.content.trim() || validatedArgs.content.length > 2000) throw new AgentError('MEMORY_INPUT_INVALID', 'Provide a short memory key and non-empty content up to 2,000 characters.');
+    if (/\b(password|api[_ -]?key|access[_ -]?token|refresh[_ -]?token|secret|private key)\b/i.test(`${validatedArgs.key} ${validatedArgs.content}`)) throw new AgentError('MEMORY_SECRET_DENIED', 'Credentials and secrets must not be saved to agent memory.');
+    const scope = validatedArgs.scope || 'actor';
     if (scope === 'global' && !['owner', 'local-owner'].includes(actorRole)) throw new AgentError('ACCESS_DENIED', 'Only configured owners can save global shared memories.');
-    const saved = store.saveMemory(actorId || 'local-owner', args.key, args.content, { kind: args.kind, importance: args.importance, pinned: Boolean(args.pinned), source: 'agent', scope, conversationId });
+    const saved = store.saveMemory(actorId || 'local-owner', validatedArgs.key, validatedArgs.content, { kind: validatedArgs.kind, importance: validatedArgs.importance, pinned: Boolean(validatedArgs.pinned), source: 'agent', scope, conversationId });
     return { saved: true, ...saved };
   }
-  if (name === 'search_memory') return { memories: store.searchMemory(actorId || 'local-owner', args.query || '', { kind: args.kind || null, scope: args.scope || null, conversationId, touch: true }).map(({ key, content, kind, importance, pinned, scope, updatedAt }) => ({ key, content, kind, importance, pinned, scope, updatedAt })) };
-  if (name === 'diagnose') return diagnose(args, { store, gateway, settings, env });
-  if (name === 'repair') return repair(args, { store, gateway, actorId });
-  if (name === 'search_episodes') return { episodes: store.searchEpisodes(actorId || 'local-owner', args.query || '', 8, conversationId) };
+  if (name === 'search_memory') return { memories: store.searchMemory(actorId || 'local-owner', validatedArgs.query || '', { kind: validatedArgs.kind || null, scope: validatedArgs.scope || null, conversationId, touch: true }).map(({ key, content, kind, importance, pinned, scope, updatedAt }) => ({ key, content, kind, importance, pinned, scope, updatedAt })) };
+  if (name === 'diagnose') return diagnose(validatedArgs, { store, gateway, settings, env });
+  if (name === 'repair') return repair(validatedArgs, { store, gateway, actorId });
+  if (name === 'search_episodes') return { episodes: store.searchEpisodes(actorId || 'local-owner', validatedArgs.query || '', 8, conversationId) };
   if (name === 'whatsapp_operation') {
-    const operationArgs = { ...args };
+    const operationArgs = { ...validatedArgs };
     const op = String(operationArgs.operation || '').trim();
     if (op === 'get_reading_priorities') {
       const cap = Number.isInteger(operationArgs.limit) ? Math.max(1, Math.min(100, operationArgs.limit)) : 30;
@@ -911,25 +1126,28 @@ export class OpenAIProvider {
           if (!response.ok || payload?.error) throw buildProviderHttpError(response, payload, target, base);
           const contentBlocks = Array.isArray(payload.content) ? payload.content : [];
           const toolUses = contentBlocks.filter(x => x?.type === 'tool_use' && x.name);
-          if (toolUses.length === 1) {
-            return {
-              type: 'tool_call',
-              tool: toolUses[0].name,
-              arguments: toolUses[0].input && typeof toolUses[0].input === 'object' && !Array.isArray(toolUses[0].input) ? toolUses[0].input : {}
-            };
+          const inlineText = contentBlocks.filter(x => x?.type === 'text' && typeof x.text === 'string').map(x => x.text).join('\n').trim() || '';
+          const mappedToolUses = toolUses.map(block => {
+            const inputObj = block.input && typeof block.input === 'object' && !Array.isArray(block.input) ? block.input : {};
+            const unwrapped = unwrapProposalToolCall(block.name, inputObj);
+            if (unwrapped) {
+              if ((unwrapped.type === 'final' || unwrapped.type === 'clarification') && !proposalText(unwrapped) && inlineText) {
+                return { ...unwrapped, text: inlineText };
+              }
+              return unwrapped;
+            }
+            return { type: 'tool_call', tool: block.name, arguments: inputObj };
+          });
+          if (mappedToolUses.length === 1) {
+            return mappedToolUses[0];
           }
-          if (toolUses.length > 1) {
-            return {
-              type: 'tool_calls',
-              calls: toolUses.map(block => ({
-                type: 'tool_call',
-                tool: block.name,
-                arguments: block.input && typeof block.input === 'object' && !Array.isArray(block.input) ? block.input : {}
-              }))
-            };
+          if (mappedToolUses.length > 1) {
+            const realToolCalls = mappedToolUses.filter(item => item.type === 'tool_call');
+            if (realToolCalls.length > 1) return { type: 'tool_calls', calls: realToolCalls };
+            if (realToolCalls.length === 1) return realToolCalls[0];
+            return mappedToolUses[0];
           }
-          const text = contentBlocks.filter(x => x?.type === 'text' && typeof x.text === 'string').map(x => x.text).join('\n').trim() || '';
-          return parseProposalText(text);
+          return parseProposalText(inlineText);
         }
 
         let includeTools = Boolean(tools?.length);
@@ -1204,12 +1422,14 @@ function parseToolArguments(argumentsValue) {
 function parseToolCallObject(call) {
   if (!call || typeof call !== 'object') return null;
   const keyed = extractToolKeyedCall(call);
-  if (keyed) return { type: 'tool_call', tool: keyed.toolName, arguments: keyed.rawArgs };
+  if (keyed) return unwrapProposalToolCall(keyed.toolName, keyed.rawArgs) || { type: 'tool_call', tool: keyed.toolName, arguments: keyed.rawArgs };
   const name = call?.function?.name || call?.name || call?.tool_name || call?.tool;
   const argsRaw = call?.function?.arguments ?? call?.arguments ?? call?.args ?? call?.parameters ?? call?.tool_input ?? call?.input;
   if (!name && argsRaw === undefined) return null;
   const parsed = parseToolArguments(argsRaw);
-  if (name && name !== 'emit_proposal') {
+  if (name) {
+    const unwrapped = unwrapProposalToolCall(name, parsed);
+    if (unwrapped) return unwrapped;
     if (parsed && typeof parsed === 'object' && parsed.tool === name && parsed.arguments && typeof parsed.arguments === 'object') {
       return { type: 'tool_call', tool: name, arguments: parsed.arguments };
     }
@@ -1244,17 +1464,31 @@ function extractOpenAIMessage(payload) {
 
 function parseOpenAIProposal(payload) {
   const { message, fallbackText } = extractOpenAIMessage(payload);
+  const inlineContent = normalizeContent(message.content) || normalizeContent(fallbackText);
   if (Array.isArray(message.tool_calls) && message.tool_calls.length > 1) {
     const parsedCalls = message.tool_calls.map(tc => parseToolCallObject(tc)).filter(Boolean);
-    if (parsedCalls.length > 1 && parsedCalls.every(call => call.type === 'tool_call')) {
-      return { type: 'tool_calls', calls: parsedCalls };
+    const realToolCalls = parsedCalls.filter(call => call.type === 'tool_call');
+    if (realToolCalls.length > 1) {
+      return { type: 'tool_calls', calls: realToolCalls };
     }
-    if (parsedCalls.length > 0) return parsedCalls[0];
+    if (realToolCalls.length === 1) return realToolCalls[0];
+    if (parsedCalls.length > 0) {
+      const first = parsedCalls[0];
+      if ((first.type === 'final' || first.type === 'clarification') && !proposalText(first) && inlineContent) {
+        return { ...first, text: inlineContent };
+      }
+      return first;
+    }
   }
   const call = Array.isArray(message.tool_calls) ? message.tool_calls[0] : message.function_call ? { function: message.function_call } : null;
   if (call) {
     const parsedCall = parseToolCallObject(call);
-    if (parsedCall) return parsedCall;
+    if (parsedCall) {
+      if ((parsedCall.type === 'final' || parsedCall.type === 'clarification') && !proposalText(parsedCall) && inlineContent) {
+        return { ...parsedCall, text: inlineContent };
+      }
+      return parsedCall;
+    }
   }
   // Never emit raw reasoning_content/reasoning fields as user-facing chat text; only extract structured tool calls if present.
   const primaryCandidates = [message.content, fallbackText, message.refusal];
@@ -1393,7 +1627,7 @@ function promptForTask(task, context, tools) {
     error: att.error || undefined
   }));
   const toolGuidance = toolSet.has('read_file') || toolSet.has('whatsapp_operation')
-    ? `- Use native tool calling (or {"type":"tool_call","tool":"<exact name from Allowed tool names>","arguments":{...}} only if native tool calling is unavailable) to inspect files (list_files with recursive=true, read_file with startLine/endLine), edit files, run_command, query memories/episodes, diagnose failures, manage_chat_access, or use whatsapp_operation (pass find_group, list_groups, send_text, send_media, react, edit_message, delete_message, mark_read, read_chat_history, set_reading_priority, get_reading_priorities, send_poll, send_location, group_metadata, group_update, contact_lookup, discover inside "arguments.operation", never as top-level tool names). Use tools iteratively and ground every claim in observed results.`
+    ? `- FREE WILL WITHIN STRICT SUPPORTED BOUNDARIES: You have full autonomy to freely choose and combine ANY supported tool in Allowed tool names ONLY (${allowedNames.join(', ')}) and ANY supported operation inside whatsapp_operation (${[...STORE_WHATSAPP_OPERATIONS, ...GATEWAY_CONVENIENCE_OPERATIONS].join(', ')}, plus allowlisted safe Baileys socket methods in whatsapp_operation.operation enum / discover). NEVER attempt, guess, or invoke any unsupported tool, unlisted whatsapp_operation, or internal socket method (such as logout, end, requestPairingCode, sendNode, query). Pass WhatsApp operations inside whatsapp_operation.arguments.operation—never as top-level tool names. Use tools iteratively and ground every claim in observed results.`
     : `- IMPORTANT: For this sender/chat, ONLY these tools are enabled: ${allowedNames.join(', ')}. Do NOT call file, shell, WhatsApp, diagnostic, or access-control tools; if the request needs restricted system tools, explain the limitation in character or answer helpfully with plain reply text.`;
   return `Task goal: ${task.goal}
 Current date/time: ${now.toISOString()} (${timeZone})
@@ -1414,11 +1648,11 @@ Observed context and prior tool results: ${JSON.stringify(observed)}
 Personality & voice requirement (ALWAYS active):
 - Sound 100% naturally like a snarky, very sassy teenage anime girl in EVERY single response, update, clarification, refusal, or error — sharp-tongued, expressive, teasing, dramatic yet totally competent and natural. Never slip into stiff corporate robot language, while keeping every factual claim, calculation, and path strictly grounded in tool results.
 Strict output discipline (NEVER leak internal thoughts or tool JSON to WhatsApp):
-- When invoking a tool, use the native tool/function calling interface cleanly. NEVER write raw tool JSON (like {"write_file":{...}} or {"type":"tool_call",...}), XML <tool_call> tags, <think> reasoning tags, or "Thought:/Action:" narration into message text.
+- When invoking a real tool, use the native tool/function calling interface cleanly with one of Allowed tool names ONLY. NEVER call "final", "no_reply", "clarification", or "progress" as a tool/function name, and NEVER write raw tool JSON (like {"write_file":{...}} or {"type":"tool_call",...}), XML <tool_call> tags, <think> reasoning tags, or "Thought:/Action:" narration into message text.
 - Targeted replies: When answering a specific person in a chat/group, tag them with @Name / "mentions":["Name"] and/or include "quotedMessageId":"<messageId>" (e.g. from Trigger message ID or Shared conversation transcript) in {"type":"final","text":"...","mentions":["Name"],"quotedMessageId":"..."} or in whatsapp_operation(send_text).
-- When finished, reply directly to the current chat with clean human message text (or {"type":"final","text":"...","mentions":["Name"],"quotedMessageId":"..."} when using structured JSON) — never promise to check/run something later when a tool can run right now. Do NOT also call whatsapp_operation(send_text) to the current chat, and NEVER output meta-narration like "... has been sent successfully".
-- To stay quiet and watch (casual banter/reactions, @other mentions, or after already sending to this chat via whatsapp_operation), return {"type":"no_reply"}.
-- Emit {"type":"progress","text":"..."} for genuine concise user-facing milestones during multi-step tasks (keeping your sassy teenage anime girl voice; never internal reasoning or tool JSON).
+- When finished, reply directly as plain assistant message text (or {"type":"final","text":"...","mentions":["Name"],"quotedMessageId":"..."} as JSON message text, never a tool call) — never promise to check/run something later when a tool can run right now. Do NOT also call whatsapp_operation(send_text) to the current chat, and NEVER output meta-narration like "... has been sent successfully".
+- To stay quiet and watch (casual banter/reactions, @other mentions, or after already sending to this chat via whatsapp_operation), return {"type":"no_reply"} as message text.
+- Emit {"type":"progress","text":"..."} as message text for genuine concise user-facing milestones during multi-step tasks (keeping your sassy teenage anime girl voice; never internal reasoning or tool JSON).
 ${toolGuidance}
 - Refer to index_tools.md, skills/index.md, and sockets/index.md in the system prompt for tool arguments, workflows, and socket details. Never echo raw WhatsApp IDs or numeric @digits handles in replies.`;
 }
@@ -1429,7 +1663,7 @@ function runtimeSystemPrompt(root, tools = null) {
   const sockets = preloadMarkdown('sockets/', root);
   const toolSection = toolIndex ? `\n\n## Preloaded tool index (index_tools.md)\n${toolIndex}` : '';
   const activeToolsSection = Array.isArray(tools)
-    ? `\n\n## Active callable tools for this task (${tools.length})\nCall ONLY these exact top-level tool names: ${tools.map(t => t.name).join(', ') || '(none)'}. Never invoke sub-operations (like find_group, list_groups, send_text, sendMessage), skill names, or markdown filenames directly as top-level tools. NEVER leak raw JSON tool calls or private thinking into replies.`
+    ? `\n\n## Active callable tools for this task (${tools.length})\nCall ONLY these exact top-level tool names: ${tools.map(t => t.name).join(', ') || '(none)'}. You have full freedom to use any of these allowed tools and any supported whatsapp_operation listed in index_tools.md / whatsapp_operation.operation. NEVER call "final", "no_reply", "clarification", or "progress" as tool names, and NEVER attempt or guess any unsupported tool, unlisted whatsapp_operation, internal socket method (logout, end, requestPairingCode, sendNode, query), skill name, or markdown filename. NEVER leak raw JSON tool calls or private thinking into replies.`
     : '';
   return `${readFileSync(new URL('../../config/emma-system-prompt.md', import.meta.url), 'utf8')}${activeToolsSection}${toolSection}\n\n## Preloaded skills and capability references\n${skills}\n\n## Preloaded socket reference\n${sockets}${activeToolsSection}\n\nRuntime-resolved proot root: ${root}`;
 }
@@ -1756,7 +1990,14 @@ export class AgentRuntime {
       this.logger?.task?.(`Auto progress update (${taskId.slice(0, 8)})`, { step, tool: call?.tool }, msg);
       try { await onProgress(msg, taskId); } catch {}
     };
-    let consecutiveToolFailures = 0; let lastSignature = ''; let repeated = 0; let reviewRounds = 0; let deferredPromiseNudges = 0; let leakNudges = 0;
+    let consecutiveToolFailures = 0; let unsupportedCapabilityCount = 0; let lastSignature = ''; let repeated = 0; let reviewRounds = 0; let deferredPromiseNudges = 0; let leakNudges = 0;
+    const liveWhatsappCaps = () => {
+      if (typeof this.gateway?.capabilities === 'function' && this.gateway?.state?.()?.state === 'paired') {
+        const caps = this.gateway.capabilities();
+        if (Array.isArray(caps) && caps.length > 0) return new Set(caps);
+      }
+      return null;
+    };
     const executeToolCall = async (call, step, stepId) => {
       const signature = `${call.tool}:${safeJson(call.arguments)}`;
       repeated = signature === lastSignature ? repeated + 1 : 1; lastSignature = signature;
@@ -1832,29 +2073,32 @@ export class AgentRuntime {
         if (error.code === 'MODEL_RESPONSE_INVALID') repairCause = error;
         else throw fail(error);
       }
+      const proposalOptions = { liveWhatsappCapabilities: liveWhatsappCaps() };
       let proposal;
       if (!repairCause) {
-        try { proposal = validateProposal(raw, taskId, stepId, tools); }
+        try { proposal = validateProposal(raw, taskId, stepId, tools, proposalOptions); }
         catch (error) {
           if (['MODEL_PROPOSAL_INVALID', 'CAPABILITY_UNSUPPORTED'].includes(error.code)) repairCause = error;
           else throw fail(error);
         }
       }
       if (repairCause) {
+        if (repairCause.code === 'CAPABILITY_UNSUPPORTED') unsupportedCapabilityCount += 1;
         this.store.addTaskTrace({ taskId, stepId, event: 'proposal.repair', details: { code: repairCause.code, reason: repairCause.message, tool: repairCause.details?.tool } });
         this.logger?.warn?.('MODEL', 'Repairing invalid model proposal', { taskId: taskId.slice(0, 8), code: repairCause.code, reason: repairCause.message });
         const allowedList = tools.map(t => t.name).join(', ');
-        const correction = `${messages[1].content}\n\nYour previous response was unusable (${repairCause.code}: ${repairCause.message}). Try once more. Return exactly one proposal. A final or clarification MUST include a non-empty string in text; use {"type":"final","text":"..."} to reply or {"type":"no_reply"} to stay silent. Call ONLY exact top-level tool names from [${allowedList}] (pass WhatsApp sub-operations inside whatsapp_operation.arguments.operation if whatsapp_operation is listed, or use run_command for shell/scripts). If no allowed tool fits, answer directly with {"type":"final","text":"..."}.`;
+        const correction = `${messages[1].content}\n\nYour previous response was unusable (${repairCause.code}: ${repairCause.message}). Try once more. Final/clarification/progress responses MUST include a non-empty string in text. If you are done and want to reply to the user, respond directly with plain text (or JSON text {"type":"final","text":"..."}) — do NOT call "final" or "no_reply" as a tool name. If invoking a tool, call ONLY exact top-level tool names from [${allowedList}] and ONLY exact supported whatsapp_operation names.`;
         try {
           const retryUserMsg = { role: 'user', content: correction, ...(context.attachments.length > 0 ? { attachments: context.attachments } : {}) };
           raw = await this.provider.complete([messages[0], retryUserMsg], tools);
-          proposal = validateProposal(raw, taskId, stepId, tools);
+          proposal = validateProposal(raw, taskId, stepId, tools, proposalOptions);
         } catch (error) {
           const normalized = normalizeError(error);
-          if (normalized.code === 'CAPABILITY_UNSUPPORTED' && context.toolResults.length > 0 && consecutiveToolFailures + 1 < MAX_CONSECUTIVE_TOOL_FAILURES) {
+          if (normalized.code === 'CAPABILITY_UNSUPPORTED' && unsupportedCapabilityCount < 2 && context.toolResults.length > 0 && consecutiveToolFailures + 1 < MAX_CONSECUTIVE_TOOL_FAILURES) {
             consecutiveToolFailures += 1;
+            unsupportedCapabilityCount += 1;
             this.store.addTaskTrace({ taskId, stepId, event: 'tool.error', details: { tool: normalized.details?.tool || 'unknown', code: normalized.code, message: normalized.message, recoverable: true } });
-            context.toolResults.push({ step, tool: normalized.details?.tool || 'unknown', args: {}, result: { ok: false, error: normalized.code, message: normalized.message, hint: `Use ONLY one of [${allowedList}] (or run_command if available), never an unsupported tool name.` } });
+            context.toolResults.push({ step, tool: normalized.details?.tool || 'unknown', args: {}, result: { ok: false, error: normalized.code, message: normalized.message, hint: `Use ONLY one of [${allowedList}] and ONLY verified supported whatsapp_operation values; never retry unsupported tools or operations.` } });
             continue;
           }
           throw fail(error);
@@ -1883,7 +2127,7 @@ export class AgentRuntime {
           const recovered = extractProposalFromTextOnly(proposal.text);
           if (recovered) {
             try {
-              const recoveredProposal = validateProposal(recovered, taskId, stepId, tools);
+              const recoveredProposal = validateProposal(recovered, taskId, stepId, tools, proposalOptions);
               if (recoveredProposal.type === 'tool_calls') {
                 for (const call of recoveredProposal.calls) await executeToolCall(call, step, stepId);
                 continue;

@@ -411,3 +411,171 @@ test('server delivers immediate task ack, quoted final reply with @mentions, and
   assert.deepEqual(sent[1].options.mentions, ['Sam']);
   assert.equal(sent[1].options.quotedMessageId, 'IMG-88');
 });
+
+test('strict guard blocks unsupported or internal Baileys socket methods at discovery, proposal, execution, and gateway boundaries', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'emma-strict-guard-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const store = new Store(join(dir, 'emma.sqlite'));
+  await store.open();
+  t.after(() => store.close());
+
+  const sock = Object.assign(new EventEmitter(), {
+    ev: new EventEmitter(),
+    sent: [],
+    logout: async () => { throw new Error('should never be called'); },
+    end: () => { throw new Error('should never be called'); },
+    requestPairingCode: async () => '9999-9999',
+    sendNode: async () => { throw new Error('should never be called'); },
+    query: async () => { throw new Error('should never be called'); },
+    C2582: async () => 'junk',
+    sendMessage: async (jid, content) => ({ key: { id: 'SAFE-1', remoteJid: jid }, content }),
+    chatModify: async (mod, jid) => ({ ok: true, mod, jid }),
+    groupCreate: async (subject, participants) => ({ id: 'newgroup@g.us', subject, participants }),
+    newsletterMetadata: async (type, key) => ({ id: key, type })
+  });
+  const adapter = new BaileysAdapter({
+    home: dir,
+    socketFactory: () => sock,
+    authStateLoader: async () => ({ state: { creds: { registered: true, me: { id: '15550000001@s.whatsapp.net' } } }, saveCreds: async () => {} })
+  });
+  await adapter.connect();
+  adapter.status = 'paired';
+
+  const caps = adapter.capabilities();
+  for (const blocked of ['logout', 'end', 'requestPairingCode', 'sendNode', 'query', 'C2582']) {
+    assert.equal(caps.includes(blocked), false, `unsafe method ${blocked} must not be advertised`);
+    await assert.rejects(
+      adapter.executeOperation({ operation: blocked, socketArgs: [] }),
+      { code: 'WHATSAPP_OPERATION_UNSUPPORTED' }
+    );
+  }
+  for (const allowed of ['sendMessage', 'chatModify', 'groupCreate', 'newsletterMetadata', 'read_chat_history', 'set_reading_priority', 'get_reading_priorities', 'send_text', 'discover']) {
+    assert.equal(caps.includes(allowed), true, `supported method ${allowed} must be advertised`);
+  }
+
+  // Free will across verified safe Baileys socket methods works cleanly
+  const createdGroup = await adapter.executeOperation({ operation: 'groupCreate', socketArgs: ['My Team', ['15551234567@s.whatsapp.net']] });
+  assert.equal(createdGroup.id, 'newgroup@g.us');
+
+  const liveCapsSet = new Set(caps);
+  // validateProposal rejects invented ops, blocked socket ops, unavailable safe ops, and invalid enums
+  assert.throws(
+    () => validateProposal({ type: 'tool_call', tool: 'whatsapp_operation', arguments: { operation: 'ban_user', jid: '123@s.whatsapp.net' } }, 't', 's', undefined, { liveWhatsappCapabilities: liveCapsSet }),
+    error => error.code === 'CAPABILITY_UNSUPPORTED'
+  );
+  assert.throws(
+    () => validateProposal({ type: 'tool_call', tool: 'whatsapp_operation', arguments: { operation: 'logout' } }, 't', 's', undefined, { liveWhatsappCapabilities: liveCapsSet }),
+    error => error.code === 'CAPABILITY_UNSUPPORTED'
+  );
+  assert.throws(
+    () => validateProposal({ type: 'tool_call', tool: 'whatsapp_operation', arguments: { operation: 'communityCreate', socketArgs: ['X', 'Y'] } }, 't', 's', undefined, { liveWhatsappCapabilities: liveCapsSet }),
+    error => error.code === 'CAPABILITY_UNSUPPORTED'
+  );
+  assert.throws(
+    () => validateProposal({ type: 'tool_call', tool: 'diagnose', arguments: { scope: 'invented_scope' } }, 't', 's'),
+    error => error.code === 'CAPABILITY_UNSUPPORTED'
+  );
+  assert.throws(
+    () => validateProposal({ type: 'tool_call', tool: 'repair', arguments: { action: 'wipe_db' } }, 't', 's'),
+    error => error.code === 'CAPABILITY_UNSUPPORTED'
+  );
+
+  // Valid operations and aliases normalize strictly
+  const validGroupUpdate = validateProposal({ type: 'tool_call', tool: 'whatsapp_operation', arguments: { operation: 'group_update', jid: 'g@g.us', groupAction: 'settings', setting: 'announcement' } }, 't', 's', undefined, { liveWhatsappCapabilities: liveCapsSet });
+  assert.equal(validGroupUpdate.arguments.groupAction, 'setting');
+  const validSafeSocket = validateProposal({ type: 'tool_call', tool: 'whatsapp_operation', arguments: { operation: 'groupCreate', socketArgs: ['My Team', '[]'] } }, 't', 's', undefined, { liveWhatsappCapabilities: liveCapsSet });
+  assert.equal(validSafeSocket.arguments.operation, 'groupCreate');
+
+  // executeTool blocks non-owner role from restricted tools even if called directly, and blocks unsupported whatsapp_operation
+  await assert.rejects(
+    executeTool('read_file', { path: 'README.md' }, { workspace: dir, store, taskId: 't-role', actorId: 'whatsapp:15559990000', actorRole: 'participant', conversationId: '15559990000@s.whatsapp.net' }),
+    { code: 'ACCESS_DENIED' }
+  );
+  await assert.rejects(
+    executeTool('whatsapp_operation', { operation: 'logout' }, { workspace: dir, store, taskId: 't-op', actorId: 'local-owner', actorRole: 'owner', gateway: adapter }),
+    { code: 'WHATSAPP_OPERATION_UNSUPPORTED' }
+  );
+
+  // AgentRuntime fails cleanly with CAPABILITY_UNSUPPORTED when model keeps retrying an unsupported WhatsApp op
+  const runtime = new AgentRuntime({
+    store,
+    settings: { provider: 'openai', model: 'gpt-4o-mini' },
+    workspace: dir,
+    gateway: adapter,
+    reviewResponses: false,
+    provider: {
+      complete: async () => ({ type: 'tool_call', tool: 'whatsapp_operation', arguments: { operation: 'logout' } })
+    }
+  });
+  const badTask = await runtime.createTask({ goal: 'Try blocked socket method', actorId: 'local-owner', actorRole: 'owner' });
+  await assert.rejects(runtime.running.get(badTask.id), { code: 'CAPABILITY_UNSUPPORTED' });
+});
+
+test('proposal-envelope pseudo-tool calls ("final", "no_reply") unwrap cleanly instead of failing as missing tools', async () => {
+  // 1. Direct validateProposal with tool: "final" or tool: "no_reply"
+  const unwrappedFinal = validateProposal({
+    type: 'tool_call',
+    tool: 'final',
+    arguments: { text: 'Took you long enough to ask~', mentions: ['Sam'], quotedMessageId: 'M-1' }
+  }, 't1', 's1');
+  assert.equal(unwrappedFinal.type, 'final');
+  assert.equal(unwrappedFinal.text, 'Took you long enough to ask~');
+  assert.deepEqual(unwrappedFinal.mentions, ['Sam']);
+  assert.equal(unwrappedFinal.quotedMessageId, 'M-1');
+
+  const unwrappedSilent = validateProposal({
+    type: 'tool_call',
+    tool: 'no_reply',
+    arguments: { reason: 'just banter' }
+  }, 't1', 's1');
+  assert.equal(unwrappedSilent.type, 'no_reply');
+  assert.equal(unwrappedSilent.intent, 'just banter');
+
+  // 2. OpenAI native tool_calls calling function.name = "final" (both with JSON text arg and empty args + inline content)
+  const openaiProvider = new OpenAIProvider({
+    settings: { provider: 'openai', model: 'gpt-4o-mini', maxRetries: 0, requestTimeoutMs: 5000 },
+    env: { OPENAI_API_KEY: 'sk-test' },
+    fetchImpl: async (_url, init) => {
+      const body = JSON.parse(init.body);
+      const marker = body.messages.at(-1).content;
+      if (marker.includes('inline-fallback')) {
+        return new Response(JSON.stringify({
+          choices: [{
+            message: {
+              content: 'Here is the real inline answer~',
+              tool_calls: [{ id: 'tc1', type: 'function', function: { name: 'final', arguments: '{}' } }]
+            }
+          }]
+        }), { status: 200 });
+      }
+      return new Response(JSON.stringify({
+        choices: [{
+          message: {
+            tool_calls: [{ id: 'tc2', type: 'function', function: { name: 'final', arguments: JSON.stringify({ text: 'Done already!', mentions: ['Alex'] }) } }]
+          }
+        }]
+      }), { status: 200 });
+    }
+  });
+  const res1 = validateProposal(await openaiProvider.complete([{ role: 'system', content: 'sys' }, { role: 'user', content: 'hi' }], []), 't1', 's1');
+  assert.equal(res1.type, 'final');
+  assert.equal(res1.text, 'Done already!');
+  assert.deepEqual(res1.mentions, ['Alex']);
+
+  const res2 = validateProposal(await openaiProvider.complete([{ role: 'system', content: 'sys' }, { role: 'user', content: 'inline-fallback' }], []), 't1', 's1');
+  assert.equal(res2.type, 'final');
+  assert.equal(res2.text, 'Here is the real inline answer~');
+
+  // 3. Anthropic tool_use block calling name = "final"
+  const anthropicProvider = new OpenAIProvider({
+    settings: { provider: 'anthropic', model: 'claude-sonnet-4-20250514', maxRetries: 0, requestTimeoutMs: 5000 },
+    env: { ANTHROPIC_API_KEY: 'sk-ant-test' },
+    fetchImpl: async () => new Response(JSON.stringify({
+      content: [{ type: 'tool_use', id: 'tu1', name: 'final', input: { text: 'Handled via Claude~' } }]
+    }), { status: 200 })
+  });
+  const res3 = validateProposal(await anthropicProvider.complete([{ role: 'system', content: 'sys' }, { role: 'user', content: 'hi' }], []), 't1', 's1');
+  assert.equal(res3.type, 'final');
+  assert.equal(res3.text, 'Handled via Claude~');
+});
+

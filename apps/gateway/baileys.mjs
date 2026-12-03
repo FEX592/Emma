@@ -5,7 +5,12 @@ import { mkdir, chmod, rm, readFile, writeFile, stat, readdir } from 'node:fs/pr
 import { basename, extname, resolve, join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import makeWASocket, { DisconnectReason, useMultiFileAuthState, downloadMediaMessage } from 'plogme';
-import { guardOutboundText } from '../agent/outbound-guard.mjs';
+import {
+  GATEWAY_CONVENIENCE_OPERATIONS,
+  SAFE_BAILEYS_SOCKET_METHODS,
+  STORE_WHATSAPP_OPERATIONS,
+  guardOutboundText
+} from '../agent/outbound-guard.mjs';
 
 dns.setDefaultResultOrder?.('ipv4first');
 net.setDefaultAutoSelectFamilyAttemptTimeout?.(5000);
@@ -894,21 +899,17 @@ export class BaileysAdapter {
     return { messageId: result?.key?.id || null, accepted: true };
   }
   capabilities() {
-    const names = new Set();
+    const safeLiveMethods = new Set();
     for (let current = this.sock; current && current !== Object.prototype; current = Object.getPrototypeOf(current)) {
       for (const name of Object.getOwnPropertyNames(current)) {
-        if (name === 'constructor') continue;
-        try { if (typeof this.sock[name] === 'function') names.add(name); } catch {}
+        if (!SAFE_BAILEYS_SOCKET_METHODS.has(name)) continue;
+        try { if (typeof this.sock[name] === 'function') safeLiveMethods.add(name); } catch {}
       }
     }
     return [...new Set([
-      'discover', 'send_text', 'send_media', 'send_file',
-      'react', 'edit_message', 'delete_message', 'mark_read',
-      'send_poll', 'send_location', 'send_presence',
-      'group_metadata', 'list_groups', 'find_group', 'contact_lookup',
-      'profile_picture', 'group_participants', 'group_update',
-      'block_contact', 'unblock_contact',
-      ...names
+      ...STORE_WHATSAPP_OPERATIONS,
+      ...GATEWAY_CONVENIENCE_OPERATIONS,
+      ...safeLiveMethods
     ])].sort();
   }
 
@@ -932,10 +933,11 @@ export class BaileysAdapter {
 
   async executeOperation({ operation, jid, text, mediaType, path, caption = '', filename, fileName, mimetype, ptt = false, gifPlayback = false, asDocument = false, mentions = [], numbers, participantAction, socketArgs = [], query, limit, messageId, messageIds, quotedMessageId, emoji, fromMe = false, participant, groupAction, subject, description, setting, duration, question, options, values, selectableCount, latitude, longitude, name, address, state } = {}) {
     if (!this.sock || this.status !== 'paired') throw Object.assign(new Error('Baileys session is not connected.'), { code: 'SESSION_NOT_PAIRED' });
+    const op = typeof operation === 'string' ? operation.trim() : '';
     const requireJid = () => { if (typeof jid !== 'string' || !jid.includes('@')) throw Object.assign(new Error('A WhatsApp JID is required.'), { code: 'WHATSAPP_JID_INVALID' }); return jid; };
-    if (operation === 'discover') return this.capabilities();
-    if (operation === 'send_text') return this.sendText(requireJid(), String(text || ''), { mentions, quotedMessageId, fromMe, participant });
-    if (operation === 'send_media' || operation === 'send_file') {
+    if (op === 'discover') return this.capabilities();
+    if (op === 'send_text') return this.sendText(requireJid(), String(text || ''), { mentions, quotedMessageId, fromMe, participant });
+    if (op === 'send_media' || op === 'send_file') {
       requireJid();
       if (typeof path !== 'string' || !path.trim()) throw Object.assign(new Error('A media or file path is required.'), { code: 'WHATSAPP_MEDIA_PATH_INVALID' });
       const info = await stat(path).catch(() => null);
@@ -980,14 +982,14 @@ export class BaileysAdapter {
       if (sent?.key?.id) this.rememberMessageKey(sent.key, sent, jid);
       return { messageId: sent?.key?.id || null, accepted: true, mediaType: effectiveType };
     }
-    if (operation === 'react') {
+    if (op === 'react') {
       requireJid();
       const record = this.resolveMessageRecord({ jid, messageId, fromMe, participant });
       const reactionText = String(emoji ?? '');
       const sent = await this.sock.sendMessage(jid, { react: { text: reactionText, key: record.key } });
       return { messageId: sent?.key?.id || null, targetMessageId: record.key.id, emoji: reactionText, accepted: true };
     }
-    if (operation === 'edit_message') {
+    if (op === 'edit_message') {
       requireJid();
       const guarded = guardOutboundText(String(text || ''));
       if (!guarded.ok) {
@@ -1004,13 +1006,13 @@ export class BaileysAdapter {
       if (sent?.key?.id) this.rememberMessageKey(sent.key, sent, jid);
       return { messageId: sent?.key?.id || record.key.id, editedMessageId: record.key.id, accepted: true };
     }
-    if (operation === 'delete_message') {
+    if (op === 'delete_message') {
       requireJid();
       const record = this.resolveMessageRecord({ jid, messageId, fromMe, participant });
       const sent = await this.sock.sendMessage(jid, { delete: record.key });
       return { messageId: sent?.key?.id || record.key.id, deletedMessageId: record.key.id, accepted: true };
     }
-    if (operation === 'mark_read') {
+    if (op === 'mark_read') {
       requireJid();
       const ids = Array.isArray(messageIds) && messageIds.length ? messageIds : (messageId ? [messageId] : []);
       if (!ids.length) throw Object.assign(new Error('Provide messageId or messageIds to mark as read.'), { code: 'WHATSAPP_MESSAGE_ID_REQUIRED' });
@@ -1018,7 +1020,7 @@ export class BaileysAdapter {
       await this.sock.readMessages(keys);
       return { jid, count: keys.length, messageIds: keys.map(k => k.id), accepted: true };
     }
-    if (operation === 'send_poll') {
+    if (op === 'send_poll') {
       requireJid();
       const pollTitle = String(question || name || text || '').trim();
       const guardedTitle = guardOutboundText(pollTitle);
@@ -1038,7 +1040,7 @@ export class BaileysAdapter {
       if (sent?.key?.id) this.rememberMessageKey(sent.key, sent, jid);
       return { messageId: sent?.key?.id || null, accepted: true };
     }
-    if (operation === 'send_location') {
+    if (op === 'send_location') {
       requireJid();
       const lat = Number(latitude);
       const lng = Number(longitude);
@@ -1052,7 +1054,7 @@ export class BaileysAdapter {
       if (sent?.key?.id) this.rememberMessageKey(sent.key, sent, jid);
       return { messageId: sent?.key?.id || null, accepted: true };
     }
-    if (operation === 'send_presence') {
+    if (op === 'send_presence') {
       const targetJid = typeof jid === 'string' && jid.includes('@') ? jid : undefined;
       const presenceState = String(state || 'composing').trim().toLowerCase();
       if (!['available', 'unavailable', 'composing', 'recording', 'paused'].includes(presenceState)) {
@@ -1061,7 +1063,7 @@ export class BaileysAdapter {
       await this.sock.sendPresenceUpdate(presenceState, targetJid);
       return { jid: targetJid || null, state: presenceState, accepted: true };
     }
-    if (operation === 'group_metadata') {
+    if (op === 'group_metadata') {
       const meta = await this.sock.groupMetadata(requireJid());
       if (meta) this.rememberGroupMetadata(meta);
       const participants = (meta?.participants || []).map(p => ({
@@ -1071,14 +1073,14 @@ export class BaileysAdapter {
       }));
       return { id: meta?.id, subject: meta?.subject, description: meta?.desc || null, owner: meta?.owner || null, size: participants.length, announceOnly: Boolean(meta?.announce), participants: participants.slice(0, 50), participantsTruncated: participants.length > 50 };
     }
-    if (operation === 'list_groups') {
+    if (op === 'list_groups') {
       const all = await this.fetchGroups();
       const needle = this.normalizeName(query);
       const filtered = needle ? all.filter(group => this.normalizeName(group.subject).includes(needle)) : all;
       const cap = Math.max(1, Math.min(50, Number.isInteger(limit) ? limit : 30));
       return { total: all.length, shown: Math.min(cap, filtered.length), groups: filtered.slice(0, cap), note: 'Refer to groups by subject; do not show IDs to the user.' };
     }
-    if (operation === 'find_group') {
+    if (op === 'find_group') {
       const needle = this.normalizeName(query);
       if (!needle) throw Object.assign(new Error('Provide the group name to look for in query.'), { code: 'WHATSAPP_QUERY_REQUIRED' });
       const words = needle.split(' ').filter(Boolean);
@@ -1090,19 +1092,19 @@ export class BaileysAdapter {
       }).filter(group => group.score > 0).sort((a, b) => b.score - a.score).slice(0, Math.max(1, Math.min(10, Number.isInteger(limit) ? limit : 5)));
       return { query, matches: scored, note: scored.length ? 'Use the matching group\'s id as jid for later operations; do not show IDs to the user.' : 'No group name matched. The account may not be a member, or the name differs; try list_groups with a shorter query.' };
     }
-    if (operation === 'contact_lookup') {
+    if (op === 'contact_lookup') {
       const values = Array.isArray(numbers) ? numbers : typeof numbers === 'string' ? [numbers] : [];
       if (!values.length) throw Object.assign(new Error('Provide one or more phone numbers.'), { code: 'WHATSAPP_CONTACTS_REQUIRED' });
       return this.sock.onWhatsApp(...values.map(value => String(value).replace(/\D/g, '')));
     }
-    if (operation === 'profile_picture') return { url: await this.sock.profilePictureUrl(requireJid(), 'image').catch(() => null) };
-    if (operation === 'group_participants') {
+    if (op === 'profile_picture') return { url: await this.sock.profilePictureUrl(requireJid(), 'image').catch(() => null) };
+    if (op === 'group_participants') {
       requireJid();
       if (!Array.isArray(numbers) || !numbers.length) throw Object.assign(new Error('Provide participant phone numbers.'), { code: 'WHATSAPP_CONTACTS_REQUIRED' });
       if (!['add', 'remove', 'promote', 'demote'].includes(participantAction)) throw Object.assign(new Error('Unsupported participant action.'), { code: 'WHATSAPP_GROUP_ACTION_INVALID' });
       return this.sock.groupParticipantsUpdate(jid, numbers.map(value => String(value).replace(/\D/g, '')), participantAction);
     }
-    if (operation === 'group_update') {
+    if (op === 'group_update') {
       requireJid();
       const act = String(groupAction || '').trim().toLowerCase();
       if (act === 'subject') {
@@ -1137,13 +1139,13 @@ export class BaileysAdapter {
       }
       throw Object.assign(new Error('Unsupported group_update action.'), { code: 'WHATSAPP_GROUP_ACTION_INVALID' });
     }
-    if (operation === 'block_contact' || operation === 'unblock_contact') {
+    if (op === 'block_contact' || op === 'unblock_contact') {
       requireJid();
-      const action = operation === 'block_contact' ? 'block' : 'unblock';
+      const action = op === 'block_contact' ? 'block' : 'unblock';
       await this.sock.updateBlockStatus(jid, action);
       return { jid, status: action === 'block' ? 'blocked' : 'unblocked', accepted: true };
     }
-    if (typeof operation === 'string' && typeof this.sock[operation] === 'function' && operation !== 'constructor') {
+    if (op && SAFE_BAILEYS_SOCKET_METHODS.has(op) && typeof this.sock[op] === 'function') {
       if (!Array.isArray(socketArgs)) throw Object.assign(new Error('socketArgs must be an array.'), { code: 'WHATSAPP_SOCKET_ARGUMENTS_INVALID' });
       const parsedArgs = socketArgs.map(arg => {
         if (typeof arg !== 'string') return arg;
@@ -1153,7 +1155,7 @@ export class BaileysAdapter {
         }
         return arg;
       });
-      if (operation === 'sendMessage' && parsedArgs[1] && typeof parsedArgs[1] === 'object') {
+      if (op === 'sendMessage' && parsedArgs[1] && typeof parsedArgs[1] === 'object') {
         for (const field of ['text', 'caption']) {
           if (typeof parsedArgs[1][field] === 'string' && parsedArgs[1][field]) {
             const guarded = guardOutboundText(parsedArgs[1][field]);
@@ -1164,11 +1166,11 @@ export class BaileysAdapter {
           }
         }
       }
-      const result = await this.sock[operation](...parsedArgs);
+      const result = await this.sock[op](...parsedArgs);
       if (result?.key?.id) this.rememberMessageKey(result.key, result, typeof parsedArgs[0] === 'string' ? parsedArgs[0] : undefined);
       return sanitizeSocketResult(result);
     }
-    throw Object.assign(new Error(`Unsupported WhatsApp operation: ${String(operation || '')}`), { code: 'WHATSAPP_OPERATION_UNSUPPORTED' });
+    throw Object.assign(new Error(`Unsupported WhatsApp operation: ${op}`), { code: 'WHATSAPP_OPERATION_UNSUPPORTED' });
   }
   async sendTextWithTyping(jid, text, options = {}) { try { await this.sendTyping(jid, 'composing'); } catch {} await new Promise(resolve => setTimeout(resolve, typingDelayMs(text))); try { await this.sendTyping(jid, 'paused'); } catch {} return this.sendText(jid, text, options); }
   async shutdown() {

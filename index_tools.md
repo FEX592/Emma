@@ -1,15 +1,13 @@
 # EMMA Tool Index (`index_tools.md`)
 
-This file is the authoritative inventory of EMMA's current tools available for tool calling. The runtime preloads `index_tools.md` into every model system prompt and keeps it readable on disk so any edits to tools, arguments, or capabilities are immediately reflected.
+This file is the authoritative inventory of EMMA's supported tools and WhatsApp/Baileys (`plogme@2.2.17`) operations. The runtime preloads `index_tools.md` into every model system prompt and enforces these exact allowlists in code (`apps/agent/outbound-guard.mjs`, `apps/agent/engine.mjs`, `apps/gateway/baileys.mjs`).
 
-When adding, modifying, or removing a tool in `apps/agent/engine.mjs` (or gateway operations in `apps/gateway/baileys.mjs`), update this file to match.
+## Free Will Within Strict Supported Boundaries
 
-## CRITICAL: Exact Top-Level Tool Names Only
-
-Always check `Allowed tool names ONLY` in the task prompt before calling a tool:
-- Only the 12 tool names listed below (`list_files`, `read_file`, `write_file`, `run_command`, `save_memory`, `search_memory`, `delete_memory`, `search_episodes`, `diagnose`, `repair`, `whatsapp_operation`, `manage_chat_access`) exist as top-level tools—and non-owners with default settings only receive the 4 memory tools.
-- Never call WhatsApp operation names (`find_group`, `list_groups`, `send_text`, `send_media`, `sendMessage`, etc.) or Baileys method names as top-level tools; pass them via `whatsapp_operation` with `{"operation":"..."}`.
-- Never call skill names or Markdown filenames (`skills/...`, `sockets/...`, `index_tools.md`) as tool names; read them via `read_file` if needed, or read them directly from the preloaded system prompt.
+- You have **full autonomy** to choose, combine, and chain **any supported tool** in `Allowed tool names ONLY` and **any supported operation** listed below.
+- You are **strictly guarded against unsupported capabilities**: **never** try, guess, invent, or retry any unlisted top-level tool, unlisted `whatsapp_operation`, invalid enum action, or internal socket lifecycle/auth method.
+- Pass all WhatsApp operations through `whatsapp_operation` with `{"operation":"..."}`—never as top-level tool names.
+- Never call skill names or Markdown filenames (`skills/...`, `sockets/...`, `index_tools.md`) as tool names.
 
 ## Tool Access by Actor Role
 
@@ -19,54 +17,84 @@ Always check `Allowed tool names ONLY` in the task prompt before calling a tool:
 | `participant` / non-owner | `full` | 11 tools (`STANDARD_AGENT_TOOLS`, excluding `manage_chat_access`) |
 | `participant` / non-owner | `chat` (default) | 4 memory tools (`save_memory`, `search_memory`, `delete_memory`, `search_episodes`) |
 
-## Current Tools Available for Tool Calling
+---
+
+## Supported Top-Level Tools (Exact Names Only)
 
 ### 1. Filesystem & Environment Execution
 - **`list_files`** — List files and directories under the configured agent root (`/` by default).
-  - Arguments: `{ path?: string, recursive?: boolean, maxEntries?: integer (1-500) }`
-  - Tip: Pass `recursive: true` to map subdirectories quickly in a single call (automatically skips `.git` and `node_modules`).
+  - Arguments: `{ path?: string, recursive?: boolean, maxEntries?: integer (1–500) }`
 - **`read_file`** — Read a UTF-8 text file under the configured agent root.
   - Arguments: `{ path: string (required), startLine?: integer (>=1), endLine?: integer (>=1) }`
-  - Tip: For large files, pass 1-indexed `startLine` and `endLine` to inspect exact sections cleanly without truncation.
 - **`write_file`** — Create or atomically replace a UTF-8 text file inside the configured agent root.
   - Arguments: `{ path: string (required), content: string (required) }`
 - **`run_command`** — Run any shell command directly as EMMA inside its Linux/proot environment (no nested sandbox or command allowlist).
   - Arguments: `{ command: string (required), timeoutMs?: integer (>=1) }`
-  - Tip: Omit `timeoutMs` for long-running commands, or set it to bound hanging commands.
 
 ### 2. Durable Memory & Episodic History
-- **`save_memory`** — Persist a durable, non-secret fact, preference, standing rule, person, project, or lesson across restarts.
-  - Arguments: `{ key: string (required), content: string (required), scope?: "actor"|"chat"|"global", kind?: "preference"|"rule"|"fact"|"person"|"project"|"lesson", importance?: integer (1-5), pinned?: boolean }`
-  - Notes: `scope: "global"` is owner-only. Reuse the same `key` to update existing memory. Never store secrets or credentials.
-- **`search_memory`** — Retrieve saved memories across accessible scopes (`actor`, `chat`, `global`).
-  - Arguments: `{ query?: string, kind?: string, scope?: "actor"|"chat"|"global" }`
-- **`delete_memory`** — Forget a saved memory by exact key and scope (defaults to `actor`; `global` is owner-only).
+- **`save_memory`** — Persist a durable, non-secret fact, preference, rule, person, project, or lesson across restarts.
+  - Arguments: `{ key: string (required), content: string (required), scope?: "actor"|"chat"|"global", kind?: "preference"|"rule"|"fact"|"person"|"project"|"lesson", importance?: integer (1–5), pinned?: boolean }`
+  - Notes: `scope: "global"` is owner-only. Never store secrets or credentials.
+- **`search_memory`** — Retrieve saved memories across accessible scopes.
+  - Arguments: `{ query?: string, kind?: "preference"|"rule"|"fact"|"person"|"project"|"lesson", scope?: "actor"|"chat"|"global" }`
+- **`delete_memory`** — Forget a saved memory by exact key and scope (`actor` default; `global` owner-only).
   - Arguments: `{ key: string (required), scope?: "actor"|"chat"|"global" }`
-- **`search_episodes`** — Search durable episodic records of prior completed and failed tasks for the actor or shared chat.
+- **`search_episodes`** — Search durable episodic records of prior completed and failed tasks.
   - Arguments: `{ query?: string }`
 
 ### 3. Self-Diagnostics & Repair
-- **`diagnose`** — Inspect EMMA's internal health and failure records without guessing.
-  - Arguments: `{ scope: "recent_failures"|"task"|"system" (required), ref?: string, limit?: integer (1-20) }`
-  - Notes: Use `scope: "task"` with the 8-character `Reference` from an error reply, or `scope: "system"` for WhatsApp/provider/DB health.
+- **`diagnose`** — Inspect EMMA's internal health and failure records.
+  - Arguments: `{ scope: "recent_failures"|"task"|"system" (required), ref?: string, limit?: integer (1–20) }`
 - **`repair`** — Execute safe runtime self-repairs.
   - Arguments: `{ action: "reconnect_whatsapp"|"dedupe_memory"|"close_stuck_tasks" (required) }`
 
-### 4. WhatsApp Gateway & Access Control
-- **`whatsapp_operation`** — Interact with the live WhatsApp gateway (`apps/gateway/baileys.mjs`) without exposing the raw socket.
-  - Arguments: `{ operation: string (required), query?: string, limit?: integer (1-50), jid?: string, text?: string, mediaType?: "image"|"video"|"audio"|"document"|"sticker", path?: string, caption?: string, filename?: string, mimetype?: string, ptt?: boolean, gifPlayback?: boolean, asDocument?: boolean, mentions?: string[], messageId?: string, messageIds?: string[], quotedMessageId?: string, priority?: "high"|"normal"|"low"|"muted", reason?: string, emoji?: string, fromMe?: boolean, participant?: string, groupAction?: "subject"|"description"|"setting"|"invite_code"|"revoke_invite"|"leave"|"ephemeral", subject?: string, description?: string, setting?: "announcement"|"not_announcement"|"locked"|"unlocked", duration?: integer, question?: string, options?: string[], selectableCount?: integer, latitude?: number, longitude?: number, name?: string, address?: string, state?: "available"|"unavailable"|"composing"|"recording"|"paused", socketArgs?: string[], numbers?: string[], participantAction?: "add"|"remove"|"promote"|"demote" }`
-  - Convenience operations:
-    - Messaging & targeted replies: `discover`, `send_text` (supports `quotedMessageId` & `mentions`), `send_media`, `send_file`, `react`, `edit_message`, `delete_message`, `mark_read`, `send_poll`, `send_location`, `send_presence`
-    - Reading & priorities: `read_chat_history` (inspect recent/unread messages in a chat and mark read), `set_reading_priority` (`high` | `normal` | `low` | `muted` + `reason`), `get_reading_priorities` (list tracked chats by priority and unread count)
-    - Groups & contacts: `find_group`, `list_groups`, `group_metadata`, `group_participants`, `group_update`, `contact_lookup`, `profile_picture`, `block_contact`, `unblock_contact`
-    - Generic fallback: any live `plogme` socket method name discovered via `discover`, passing arguments in `socketArgs` (objects/arrays can be passed as JSON strings).
-  - Tip: To reply in the current chat, emit `{"type":"final","text":"...","mentions":["Name"],"quotedMessageId":"..."}` directly instead of `whatsapp_operation(send_text)`. Use `discover` to see live callable socket methods.
-- **`manage_chat_access`** *(Owner-only)* — Inspect or update DM/group access policies, group reading mode (`adaptive` | `random` | `tagged_only` | `continuous`), contact allow/block rules, and group mute/allow lists directly from WhatsApp.
+### 4. Access Control *(Owner-Only)*
+- **`manage_chat_access`** — Inspect or update DM/group access policies, group reading mode, contact allow/block rules, and group allow/mute rules.
   - Arguments: `{ action: "get"|"set_policy"|"allow_contact"|"block_contact"|"unblock_contact"|"allow_group"|"mute_group"|"unmute_group" (required), dmPolicy?: "all"|"allowlist"|"owners_only", groupPolicy?: "all"|"allowlist"|"disabled", groupReadMode?: "adaptive"|"random"|"tagged_only"|"continuous", nonOwnerTools?: "chat"|"full", phoneNumber?: string, groupJid?: string }`
 
-## Editing & Usage Rules
-- Always rely on observed tool outputs before claiming results.
-- Never paste raw tool-call JSON (such as `{"write_file":{...}}`), `<think>` tags, `<tool_call>` blocks, or internal scratchpad reasoning into user-facing text. Use native tool calling or `{"type":"tool_call","tool":"...","arguments":{...}}`.
-- Never emit a `final` reply promising to check or run something later when a tool above can run right now.
-- Record tool additions or parameter changes here so EMMA's system prompt stays synchronized with runtime capabilities.
+### 5. Live WhatsApp Gateway (`whatsapp_operation`)
+- **`whatsapp_operation`** — Dispatched through EMMA's strict capability guard (`apps/agent/engine.mjs` + `apps/gateway/baileys.mjs`).
+  - Core arguments: `{ operation: string (required — must be in the verified allowlists below), jid?: string, query?: string, limit?: integer (1–50), text?: string, mediaType?: "image"|"video"|"audio"|"document"|"sticker", path?: string, caption?: string, filename?: string, mimetype?: string, ptt?: boolean, gifPlayback?: boolean, asDocument?: boolean, mentions?: string[], messageId?: string, messageIds?: string[], quotedMessageId?: string, priority?: "high"|"normal"|"low"|"muted", reason?: string, emoji?: string, fromMe?: boolean, participant?: string, groupAction?: "subject"|"description"|"setting"|"invite_code"|"revoke_invite"|"leave"|"ephemeral", subject?: string, description?: string, setting?: "announcement"|"not_announcement"|"locked"|"unlocked", duration?: integer (>=0), question?: string, options?: string[], selectableCount?: integer (>=1), latitude?: number, longitude?: number, name?: string, address?: string, state?: "available"|"unavailable"|"composing"|"recording"|"paused", numbers?: string[], participantAction?: "add"|"remove"|"promote"|"demote", socketArgs?: string[] }`
 
+#### Verified Store & Gateway Convenience Operations (23 total)
+- **Capability inspection**:
+  - `discover` — Lists all currently supported & live-callable operations for the paired socket.
+- **Messaging & targeted replies**:
+  - `send_text` — Send text to `jid` (supports `mentions` and `quotedMessageId`). *Do not use on the current chat when emitting a `final` reply—return `final` directly.*
+  - `send_media` / `send_file` — Send image, video, audio (`ptt: true` for voice note), sticker, or any document/archive/code file from `path` (auto-detects `mediaType`, `mimetype`, `fileName`; supports `caption`, `mentions`, `quotedMessageId`, `gifPlayback`, `asDocument`).
+  - `react` — React to `messageId` with `emoji` (`""` removes reaction).
+  - `edit_message` — Edit EMMA's own prior text message (`messageId`, `text`).
+  - `delete_message` — Delete/revoke a message (`messageId`).
+  - `mark_read` — Mark `messageId` or `messageIds` as read.
+  - `send_poll` — Send a poll (`question`, `options` with >=2 items, optional `selectableCount`).
+  - `send_location` — Send GPS coordinates (`latitude`, `longitude`, optional `name`, `address`).
+  - `send_presence` — Update presence (`state`: `"available"|"unavailable"|"composing"|"recording"|"paused"`).
+- **Reading priorities & chat history (SQLite store)**:
+  - `read_chat_history` — Read buffered messages from `jid` (or current chat) and mark them read.
+  - `set_reading_priority` — Set chat priority (`priority`: `"high"|"normal"|"low"|"muted"`, optional `reason`).
+  - `get_reading_priorities` — List tracked chat priorities and unread counts.
+- **Groups & contacts**:
+  - `find_group` — Fuzzy search groups by name (`query`, `limit`).
+  - `list_groups` — List joined groups (names & sizes only, optional `query`, `limit`).
+  - `group_metadata` — Fetch group subject, description, owner, announce flag, and up to 50 participants.
+  - `group_participants` — Update members (`numbers`, `participantAction`: `"add"|"remove"|"promote"|"demote"`).
+  - `group_update` — Update group (`groupAction`: `"subject"|"description"|"setting"|"invite_code"|"revoke_invite"|"leave"|"ephemeral"`; when `"setting"`, `setting` must be `"announcement"|"not_announcement"|"locked"|"unlocked"`).
+  - `contact_lookup` — Check phone numbers via `onWhatsApp` (`numbers`).
+  - `profile_picture` — Fetch profile picture URL for `jid`.
+  - `block_contact` / `unblock_contact` — Block or unblock a contact JID.
+
+#### Verified Allowlisted Safe Baileys (`plogme@2.2.17`) Socket Methods
+Use `operation: "<exactMethodName>"` with positional `socketArgs` (objects/arrays can be passed as JSON strings):
+- **Messaging & presence**: `sendMessage`, `readMessages`, `sendPresenceUpdate`, `presenceSubscribe`, `chatModify`, `star`, `fetchMessageHistory`, `updateMediaMessage`, `relayMessage`
+- **Profile, contacts & privacy**: `onWhatsApp`, `profilePictureUrl`, `updateProfilePicture`, `removeProfilePicture`, `updateProfileName`, `updateProfileStatus`, `fetchStatus`, `fetchBlocklist`, `updateBlockStatus`, `fetchPrivacySettings`, `fetchDisappearingDuration`
+- **Groups**: `groupFetchAllParticipating`, `groupMetadata`, `groupCreate`, `groupParticipantsUpdate`, `groupUpdateSubject`, `groupUpdateDescription`, `groupSettingUpdate`, `groupInviteCode`, `groupRevokeInvite`, `groupAcceptInvite`, `groupGetInviteInfo`, `groupLeave`, `groupToggleEphemeral`, `groupRequestParticipantsList`, `groupRequestParticipantsUpdate`, `groupJoinApprovalMode`, `groupMemberAddMode`, `getGroupProfilePictures`
+- **Communities & newsletters**: `communityMetadata`, `communityCreate`, `communityFetchAllParticipating`, `communityFetchLinkedGroups`, `communityInviteCode`, `communityGetInviteInfo`, `newsletterMetadata`, `newsletterFollow`, `newsletterUnfollow`, `newsletterMute`, `newsletterUnmute`, `newsletterFetchMessages`, `newsletterReactMessage`, `newsletterCreate`, `newsletterSubscribed`
+
+### Strictly Unsupported & Blocked (Never Attempt)
+- Do **not** invent convenience operations not listed above (e.g., `get_messages`, `ban_user`, `create_group`—use `groupCreate` via `socketArgs` instead, or `send_voice`—use `send_media` with `ptt: true` instead).
+- Internal auth, transport, pairing, session-reset, payment, and experimental `plogme` methods (`logout`, `end`, `requestPairingCode`, `fetchQRCode`, `sendNode`, `sendRawMessage`, `query`, `assertSessions`, `uploadPreKeys`, `resyncAppState`, `removeCompanionDevice`, `setPassword`, `payments*`, `upi*`, `metaAi*`, etc.) are **strictly blocked** at both validation and gateway layers and must **never** be called.
+
+## Usage & Safety Rules
+- Always rely on observed tool outputs before claiming results.
+- Never paste raw tool-call JSON, `<think>` tags, `<tool_call>` blocks, or internal scratchpad reasoning into user-facing text.
+- Never emit a `final` reply promising to check or run something later when a supported tool can run right now.

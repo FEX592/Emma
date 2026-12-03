@@ -80,6 +80,105 @@ export const TOOL_ALIASES = new Map([
   ['access_control', 'manage_chat_access']
 ]);
 
+export const STORE_WHATSAPP_OPERATIONS = new Set([
+  'read_chat_history',
+  'set_reading_priority',
+  'get_reading_priorities'
+]);
+
+export const GATEWAY_CONVENIENCE_OPERATIONS = new Set([
+  'discover',
+  'send_text',
+  'send_media',
+  'send_file',
+  'react',
+  'edit_message',
+  'delete_message',
+  'mark_read',
+  'send_poll',
+  'send_location',
+  'send_presence',
+  'find_group',
+  'list_groups',
+  'group_metadata',
+  'group_participants',
+  'group_update',
+  'contact_lookup',
+  'profile_picture',
+  'block_contact',
+  'unblock_contact'
+]);
+
+// Curated allowlist of safe, verified plogme@2.2.17 / Baileys socket methods for user-level chat,
+// group, community, newsletter, and privacy actions. Internal transport/auth/lifecycle/payment/stub
+// methods (logout, end, requestPairingCode, sendNode, query, uploadPreKeys, resyncAppState, etc.)
+// are strictly excluded.
+export const SAFE_BAILEYS_SOCKET_METHODS = new Set([
+  'sendMessage',
+  'readMessages',
+  'sendPresenceUpdate',
+  'presenceSubscribe',
+  'chatModify',
+  'star',
+  'fetchMessageHistory',
+  'updateMediaMessage',
+  'relayMessage',
+  'onWhatsApp',
+  'profilePictureUrl',
+  'updateProfilePicture',
+  'removeProfilePicture',
+  'updateProfileName',
+  'updateProfileStatus',
+  'fetchStatus',
+  'fetchBlocklist',
+  'updateBlockStatus',
+  'fetchPrivacySettings',
+  'fetchDisappearingDuration',
+  'groupFetchAllParticipating',
+  'groupMetadata',
+  'groupCreate',
+  'groupParticipantsUpdate',
+  'groupUpdateSubject',
+  'groupUpdateDescription',
+  'groupSettingUpdate',
+  'groupInviteCode',
+  'groupRevokeInvite',
+  'groupAcceptInvite',
+  'groupGetInviteInfo',
+  'groupLeave',
+  'groupToggleEphemeral',
+  'groupRequestParticipantsList',
+  'groupRequestParticipantsUpdate',
+  'groupJoinApprovalMode',
+  'groupMemberAddMode',
+  'getGroupProfilePictures',
+  'communityMetadata',
+  'communityCreate',
+  'communityFetchAllParticipating',
+  'communityFetchLinkedGroups',
+  'communityInviteCode',
+  'communityGetInviteInfo',
+  'newsletterMetadata',
+  'newsletterFollow',
+  'newsletterUnfollow',
+  'newsletterMute',
+  'newsletterUnmute',
+  'newsletterFetchMessages',
+  'newsletterReactMessage',
+  'newsletterCreate',
+  'newsletterSubscribed'
+]);
+
+export const SUPPORTED_WHATSAPP_OPERATIONS = new Set([
+  ...STORE_WHATSAPP_OPERATIONS,
+  ...GATEWAY_CONVENIENCE_OPERATIONS,
+  ...SAFE_BAILEYS_SOCKET_METHODS
+]);
+
+const SUPPORTED_WHATSAPP_OPERATIONS_LOWER = new Map(
+  [...SUPPORTED_WHATSAPP_OPERATIONS].map(op => [op.toLowerCase(), op])
+);
+
 export const WHATSAPP_OPERATION_ALIASES = new Map([
   ['discover', 'discover'],
   ['send_text', 'send_text'],
@@ -122,6 +221,13 @@ export const WHATSAPP_OPERATION_ALIASES = new Map([
   ['delete_message', 'delete_message'],
   ['mark_read', 'mark_read'],
   ['read_messages', 'mark_read'],
+  ['read_chat_history', 'read_chat_history'],
+  ['read_history', 'read_chat_history'],
+  ['chat_history', 'read_chat_history'],
+  ['set_reading_priority', 'set_reading_priority'],
+  ['reading_priority', 'set_reading_priority'],
+  ['get_reading_priorities', 'get_reading_priorities'],
+  ['reading_priorities', 'get_reading_priorities'],
   ['send_poll', 'send_poll'],
   ['poll', 'send_poll'],
   ['send_location', 'send_location'],
@@ -132,6 +238,36 @@ export const WHATSAPP_OPERATION_ALIASES = new Map([
   ['block_contact', 'block_contact'],
   ['unblock_contact', 'unblock_contact']
 ]);
+
+export function resolveSupportedWhatsAppOperation(rawOp, liveCapabilities = null) {
+  const trimmed = typeof rawOp === 'string' ? rawOp.trim() : '';
+  if (!trimmed) return { ok: false, operation: '', reason: 'missing' };
+
+  let canonical = '';
+  if (SUPPORTED_WHATSAPP_OPERATIONS.has(trimmed)) {
+    canonical = trimmed;
+  } else {
+    const lower = trimmed.toLowerCase();
+    canonical = SUPPORTED_WHATSAPP_OPERATIONS_LOWER.get(lower)
+      || WHATSAPP_OPERATION_ALIASES.get(lower)
+      || '';
+  }
+
+  if (!canonical || !SUPPORTED_WHATSAPP_OPERATIONS.has(canonical)) {
+    return { ok: false, operation: trimmed, reason: 'unsupported' };
+  }
+
+  if (
+    liveCapabilities instanceof Set
+    && liveCapabilities.size > 0
+    && SAFE_BAILEYS_SOCKET_METHODS.has(canonical)
+    && !liveCapabilities.has(canonical)
+  ) {
+    return { ok: false, operation: canonical, reason: 'unavailable_on_live_socket' };
+  }
+
+  return { ok: true, operation: canonical, reason: null };
+}
 
 export const PROPOSAL_TYPE_SET = new Set([
   'final', 'final_answer', 'answer', 'response', 'complete', 'completed', 'reply', 'message', 'assistant', 'text', 'output', 'done',
@@ -156,8 +292,15 @@ export function isKnownToolOrOperationKey(rawName) {
   if (EMMA_CORE_TOOLS.has(name) || EMMA_CORE_TOOLS.has(lower)) return true;
   if (TOOL_ALIASES.has(lower)) return true;
   if (WHATSAPP_OPERATION_ALIASES.has(lower)) return true;
+  if (SUPPORTED_WHATSAPP_OPERATIONS.has(name) || SUPPORTED_WHATSAPP_OPERATIONS_LOWER.has(lower)) return true;
   if (lower === 'shell' || lower === 'whatsapp' || lower === 'wa') return true;
-  if (/^whatsapp_operation[.:/][a-z0-9_]+$/i.test(name)) return true;
+  const prefixed = name.match(/^whatsapp_operation[.:/]([a-z0-9_]+)$/i);
+  if (prefixed) {
+    const sub = prefixed[1];
+    return SUPPORTED_WHATSAPP_OPERATIONS.has(sub)
+      || SUPPORTED_WHATSAPP_OPERATIONS_LOWER.has(sub.toLowerCase())
+      || WHATSAPP_OPERATION_ALIASES.has(sub.toLowerCase());
+  }
   return false;
 }
 
