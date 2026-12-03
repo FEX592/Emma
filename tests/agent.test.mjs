@@ -527,3 +527,73 @@ test('repeated unusable jids still fail the task after a bounded number of retri
   assert.equal(failure.code, 'WHATSAPP_JID_INVALID');
   assert.equal(failure.details.received, 'nobody');
 });
+
+test('agent supports no_reply and suppresses redundant "has been sent successfully" thinking out loud after send_text', async t => {
+  const { home, store } = await setup(); t.after(async () => { store.close(); await rm(home, { recursive: true, force: true }); });
+  const sent = [];
+  const gateway = { async executeOperation(args) { sent.push(args); return { accepted: true }; } };
+  let calls = 0;
+  const provider = {
+    async complete() {
+      calls += 1;
+      if (calls === 1) return { type: 'tool_call', tool: 'whatsapp_operation', arguments: { operation: 'send_text', text: 'Sharp 😂' } };
+      return { type: 'final', text: 'Sharp 😂 has been sent successfully.' };
+    }
+  };
+  const agent = new AgentRuntime({ store, settings, workspace: join(home, 'workspace'), provider, gateway });
+  const created = await agent.createTask({ goal: 'Respond in chat', conversationId: '120363025246125486@g.us' });
+  for (let i = 0; i < 50 && !['completed', 'failed'].includes(store.getTask(created.id).status); i += 1) await new Promise(resolve => setTimeout(resolve, 10));
+  const finished = store.getTask(created.id);
+  assert.equal(finished.status, 'completed');
+  assert.equal(finished.resultType, 'no_reply');
+  assert.equal(finished.result, '');
+  assert.equal(sent.length, 1);
+
+  assert.equal(validateProposal({ type: 'no_reply', reason: 'banter' }, 't', 's').type, 'no_reply');
+  assert.equal(validateProposal({ shouldReply: false }, 't', 's').type, 'no_reply');
+});
+
+test('rethink response guardrail can request another pass, rewrite raw @ids, or choose silence', async t => {
+  const { home, store } = await setup(); t.after(async () => { store.close(); await rm(home, { recursive: true, force: true }); });
+  let step = 0;
+  const provider = {
+    async complete(messages) {
+      step += 1;
+      const sys = messages[0].content;
+      if (sys.includes('Pre-send response review guardrail')) {
+        if (step === 2) return { action: 'rethink', feedback: 'Check memory or transcript first instead of guessing.' };
+        return { action: 'send', text: 'Hey @Sam, deployment is on build 42.', mentions: ['Sam'] };
+      }
+      if (step === 1) return { type: 'final', text: 'How can I help @120495928283239?' };
+      return { type: 'final', text: 'Build 42 is scheduled.' };
+    }
+  };
+  const agent = new AgentRuntime({ store, settings, workspace: join(home, 'workspace'), provider, reviewResponses: true });
+  const created = await agent.createTask({
+    goal: 'Check deployment',
+    conversationId: '120363025246125486@g.us',
+    participants: [{ id: '15551112222@s.whatsapp.net', user: '15551112222', name: 'Sam' }]
+  });
+  for (let i = 0; i < 50 && !['completed', 'failed'].includes(store.getTask(created.id).status); i += 1) await new Promise(resolve => setTimeout(resolve, 10));
+  const finished = store.getTask(created.id);
+  assert.equal(finished.status, 'completed');
+  assert.equal(finished.result, 'Hey @Sam, deployment is on build 42.');
+  assert.deepEqual(agent.getTaskMentions(created.id), ['Sam']);
+  assert.equal(store.listTaskTraces(created.id).some(trace => trace.event === 'guardrail.rethink'), true);
+
+  // Silent decision from guardrail
+  const silentProvider = {
+    async complete(messages) {
+      if (messages[0].content.includes('Pre-send response review guardrail')) {
+        return { action: 'silent', reason: 'Message was aimed at another group member.' };
+      }
+      return { type: 'final', text: 'How can I help?' };
+    }
+  };
+  const silentAgent = new AgentRuntime({ store, settings, workspace: join(home, 'workspace'), provider: silentProvider, reviewResponses: true });
+  const quietTask = await silentAgent.createTask({ goal: '@crysnova help me', conversationId: '120363025246125486@g.us' });
+  for (let i = 0; i < 50 && !['completed', 'failed'].includes(store.getTask(quietTask.id).status); i += 1) await new Promise(resolve => setTimeout(resolve, 10));
+  assert.equal(store.getTask(quietTask.id).resultType, 'no_reply');
+  assert.equal(store.getTask(quietTask.id).result, '');
+});
+

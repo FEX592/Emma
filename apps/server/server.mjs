@@ -171,10 +171,17 @@ export async function createApp({ home, agentRoot = null, publicDir = resolve('p
   const actualAgentRoot = agentRoot ? resolveHomePath(agentRoot) : resolve('/');
   const store = providedStore || await new Store(resolve(actualHome, 'data', 'emma.sqlite')).open();
   let agent;
-  const sendSafeReply = async (chatId, text, correlationId) => {
+  const sendSafeReply = async (chatId, text, correlationId, mentions = []) => {
     try {
-      if (selectedAdapter.sendTextWithTyping) await selectedAdapter.sendTextWithTyping(chatId, text);
-      else await selectedAdapter.sendText(chatId, text);
+      const hasMentions = Array.isArray(mentions) && mentions.length > 0;
+      if (selectedAdapter.sendTextWithTyping) {
+        if (hasMentions) await selectedAdapter.sendTextWithTyping(chatId, text, { mentions });
+        else await selectedAdapter.sendTextWithTyping(chatId, text);
+      } else if (hasMentions) {
+        await selectedAdapter.sendText(chatId, text, { mentions });
+      } else {
+        await selectedAdapter.sendText(chatId, text);
+      }
     } catch (error) {
       store.diagnostic({ level: 'error', code: error.code || 'WHATSAPP_REPLY_FAILED', summary: 'The agent result was ready, but WhatsApp could not send the reply.', correlationId });
     }
@@ -183,26 +190,35 @@ export async function createApp({ home, agentRoot = null, publicDir = resolve('p
   const processInbound = async message => {
     const senderNumber = phoneNumberFromJid(message?.senderJid);
     if (!agent || !selectedAdapter?.sendText) return;
-    if (!message?.text || !message?.chatId) return;
+    const isMediaOnly = Boolean(message?.meta?.isMediaOnly && message?.meta?.mediaKind);
+    if ((!message?.text && !isMediaOnly) || !message?.chatId) return;
     if (!isReplyDestination({ senderNumber, chatId: message.chatId })) return;
 
     const ownerNumbers = store.getSetting('whatsapp.allowedNumbers') || [];
     const policy = chatAccessPolicy(store);
-    const auth = evaluateChatAccess({ senderNumber, chatId: message.chatId, text: message.text, ownerNumbers, policy });
+    const auth = evaluateChatAccess({ senderNumber, chatId: message.chatId, text: message.text || '', ownerNumbers, policy });
     if (!auth.allowed) return;
 
     const actorId = `whatsapp:${senderNumber || message.senderJid}`;
     const senderName = message?.meta?.pushName || (senderNumber ? `+${senderNumber}` : String(message.senderJid));
     const isGroup = isGroupJid(message.chatId);
+    const mediaLabel = message?.meta?.mediaKind
+      ? `[${message.meta.mediaKind}${message?.meta?.fileName ? `: ${message.meta.fileName}` : ''}]`
+      : '';
+    const transcriptContent = message.text || mediaLabel;
     store.addConversationMessage({
       conversationId: message.chatId,
       senderId: actorId,
       senderName,
       senderRole: auth.role,
       role: 'user',
-      content: message.text,
+      content: transcriptContent,
       messageId: message.messageId
     });
+
+    if (isMediaOnly && isGroup && !message?.meta?.mentionedSelf && !message?.meta?.repliedToSelf) {
+      return;
+    }
 
     if (!agentProvider) {
       if (!hasProviderCredential(settings)) {
@@ -215,21 +231,26 @@ export async function createApp({ home, agentRoot = null, publicDir = resolve('p
       }
     }
 
+    const participants = selectedAdapter.getChatParticipants?.(message.chatId) || [];
+
     if (isGroup) {
       const directAddress = Boolean(
         message?.meta?.mentionedSelf
         || message?.meta?.repliedToSelf
-        || /\bemma\b/i.test(message.text)
-        || (auth.isOwner && isAccessPolicyRequest(message.text))
+        || (/\bemma\b/i.test(message.text || '') && !message?.meta?.mentionedOther)
+        || (auth.isOwner && isAccessPolicyRequest(message.text || ''))
       );
       if (!directAddress) {
         let screening;
         try {
           screening = await agent.screenInboundMessage({
-            text: message.text,
+            text: transcriptContent,
             isGroup: true,
             senderName,
             isOwner: auth.isOwner,
+            mentionedOther: Boolean(message?.meta?.mentionedOther),
+            mediaKind: message?.meta?.mediaKind || null,
+            participants,
             transcript: store.listConversationMessages(message.chatId, { limit: 8 }),
             mayStartAgentTask: true
           });
@@ -246,12 +267,14 @@ export async function createApp({ home, agentRoot = null, publicDir = resolve('p
 
     let progressCount = 0;
     let lastProgressAt = 0;
-    const taskGoal = isGroup ? `[${senderName}${auth.isOwner ? ' · owner' : ''}]: ${message.text}` : message.text;
+    const bodyText = transcriptContent;
+    const taskGoal = isGroup ? `[${senderName}${auth.isOwner ? ' · owner' : ''}]: ${bodyText}` : bodyText;
     const task = await agent.createTask({
       goal: taskGoal,
       actorId,
       actorRole: auth.role,
       conversationId: message.chatId,
+      participants,
       initialMessage: { role: 'user', content: taskGoal },
       onProgress: async (text, taskId) => {
         const now = Date.now();
@@ -265,6 +288,11 @@ export async function createApp({ home, agentRoot = null, publicDir = resolve('p
     if (runPromise) await runPromise.catch(() => {});
     const current = store.getTask(task.id);
     if (current?.status === 'completed') {
+      if (current.resultType === 'no_reply' || !String(current.result || '').trim()) {
+        try { await selectedAdapter.sendTyping?.(message.chatId, 'paused'); } catch {}
+        return;
+      }
+      const mentions = agent.getTaskMentions?.(task.id) || [];
       store.addConversationMessage({
         conversationId: message.chatId,
         senderId: 'emma',
@@ -273,7 +301,7 @@ export async function createApp({ home, agentRoot = null, publicDir = resolve('p
         role: 'assistant',
         content: current.result
       });
-      await sendSafeReply(message.chatId, current.result, task.id);
+      await sendSafeReply(message.chatId, current.result, task.id, mentions);
       return;
     }
     if (current?.status === 'failed') {
@@ -321,7 +349,7 @@ export async function createApp({ home, agentRoot = null, publicDir = resolve('p
   // A crash or restart leaves tasks 'running' forever; close them honestly before accepting new work.
   const interruptedTasks = store.sweepStuckTasks();
   if (interruptedTasks) store.diagnostic({ level: 'warn', code: 'TASK_INTERRUPTED', summary: `${interruptedTasks} task(s) were interrupted by a restart and were marked failed.` });
-  agent = new AgentRuntime({ store, settings, workspace: actualAgentRoot, provider: agentProvider, gateway: selectedAdapter });
+  agent = new AgentRuntime({ store, settings, workspace: actualAgentRoot, provider: agentProvider, gateway: selectedAdapter, reviewResponses: !agentProvider });
   const server = httpCreateServer(async (req, res) => {
     const correlationId = randomUUID();
     try {
@@ -340,7 +368,7 @@ export async function createApp({ home, agentRoot = null, publicDir = resolve('p
       if (req.method === 'GET' && url.pathname === '/api/health') return send(res, 200, { ok: true, service: 'emma-control-plane', version: '0.1.0', storage: 'sqlite', pairingAdapter: pairing.adapter.kind, liveIntegration: Boolean(pairing.adapter.liveIntegration), host, port, remoteBindWarning: remote });
       if (isApi && req.method === 'GET' && url.pathname === '/api/status') {
         const ownerNumberCount = (store.getSetting('whatsapp.allowedNumbers') || []).length;
-        return send(res, 200, { service: 'healthy', pairing: pairing.state(), settingsUpdatedAt: store.getSetting('runtimeUpdatedAt') || null, ownerNumberCount, allowedNumberCount: ownerNumberCount, capabilities: [{ id: 'whatsapp.pair', availability: 'live', effects: ['whatsapp-account-link', 'whatsapp-messaging'] }, { id: 'whatsapp.agent', availability: 'owner-contact-group-policy-gated', effects: ['authorized-direct-and-enabled-group-replies'] }, { id: 'provider.configure', availability: 'settings-only' }], warnings: ['Only owners and their explicitly configured contacts or groups receive replies.', 'WhatsApp auth state stays on this machine and is never returned by the API.', remote ? 'Remote bind is enabled; do not expose this server publicly.' : null].filter(Boolean) });
+        return send(res, 200, { service: 'healthy', pairing: pairing.state(), settingsUpdatedAt: store.getSetting('runtimeUpdatedAt') || null, ownerNumberCount, allowedNumberCount: ownerNumberCount, capabilities: [{ id: 'whatsapp.pair', availability: 'live', effects: ['whatsapp-account-link', 'whatsapp-messaging'] }, { id: 'whatsapp.agent', availability: 'owner-controlled', effects: ['autonomous-replies-under-owner-control'] }, { id: 'provider.configure', availability: 'settings-only' }], warnings: ['With zero owner numbers configured, WhatsApp access is locked. Once an owner is set, EMMA manages conversations under owner control.', 'WhatsApp auth state stays on this machine and is never returned by the API.', remote ? 'Remote bind is enabled; do not expose this server publicly.' : null].filter(Boolean) });
       }
       if (isApi && req.method === 'GET' && url.pathname === '/api/whatsapp/allowlist') return send(res, 200, { numbers: store.getSetting('whatsapp.allowedNumbers') || [], maxNumbers: MAX_ALLOWED_NUMBERS });
       if (isApi && req.method === 'PUT' && url.pathname === '/api/whatsapp/allowlist') {

@@ -148,6 +148,7 @@ export class Store {
       use_count: 'INTEGER NOT NULL DEFAULT 0'
     });
     this.db.exec("UPDATE agent_memory SET created_at = updated_at WHERE created_at IS NULL");
+    this.ensureColumns('tasks', { result_type: "TEXT DEFAULT 'final'" });
     this.ensureColumns('agent_episodes', { status: "TEXT NOT NULL DEFAULT 'completed'", error_code: 'TEXT', conversation_id: 'TEXT' });
     this.db.exec(`
       CREATE INDEX IF NOT EXISTS agent_memory_actor_kind ON agent_memory(actor_id, kind);
@@ -212,23 +213,23 @@ export class Store {
   }
 
   getTask(id) {
-    const row = this.db.prepare(`SELECT id,conversation_id AS conversationId,actor_id AS actorId,actor_role AS actorRole,goal,status,checkpoint_json AS checkpointJson,approved_plan_hash AS approvedPlanHash,result,error_code AS errorCode,created_at AS createdAt,updated_at AS updatedAt FROM tasks WHERE id=?`).get(id);
+    const row = this.db.prepare(`SELECT id,conversation_id AS conversationId,actor_id AS actorId,actor_role AS actorRole,goal,status,checkpoint_json AS checkpointJson,approved_plan_hash AS approvedPlanHash,result,result_type AS resultType,error_code AS errorCode,created_at AS createdAt,updated_at AS updatedAt FROM tasks WHERE id=?`).get(id);
     if (!row) return null; row.checkpoint = row.checkpointJson ? JSON.parse(row.checkpointJson) : null; delete row.checkpointJson; return row;
   }
 
   listTasks(limit = 50) {
-    return this.db.prepare(`SELECT id,conversation_id AS conversationId,actor_id AS actorId,actor_role AS actorRole,goal,status,result,error_code AS errorCode,created_at AS createdAt,updated_at AS updatedAt FROM tasks ORDER BY updated_at DESC LIMIT ?`).all(Math.max(1, Math.min(100, limit)));
+    return this.db.prepare(`SELECT id,conversation_id AS conversationId,actor_id AS actorId,actor_role AS actorRole,goal,status,result,result_type AS resultType,error_code AS errorCode,created_at AS createdAt,updated_at AS updatedAt FROM tasks ORDER BY updated_at DESC LIMIT ?`).all(Math.max(1, Math.min(100, limit)));
   }
 
   updateTask(id, patch) {
     const fields = []; const values = [];
-    const map = { status: 'status', checkpoint: 'checkpoint_json', approvedPlanHash: 'approved_plan_hash', result: 'result', errorCode: 'error_code' };
+    const map = { status: 'status', checkpoint: 'checkpoint_json', approvedPlanHash: 'approved_plan_hash', result: 'result', resultType: 'result_type', errorCode: 'error_code' };
     for (const [key, column] of Object.entries(map)) if (Object.hasOwn(patch, key)) { fields.push(`${column}=?`); values.push(key === 'checkpoint' ? JSON.stringify(patch[key]) : patch[key]); }
     if (!fields.length) return this.getTask(id); fields.push('updated_at=?'); values.push(new Date().toISOString()); values.push(id);
     this.db.prepare(`UPDATE tasks SET ${fields.join(',')} WHERE id=?`).run(...values); return this.getTask(id);
   }
 
-  completeTask(id, result, status = 'final') { return this.updateTask(id, { status: 'completed', result: String(result), errorCode: null }); }
+  completeTask(id, result, resultType = 'final') { return this.updateTask(id, { status: 'completed', result: String(result), resultType, errorCode: null }); }
   failTask(id, error) {
     const task = this.updateTask(id, { status: 'failed', errorCode: error.code || 'TASK_FAILED', result: null });
     // Keep the human-readable cause and structured facts (status, endpoint, model...) for diagnostics; values are redacted by addTaskTrace.

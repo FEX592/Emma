@@ -1,9 +1,65 @@
-import { mkdir, chmod, rm, readFile } from 'node:fs/promises';
-import { resolve } from 'node:path';
+import { mkdir, chmod, rm, readFile, stat } from 'node:fs/promises';
+import { basename, extname, resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import makeWASocket, { DisconnectReason, useMultiFileAuthState } from 'plogme';
 
 const TERMINAL_CODES = new Set([DisconnectReason.loggedOut, DisconnectReason.connectionReplaced, DisconnectReason.forbidden, DisconnectReason.multideviceMismatch]);
+
+const EXTENSION_MIME_TYPES = {
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.png': 'image/png',
+  '.gif': 'image/gif',
+  '.webp': 'image/webp',
+  '.bmp': 'image/bmp',
+  '.svg': 'image/svg+xml',
+  '.heic': 'image/heic',
+  '.mp4': 'video/mp4',
+  '.mov': 'video/quicktime',
+  '.mkv': 'video/x-matroska',
+  '.avi': 'video/x-msvideo',
+  '.webm': 'video/webm',
+  '.3gp': 'video/3gpp',
+  '.m4v': 'video/x-m4v',
+  '.mp3': 'audio/mpeg',
+  '.ogg': 'audio/ogg; codecs=opus',
+  '.opus': 'audio/ogg; codecs=opus',
+  '.wav': 'audio/wav',
+  '.m4a': 'audio/mp4',
+  '.aac': 'audio/aac',
+  '.flac': 'audio/flac',
+  '.amr': 'audio/amr',
+  '.pdf': 'application/pdf',
+  '.txt': 'text/plain',
+  '.md': 'text/markdown',
+  '.csv': 'text/csv',
+  '.json': 'application/json',
+  '.xml': 'application/xml',
+  '.html': 'text/html',
+  '.htm': 'text/html',
+  '.css': 'text/css',
+  '.js': 'text/javascript',
+  '.mjs': 'text/javascript',
+  '.ts': 'text/typescript',
+  '.py': 'text/x-python',
+  '.sh': 'application/x-sh',
+  '.zip': 'application/zip',
+  '.tar': 'application/x-tar',
+  '.gz': 'application/gzip',
+  '.7z': 'application/x-7z-compressed',
+  '.rar': 'application/vnd.rar',
+  '.doc': 'application/msword',
+  '.docx': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  '.xls': 'application/vnd.ms-excel',
+  '.xlsx': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  '.ppt': 'application/vnd.ms-powerpoint',
+  '.pptx': 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+  '.apk': 'application/vnd.android.package-archive'
+};
+
+const IMAGE_EXTENSIONS = new Set(['.jpg', '.jpeg', '.png', '.bmp', '.heic']);
+const VIDEO_EXTENSIONS = new Set(['.mp4', '.mov', '.mkv', '.avi', '.webm', '.3gp', '.m4v', '.gif']);
+const AUDIO_EXTENSIONS = new Set(['.mp3', '.ogg', '.opus', '.wav', '.m4a', '.aac', '.flac', '.amr']);
 
 function statusCode(error) { return Number(error?.output?.statusCode || error?.statusCode || error?.data?.statusCode || 0); }
 function unwrapMessage(message) {
@@ -20,7 +76,18 @@ function extractContextInfo(content) {
     || content?.imageMessage?.contextInfo
     || content?.videoMessage?.contextInfo
     || content?.documentMessage?.contextInfo
+    || content?.audioMessage?.contextInfo
+    || content?.stickerMessage?.contextInfo
     || null;
+}
+function extractMediaKind(content) {
+  if (!content || typeof content !== 'object') return null;
+  if (content.imageMessage) return 'image';
+  if (content.stickerMessage) return 'sticker';
+  if (content.videoMessage) return 'video';
+  if (content.audioMessage) return 'audio';
+  if (content.documentMessage) return 'document';
+  return null;
 }
 function messageText(message) {
   const content = unwrapMessage(message);
@@ -38,6 +105,51 @@ function jidUser(jid) {
   if (typeof jid !== 'string') return '';
   return jid.split('@')[0].split(':')[0];
 }
+function canonicalPhoneJid(value) {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  if (!trimmed) return null;
+  if (/^\+?[1-9]\d{7,14}$/.test(trimmed)) return `${trimmed.replace(/^\+/, '')}@s.whatsapp.net`;
+  const match = trimmed.match(/^([1-9]\d{7,14})(?::\d+)?@(?:s\.whatsapp\.net|c\.us)$/i);
+  return match ? `${match[1]}@s.whatsapp.net` : null;
+}
+function escapeRegex(value) {
+  return String(value).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+function inferMediaDescriptor(filePath, requestedType, asDocument = false) {
+  const ext = extname(String(filePath || '')).toLowerCase();
+  const normalizedRequested = typeof requestedType === 'string' ? requestedType.trim().toLowerCase() : '';
+  let mediaType;
+  if (asDocument) {
+    mediaType = 'document';
+  } else if (['image', 'video', 'audio', 'document', 'sticker'].includes(normalizedRequested)) {
+    mediaType = normalizedRequested;
+  } else if (['photo', 'pic', 'picture'].includes(normalizedRequested)) {
+    mediaType = 'image';
+  } else if (['voice', 'ptt', 'sound'].includes(normalizedRequested)) {
+    mediaType = 'audio';
+  } else if (['file', 'doc', 'pdf', 'archive', 'zip', 'text', 'code', 'binary'].includes(normalizedRequested)) {
+    mediaType = 'document';
+  } else if (IMAGE_EXTENSIONS.has(ext)) {
+    mediaType = 'image';
+  } else if (ext === '.webp') {
+    mediaType = normalizedRequested === 'sticker' ? 'sticker' : 'image';
+  } else if (VIDEO_EXTENSIONS.has(ext)) {
+    mediaType = 'video';
+  } else if (AUDIO_EXTENSIONS.has(ext)) {
+    mediaType = 'audio';
+  } else {
+    mediaType = 'document';
+  }
+  const fallbackMime = mediaType === 'image' ? 'image/jpeg'
+    : mediaType === 'sticker' ? 'image/webp'
+    : mediaType === 'video' ? 'video/mp4'
+    : mediaType === 'audio' ? 'audio/mpeg'
+    : 'application/octet-stream';
+  const mimetype = EXTENSION_MIME_TYPES[ext] || fallbackMime;
+  const fileName = basename(String(filePath || '')) || 'file';
+  return { mediaType, mimetype, fileName, isGif: ext === '.gif' };
+}
 export function typingDelayMs(text) { return Math.min(5000, Math.max(600, [...String(text || '')].length * 18)); }
 
 function sanitizeSocketResult(value, seen = new WeakSet()) {
@@ -53,7 +165,7 @@ function sanitizeSocketResult(value, seen = new WeakSet()) {
 
 export class BaileysAdapter {
   constructor({ home, onMessage = null, onState = null, logger = undefined, socketFactory = makeWASocket, authStateLoader = useMultiFileAuthState } = {}) {
-    this.kind = 'baileys'; this.liveIntegration = true; this.home = resolve(home); this.authDir = resolve(this.home, 'auth', 'baileys'); this.onMessage = onMessage; this.onState = onState; this.logger = logger; this.socketFactory = socketFactory; this.authStateLoader = authStateLoader; this.sock = null; this.authState = null; this.saveCreds = null; this.status = 'unpaired'; this.lastErrorCode = null; this.pendingPairing = null; this.connecting = null; this.reconnectTimer = null; this.reconnectAttempt = 0; this.lidToPhone = new Map(); this.connectionWaiters = new Set(); this.stopped = false;
+    this.kind = 'baileys'; this.liveIntegration = true; this.home = resolve(home); this.authDir = resolve(this.home, 'auth', 'baileys'); this.onMessage = onMessage; this.onState = onState; this.logger = logger; this.socketFactory = socketFactory; this.authStateLoader = authStateLoader; this.sock = null; this.authState = null; this.saveCreds = null; this.status = 'unpaired'; this.lastErrorCode = null; this.pendingPairing = null; this.connecting = null; this.reconnectTimer = null; this.reconnectAttempt = 0; this.lidToPhone = new Map(); this.phoneToLid = new Map(); this.jidNames = new Map(); this.groupParticipants = new Map(); this.connectionWaiters = new Set(); this.stopped = false;
   }
 
   async initialize() {
@@ -66,12 +178,198 @@ export class BaileysAdapter {
   state() { return { state: this.status, adapter: this.kind, liveIntegration: true, registered: Boolean(this.authState?.creds?.registered), lastErrorCode: this.lastErrorCode }; }
   emitState() { this.onState?.(this.state()); }
 
+  recordContactName(jid, name) {
+    if (typeof jid !== 'string' || !jid.includes('@') || typeof name !== 'string') return;
+    const clean = name.replace(/[\r\n]+/g, ' ').trim().slice(0, 80);
+    const user = jidUser(jid);
+    if (!clean || clean === user) return;
+    this.jidNames.set(jid, clean);
+    if (user) this.jidNames.set(user, clean);
+    const linkedPhone = this.lidToPhone.get(jid);
+    if (linkedPhone) {
+      this.jidNames.set(linkedPhone, clean);
+      const pnUser = jidUser(linkedPhone);
+      if (pnUser) this.jidNames.set(pnUser, clean);
+    }
+    const linkedLid = this.phoneToLid.get(jid);
+    if (linkedLid) {
+      this.jidNames.set(linkedLid, clean);
+      const lidUser = jidUser(linkedLid);
+      if (lidUser) this.jidNames.set(lidUser, clean);
+    }
+  }
+
+  lookupName(jid) {
+    if (typeof jid !== 'string' || !jid) return '';
+    return this.jidNames.get(jid)
+      || this.jidNames.get(this.lidToPhone.get(jid) || '')
+      || this.jidNames.get(this.phoneToLid.get(jid) || '')
+      || this.jidNames.get(jidUser(jid))
+      || '';
+  }
+
   rememberContacts(contacts = []) {
     for (const contact of contacts || []) {
       const lid = typeof contact?.lid === 'string' && contact.lid.endsWith('@lid') ? contact.lid : (typeof contact?.id === 'string' && contact.id.endsWith('@lid') ? contact.id : null);
-      const pn = typeof contact?.phoneNumber === 'string' ? contact.phoneNumber : (typeof contact?.id === 'string' && contact.id.endsWith('@s.whatsapp.net') ? contact.id : null);
-      if (lid && pn) this.lidToPhone.set(lid, pn.includes('@') ? pn : `${pn}@s.whatsapp.net`);
+      const rawPn = typeof contact?.phoneNumber === 'string' ? contact.phoneNumber : (typeof contact?.pn === 'string' ? contact.pn : (typeof contact?.id === 'string' && /@(s\.whatsapp\.net|c\.us)$/i.test(contact.id) ? contact.id : null));
+      const pn = rawPn ? (canonicalPhoneJid(rawPn) || (rawPn.includes('@') ? rawPn : `${rawPn}@s.whatsapp.net`)) : null;
+      if (lid && pn) {
+        this.lidToPhone.set(lid, pn);
+        this.phoneToLid.set(pn, lid);
+      }
+      const displayName = contact?.notify || contact?.name || contact?.verifiedName || contact?.pushName || '';
+      if (lid && displayName) this.recordContactName(lid, displayName);
+      if (pn && displayName) this.recordContactName(pn, displayName);
+      if (typeof contact?.id === 'string' && displayName) this.recordContactName(contact.id, displayName);
     }
+  }
+
+  rememberGroupMetadata(group) {
+    const groupId = group?.id;
+    if (typeof groupId !== 'string' || !groupId.endsWith('@g.us')) return;
+    const map = this.groupParticipants.get(groupId) || new Map();
+    for (const participant of group?.participants || []) {
+      const id = participant?.id;
+      if (typeof id !== 'string' || !id.includes('@')) continue;
+      const lid = typeof participant?.lid === 'string' && participant.lid.endsWith('@lid') ? participant.lid : (id.endsWith('@lid') ? id : this.phoneToLid.get(id) || null);
+      const pn = typeof participant?.phoneNumber === 'string' ? canonicalPhoneJid(participant.phoneNumber) : (id.endsWith('@s.whatsapp.net') ? canonicalPhoneJid(id) : this.lidToPhone.get(id) || null);
+      if (lid && pn) {
+        this.lidToPhone.set(lid, pn);
+        this.phoneToLid.set(pn, lid);
+      }
+      const name = participant?.notify || participant?.name || this.lookupName(id) || this.lookupName(lid || '') || this.lookupName(pn || '');
+      if (name) this.recordContactName(id, name);
+      map.set(id, { id, lid, pn, name: name || '', admin: participant?.admin || null, user: jidUser(id) });
+    }
+    this.groupParticipants.set(groupId, map);
+  }
+
+  async fetchGroupParticipants(jid) {
+    if (!this.sock || this.status !== 'paired' || typeof jid !== 'string' || !jid.endsWith('@g.us')) return [];
+    const existing = this.groupParticipants.get(jid);
+    if (existing?.size) return [...existing.values()];
+    try {
+      const meta = await this.sock.groupMetadata(jid);
+      if (meta) this.rememberGroupMetadata(meta);
+    } catch {}
+    return [...(this.groupParticipants.get(jid)?.values() || [])];
+  }
+
+  getChatParticipants(chatId) {
+    const botUser = jidUser(this.sock?.user?.id || this.authState?.creds?.me?.id || '');
+    const botLid = jidUser(this.sock?.user?.lid || this.authState?.creds?.me?.lid || '');
+    const list = [...(this.groupParticipants.get(chatId)?.values() || [])];
+    return list
+      .filter(entry => {
+        const u = jidUser(entry.id);
+        return (!botUser || u !== botUser) && (!botLid || u !== botLid);
+      })
+      .map(entry => ({
+        id: entry.id,
+        user: entry.user || jidUser(entry.id),
+        name: entry.name || this.lookupName(entry.id) || (entry.pn ? `+${jidUser(entry.pn)}` : ''),
+        admin: entry.admin || null
+      }));
+  }
+
+  resolveMentions(jid, text, explicitMentions = []) {
+    const botUser = jidUser(this.sock?.user?.id || this.authState?.creds?.me?.id || '');
+    const botLid = jidUser(this.sock?.user?.lid || this.authState?.creds?.me?.lid || '');
+    const isSelfJid = candidate => {
+      const u = jidUser(candidate);
+      return Boolean(u && ((botUser && u === botUser) || (botLid && u === botLid)));
+    };
+
+    const candidates = new Map();
+    const addCandidate = (candidateJid, name = '') => {
+      if (typeof candidateJid !== 'string' || !candidateJid.includes('@') || isSelfJid(candidateJid)) return;
+      const existing = candidates.get(candidateJid) || { jid: candidateJid, user: jidUser(candidateJid), names: new Set() };
+      const resolvedName = name || this.lookupName(candidateJid);
+      if (resolvedName) existing.names.add(resolvedName);
+      const pn = this.lidToPhone.get(candidateJid);
+      if (pn) existing.names.add(`+${jidUser(pn)}`);
+      candidates.set(candidateJid, existing);
+    };
+
+    for (const p of this.groupParticipants.get(jid)?.values() || []) {
+      addCandidate(p.id, p.name);
+      if (p.lid && p.lid !== p.id && !candidates.has(p.id)) addCandidate(p.lid, p.name);
+    }
+    for (const [knownJid, knownName] of this.jidNames.entries()) {
+      if (knownJid.includes('@') && !knownJid.endsWith('@g.us')) {
+        // Prefer participant JID in this group when known
+        const groupMap = this.groupParticipants.get(jid);
+        const mappedLid = this.phoneToLid.get(knownJid);
+        if (groupMap?.has(knownJid)) addCandidate(knownJid, knownName);
+        else if (mappedLid && groupMap?.has(mappedLid)) addCandidate(mappedLid, knownName);
+        else addCandidate(knownJid, knownName);
+      }
+    }
+
+    const resolvedJids = new Set();
+    let wireText = String(text || '');
+
+    const resolveTarget = raw => {
+      if (typeof raw !== 'string' || !raw.trim()) return null;
+      const needle = raw.trim().replace(/^@/, '');
+      const asPhone = canonicalPhoneJid(needle);
+      if (needle.includes('@')) {
+        if (isSelfJid(needle)) return null;
+        const groupMap = this.groupParticipants.get(jid);
+        if (groupMap && !groupMap.has(needle)) {
+          const alt = this.phoneToLid.get(needle) || this.lidToPhone.get(needle);
+          if (alt && groupMap.has(alt)) return alt;
+        }
+        return needle;
+      }
+      if (asPhone) {
+        if (isSelfJid(asPhone)) return null;
+        const groupMap = this.groupParticipants.get(jid);
+        const lid = this.phoneToLid.get(asPhone);
+        return (lid && groupMap?.has(lid)) ? lid : asPhone;
+      }
+      const normalizedNeedle = this.normalizeName(needle);
+      for (const entry of candidates.values()) {
+        if (entry.user === needle) return entry.jid;
+        for (const name of entry.names) {
+          if (this.normalizeName(name) === normalizedNeedle) return entry.jid;
+        }
+      }
+      return null;
+    };
+
+    for (const item of Array.isArray(explicitMentions) ? explicitMentions : []) {
+      const target = resolveTarget(item);
+      if (target) resolvedJids.add(target);
+    }
+
+    // Match @DisplayName tokens (longest names first) and rewrite to WhatsApp's native @userId handle when resolved.
+    const namePairs = [];
+    for (const entry of candidates.values()) {
+      for (const name of entry.names) {
+        if (name && name.length >= 2) namePairs.push({ name, jid: entry.jid, user: entry.user });
+      }
+    }
+    namePairs.sort((a, b) => b.name.length - a.name.length);
+    for (const pair of namePairs) {
+      const pattern = new RegExp(`(^|[\\s([{"'])@${escapeRegex(pair.name)}(?=$|[\\s.,!?;:)"'\\]])`, 'gi');
+      if (pattern.test(wireText)) {
+        resolvedJids.add(pair.jid);
+        wireText = wireText.replace(pattern, `$1@${pair.user}`);
+      }
+    }
+
+    // Match explicit @<digits> handles that correspond to a known participant or contact user ID.
+    for (const match of wireText.matchAll(/(?:^|[\s([{"'])@(\d{6,20})(?=$|[\s.,!?;:)"'\]])/g)) {
+      const digits = match[1];
+      for (const entry of candidates.values()) {
+        if (entry.user === digits || jidUser(this.lidToPhone.get(entry.jid) || '') === digits) {
+          resolvedJids.add(entry.jid);
+        }
+      }
+    }
+
+    return { wireText, mentions: [...resolvedJids] };
   }
 
   async connect() {
@@ -84,6 +382,8 @@ export class BaileysAdapter {
       sock.ev.on('creds.update', (...args) => { if (sock === this.sock) this.saveCreds?.(...args); });
       sock.ev.on('contacts.upsert', contacts => { if (sock === this.sock) this.rememberContacts(contacts); });
       sock.ev.on('contacts.update', contacts => { if (sock === this.sock) this.rememberContacts(contacts); });
+      sock.ev.on('groups.upsert', groups => { if (sock === this.sock && Array.isArray(groups)) groups.forEach(group => this.rememberGroupMetadata(group)); });
+      sock.ev.on('groups.update', groups => { if (sock === this.sock && Array.isArray(groups)) groups.forEach(group => this.rememberGroupMetadata(group)); });
       sock.ev.on('connection.update', update => { if (sock === this.sock) this.handleConnection(update); });
       sock.ev.on('messages.upsert', event => { if (sock === this.sock) this.handleMessages(event); });
       this.status = 'reconnecting';
@@ -139,31 +439,79 @@ export class BaileysAdapter {
     const botUser = jidUser(this.sock?.user?.id || this.authState?.creds?.me?.id || '');
     const botLid = jidUser(this.sock?.user?.lid || this.authState?.creds?.me?.lid || '');
     for (const message of messages || []) {
-      const text = messageText(message);
+      const unwrapped = unwrapMessage(message);
+      const mediaKind = extractMediaKind(unwrapped);
+      let text = messageText(message);
       const rawJid = message?.key?.remoteJid;
       const alternateJid = message?.key?.remoteJidAlt;
-      if (rawJid?.endsWith('@lid') && alternateJid) this.lidToPhone.set(rawJid, alternateJid);
-      if (message?.key?.participant?.endsWith('@lid') && message?.key?.participantPn) this.lidToPhone.set(message.key.participant, message.key.participantPn);
+      if (rawJid?.endsWith('@lid') && alternateJid) {
+        this.lidToPhone.set(rawJid, alternateJid);
+        this.phoneToLid.set(alternateJid, rawJid);
+      }
+      if (message?.key?.participant?.endsWith('@lid') && message?.key?.participantPn) {
+        this.lidToPhone.set(message.key.participant, message.key.participantPn);
+        this.phoneToLid.set(message.key.participantPn, message.key.participant);
+      }
       const jid = rawJid?.endsWith('@lid') ? (alternateJid || this.lidToPhone.get(rawJid) || rawJid) : rawJid;
-      const rawSender = message?.key?.participantPn || message?.key?.participant || alternateJid || jid;
+      const rawParticipant = message?.key?.participant || null;
+      const rawSender = message?.key?.participantPn || rawParticipant || alternateJid || jid;
       const senderJid = rawSender?.endsWith('@lid') ? (this.lidToPhone.get(rawSender) || rawSender) : rawSender;
-      if (!text || !jid || message?.key?.fromMe) continue;
-      const unwrapped = unwrapMessage(message);
+      const pushName = typeof message?.pushName === 'string' ? message.pushName.trim() : '';
+      if (pushName) {
+        this.recordContactName(senderJid, pushName);
+        if (rawParticipant) this.recordContactName(rawParticipant, pushName);
+      }
+      if (jid?.endsWith('@g.us') && (rawParticipant || senderJid)) {
+        const groupMap = this.groupParticipants.get(jid) || new Map();
+        const participantKey = rawParticipant || senderJid;
+        const prev = groupMap.get(participantKey) || { id: participantKey, lid: participantKey.endsWith('@lid') ? participantKey : this.phoneToLid.get(participantKey) || null, pn: senderJid.endsWith('@s.whatsapp.net') ? senderJid : null, admin: null, user: jidUser(participantKey) };
+        groupMap.set(participantKey, { ...prev, name: pushName || prev.name || this.lookupName(participantKey) || '' });
+        this.groupParticipants.set(jid, groupMap);
+      }
+      if ((!text && !mediaKind) || !jid || message?.key?.fromMe) continue;
       const contextInfo = extractContextInfo(unwrapped);
       const mentionedJids = Array.isArray(contextInfo?.mentionedJid) ? contextInfo.mentionedJid : [];
-      const mentionedSelf = Boolean((botUser || botLid) && mentionedJids.some(item => { const u = jidUser(item); return (botUser && u === botUser) || (botLid && u === botLid); }));
-      const quotedParticipant = jidUser(contextInfo?.participant || '');
-      const repliedToSelf = Boolean(quotedParticipant && ((botUser && quotedParticipant === botUser) || (botLid && quotedParticipant === botLid)));
+      const isSelfMention = item => {
+        const u = jidUser(item);
+        return Boolean(u && ((botUser && u === botUser) || (botLid && u === botLid)));
+      };
+      const mentionedSelf = mentionedJids.some(isSelfMention);
+      const mentionedOther = mentionedJids.some(item => !isSelfMention(item));
+
+      // Translate opaque WhatsApp @<lid/digits> mentions into readable @<Name> tokens for EMMA.
+      if (text && mentionedJids.length) {
+        for (const mJid of mentionedJids) {
+          const u = jidUser(mJid);
+          if (!u) continue;
+          const label = isSelfMention(mJid) ? 'EMMA' : this.lookupName(mJid);
+          if (label) {
+            text = text.replace(new RegExp(`@${escapeRegex(u)}\\b`, 'g'), `@${label}`);
+          }
+        }
+      }
+
+      const quotedParticipant = contextInfo?.participant || '';
+      const quotedUser = jidUser(quotedParticipant);
+      const repliedToSelf = Boolean(quotedUser && ((botUser && quotedUser === botUser) || (botLid && quotedUser === botLid)));
+      const quotedSenderName = quotedParticipant && !repliedToSelf ? this.lookupName(quotedParticipant) : '';
       const quotedText = contextInfo?.quotedMessage ? messageText({ message: contextInfo.quotedMessage }) : '';
+      const fileName = unwrapped?.documentMessage?.fileName || '';
       const payload = { messageId: message.key.id || randomUUID(), chatId: jid, senderJid, text, timestamp: message.messageTimestamp || Math.floor(Date.now() / 1000), rawType: type };
       Object.defineProperty(payload, 'meta', {
         value: {
-          pushName: typeof message?.pushName === 'string' ? message.pushName.trim() : '',
-          senderLid: message?.key?.participant?.endsWith('@lid') ? message.key.participant : (rawJid?.endsWith('@lid') ? rawJid : null),
+          pushName,
+          senderLid: rawParticipant?.endsWith('@lid') ? rawParticipant : (rawJid?.endsWith('@lid') ? rawJid : null),
           quotedText: quotedText ? String(quotedText).slice(0, 500) : '',
+          quotedSenderName,
           mentionedSelf,
+          mentionedOther,
+          mentionedJids,
           repliedToSelf,
-          botNumber: botUser || null
+          mediaKind,
+          fileName,
+          isMediaOnly: Boolean(!text && mediaKind),
+          botNumber: botUser || null,
+          botLid: botLid || null
         },
         enumerable: false
       });
@@ -184,7 +532,16 @@ export class BaileysAdapter {
   async completePairing() { return { sessionHint: 'Waiting for the phone to confirm the Baileys pairing code.' }; }
   async reconnect() { this.stopped = false; await this.connect(); await this.waitForConnection(); return { sessionHint: 'WhatsApp session reconnected.' }; }
   async sendTyping(jid, state) { if (!this.sock || this.status !== 'paired') throw Object.assign(new Error('Baileys session is not connected.'), { code: 'SESSION_NOT_PAIRED' }); if (!['composing', 'paused'].includes(state)) throw Object.assign(new Error('Unsupported typing state.'), { code: 'PRESENCE_STATE_INVALID' }); await this.sock.sendPresenceUpdate(state, jid); }
-  async sendText(jid, text) { if (!this.sock || this.status !== 'paired') throw Object.assign(new Error('Baileys session is not connected.'), { code: 'SESSION_NOT_PAIRED' }); const result = await this.sock.sendMessage(jid, { text }); return { messageId: result?.key?.id || null, accepted: true }; }
+  async sendText(jid, text, { mentions = [] } = {}) {
+    if (!this.sock || this.status !== 'paired') throw Object.assign(new Error('Baileys session is not connected.'), { code: 'SESSION_NOT_PAIRED' });
+    if (typeof jid === 'string' && jid.endsWith('@g.us') && !this.groupParticipants.has(jid) && ((Array.isArray(mentions) && mentions.length) || /@\S/.test(String(text || '')))) {
+      await this.fetchGroupParticipants(jid);
+    }
+    const resolved = this.resolveMentions(jid, text, mentions);
+    const content = resolved.mentions.length ? { text: resolved.wireText, mentions: resolved.mentions } : { text: String(text || '') };
+    const result = await this.sock.sendMessage(jid, content);
+    return { messageId: result?.key?.id || null, accepted: true };
+  }
   capabilities() {
     const names = new Set();
     for (let current = this.sock; current && current !== Object.prototype; current = Object.getPrototypeOf(current)) {
@@ -193,7 +550,7 @@ export class BaileysAdapter {
         try { if (typeof this.sock[name] === 'function') names.add(name); } catch {}
       }
     }
-    return [...new Set(['discover', 'send_text', 'send_media', ...names])].sort();
+    return [...new Set(['discover', 'send_text', 'send_media', 'send_file', ...names])].sort();
   }
 
   normalizeName(value) { return String(value || '').toLowerCase().normalize('NFKD').replace(/[^\p{L}\p{N}]+/gu, ' ').trim(); }
@@ -208,31 +565,58 @@ export class BaileysAdapter {
       await new Promise(resolve => setTimeout(resolve, 1500));
       groups = await this.sock.groupFetchAllParticipating();
     }
+    for (const group of Object.values(groups || {})) this.rememberGroupMetadata(group);
     const list = Object.values(groups || {}).map(group => ({ id: group.id, subject: group.subject || '', size: group.participants?.length || 0 }));
     this.groupCache = { at: Date.now(), groups: list };
     return list;
   }
 
-  async executeOperation({ operation, jid, text, mediaType, path, caption = '', filename, mimetype, numbers, participantAction, socketArgs = [], query, limit } = {}) {
+  async executeOperation({ operation, jid, text, mediaType, path, caption = '', filename, fileName, mimetype, ptt = false, gifPlayback = false, asDocument = false, mentions = [], numbers, participantAction, socketArgs = [], query, limit } = {}) {
     if (!this.sock || this.status !== 'paired') throw Object.assign(new Error('Baileys session is not connected.'), { code: 'SESSION_NOT_PAIRED' });
     const requireJid = () => { if (typeof jid !== 'string' || !jid.includes('@')) throw Object.assign(new Error('A WhatsApp JID is required.'), { code: 'WHATSAPP_JID_INVALID' }); return jid; };
     if (operation === 'discover') return this.capabilities();
-    if (operation === 'send_text') return this.sendText(requireJid(), String(text || ''));
-    if (operation === 'send_media') {
+    if (operation === 'send_text') return this.sendText(requireJid(), String(text || ''), { mentions });
+    if (operation === 'send_media' || operation === 'send_file') {
       requireJid();
-      if (!['image', 'video', 'audio', 'document', 'sticker'].includes(mediaType)) throw Object.assign(new Error('Unsupported media type.'), { code: 'WHATSAPP_MEDIA_TYPE_INVALID' });
-      if (typeof path !== 'string' || !path) throw Object.assign(new Error('A media file path is required.'), { code: 'WHATSAPP_MEDIA_PATH_INVALID' });
-      const content = { [mediaType]: await readFile(path) };
-      if (caption) content.caption = caption;
-      if (filename) content.fileName = filename;
-      if (mimetype) content.mimetype = mimetype;
-      if (mediaType === 'audio') content.ptt = false;
+      if (typeof path !== 'string' || !path.trim()) throw Object.assign(new Error('A media or file path is required.'), { code: 'WHATSAPP_MEDIA_PATH_INVALID' });
+      const info = await stat(path).catch(() => null);
+      if (!info?.isFile()) throw Object.assign(new Error(`File not found at path: ${path}`), { code: 'WHATSAPP_MEDIA_PATH_INVALID' });
+      const descriptor = inferMediaDescriptor(path, mediaType, Boolean(asDocument) || operation === 'send_file' && !mediaType && !IMAGE_EXTENSIONS.has(extname(path).toLowerCase()) && !VIDEO_EXTENSIONS.has(extname(path).toLowerCase()) && !AUDIO_EXTENSIONS.has(extname(path).toLowerCase()));
+      const effectiveType = descriptor.mediaType;
+      const effectiveName = filename || fileName || descriptor.fileName;
+      const effectiveMime = mimetype || descriptor.mimetype;
+      const data = await readFile(path);
+      const content = { [effectiveType]: data };
+      if (caption) {
+        if (jid.endsWith('@g.us') && !this.groupParticipants.has(jid) && ((Array.isArray(mentions) && mentions.length) || /@\S/.test(caption))) {
+          await this.fetchGroupParticipants(jid);
+        }
+        const resolved = this.resolveMentions(jid, caption, mentions);
+        content.caption = resolved.wireText;
+        if (resolved.mentions.length) content.mentions = resolved.mentions;
+      } else if (Array.isArray(mentions) && mentions.length) {
+        const resolved = this.resolveMentions(jid, '', mentions);
+        if (resolved.mentions.length) content.mentions = resolved.mentions;
+      }
+      if (effectiveType === 'document') {
+        content.fileName = effectiveName;
+        content.mimetype = effectiveMime;
+      } else if (mimetype || descriptor.mimetype) {
+        content.mimetype = effectiveMime;
+      }
+      if (effectiveType === 'audio') content.ptt = Boolean(ptt);
+      if (effectiveType === 'video' && (gifPlayback || descriptor.isGif)) content.gifPlayback = true;
       const sent = await this.sock.sendMessage(jid, content);
-      return { messageId: sent?.key?.id || null, accepted: true, mediaType };
+      return { messageId: sent?.key?.id || null, accepted: true, mediaType: effectiveType };
     }
     if (operation === 'group_metadata') {
       const meta = await this.sock.groupMetadata(requireJid());
-      const participants = (meta?.participants || []).map(participant => ({ id: participant.id, admin: participant.admin || null }));
+      if (meta) this.rememberGroupMetadata(meta);
+      const participants = (meta?.participants || []).map(participant => ({
+        id: participant.id,
+        name: participant.notify || participant.name || this.lookupName(participant.id) || null,
+        admin: participant.admin || null
+      }));
       return { id: meta?.id, subject: meta?.subject, description: meta?.desc || null, owner: meta?.owner || null, size: participants.length, announceOnly: Boolean(meta?.announce), participants: participants.slice(0, 50), participantsTruncated: participants.length > 50 };
     }
     if (operation === 'list_groups') {
@@ -273,7 +657,8 @@ export class BaileysAdapter {
     }
     throw Object.assign(new Error(`Unsupported WhatsApp operation: ${String(operation || '')}`), { code: 'WHATSAPP_OPERATION_UNSUPPORTED' });
   }
-  async sendTextWithTyping(jid, text) { try { await this.sendTyping(jid, 'composing'); } catch {} await new Promise(resolve => setTimeout(resolve, typingDelayMs(text))); try { await this.sendTyping(jid, 'paused'); } catch {} return this.sendText(jid, text); }
+  async sendTextWithTyping(jid, text, options = {}) { try { await this.sendTyping(jid, 'composing'); } catch {} await new Promise(resolve => setTimeout(resolve, typingDelayMs(text))); try { await this.sendTyping(jid, 'paused'); } catch {} return this.sendText(jid, text, options); }
   async shutdown() { this.stopped = true; clearTimeout(this.reconnectTimer); this.reconnectTimer = null; this.settleConnectionWaiters(Object.assign(new Error('The EMMA process is shutting down.'), { code: 'SHUTTING_DOWN' })); const socket = this.sock; this.sock = null; if (socket) { try { socket.end(); } catch {} } this.status = this.authState?.creds?.registered ? 'reconnecting' : 'unpaired'; }
   async disconnect() { this.stopped = true; clearTimeout(this.reconnectTimer); this.reconnectTimer = null; this.settleConnectionWaiters(Object.assign(new Error('WhatsApp session was reset.'), { code: 'LOGGED_OUT' })); if (this.sock) { try { await this.sock.logout(); } catch {} } this.sock = null; await rm(this.authDir, { recursive: true, force: true }); await mkdir(this.authDir, { recursive: true, mode: 0o700 }); await chmod(this.authDir, 0o700).catch(() => {}); this.authState = null; this.saveCreds = null; this.pendingPairing = null; this.status = 'logged_out'; }
 }
+

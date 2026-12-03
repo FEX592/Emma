@@ -447,3 +447,30 @@ test('provider key can be saved and removed without returning its value', async 
   const statuses = (await afterRemoval.json()).secrets;
   assert.equal(statuses.find(x => x.name === 'OPENAI_API_KEY').configured, false);
 });
+
+test('dashboard omits fixed chat-access form and quiet/media-only group events do not send noisy replies', async t => {
+  const agentProvider = {
+    screenInbound: async () => ({ shouldReply: true }),
+    complete: async () => ({ type: 'no_reply', reason: 'better_to_watch' })
+  };
+  const { base, call, app, adapter } = await serve(t, { agentProvider });
+  const html = await (await fetch(base)).text();
+  assert.equal(html.includes('access-policy-form'), false, 'fixed chat access panel must be removed from web dashboard');
+  assert.equal(html.includes('allowlist-form'), true, 'owner numbers panel stays available');
+
+  const owner = '15551234567';
+  const group = '120363025246125486@g.us';
+  await call('/api/whatsapp/allowlist', { method: 'PUT', body: { numbers: [owner] } });
+
+  // Media-only group meme is stored in transcript without forcing a reply
+  const mediaPayload = { senderJid: `${owner}@s.whatsapp.net`, chatId: group, text: '', messageId: 'img-1' };
+  Object.defineProperty(mediaPayload, 'meta', { value: { pushName: 'Alex', mediaKind: 'image', isMediaOnly: true }, enumerable: false });
+  await adapter.receive(mediaPayload);
+  assert.equal(adapter.sent.length, 0);
+  assert.equal(app.store.listConversationMessages(group).some(m => m.content === '[image]'), true);
+
+  // no_reply agent completion sends zero WhatsApp replies
+  await adapter.receive({ senderJid: `${owner}@s.whatsapp.net`, chatId: group, text: 'EMMA just watch this', messageId: 'txt-1' });
+  assert.equal(adapter.sent.length, 0);
+});
+

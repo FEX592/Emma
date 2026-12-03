@@ -56,56 +56,17 @@
 
         <section class="access-layout" id="access" aria-labelledby="access-heading">
           <article class="panel access-panel">
-            <div class="panel-top"><div><div class="eyebrow">Owner access <span class="access-tag">Deny by default</span></div><h2 id="access-heading">Agent owner numbers &amp; chat access</h2></div><span class="section-index">Access settings</span></div>
-            <p class="panel-intro">Configure EMMA's owners first. When zero owner numbers are saved, WhatsApp access is locked. Once at least one owner is set, EMMA can chat in DMs and groups under the owner policy below.</p>
+            <div class="panel-top"><div><div class="eyebrow">Owner access <span class="access-tag">Deny by default</span></div><h2 id="access-heading">Agent owner numbers</h2></div><span class="section-index">Owner control</span></div>
+            <p class="panel-intro">Configure EMMA's owner phone numbers. When zero owner numbers are saved, WhatsApp access is locked. Once at least one owner is configured, EMMA chats freely in DMs and groups under owner control.</p>
             <form id="allowlist-form" class="allowlist-form">
               <label for="allow-numbers">One owner phone number per line, including country code</label>
               <textarea id="allow-numbers" name="numbers" rows="4" maxlength="850" spellcheck="false" autocomplete="off" placeholder="15551234567&#10;+442071838750" aria-describedby="allow-help"></textarea>
-              <div class="form-footer"><span id="allow-help">8–15 digits per number · up to 50 owners · owners retain access</span><button class="button primary" type="submit">Save owners <span aria-hidden="true">→</span></button></div>
+              <div class="form-footer"><span id="allow-help">8–15 digits per number · up to 50 owners</span><button class="button primary" type="submit">Save owners <span aria-hidden="true">→</span></button></div>
               <p class="inline-status" id="allow-message" role="status">No owner numbers are configured.</p>
             </form>
-            <hr class="panel-divider">
-            <form id="access-policy-form" class="access-policy-form">
-              <div class="subsection-head"><h3>Chat &amp; tool policy</h3><span>Also editable by owners from WhatsApp</span></div>
-              <div class="policy-grid">
-                <label>Direct messages (DMs)
-                  <select id="dm-policy" name="dmPolicy">
-                    <option value="all">All DMs (except blocked)</option>
-                    <option value="allowlist">Approved contacts + owners</option>
-                    <option value="owners_only">Owners only</option>
-                  </select>
-                </label>
-                <label>Group chats
-                  <select id="group-policy" name="groupPolicy">
-                    <option value="all">All groups (except muted)</option>
-                    <option value="allowlist">Approved groups only</option>
-                    <option value="disabled">Disabled</option>
-                  </select>
-                </label>
-                <label class="wide">Tools for non-owners
-                  <select id="non-owner-tools" name="nonOwnerTools">
-                    <option value="chat">Chat &amp; memory tools only (recommended)</option>
-                    <option value="full">Full workspace &amp; WhatsApp tools</option>
-                  </select>
-                </label>
-                <label>Approved DM numbers <span class="optional">one per line</span>
-                  <textarea id="direct-numbers" name="directNumbers" rows="3" spellcheck="false" autocomplete="off" placeholder="15557654321"></textarea>
-                </label>
-                <label>Blocked numbers <span class="optional">non-owners</span>
-                  <textarea id="blocked-numbers" name="blockedNumbers" rows="3" spellcheck="false" autocomplete="off" placeholder="15550001111"></textarea>
-                </label>
-                <label>Approved group IDs <span class="optional">@g.us</span>
-                  <textarea id="group-jids" name="groupJids" rows="3" spellcheck="false" autocomplete="off" placeholder="120363000000000000@g.us"></textarea>
-                </label>
-                <label>Muted group IDs <span class="optional">@g.us</span>
-                  <textarea id="blocked-group-jids" name="blockedGroupJids" rows="3" spellcheck="false" autocomplete="off" placeholder="120363111111111111@g.us"></textarea>
-                </label>
-              </div>
-              <div class="form-footer"><span id="access-policy-message" role="status">Standard DM and group chatting requires at least one owner.</span><button class="button secondary" type="submit">Save chat policy <span aria-hidden="true">→</span></button></div>
-            </form>
-            <div class="policy-note"><span class="policy-icon" aria-hidden="true">!</span><p><strong>Owners keep control.</strong> Owners always retain access, control global memory, and can manage contacts or mute/allow groups from WhatsApp. Non-owners are limited to chat and scoped memory unless you grant full tools above.</p></div>
+            <div class="policy-note"><span class="policy-icon" aria-hidden="true">i</span><p><strong>Owners stay in charge from WhatsApp.</strong> EMMA decides naturally when to reply, stay quiet, tag people, or share files, while owners can instruct her directly in chat to mute, allow, or restrict any person or group.</p></div>
           </article>
-          <aside class="panel policy-panel"><div class="eyebrow">Message policy</div><h3>Owner controlled</h3><ul class="policy-list"><li><p>With zero owners configured, EMMA ignores all WhatsApp messages.</p></li><li><p>DMs from allowed senders engage directly without unnecessary drop-offs.</p></li><li><p>Group messages build a shared chat transcript; mentions, replies to EMMA, and relevant prompts receive replies.</p></li><li><p>Memory separates personal (<code>actor</code>), shared group/DM (<code>chat</code>), and owner-only (<code>global</code>) context.</p></li><li><p>Browser task submission is not available.</p></li></ul></aside>
+          <aside class="panel policy-panel"><div class="eyebrow">Message policy</div><h3>Owner controlled</h3><ul class="policy-list"><li><p>With zero owners configured, EMMA ignores all WhatsApp messages.</p></li><li><p>Once owners are set, EMMA engages naturally in DMs and groups without rigid web filters.</p></li><li><p>She stays quiet when watching casual banter and chimes in when addressed or when helpful.</p></li><li><p>Memory separates personal (<code>actor</code>), shared group/DM (<code>chat</code>), and owner-only (<code>global</code>) context.</p></li><li><p>Browser task submission is not available.</p></li></ul></aside>
         </section>
 
         <section class="settings-layout" id="settings" aria-labelledby="settings-heading">

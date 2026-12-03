@@ -167,3 +167,78 @@ test('live adapter schedules reconnect on close code 0 and maps LIDs from contac
   assert.equal(adapter.state().state, 'reconnecting');
   await adapter.shutdown();
 });
+
+test('gateway resolves inbound/outbound group @mentions cleanly and records media-only activity', async t => {
+  const received = [];
+  const fixture = await setup({ onMessage: message => received.push(message) });
+  t.after(() => rm(fixture.home, { recursive: true, force: true }));
+  await fixture.adapter.initialize();
+  await fixture.adapter.connect();
+  fixture.adapter.status = 'paired';
+
+  const groupJid = '120363025246125486@g.us';
+  await fixture.events.emit('contacts.upsert', [
+    { id: '15551112222@s.whatsapp.net', lid: '120495928283239@lid', notify: 'crysnova' }
+  ]);
+  await fixture.adapter.handleMessages({
+    type: 'notify',
+    messages: [{
+      key: { remoteJid: groupJid, participant: '15553334444@s.whatsapp.net', id: 'm-mention' },
+      pushName: 'Lily',
+      message: { extendedTextMessage: { text: '@120495928283239 help me ooo', contextInfo: { mentionedJid: ['120495928283239@lid'] } } }
+    }]
+  });
+  assert.equal(received[0].text, '@crysnova help me ooo');
+  assert.equal(received[0].meta.mentionedOther, true);
+  assert.equal(received[0].meta.mentionedSelf, false);
+
+  await fixture.adapter.handleMessages({
+    type: 'notify',
+    messages: [{
+      key: { remoteJid: groupJid, participant: '15553334444@s.whatsapp.net', id: 'm-sticker' },
+      pushName: 'Lily',
+      message: { stickerMessage: { url: 'https://example.test/sticker.webp' } }
+    }]
+  });
+  assert.equal(received[1].meta.mediaKind, 'sticker');
+  assert.equal(received[1].meta.isMediaOnly, true);
+
+  await fixture.adapter.sendText(groupJid, 'Hey @crysnova check with @Lily please');
+  const lastSent = fixture.socket.sent.at(-1);
+  assert.equal(lastSent.jid, groupJid);
+  assert.deepEqual(lastSent.content.mentions.sort(), ['120495928283239@lid', '15553334444@s.whatsapp.net'].sort());
+  assert.match(lastSent.content.text, /@120495928283239/);
+  assert.match(lastSent.content.text, /@15553334444/);
+});
+
+test('gateway sends any file type (pdf, zip, script, voice audio, document) with automatic mimetype and filename detection', async t => {
+  const fixture = await setup();
+  t.after(() => rm(fixture.home, { recursive: true, force: true }));
+  await fixture.adapter.initialize();
+  await fixture.adapter.connect();
+  fixture.adapter.status = 'paired';
+  const { writeFile } = await import('node:fs/promises');
+
+  const pdfPath = join(fixture.home, 'report.pdf');
+  const zipPath = join(fixture.home, 'bundle.zip');
+  const voicePath = join(fixture.home, 'note.ogg');
+  await writeFile(pdfPath, Buffer.from('%PDF-1.4'));
+  await writeFile(zipPath, Buffer.from('PK\x03\x04'));
+  await writeFile(voicePath, Buffer.from('OggS'));
+
+  const pdfRes = await fixture.adapter.executeOperation({ operation: 'send_media', jid: '123@s.whatsapp.net', path: pdfPath, caption: 'Here is the report' });
+  assert.equal(pdfRes.mediaType, 'document');
+  assert.equal(fixture.socket.sent.at(-1).content.fileName, 'report.pdf');
+  assert.equal(fixture.socket.sent.at(-1).content.mimetype, 'application/pdf');
+
+  const zipRes = await fixture.adapter.executeOperation({ operation: 'send_file', jid: '123@s.whatsapp.net', path: zipPath });
+  assert.equal(zipRes.mediaType, 'document');
+  assert.equal(fixture.socket.sent.at(-1).content.fileName, 'bundle.zip');
+  assert.equal(fixture.socket.sent.at(-1).content.mimetype, 'application/zip');
+
+  const voiceRes = await fixture.adapter.executeOperation({ operation: 'send_media', jid: '123@s.whatsapp.net', path: voicePath, ptt: true });
+  assert.equal(voiceRes.mediaType, 'audio');
+  assert.equal(fixture.socket.sent.at(-1).content.ptt, true);
+  assert.equal(fixture.socket.sent.at(-1).content.mimetype, 'audio/ogg; codecs=opus');
+});
+
