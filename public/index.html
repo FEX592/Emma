@@ -74,7 +74,7 @@
             <form id="settings-form" class="settings-form">
               <label>Provider<select name="provider"><option value="openai">OpenAI</option><option value="anthropic">Anthropic</option><option value="custom">Custom OpenAI-compatible</option></select></label>
               <label>Model ID<input name="model" maxlength="128" required placeholder="e.g. gpt-4o-mini"></label>
-              <label class="wide">API endpoint <span class="optional">Optional · no credentials in URL</span><input name="endpoint" maxlength="512" type="url" placeholder="https://api.example.com/v1"></label>
+              <label class="wide"><span id="endpoint-label">API endpoint</span><span class="optional" id="endpoint-help">Optional · no credentials in URL</span><input name="endpoint" maxlength="512" type="url" placeholder="https://api.example.com/v1"></label>
               <label>Request timeout <span class="optional">1,000–120,000 ms</span><input name="requestTimeoutMs" type="number" min="1000" max="120000" step="1000"></label>
               <label>Retry limit <span class="optional">Transient errors only</span><input name="maxRetries" type="number" min="0" max="5" step="1"></label>
               <div class="form-footer wide"><span id="settings-message" role="status"></span><button class="button primary" type="submit">Save settings <span aria-hidden="true">→</span></button></div>

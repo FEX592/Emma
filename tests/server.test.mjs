@@ -142,6 +142,18 @@ test('an in-flight reply is withheld if its sender is removed from the allowlist
   assert.equal(app.store.listDiagnostics().some(event => event.code === 'WHATSAPP_REPLY_WITHHELD'), true);
 });
 
+test('provider failures create a safe diagnostic visible to the local dashboard', async t => {
+  const agentProvider = { complete: async () => { throw Object.assign(new Error('The model provider returned HTTP 400.'), { code: 'PROVIDER_BAD_REQUEST' }); } };
+  const { call, app, adapter } = await serve(t, { agentProvider });
+  const number = '15551234567';
+  await call('/api/whatsapp/allowlist', { method: 'PUT', body: { numbers: [number] } });
+  await adapter.receive({ senderJid: `${number}@s.whatsapp.net`, chatId: `${number}@s.whatsapp.net`, text: 'Please answer' });
+  const event = app.store.listDiagnostics().find(item => item.code === 'PROVIDER_BAD_REQUEST');
+  assert.ok(event);
+  assert.match(event.summary, /failed before a WhatsApp reply could be sent/);
+  assert.doesNotMatch(event.summary, /Please answer|CUSTOM_API_KEY|test-nim-key/);
+});
+
 test('provider key can be saved and removed without returning its value', async t => {
   const { call } = await serve(t);
   const testValue = 'integration-secret-value-123456';

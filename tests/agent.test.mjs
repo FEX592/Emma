@@ -4,7 +4,7 @@ import { mkdtemp, rm, readFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Store } from '../apps/server/lib/store.mjs';
-import { AgentRuntime, AgentError, validateProposal } from '../apps/agent/engine.mjs';
+import { AgentRuntime, AgentError, OpenAIProvider, validateProposal } from '../apps/agent/engine.mjs';
 
 async function setup() {
   const home = await mkdtemp(join(tmpdir(), 'emma-agent-'));
@@ -49,4 +49,41 @@ test('agent refuses provider use when credentials are absent', async t => {
   const created = await agent.createTask({ goal: 'Do a task.' });
   for (let i = 0; i < 20 && store.getTask(created.id).status === 'running'; i += 1) await new Promise(resolve => setTimeout(resolve, 10));
   assert.equal(store.getTask(created.id).status, 'failed'); assert.equal(store.getTask(created.id).errorCode, 'PROVIDER_NOT_CONFIGURED');
+});
+
+test('custom OpenAI-compatible provider normalizes NVIDIA NIM base URLs and parses tool-call responses', async () => {
+  let captured;
+  const provider = new OpenAIProvider({
+    settings: { provider: 'custom', model: 'nvidia/model-name', endpoint: 'https://integrate.api.nvidia.com/v1/', requestTimeoutMs: 1000 },
+    env: { CUSTOM_API_KEY: 'test-nim-key' },
+    fetchImpl: async (url, options) => {
+      captured = { url: String(url), options };
+      return new Response(JSON.stringify({ choices: [{ message: { tool_calls: [{ function: { arguments: JSON.stringify({ type: 'final', text: 'NIM is reachable' }) } }] } }] }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+  });
+  const result = await provider.complete([{ role: 'user', content: 'Test' }], []);
+  assert.equal(captured.url, 'https://integrate.api.nvidia.com/v1/chat/completions');
+  assert.equal(captured.options.headers.authorization, 'Bearer test-nim-key');
+  const request = JSON.parse(captured.options.body);
+  assert.equal(request.model, 'nvidia/model-name');
+  assert.equal(request.tool_choice.function.name, 'emit_proposal');
+  assert.deepEqual(result, { type: 'final', text: 'NIM is reachable' });
+});
+
+test('custom provider preserves a full completion URL and reports safe endpoint and authentication errors', async () => {
+  let capturedUrl;
+  const completeUrl = 'https://nim.example/v1/chat/completions';
+  const provider = new OpenAIProvider({
+    settings: { provider: 'custom', model: 'test-model', endpoint: completeUrl, requestTimeoutMs: 1000 },
+    env: { CUSTOM_API_KEY: 'not-for-logs' },
+    fetchImpl: async url => { capturedUrl = String(url); return new Response(JSON.stringify({ error: { message: 'not-for-logs' } }), { status: 401 }); }
+  });
+  await assert.rejects(provider.complete([], []), error => error.code === 'PROVIDER_AUTH_FAILED' && !error.message.includes('not-for-logs'));
+  assert.equal(capturedUrl, completeUrl);
+
+  const missingEndpoint = new OpenAIProvider({ settings: { provider: 'custom', model: 'test-model', endpoint: '', requestTimeoutMs: 1000 }, env: { CUSTOM_API_KEY: 'test' }, fetchImpl: async () => { throw new Error('must not fetch'); } });
+  await assert.rejects(missingEndpoint.complete([], []), { code: 'PROVIDER_ENDPOINT_NOT_CONFIGURED' });
+
+  const notFound = new OpenAIProvider({ settings: { provider: 'custom', model: 'test-model', endpoint: 'https://nim.example/v1', requestTimeoutMs: 1000 }, env: { CUSTOM_API_KEY: 'test' }, fetchImpl: async () => new Response('{}', { status: 404 }) });
+  await assert.rejects(notFound.complete([], []), { code: 'PROVIDER_ENDPOINT_NOT_FOUND' });
 });

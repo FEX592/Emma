@@ -244,9 +244,9 @@ Runtime settings include provider, model ID, endpoint, request timeout, and retr
 
 - `openai`: OpenAI Chat Completions with typed proposal tool calling.
 - `anthropic`: Anthropic Messages API.
-- `custom`: custom OpenAI-compatible endpoint.
+- `custom`: custom OpenAI-compatible endpoint, including NVIDIA NIM.
 
-Google and NVIDIA are not supported providers and have no executable adapter. New unsupported provider selections are rejected. If a saved runtime setting from an older version selects a removed provider, startup resets that runtime configuration to the OpenAI defaults and records the recovery in diagnostics and audit history; task data and WhatsApp auth are not changed. The implemented provider adapters are OpenAI Chat Completions, Anthropic Messages, and custom OpenAI-compatible endpoints.
+To use hosted NVIDIA NIM, select **Custom OpenAI-compatible**, enter the model ID shown by NVIDIA, set the API key under `CUSTOM_API_KEY`, and use `https://integrate.api.nvidia.com/v1` as the endpoint. EMMA accepts either this base URL or a full `/v1/chat/completions` URL and sends the request to the chat-completions route. The custom adapter sends an OpenAI-style function/tool request and requires the model to return a `tool_calls` response containing EMMA's typed proposal. NIM exposes OpenAI-compatible chat completions, but tool calling depends on the selected model and NIM configuration; self-hosted NIM deployments may need the model-compatible tool-call parser and automatic tool-choice options enabled. See NVIDIA's [Chat Completions API reference](https://docs.nvidia.com/nim/large-language-models/reference/api-reference) and [tool-calling guide](https://docs.nvidia.com/nim/large-language-models/2.1.7/advanced-use-cases/tool-calling-and-mcp). If a saved runtime setting from an older version selects an unsupported provider, startup resets that runtime configuration to the OpenAI defaults and records the recovery in diagnostics and audit history; task data and WhatsApp auth are not changed.
 
 Provider keys are stored in `$EMMA_HOME/.env` with restrictive permissions. The dashboard shows only configured/not-configured status and never returns a saved value. Do not paste a key into a task goal, workspace file, prompt, issue, screenshot, or log.
 

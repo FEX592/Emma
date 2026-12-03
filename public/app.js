@@ -99,11 +99,21 @@ async function refreshAllowlist() {
   } catch (error) { say(error.message, true); }
 }
 
+function updateEndpointField() {
+  const form = $('#settings-form');
+  const isCustom = form.elements.provider.value === 'custom';
+  $('#endpoint-label').textContent = isCustom ? 'Custom API base URL or full Chat Completions URL' : 'API endpoint';
+  $('#endpoint-help').textContent = isCustom ? 'Required · base URLs ending in /v1 are completed automatically · key: CUSTOM_API_KEY' : 'Optional · no credentials in URL';
+  form.elements.endpoint.required = isCustom;
+  form.elements.endpoint.placeholder = isCustom ? 'https://integrate.api.nvidia.com/v1' : 'https://api.example.com/v1';
+}
+
 async function refreshSettings() {
   try {
     const data = await api('/api/settings');
     const form = $('#settings-form');
     for (const key of ['provider', 'model', 'endpoint', 'requestTimeoutMs', 'maxRetries']) form.elements[key].value = data[key];
+    updateEndpointField();
     $('#model-status').textContent = data.provider;
     $('#model-sub').textContent = data.model;
   } catch (error) { say(error.message, true); }
@@ -238,6 +248,7 @@ $('#settings-form').addEventListener('submit', event => {
     say('Settings saved');
   });
 });
+$('#settings-form').elements.provider.addEventListener('change', updateEndpointField);
 $('#secret-form').addEventListener('submit', event => {
   event.preventDefault();
   withAction(async () => {

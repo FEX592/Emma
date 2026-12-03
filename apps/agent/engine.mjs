@@ -84,18 +84,43 @@ export class OpenAIProvider {
     const provider = this.settings.provider; const keyName = provider === 'anthropic' ? 'ANTHROPIC_API_KEY' : provider === 'custom' ? 'CUSTOM_API_KEY' : 'OPENAI_API_KEY';
     if (!['openai', 'anthropic', 'custom'].includes(provider)) throw new AgentError('PROVIDER_UNSUPPORTED', `The ${provider} adapter is not implemented yet.`);
     const key = this.env[keyName]; if (!key) throw new AgentError('PROVIDER_NOT_CONFIGURED', `No ${keyName} is configured.`, false);
-    const endpoint = this.settings.endpoint || (provider === 'anthropic' ? 'https://api.anthropic.com/v1/messages' : 'https://api.openai.com/v1/chat/completions');
+    if (provider === 'custom' && !this.settings.endpoint) throw new AgentError('PROVIDER_ENDPOINT_NOT_CONFIGURED', 'A custom API endpoint is required for the custom provider.');
+    const endpoint = resolveProviderEndpoint(provider, this.settings.endpoint);
     const controller = new AbortController(); const timer = setTimeout(() => controller.abort(), this.settings.requestTimeoutMs);
     try {
       const body = provider === 'anthropic' ? { model: this.settings.model, max_tokens: 1800, system: messages.find(m => m.role === 'system')?.content || '', messages: messages.filter(m => m.role !== 'system'), temperature: 0.2 } : { model: this.settings.model, messages, tools: [{ type: 'function', function: { name: 'emit_proposal', description: 'Return the next typed EMMA proposal.', parameters: { type: 'object', additionalProperties: true } } }], tool_choice: { type: 'function', function: { name: 'emit_proposal' } }, temperature: 0.2 };
       const headers = { 'content-type': 'application/json', authorization: `Bearer ${key}` }; if (provider === 'anthropic') { headers['x-api-key'] = key; headers['anthropic-version'] = '2023-06-01'; delete headers.authorization; }
       const response = await this.fetch(endpoint, { method: 'POST', headers, body: JSON.stringify(body), signal: controller.signal });
-      const payload = await response.json().catch(() => ({})); if (!response.ok) throw new AgentError(response.status === 429 || response.status >= 500 ? 'PROVIDER_TRANSIENT' : 'PROVIDER_REQUEST_FAILED', 'The model provider rejected the request.', response.status === 429 || response.status >= 500);
+      const payload = await response.json().catch(() => ({}));
+      if (!response.ok) {
+        const status = response.status;
+        const transient = status === 408 || status === 425 || status === 429 || status >= 500;
+        const code = status === 401 || status === 403 ? 'PROVIDER_AUTH_FAILED'
+          : status === 404 ? 'PROVIDER_ENDPOINT_NOT_FOUND'
+          : status === 402 ? 'PROVIDER_QUOTA_OR_PAYMENT'
+          : status === 400 || status === 422 ? 'PROVIDER_BAD_REQUEST'
+          : transient ? 'PROVIDER_TRANSIENT' : 'PROVIDER_REQUEST_FAILED';
+        throw new AgentError(code, `The model provider returned HTTP ${status}.`, transient);
+      }
       if (provider === 'anthropic') { const text = payload.content?.find(x => x.type === 'text')?.text || ''; return JSON.parse(text); }
-      const args = payload.choices?.[0]?.message?.tool_calls?.[0]?.function?.arguments; if (!args) throw new AgentError('MODEL_RESPONSE_INVALID', 'The provider returned no typed proposal.'); return JSON.parse(args);
+      const args = payload.choices?.[0]?.message?.tool_calls?.[0]?.function?.arguments;
+      if (!args) throw new AgentError('MODEL_RESPONSE_INVALID', 'The provider returned no typed proposal.');
+      return typeof args === 'string' ? JSON.parse(args) : args;
     } catch (error) { if (error.name === 'AbortError') throw new AgentError('PROVIDER_TIMEOUT', 'The model provider request timed out.', true); if (error instanceof AgentError) throw error; throw new AgentError('PROVIDER_RESPONSE_INVALID', 'The model provider response could not be used.'); }
     finally { clearTimeout(timer); }
   }
+}
+
+function resolveProviderEndpoint(provider, configuredEndpoint) {
+  if (!configuredEndpoint) return provider === 'anthropic' ? 'https://api.anthropic.com/v1/messages' : 'https://api.openai.com/v1/chat/completions';
+  const url = new URL(configuredEndpoint);
+  const path = url.pathname.replace(/\/+$/, '');
+  if (provider === 'anthropic') {
+    if (!path.endsWith('/messages')) url.pathname = `${path || '/v1'}/messages`;
+  } else if (!path.endsWith('/chat/completions')) {
+    url.pathname = path ? `${path}/chat/completions` : '/v1/chat/completions';
+  }
+  return url.toString();
 }
 
 function promptForTask(task, context, tools) {

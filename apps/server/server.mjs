@@ -80,7 +80,14 @@ export async function createApp({ home, publicDir = resolve('public'), host = '1
         else store.diagnostic({ level: 'warn', code: 'WHATSAPP_REPLY_WITHHELD', summary: 'Agent reply withheld because the sender was removed from the authorized-number list.', correlationId: task.id });
         return;
       }
-      if (['failed', 'waiting_for_approval'].includes(current?.status)) return;
+      if (current?.status === 'failed') {
+        store.diagnostic({ level: 'error', code: current.errorCode || 'WHATSAPP_AGENT_FAILED', summary: 'Agent task failed before a WhatsApp reply could be sent.', correlationId: task.id });
+        return;
+      }
+      if (current?.status === 'waiting_for_approval') {
+        store.diagnostic({ level: 'warn', code: 'WHATSAPP_AGENT_NEEDS_APPROVAL', summary: 'Agent task is waiting for an approval action that is not available in WhatsApp.', correlationId: task.id });
+        return;
+      }
       await new Promise(resolveSleep => setTimeout(resolveSleep, 250));
     }
     store.diagnostic({ level: 'warn', code: 'WHATSAPP_AGENT_TIMEOUT', summary: 'An inbound WhatsApp task exceeded the response wait limit.', correlationId: task.id });
