@@ -43,7 +43,7 @@ class LiveAdapterFixture {
   }
 }
 
-async function serve(t, { agentProvider = null, agentRoot = null } = {}) {
+async function serve(t, { agentProvider = null, agentRoot = null, chatSelector = null } = {}) {
   const home = await mkdtemp(join(tmpdir(), 'emma-api-'));
   const adapter = new LiveAdapterFixture();
   const wrappedProvider = agentProvider ? { complete: async (messages, tools) => {
@@ -54,7 +54,7 @@ async function serve(t, { agentProvider = null, agentRoot = null } = {}) {
     }
     return agentProvider.complete(messages, tools);
   } } : null;
-  const app = await createApp({ home, agentRoot, host: '127.0.0.1', port: 0, adapter, agentProvider: wrappedProvider });
+  const app = await createApp({ home, agentRoot, host: '127.0.0.1', port: 0, adapter, agentProvider: wrappedProvider, chatSelector });
   await new Promise(resolve => app.server.listen(0, '127.0.0.1', resolve));
   const port = app.server.address().port;
   const base = `http://127.0.0.1:${port}`;
@@ -180,16 +180,19 @@ test('chat access API allows configuring DM, group, and non-owner tool policies 
   assert.equal(bad.status, 400);
 });
 
-test('DMs engage directly once an owner is configured, and modern @g.us group chats share transcripts under owner control', async t => {
+test('DMs check worth-replying directly, ambient group chatter is sampled randomly, and group tags are prioritized', async t => {
+  const { ChatSelector } = await import('../apps/agent/chat-selector.mjs');
   const screened = [];
   const taskPrompts = [];
   const taskTools = [];
   const agentProvider = {
     screenInbound: async (messages, tools) => {
-      screened.push({ messages, tools });
-      return screened.length === 1
+      const payload = JSON.parse(messages[1].content);
+      screened.push({ payload, tools });
+      if (payload.priority === 'ambient_random') return { shouldReply: false };
+      return payload.incomingText === 'ok'
         ? { shouldReply: false }
-        : { shouldReply: true, reply: 'Joining in.' };
+        : { shouldReply: true, reply: 'Worth replying.' };
     },
     complete: async (messages, tools) => {
       taskPrompts.push(messages[1].content);
@@ -197,26 +200,44 @@ test('DMs engage directly once an owner is configured, and modern @g.us group ch
       return { type: 'final', text: 'Agent reply.' };
     }
   };
-  const { call, app, adapter } = await serve(t, { agentProvider });
+  // Deterministic selector: first ambient message skipped randomly (0.9 >= 0.25), second ambient sampled (0.1 < 0.25)
+  const rolls = [0.9, 0.1];
+  const chatSelector = new ChatSelector({ random: () => (rolls.length ? rolls.shift() : 0.9), ambientSampleRate: 0.25, minAmbientIntervalMs: 0 });
+  const { call, app, adapter } = await serve(t, { agentProvider, chatSelector });
   const owner = '15551234567';
   const contact = '15557654321';
   const modernGroup = '120363025246125486@g.us';
 
   await call('/api/whatsapp/allowlist', { method: 'PUT', body: { numbers: [owner] } });
 
-  // DM engages directly without blind screening
+  // 1. DM "ok" checks directly with model and stays quiet when not worth replying
+  await adapter.receive({ senderJid: `${contact}@s.whatsapp.net`, chatId: `${contact}@s.whatsapp.net`, text: 'ok' });
+  assert.equal(screened.length, 1);
+  assert.equal(screened[0].payload.priority, 'direct_dm');
+  assert.equal(adapter.sent.length, 0);
+
+  // 2. DM substantive question checks directly with model and engages
   await adapter.receive({ senderJid: `${contact}@s.whatsapp.net`, chatId: `${contact}@s.whatsapp.net`, text: 'Hello EMMA' });
-  assert.equal(screened.length, 0, 'DMs must engage directly without screening drop-offs');
+  assert.equal(screened.length, 2);
+  assert.equal(screened[1].payload.priority, 'direct_dm');
   assert.equal(taskTools[0].includes('save_memory'), true);
   assert.equal(taskTools[0].includes('run_command'), false, 'non-owner defaults to chat/memory tools only');
 
-  // Group ambient message 1 (screened out, but saved in shared conversation transcript!)
+  // 3. Ambient group message 1: skipped by random selector (no continuous screening call, still saved to transcript!)
   await adapter.receive({ senderJid: `${contact}@s.whatsapp.net`, chatId: modernGroup, text: 'We are deploying build 42 tonight', meta: { pushName: 'Sam' } });
-  // Group direct mention by owner (skips screening, sees Sam's un-replied message in transcript, gets full + manage_chat_access tools!)
-  await adapter.receive({ senderJid: `${owner}@s.whatsapp.net`, chatId: modernGroup, text: 'EMMA what build are we deploying?', meta: { pushName: 'Alex' } });
+  assert.equal(screened.length, 2);
 
-  assert.equal(screened.length, 1);
-  assert.deepEqual(screened[0].tools, []);
+  // 4. Ambient group message 2: picked by random selector (roll 0.1), model declines
+  await adapter.receive({ senderJid: `${contact}@s.whatsapp.net`, chatId: modernGroup, text: 'Anyone around later?', meta: { pushName: 'Sam' } });
+  assert.equal(screened.length, 3);
+  assert.equal(screened[2].payload.priority, 'ambient_random');
+  assert.deepEqual(screened[2].tools, []);
+
+  // 5. Tagged group message by owner: prioritized immediately, sees Sam's transcript, gets full + manage_chat_access tools
+  await adapter.receive({ senderJid: `${owner}@s.whatsapp.net`, chatId: modernGroup, text: 'EMMA what build are we deploying?', meta: { pushName: 'Alex' } });
+  assert.equal(screened.length, 4);
+  assert.equal(screened[3].payload.priority, 'tagged_group');
+  assert.equal(screened[3].payload.isTagged, true);
   assert.match(taskPrompts[1], /We are deploying build 42 tonight/);
   assert.match(taskPrompts[1], /Sam/);
   assert.equal(taskTools[1].includes('run_command'), true, 'owners get full tools');
@@ -225,7 +246,7 @@ test('DMs engage directly once an owner is configured, and modern @g.us group ch
     { chatId: `${contact}@s.whatsapp.net`, text: 'Agent reply.' },
     { chatId: modernGroup, text: 'Agent reply.' }
   ]);
-  assert.equal(app.store.listConversationMessages(modernGroup).length, 3);
+  assert.equal(app.store.listConversationMessages(modernGroup).length, 4);
 });
 
 test('owner access policies gate DMs, blocked numbers, muted groups, and non-owner tools', async t => {
@@ -525,8 +546,9 @@ test('inbound pipeline preserves WhatsApp quoted reply context, captioned media,
   const taskPrompts = [];
   const agentProvider = {
     screenInbound: async messages => {
-      screened.push(JSON.parse(messages[1].content));
-      return { shouldReply: false };
+      const payload = JSON.parse(messages[1].content);
+      screened.push(payload);
+      return { shouldReply: payload.priority === 'direct_dm' || payload.isTagged === true };
     },
     complete: async messages => {
       taskPrompts.push(messages[1].content);
@@ -538,7 +560,7 @@ test('inbound pipeline preserves WhatsApp quoted reply context, captioned media,
   const group = '120363025246125486@g.us';
   await call('/api/whatsapp/allowlist', { method: 'PUT', body: { numbers: [owner] } });
 
-  // 1. Quoted reply + captioned image forwarded to agent goal & transcript
+  // 1. Quoted reply + captioned image forwarded to DM worth-replying check & agent task
   await adapter.receive({
     senderJid: `${owner}@s.whatsapp.net`,
     chatId: `${owner}@s.whatsapp.net`,
@@ -557,14 +579,17 @@ test('inbound pipeline preserves WhatsApp quoted reply context, captioned media,
     true
   );
 
-  // 2. Group message leading with "EMMA ... @Sam" bypasses screening even though mentionedOther is true
+  // 2. Group message leading with "EMMA ... @Sam" is classified as tagged_group even though mentionedOther is true
   await adapter.receive({
     senderJid: `${owner}@s.whatsapp.net`,
     chatId: group,
     text: 'EMMA tell @Sam the deploy passed',
     meta: { pushName: 'Alex', mentionedOther: true }
   });
-  assert.equal(screened.length, 0);
+  assert.equal(screened.length, 2);
+  assert.equal(screened[0].priority, 'direct_dm');
+  assert.equal(screened[1].priority, 'tagged_group');
+  assert.equal(screened[1].isTagged, true);
   assert.equal(adapter.sent.length, 2);
 });
 

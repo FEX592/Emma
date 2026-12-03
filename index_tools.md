@@ -57,8 +57,8 @@ Always check `Allowed tool names ONLY` in the task prompt before calling a tool:
   - Arguments: `{ operation: string (required), query?: string, limit?: integer (1-50), jid?: string, text?: string, mediaType?: "image"|"video"|"audio"|"document"|"sticker", path?: string, caption?: string, filename?: string, mimetype?: string, ptt?: boolean, gifPlayback?: boolean, asDocument?: boolean, mentions?: string[], socketArgs?: any[], numbers?: string[], participantAction?: string }`
   - Convenience operations: `discover`, `send_text`, `send_media`, `send_file`, `find_group`, `list_groups`, `group_metadata`, `contact_lookup`, `profile_picture`, `group_participants`.
   - Tip: To reply in the current chat, emit `{"type":"final","text":"..."}` directly instead of `whatsapp_operation(send_text)`. Use `discover` to see live callable socket methods.
-- **`manage_chat_access`** *(Owner-only)* — Inspect or update DM/group access policies, contact allow/block rules, and group mute/allow lists directly from WhatsApp.
-  - Arguments: `{ action: "get"|"set_policy"|"allow_contact"|"block_contact"|"unblock_contact"|"allow_group"|"mute_group"|"unmute_group" (required), dmPolicy?: "all"|"allowlist"|"owners_only", groupPolicy?: "all"|"allowlist"|"disabled", nonOwnerTools?: "chat"|"full", phoneNumber?: string, groupJid?: string }`
+- **`manage_chat_access`** *(Owner-only)* — Inspect or update DM/group access policies, group reading mode (`random` | `tagged_only` | `continuous`), contact allow/block rules, and group mute/allow lists directly from WhatsApp.
+  - Arguments: `{ action: "get"|"set_policy"|"allow_contact"|"block_contact"|"unblock_contact"|"allow_group"|"mute_group"|"unmute_group" (required), dmPolicy?: "all"|"allowlist"|"owners_only", groupPolicy?: "all"|"allowlist"|"disabled", groupReadMode?: "random"|"tagged_only"|"continuous", nonOwnerTools?: "chat"|"full", phoneNumber?: string, groupJid?: string }`
 
 ## Editing & Usage Rules
 - Always rely on observed tool outputs before claiming results.

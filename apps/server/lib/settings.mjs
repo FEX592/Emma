@@ -37,6 +37,7 @@ export function recoverStoredSettings(input) {
 export const DEFAULT_CHAT_ACCESS = Object.freeze({
   dmPolicy: 'all',
   groupPolicy: 'all',
+  groupReadMode: 'random',
   directNumbers: [],
   blockedNumbers: [],
   groupJids: [],
@@ -46,6 +47,7 @@ export const DEFAULT_CHAT_ACCESS = Object.freeze({
 
 const DM_POLICIES = new Set(['all', 'allowlist', 'owners_only']);
 const GROUP_POLICIES = new Set(['all', 'allowlist', 'disabled']);
+const GROUP_READ_MODES = new Set(['random', 'tagged_only', 'continuous']);
 const NON_OWNER_TOOLS = new Set(['chat', 'full']);
 
 function normalizePhoneList(input, fieldName) {
@@ -78,13 +80,16 @@ export function validateChatAccess(input = {}) {
   if (!input || typeof input !== 'object' || Array.isArray(input)) throw new TypeError('Chat access settings must be an object.');
   const dmPolicy = input.dmPolicy ?? DEFAULT_CHAT_ACCESS.dmPolicy;
   const groupPolicy = input.groupPolicy ?? DEFAULT_CHAT_ACCESS.groupPolicy;
+  const groupReadMode = input.groupReadMode ?? DEFAULT_CHAT_ACCESS.groupReadMode;
   const nonOwnerTools = input.nonOwnerTools ?? DEFAULT_CHAT_ACCESS.nonOwnerTools;
   if (!DM_POLICIES.has(dmPolicy)) throw new TypeError('dmPolicy must be all, allowlist, or owners_only.');
   if (!GROUP_POLICIES.has(groupPolicy)) throw new TypeError('groupPolicy must be all, allowlist, or disabled.');
+  if (!GROUP_READ_MODES.has(groupReadMode)) throw new TypeError('groupReadMode must be random, tagged_only, or continuous.');
   if (!NON_OWNER_TOOLS.has(nonOwnerTools)) throw new TypeError('nonOwnerTools must be chat or full.');
   return {
     dmPolicy,
     groupPolicy,
+    groupReadMode,
     directNumbers: normalizePhoneList(input.directNumbers, 'directNumbers'),
     blockedNumbers: normalizePhoneList(input.blockedNumbers, 'blockedNumbers'),
     groupJids: normalizeGroupList(input.groupJids, 'groupJids'),

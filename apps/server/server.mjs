@@ -9,6 +9,7 @@ import { redact, safeError, newSessionSecret, cookieValue, constantTimeEqual } f
 import { recoverStoredSettings, validateSettings, DEFAULT_CHAT_ACCESS, validateChatAccess } from './lib/settings.mjs';
 import { SECRET_KEYS, secretStatuses, setSecret, unsetSecret } from './lib/env.mjs';
 import { AgentRuntime } from '../agent/engine.mjs';
+import { ChatSelector, evaluateChatAccess, isGroupJid, phoneNumberFromJid } from '../agent/chat-selector.mjs';
 
 const TYPES = { '.html':'text/html; charset=utf-8','.css':'text/css; charset=utf-8','.js':'text/javascript; charset=utf-8','.json':'application/json; charset=utf-8','.svg':'image/svg+xml' };
 const MAX_BODY = 16 * 1024;
@@ -19,54 +20,8 @@ function resolveHomePath(value) {
   return resolve(String(value).replace(/^\$HOME(?=\/|$)/, home).replace(/^~(?=\/|$)/, home));
 }
 
-function phoneNumberFromJid(jid) {
-  if (typeof jid !== 'string') return null;
-  const [user, domain, ...rest] = jid.split('@');
-  if (rest.length || !['s.whatsapp.net', 'c.us'].includes(domain)) return null;
-  const number = user.split(':')[0];
-  return /^[1-9]\d{7,14}$/.test(number) ? number : null;
-}
-
-function isGroupJid(jid) { return typeof jid === 'string' && /^[^@\s]+@g\.us$/i.test(jid); }
-
 function chatAccessPolicy(store) {
   return validateChatAccess(store.getSetting('whatsapp.chatAccess') || DEFAULT_CHAT_ACCESS);
-}
-
-function isAccessPolicyRequest(text) {
-  const value = String(text || '');
-  return /\b(?:private|allow|enable|add|remove|block|disable|grant|revoke|restrict|authorize|authorized|access|manage|let|talk|chat|reply|respond|join|mute|unmute|turn\s+on|switch\s+to|set\s+up)\b/i.test(value)
-    && /\b(?:group|groups|number|contact|people|person|chat|chats|dm|dms|privacy|private|tools|everyone)\b/i.test(value);
-}
-
-function evaluateChatAccess({ senderNumber, chatId, text = '', ownerNumbers, policy }) {
-  if (!Array.isArray(ownerNumbers) || ownerNumbers.length === 0) {
-    return { allowed: false, isOwner: false, role: 'none', reason: 'no_owners_configured' };
-  }
-  const isOwner = Boolean(senderNumber && ownerNumbers.includes(senderNumber));
-  const isGroup = isGroupJid(chatId);
-  if (isOwner) {
-    if (isGroup && policy.blockedGroupJids.includes(chatId) && !isAccessPolicyRequest(text)) {
-      return { allowed: false, isOwner: true, role: 'owner', reason: 'group_muted' };
-    }
-    return { allowed: true, isOwner: true, role: 'owner', reason: 'owner' };
-  }
-  if (senderNumber && policy.blockedNumbers.includes(senderNumber)) {
-    return { allowed: false, isOwner: false, role: 'none', reason: 'blocked_number' };
-  }
-  if (isGroup) {
-    if (policy.blockedGroupJids.includes(chatId)) return { allowed: false, isOwner: false, role: 'none', reason: 'group_muted' };
-    if (policy.groupPolicy === 'disabled') return { allowed: false, isOwner: false, role: 'none', reason: 'groups_disabled' };
-    if (policy.groupPolicy === 'allowlist' && !policy.groupJids.includes(chatId)) {
-      return { allowed: false, isOwner: false, role: 'none', reason: 'group_not_allowed' };
-    }
-    return { allowed: true, isOwner: false, role: 'participant', reason: 'group_allowed' };
-  }
-  if (policy.dmPolicy === 'owners_only') return { allowed: false, isOwner: false, role: 'none', reason: 'owners_only' };
-  if (policy.dmPolicy === 'allowlist' && (!senderNumber || !policy.directNumbers.includes(senderNumber))) {
-    return { allowed: false, isOwner: false, role: 'none', reason: 'dm_not_allowed' };
-  }
-  return { allowed: true, isOwner: false, role: 'participant', reason: 'dm_allowed' };
 }
 
 function isReplyDestination({ senderNumber, chatId }) {
@@ -164,12 +119,13 @@ function getRequestOrigin(req) {
   return `${proto}://${host}`;
 }
 
-export async function createApp({ home, agentRoot = null, publicDir = resolve('public'), host = '127.0.0.1', port = 3000, allowRemote = false, adapter, agentProvider = null, store: providedStore } = {}) {
+export async function createApp({ home, agentRoot = null, publicDir = resolve('public'), host = '127.0.0.1', port = 3000, allowRemote = false, adapter, agentProvider = null, store: providedStore, chatSelector = null } = {}) {
   const remote = !['127.0.0.1', '::1', 'localhost'].includes(host);
   if (remote && !allowRemote) throw new Error('Non-loopback bind refused. Set EMMA_ALLOW_REMOTE=1 only behind trusted authentication and TLS.');
   const actualHome = home || process.env.EMMA_HOME || resolve(process.env.HOME || '.', '.emma');
   const actualAgentRoot = agentRoot ? resolveHomePath(agentRoot) : resolve('/');
   const store = providedStore || await new Store(resolve(actualHome, 'data', 'emma.sqlite')).open();
+  const selector = chatSelector || new ChatSelector();
   let agent;
   const sendSafeReply = async (chatId, text, correlationId, mentions = []) => {
     try {
@@ -243,38 +199,25 @@ export async function createApp({ home, agentRoot = null, publicDir = resolve('p
 
     const participants = selectedAdapter.getChatParticipants?.(message.chatId) || [];
 
-    if (isGroup) {
-      const textValue = message.text || '';
-      const directAddress = Boolean(
-        message?.meta?.mentionedSelf
-        || message?.meta?.repliedToSelf
-        || /^\s*@?emma\b/i.test(textValue)
-        || (/\bemma\b/i.test(textValue) && !message?.meta?.mentionedOther)
-        || (auth.isOwner && isAccessPolicyRequest(textValue))
-      );
-      if (!directAddress) {
-        let screening;
-        try {
-          screening = await agent.screenInboundMessage({
-            text: transcriptContent,
-            isGroup: true,
-            senderName,
-            isOwner: auth.isOwner,
-            mentionedOther: Boolean(message?.meta?.mentionedOther),
-            mediaKind: message?.meta?.mediaKind || null,
-            quotedText: message?.meta?.quotedText || '',
-            quotedSenderName: message?.meta?.quotedSenderName || '',
-            participants,
-            transcript: store.listConversationMessages(message.chatId, { limit: 8 }),
-            mayStartAgentTask: true
-          });
-        } catch (error) {
-          store.diagnostic({ level: 'warn', code: error.code || 'WHATSAPP_SCREENING_FAILED', summary: 'The inbound WhatsApp group message could not be screened by the model; no reply was sent.', correlationId: message?.messageId, details: { retryable: Boolean(error.retryable) } });
-          return;
-        }
-        if (!screening?.shouldReply) return;
-      }
+    let selection;
+    try {
+      selection = await selector.select({
+        message,
+        transcriptContent,
+        senderNumber,
+        senderName,
+        ownerNumbers,
+        policy,
+        participants,
+        transcript: store.listConversationMessages(message.chatId, { limit: 8 }),
+        agent,
+        hasModel: true
+      });
+    } catch (error) {
+      store.diagnostic({ level: 'warn', code: error.code || 'WHATSAPP_SCREENING_FAILED', summary: 'The inbound WhatsApp message could not be screened by the model; no reply was sent.', correlationId: message?.messageId, details: { retryable: Boolean(error.retryable) } });
+      return;
     }
+    if (!selection?.engage) return;
 
     try { await selectedAdapter.sendTyping?.(message.chatId, 'composing'); }
     catch { store.diagnostic({ level: 'warn', code: 'WHATSAPP_TYPING_FAILED', summary: 'The agent could not start the WhatsApp typing indicator.', correlationId: message.messageId }); }
@@ -316,6 +259,7 @@ export async function createApp({ home, agentRoot = null, publicDir = resolve('p
         content: current.result
       });
       await sendSafeReply(message.chatId, current.result, task.id, mentions);
+      selector.noteReplySent(message.chatId);
       return;
     }
     if (current?.status === 'failed') {
@@ -566,5 +510,5 @@ export async function createApp({ home, agentRoot = null, publicDir = resolve('p
     return closingPromise;
   };
 
-  return { server, store, pairing, agent, host, port, remote, agentRoot: actualAgentRoot, close };
+  return { server, store, pairing, agent, chatSelector: selector, host, port, remote, agentRoot: actualAgentRoot, close };
 }
