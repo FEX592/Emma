@@ -519,4 +519,53 @@ test('sessions API lists existing sessions and allows checking and deleting them
   assert.equal(adapter.sessionDeleted, 'baileys');
 });
 
+test('inbound pipeline preserves WhatsApp quoted reply context, captioned media, and leading EMMA mentions with @other', async t => {
+  const screened = [];
+  const taskPrompts = [];
+  const agentProvider = {
+    screenInbound: async messages => {
+      screened.push(JSON.parse(messages[1].content));
+      return { shouldReply: false };
+    },
+    complete: async messages => {
+      taskPrompts.push(messages[1].content);
+      return { type: 'final', text: 'Got both quote and caption.' };
+    }
+  };
+  const { call, app, adapter } = await serve(t, { agentProvider });
+  const owner = '15551234567';
+  const group = '120363025246125486@g.us';
+  await call('/api/whatsapp/allowlist', { method: 'PUT', body: { numbers: [owner] } });
+
+  // 1. Quoted reply + captioned image forwarded to agent goal & transcript
+  await adapter.receive({
+    senderJid: `${owner}@s.whatsapp.net`,
+    chatId: `${owner}@s.whatsapp.net`,
+    text: 'Fix this bug please',
+    meta: {
+      pushName: 'Alex',
+      mediaKind: 'image',
+      quotedSenderName: 'Sam',
+      quotedText: 'Server crashed on startup'
+    }
+  });
+  assert.match(taskPrompts[0], /\[Replying to Sam: Server crashed on startup\]/);
+  assert.match(taskPrompts[0], /Fix this bug please \[image\]/);
+  assert.equal(
+    app.store.listConversationMessages(`${owner}@s.whatsapp.net`).some(m => m.content.includes('[Replying to Sam: Server crashed on startup]') && m.content.includes('[image]')),
+    true
+  );
+
+  // 2. Group message leading with "EMMA ... @Sam" bypasses screening even though mentionedOther is true
+  await adapter.receive({
+    senderJid: `${owner}@s.whatsapp.net`,
+    chatId: group,
+    text: 'EMMA tell @Sam the deploy passed',
+    meta: { pushName: 'Alex', mentionedOther: true }
+  });
+  assert.equal(screened.length, 0);
+  assert.equal(adapter.sent.length, 2);
+});
+
+
 

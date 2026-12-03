@@ -595,5 +595,140 @@ test('rethink response guardrail can request another pass, rewrite raw @ids, or 
   for (let i = 0; i < 50 && !['completed', 'failed'].includes(store.getTask(quietTask.id).status); i += 1) await new Promise(resolve => setTimeout(resolve, 10));
   assert.equal(store.getTask(quietTask.id).resultType, 'no_reply');
   assert.equal(store.getTask(quietTask.id).result, '');
+
+  // Pre-send guardrail must NOT silence direct messages (DMs) unless EMMA already sent a reply
+  const dmAgent = new AgentRuntime({ store, settings, workspace: join(home, 'workspace'), provider: silentProvider, reviewResponses: true });
+  const dmTask = await dmAgent.createTask({ goal: 'Hello EMMA', conversationId: '15551234567@s.whatsapp.net' });
+  for (let i = 0; i < 50 && !['completed', 'failed'].includes(store.getTask(dmTask.id).status); i += 1) await new Promise(resolve => setTimeout(resolve, 10));
+  assert.equal(store.getTask(dmTask.id).status, 'completed');
+  assert.equal(store.getTask(dmTask.id).result, 'How can I help?');
 });
+
+test('read_file supports startLine/endLine slicing and list_files supports recursive directory walks', async t => {
+  const { home, store } = await setup(); t.after(async () => { store.close(); await rm(home, { recursive: true, force: true }); });
+  const workspace = join(home, 'workspace');
+  await mkdir(join(workspace, 'src', 'nested'), { recursive: true });
+  await mkdir(join(workspace, 'node_modules', 'pkg'), { recursive: true });
+  await writeFile(join(workspace, 'src', 'nested', 'app.js'), 'line1\nline2\nline3\nline4\nline5');
+  await writeFile(join(workspace, 'node_modules', 'pkg', 'ignored.js'), 'skip');
+  const ctx = { workspace, store, taskId: 'files-enhanced', actorId: 'owner', actorRole: 'owner' };
+
+  const sliced = await executeTool('read_file', { path: 'src/nested/app.js', startLine: 2, endLine: 4 }, ctx);
+  assert.deepEqual(sliced, { path: 'src/nested/app.js', startLine: 2, endLine: 4, totalLines: 5, content: 'line2\nline3\nline4' });
+
+  const tree = await executeTool('list_files', { path: '.', recursive: true }, ctx);
+  assert.equal(tree.recursive, true);
+  assert.equal(tree.truncated, false);
+  assert.equal(tree.entries.some(e => e.name === 'src/nested/app.js' && e.type === 'file'), true);
+  assert.equal(tree.entries.some(e => e.name.includes('ignored.js')), false, 'node_modules internals skipped in recursive walk');
+});
+
+test('provider supports multi-tool-call OpenAI responses, Anthropic tool_use blocks, and deferred-action promise nudges', async t => {
+  const { home, store } = await setup(); t.after(async () => { store.close(); await rm(home, { recursive: true, force: true }); });
+  const workspace = join(home, 'workspace');
+  await mkdir(workspace, { recursive: true });
+  await writeFile(join(workspace, 'a.txt'), 'alpha');
+  await writeFile(join(workspace, 'b.txt'), 'beta');
+
+  // 1. Anthropic native tools + tool_use block parsing
+  let anthropicRequest;
+  const anthropicProvider = new OpenAIProvider({
+    settings: { provider: 'anthropic', model: 'claude-test', requestTimeoutMs: 1000 },
+    env: { ANTHROPIC_API_KEY: 'anthropic-test-key' },
+    fetchImpl: async (_url, options) => {
+      anthropicRequest = JSON.parse(options.body);
+      return new Response(JSON.stringify({
+        content: [
+          { type: 'text', text: 'Checking file.' },
+          { type: 'tool_use', id: 'tu_1', name: 'read_file', input: { path: 'a.txt' } }
+        ]
+      }), { status: 200 });
+    }
+  });
+  const anthropicRes = await anthropicProvider.complete(
+    [{ role: 'system', content: 'sys' }, { role: 'user', content: 'read a.txt' }],
+    [{ name: 'read_file', description: 'Read file', arguments: { type: 'object', properties: { path: { type: 'string' } } } }]
+  );
+  assert.equal(anthropicRequest.max_tokens, 4096);
+  assert.equal(anthropicRequest.tools[0].name, 'read_file');
+  assert.deepEqual(anthropicRes, { type: 'tool_call', tool: 'read_file', arguments: { path: 'a.txt' } });
+
+  // 2. OpenAI multi-tool-call + deferred promise nudge + tool args preserved in promptForTask
+  const prompts = [];
+  let step = 0;
+  const multiProvider = new OpenAIProvider({
+    settings: { provider: 'custom', model: 'multi-model', endpoint: 'https://provider.example/v1', requestTimeoutMs: 1000 },
+    env: { CUSTOM_API_KEY: 'test' },
+    fetchImpl: async (_url, options) => {
+      const body = JSON.parse(options.body);
+      prompts.push(body.messages[1].content);
+      step += 1;
+      if (step === 1) {
+        return new Response(JSON.stringify({
+          choices: [{ message: { content: 'Let me check those files right now!' } }]
+        }), { status: 200 });
+      }
+      if (step === 2) {
+        return new Response(JSON.stringify({
+          choices: [{
+            message: {
+              tool_calls: [
+                { id: 'c1', function: { name: 'read_file', arguments: '{"path":"a.txt"}' } },
+                { id: 'c2', function: { name: 'read_file', arguments: '{"path":"b.txt"}' } }
+              ]
+            }
+          }]
+        }), { status: 200 });
+      }
+      return new Response(JSON.stringify({
+        choices: [{ message: { content: JSON.stringify({ type: 'final', text: 'a.txt has alpha and b.txt has beta.' }) } }]
+      }), { status: 200 });
+    }
+  });
+  const agent = new AgentRuntime({ store, settings: { ...settings, provider: 'custom', endpoint: 'https://provider.example/v1' }, workspace, provider: multiProvider });
+  const created = await agent.createTask({ goal: 'Read both a.txt and b.txt and tell me their contents.' });
+  for (let i = 0; i < 50 && !['completed', 'failed'].includes(store.getTask(created.id).status); i += 1) await new Promise(resolve => setTimeout(resolve, 10));
+  const finished = store.getTask(created.id);
+  assert.equal(finished.status, 'completed');
+  assert.equal(finished.result, 'a.txt has alpha and b.txt has beta.');
+  assert.equal(step, 3);
+  assert.equal(store.listTaskTraces(created.id).some(tr => tr.event === 'proposal.deferred_nudge'), true);
+  assert.match(prompts[2], /"path":"a\.txt"/);
+  assert.match(prompts[2], /"path":"b\.txt"/);
+  assert.match(prompts[2], /Current date\/time:/);
+});
+
+test('system prompt preloads index_tools.md, skills/index.md, and sockets/index.md and reflects workspace edits live', async t => {
+  const { home, store } = await setup(); t.after(async () => { store.close(); await rm(home, { recursive: true, force: true }); });
+  const workspace = join(home, 'workspace');
+  await mkdir(join(workspace, 'skills'), { recursive: true });
+  await mkdir(join(workspace, 'sockets'), { recursive: true });
+  await writeFile(join(workspace, 'index_tools.md'), '# Custom Tool Edit\nCUSTOM_TOOL_MARKER');
+  await writeFile(join(workspace, 'skills', 'index.md'), '# Custom Skill Edit\nCUSTOM_SKILL_MARKER');
+  await writeFile(join(workspace, 'sockets', 'index.md'), '# Custom Socket Edit\nCUSTOM_SOCKET_MARKER');
+
+  let capturedSystem = '';
+  const provider = {
+    async complete(messages) {
+      capturedSystem = messages[0].content;
+      return { type: 'final', text: 'Indexes loaded.' };
+    }
+  };
+  const agent = new AgentRuntime({ store, settings, workspace, provider });
+  const created = await agent.createTask({ goal: 'Check tool and resource indexes.' });
+  for (let i = 0; i < 30 && !['completed', 'failed'].includes(store.getTask(created.id).status); i += 1) await new Promise(resolve => setTimeout(resolve, 10));
+
+  assert.equal(store.getTask(created.id).status, 'completed');
+  assert.match(capturedSystem, /## Preloaded tool index \(index_tools\.md\)/);
+  assert.match(capturedSystem, /EMMA Tool Index/);
+  assert.match(capturedSystem, /### skills\/index\.md/);
+  assert.match(capturedSystem, /### sockets\/index\.md/);
+  assert.match(capturedSystem, /CUSTOM_TOOL_MARKER/);
+  assert.match(capturedSystem, /CUSTOM_SKILL_MARKER/);
+  assert.match(capturedSystem, /CUSTOM_SOCKET_MARKER/);
+  assert.ok(capturedSystem.indexOf('### skills/index.md') < capturedSystem.indexOf('### skills/memory-protocol.md'));
+  assert.ok(capturedSystem.indexOf('### sockets/index.md') < capturedSystem.indexOf('### sockets/bailey/README.md'));
+});
+
+
 

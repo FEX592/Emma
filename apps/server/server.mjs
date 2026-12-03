@@ -205,7 +205,14 @@ export async function createApp({ home, agentRoot = null, publicDir = resolve('p
     const mediaLabel = message?.meta?.mediaKind
       ? `[${message.meta.mediaKind}${message?.meta?.fileName ? `: ${message.meta.fileName}` : ''}]`
       : '';
-    const transcriptContent = message.text || mediaLabel;
+    const baseText = message.text
+      ? (mediaLabel ? `${message.text} ${mediaLabel}` : message.text)
+      : mediaLabel;
+    const quoteSender = message?.meta?.quotedSenderName ? `${message.meta.quotedSenderName}: ` : '';
+    const quotePrefix = message?.meta?.quotedText
+      ? `[Replying to ${quoteSender}${String(message.meta.quotedText).slice(0, 300)}]\n`
+      : '';
+    const transcriptContent = `${quotePrefix}${baseText}`;
     store.addConversationMessage({
       conversationId: message.chatId,
       senderId: actorId,
@@ -234,11 +241,13 @@ export async function createApp({ home, agentRoot = null, publicDir = resolve('p
     const participants = selectedAdapter.getChatParticipants?.(message.chatId) || [];
 
     if (isGroup) {
+      const textValue = message.text || '';
       const directAddress = Boolean(
         message?.meta?.mentionedSelf
         || message?.meta?.repliedToSelf
-        || (/\bemma\b/i.test(message.text || '') && !message?.meta?.mentionedOther)
-        || (auth.isOwner && isAccessPolicyRequest(message.text || ''))
+        || /^\s*@?emma\b/i.test(textValue)
+        || (/\bemma\b/i.test(textValue) && !message?.meta?.mentionedOther)
+        || (auth.isOwner && isAccessPolicyRequest(textValue))
       );
       if (!directAddress) {
         let screening;
@@ -250,6 +259,8 @@ export async function createApp({ home, agentRoot = null, publicDir = resolve('p
             isOwner: auth.isOwner,
             mentionedOther: Boolean(message?.meta?.mentionedOther),
             mediaKind: message?.meta?.mediaKind || null,
+            quotedText: message?.meta?.quotedText || '',
+            quotedSenderName: message?.meta?.quotedSenderName || '',
             participants,
             transcript: store.listConversationMessages(message.chatId, { limit: 8 }),
             mayStartAgentTask: true

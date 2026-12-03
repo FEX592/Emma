@@ -40,8 +40,9 @@ test('live adapter requests pairing code without exposing raw QR state', async t
 test('live reconnect does not report connected until the socket confirms open', async t => {
   const fixture = await setup({ registered: true }); t.after(() => rm(fixture.home, { recursive: true, force: true }));
   await fixture.adapter.initialize();
+  const initialSocket = fixture.socket;
   const reconnect = fixture.adapter.reconnect();
-  await new Promise(resolve => setTimeout(resolve, 0));
+  while (fixture.socket === initialSocket || !fixture.socket) await new Promise(resolve => setTimeout(resolve, 5));
   assert.equal(fixture.adapter.state().state, 'reconnecting');
   await fixture.events.emit('connection.update', { connection: 'open' });
   assert.equal((await reconnect).sessionHint, 'WhatsApp session reconnected.');
