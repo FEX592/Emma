@@ -1,0 +1,413 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtemp, rm, stat } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { EventEmitter } from 'node:events';
+import { PassThrough } from 'node:stream';
+import { formatPrettyLog, createLogger, installSignalLogFilter } from '../apps/server/lib/logger.mjs';
+import { Store } from '../apps/server/lib/store.mjs';
+import { DEFAULT_CHAT_ACCESS } from '../apps/server/lib/settings.mjs';
+import { ChatSelector } from '../apps/agent/chat-selector.mjs';
+import { BaileysAdapter } from '../apps/gateway/baileys.mjs';
+import { AgentRuntime, OpenAIProvider, validateProposal, executeTool } from '../apps/agent/engine.mjs';
+import { createApp } from '../apps/server/server.mjs';
+
+test('pretty logger formats colored ASCII tree, redacts secrets, and suppresses raw SessionEntry noise', () => {
+  const formatted = formatPrettyLog({
+    level: 'info',
+    tag: 'WA_IN',
+    title: 'Inbound WhatsApp message',
+    fields: { chat: 'Design Team', secret: 'Bearer sk-proj-supersecretvalue1234567890' },
+    body: 'api_key=sk-ant-secretvalue123456',
+    color: true,
+    timestamp: new Date('2026-12-03T12:00:00.123Z')
+  });
+  assert.match(formatted, /\x1b\[/);
+  assert.match(formatted, /\[WA IN\s+\]/);
+  assert.match(formatted, /├─/);
+  assert.match(formatted, /└─/);
+  assert.doesNotMatch(formatted, /supersecretvalue|secretvalue123456/);
+
+  const stream = new PassThrough();
+  let output = '';
+  stream.on('data', chunk => { output += chunk.toString('utf8'); });
+  const logger = createLogger({ level: 'debug', stream, colors: false });
+  const baileysLog = logger.asBaileysLogger();
+  baileysLog.debug({ SessionEntry: { _chains: {} } }, 'Closing session: SessionEntry ephemeralKeyPair');
+  baileysLog.warn({ statusCode: 408 }, 'Temporary socket timeout');
+  assert.doesNotMatch(output, /ephemeralKeyPair/);
+  assert.match(output, /\[GATEWAY\] Temporary socket timeout/);
+
+  // Console SessionEntry noise is suppressed without crashing
+  installSignalLogFilter(logger);
+  const before = output.length;
+  console.info('Closing session:', { _chains: {}, currentRatchet: {} });
+  assert.equal(output.length >= before, true);
+  assert.match(output, /\[SIGNAL \]/);
+});
+
+test('store manages controlled memory pruning, reading priorities, unread counts, and message IDs', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'emma-store-features-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const store = new Store(join(dir, 'emma.sqlite'));
+  await store.open();
+  t.after(() => store.close());
+
+  store.saveMemory('local-owner', 'rule.tone', 'Always stay sharp and sassy.', { kind: 'rule', importance: 5, pinned: true });
+  store.saveMemory('local-owner', 'pref.lang', 'Prefer TypeScript over plain JS.', { kind: 'preference', importance: 4, pinned: false });
+  store.saveMemory('local-owner', 'fact.critical', 'Production runs on port 3000.', { kind: 'fact', importance: 5, pinned: false });
+  for (let i = 0; i < 30; i += 1) {
+    store.saveMemory('local-owner', `noise.${i}`, `Temporary chatter note #${i} that is low priority`, { kind: 'fact', importance: 2, pinned: false });
+  }
+  const pruned = store.pruneMemories('local-owner', { maxUnpinned: 20 });
+  assert.equal(pruned, 10);
+  const remaining = store.memoryRows('local-owner');
+  assert.equal(remaining.some(m => m.key === 'rule.tone'), true);
+  assert.equal(remaining.some(m => m.key === 'pref.lang'), true);
+  assert.equal(remaining.some(m => m.key === 'fact.critical'), true);
+  assert.equal(remaining.length, 23);
+
+  store.setChatPriority('120363025246125486@g.us', { priority: 'high', reason: 'Active sprint alerts', incrementUnread: true });
+  store.setChatPriority('120363025246125486@g.us', { incrementUnread: true });
+  let prio = store.getChatPriority('120363025246125486@g.us');
+  assert.equal(prio.priority, 'high');
+  assert.equal(prio.unreadCount, 2);
+  store.setChatPriority('120363025246125486@g.us', { markRead: true });
+  prio = store.getChatPriority('120363025246125486@g.us');
+  assert.equal(prio.unreadCount, 0);
+  assert.equal(store.listChatPriorities(10).length, 1);
+
+  store.addConversationMessage({
+    conversationId: '120363025246125486@g.us',
+    senderId: '15557654321@s.whatsapp.net',
+    senderName: 'Sam',
+    content: 'Build 99 failed',
+    messageId: 'MSG-QUOTE-99'
+  });
+  const history = store.listConversationMessages('120363025246125486@g.us');
+  assert.equal(history[0].messageId, 'MSG-QUOTE-99');
+});
+
+test('ChatSelector defaults to adaptive model-driven screening for every message including media and note_memory', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'emma-selector-adaptive-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const store = new Store(join(dir, 'emma.sqlite'));
+  await store.open();
+  t.after(() => store.close());
+
+  assert.equal(DEFAULT_CHAT_ACCESS.groupReadMode, 'adaptive');
+  const screened = [];
+  const agent = {
+    async screenInboundMessage(payload) {
+      screened.push(payload);
+      if (payload.mediaKind === 'image') {
+        return {
+          shouldReply: false,
+          decision: 'note_memory',
+          memoryNote: { key: 'group.deploy_chart', content: 'Sam posted the Q4 latency screenshot', scope: 'chat', kind: 'fact', importance: 3 },
+          readingPriority: { priority: 'high', reason: 'Tracking deploy metrics' }
+        };
+      }
+      return { shouldReply: true, decision: 'engage', isTask: true, ack: 'Ugh, hold on, checking it now~' };
+    }
+  };
+  const selector = new ChatSelector({ store });
+  const group = '120363025246125486@g.us';
+
+  const mediaMsg = { messageId: 'm-img-1', chatId: group, senderJid: '15557654321@s.whatsapp.net', text: '' };
+  Object.defineProperty(mediaMsg, 'meta', {
+    value: { isMediaOnly: true, mediaKind: 'image', attachments: [{ kind: 'image', fileName: 'latency.png', mimetype: 'image/png', bytes: 42 }] },
+    enumerable: false
+  });
+  const res1 = await selector.select({
+    message: mediaMsg,
+    transcriptContent: '[image]',
+    senderNumber: '15557654321',
+    senderName: 'Sam',
+    ownerNumbers: ['15551234567'],
+    policy: DEFAULT_CHAT_ACCESS,
+    agent,
+    store
+  });
+  assert.equal(res1.engage, false);
+  assert.equal(res1.reason, 'model_declined');
+  assert.equal(res1.screening.decision, 'note_memory');
+  assert.equal(screened.length, 1);
+  assert.equal(screened[0].priority, 'ambient_adaptive');
+  assert.equal(screened[0].attachments.length, 1);
+  assert.equal(store.getChatPriority(group)?.priority, 'high');
+  assert.equal(store.searchMemory('15557654321', 'latency', { conversationId: group }).length, 1);
+});
+
+test('BaileysAdapter downloads inbound attachments to EMMA_HOME and supports quoted replies with explicit @mentions', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'emma-baileys-media-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  const sock = Object.assign(new EventEmitter(), {
+    ev: new EventEmitter(),
+    user: { id: '15550000001:1@s.whatsapp.net' },
+    sent: [],
+    sendPresenceUpdate: async () => {},
+    sendMessage: async (jid, content, options = {}) => {
+      sock.sent.push({ jid, content, options });
+      return { key: { id: 'SENT-1', remoteJid: jid } };
+    }
+  });
+
+  const inbound = [];
+  const adapter = new BaileysAdapter({
+    home: dir,
+    socketFactory: () => sock,
+    authStateLoader: async () => ({ state: { creds: { registered: true, me: { id: '15550000001:1@s.whatsapp.net' } } }, saveCreds: async () => {} }),
+    mediaDownloader: async (raw) => raw.key.id === 'MSG-IMG'
+      ? Buffer.from([0x89, 0x50, 0x4e, 0x47])
+      : Buffer.from('console.log("hello")\n', 'utf8'),
+    onMessage: msg => inbound.push(msg)
+  });
+
+  await adapter.connect();
+  sock.ev.emit('connection.update', { connection: 'open' });
+  sock.ev.emit('groups.upsert', [{
+    id: '120363025246125486@g.us',
+    subject: 'Devs',
+    participants: [{ id: '15557654321@s.whatsapp.net', admin: null }]
+  }]);
+
+  await adapter.handleMessages({
+    type: 'notify',
+    messages: [
+      {
+        key: { id: 'MSG-IMG', remoteJid: '120363025246125486@g.us', participant: '15557654321@s.whatsapp.net', fromMe: false },
+        pushName: 'Sam',
+        message: {
+          imageMessage: { caption: 'Check this screenshot', mimetype: 'image/png', mediaKey: Buffer.from('k'), fileLength: 4 },
+          extendedTextMessage: undefined
+        }
+      },
+      {
+        key: { id: 'MSG-DOC', remoteJid: '120363025246125486@g.us', participant: '15557654321@s.whatsapp.net', fromMe: false },
+        pushName: 'Sam',
+        message: {
+          documentMessage: { fileName: 'snippet.js', mimetype: 'text/javascript', mediaKey: Buffer.from('k'), fileLength: 21 }
+        }
+      }
+    ]
+  });
+
+  assert.equal(inbound.length, 2);
+  assert.deepEqual(Object.keys(inbound[0]), ['messageId', 'chatId', 'senderJid', 'text', 'timestamp', 'rawType']);
+  assert.equal(inbound[0].meta.attachments[0].downloaded, true);
+  assert.equal(inbound[0].meta.attachments[0].base64, Buffer.from([0x89, 0x50, 0x4e, 0x47]).toString('base64'));
+  assert.equal((await stat(inbound[0].meta.attachments[0].path)).mode & 0o777, 0o600);
+  assert.equal(inbound[1].meta.attachments[0].textPreview, 'console.log("hello")\n');
+
+  await adapter.sendText('120363025246125486@g.us', 'Fix your bug already~', {
+    mentions: ['Sam'],
+    quotedMessageId: 'MSG-IMG'
+  });
+  assert.equal(sock.sent.length, 1);
+  assert.equal(sock.sent[0].content.text, '@15557654321 Fix your bug already~');
+  assert.deepEqual(sock.sent[0].content.mentions, ['15557654321@s.whatsapp.net']);
+  assert.equal(sock.sent[0].options.quoted.key.id, 'MSG-IMG');
+});
+
+test('OpenAIProvider formats multimodal attachments cleanly and falls back to text summary on HTTP 400', async t => {
+  const originalFetch = globalThis.fetch;
+  t.after(() => { globalThis.fetch = originalFetch; });
+  const originalKey = process.env.OPENAI_API_KEY;
+  process.env.OPENAI_API_KEY = 'sk-test-key';
+  t.after(() => {
+    if (originalKey === undefined) delete process.env.OPENAI_API_KEY;
+    else process.env.OPENAI_API_KEY = originalKey;
+  });
+
+  const bodies = [];
+  let attempt = 0;
+  globalThis.fetch = async (_url, init) => {
+    attempt += 1;
+    bodies.push(JSON.parse(init.body));
+    if (attempt === 1) {
+      return new Response(JSON.stringify({ error: { message: 'This model does not support image_url parts' } }), { status: 400 });
+    }
+    return new Response(JSON.stringify({ choices: [{ message: { role: 'assistant', content: '{"type":"final","text":"Got it, baka~"}' } }] }), { status: 200 });
+  };
+
+  const provider = new OpenAIProvider({ settings: { provider: 'openai', model: 'gpt-4o-mini', maxRetries: 0, requestTimeoutMs: 5000 } });
+  const result = await provider.complete([
+    { role: 'system', content: 'System' },
+    {
+      role: 'user',
+      content: 'Look at this file',
+      attachments: [
+        { kind: 'image', fileName: 'pic.png', mimetype: 'image/png', bytes: 4, base64: 'AQID' },
+        { kind: 'document', fileName: 'log.txt', mimetype: 'text/plain', bytes: 12, textPreview: 'ERROR line 9' }
+      ]
+    }
+  ], []);
+
+  assert.equal(result.type, 'final');
+  assert.equal(Array.isArray(bodies[0].messages[1].content), true);
+  assert.equal(bodies[0].messages[1].content[1].type, 'image_url');
+  assert.equal(typeof bodies[1].messages[1].content, 'string');
+  assert.match(bodies[1].messages[1].content, /Inbound attachment #1.*pic\.png/);
+  assert.match(bodies[1].messages[1].content, /ERROR line 9/);
+});
+
+test('AgentRuntime supports quoted proposals, immediate task acks, progress updates, and whatsapp reading-priority tools', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'emma-engine-features-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const store = new Store(join(dir, 'emma.sqlite'));
+  await store.open();
+  t.after(() => store.close());
+
+  const proposal = validateProposal({
+    type: 'final',
+    text: 'Look @Sam, here is the fix~',
+    mentions: ['Sam'],
+    quotedMessageId: 'QUOTE-42'
+  }, 't1', 's1');
+  assert.equal(proposal.quotedMessageId, 'QUOTE-42');
+  assert.deepEqual(proposal.mentions, ['Sam']);
+
+  store.addConversationMessage({
+    conversationId: '120363025246125486@g.us',
+    senderId: '15557654321@s.whatsapp.net',
+    senderName: 'Sam',
+    content: 'Need priority help',
+    messageId: 'MSG-77'
+  });
+  const setPrioRes = await executeTool('whatsapp_operation', {
+    operation: 'set_reading_priority',
+    priority: 'high',
+    reason: 'VIP bug report'
+  }, { workspace: dir, store, taskId: 't1', actorId: 'local-owner', actorRole: 'owner', conversationId: '120363025246125486@g.us' });
+  assert.equal(setPrioRes.chatPriority.priority, 'high');
+
+  const histRes = await executeTool('whatsapp_operation', {
+    operation: 'read_chat_history',
+    limit: 5
+  }, { workspace: dir, store, taskId: 't1', actorId: 'local-owner', actorRole: 'owner', conversationId: '120363025246125486@g.us' });
+  assert.equal(histRes.messages[0].messageId, 'MSG-77');
+
+  const priosRes = await executeTool('whatsapp_operation', {
+    operation: 'get_reading_priorities'
+  }, { workspace: dir, store, taskId: 't1', actorId: 'local-owner', actorRole: 'owner', conversationId: '120363025246125486@g.us' });
+  assert.equal(priosRes.priorities.length, 1);
+
+  const events = [];
+  let step = 0;
+  const runtime = new AgentRuntime({
+    store,
+    settings: { provider: 'openai', model: 'gpt-4o-mini' },
+    workspace: dir,
+    reviewResponses: false,
+    provider: {
+      complete: async (messages) => {
+        // Task ack generation vs task loop
+        if (messages[0].content.includes('acknowledging that you accepted')) {
+          return { type: 'final', text: 'Ugh, fine—starting on that right now, twerp~' };
+        }
+        assert.match(messages[1].content, /snarky, very sassy teenage anime girl/);
+        step += 1;
+        if (step === 1) return { type: 'tool_call', tool: 'list_files', arguments: {} };
+        if (step === 2) return { type: 'progress', text: 'Checking your messy files right now~' };
+        return { type: 'final', text: 'All done, try not to break it again~', mentions: ['Sam'], quotedMessageId: 'MSG-77' };
+      }
+    }
+  });
+
+  const task = await runtime.createTask({
+    goal: 'Check the folder',
+    conversationId: '120363025246125486@g.us',
+    triggerMessageId: 'MSG-77',
+    autoTaskAck: true,
+    onAck: async text => { events.push({ kind: 'ack', text }); },
+    onProgress: async text => { events.push({ kind: 'progress', text }); }
+  });
+  await runtime.running.get(task.id);
+  const done = store.getTask(task.id);
+  assert.equal(done.status, 'completed');
+  assert.equal(events[0].kind, 'ack');
+  assert.match(events[0].text, /starting on that/);
+  assert.equal(events[1].kind, 'progress');
+  assert.deepEqual(runtime.getTaskReplyOptions(task.id), { mentions: ['Sam'], quotedMessageId: 'MSG-77' });
+});
+
+test('server delivers immediate task ack, quoted final reply with @mentions, and passes media-only group messages to model in adaptive mode', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'emma-server-features-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const sent = [];
+  const adapter = {
+    kind: 'baileys',
+    liveIntegration: true,
+    onMessage: null,
+    onState: null,
+    initialize: async () => {},
+    shutdown: async () => {},
+    state: () => ({ state: 'paired', adapter: 'baileys', registered: true }),
+    getChatParticipants: () => [{ id: '15557654321@s.whatsapp.net', user: '15557654321', name: 'Sam' }],
+    sendTyping: async () => {},
+    sendText: async (jid, text, options = {}) => { sent.push({ jid, text, options }); },
+    receive: msg => adapter.onMessage(msg)
+  };
+  const screenedPayloads = [];
+  const agentProvider = {
+    complete: async (messages) => {
+      if (messages[0]?.content?.includes('## Inbound WhatsApp message screening')) {
+        const payload = JSON.parse(messages[1].content);
+        screenedPayloads.push(payload);
+        if (payload.mediaKind === 'image') {
+          return { shouldReply: true, decision: 'engage', isTask: true, ack: 'Hold on~ I see your image, checking it now!' };
+        }
+        return { shouldReply: false };
+      }
+      return {
+        type: 'final',
+        text: 'Okay @Sam, analyzed that screenshot—looks chaotic as expected~',
+        mentions: ['Sam'],
+        quotedMessageId: 'IMG-88'
+      };
+    }
+  };
+  const app = await createApp({ home: dir, agentRoot: dir, adapter, agentProvider, host: '127.0.0.1', port: 0 });
+  await new Promise(resolveListen => app.server.listen(0, '127.0.0.1', resolveListen));
+  t.after(() => app.close());
+
+  const addr = app.server.address();
+  const baseUrl = `http://127.0.0.1:${addr.port}`;
+  const htmlRes = await fetch(baseUrl);
+  const cookie = htmlRes.headers.get('set-cookie').split(';')[0];
+  const allowRes = await fetch(`${baseUrl}/api/whatsapp/allowlist`, {
+    method: 'PUT',
+    headers: { 'content-type': 'application/json', origin: baseUrl, cookie },
+    body: JSON.stringify({ numbers: ['15551234567'] })
+  });
+  assert.equal(allowRes.status, 200);
+
+  const imgMsg = {
+    messageId: 'IMG-88',
+    senderJid: '15557654321@s.whatsapp.net',
+    chatId: '120363025246125486@g.us',
+    text: ''
+  };
+  Object.defineProperty(imgMsg, 'meta', {
+    value: {
+      pushName: 'Sam',
+      isMediaOnly: true,
+      mediaKind: 'image',
+      attachments: [{ kind: 'image', fileName: 'chart.png', mimetype: 'image/png', bytes: 120, base64: 'AQID', downloaded: true }]
+    },
+    enumerable: false
+  });
+  await adapter.receive(imgMsg);
+
+  assert.equal(screenedPayloads.length, 1);
+  assert.equal(screenedPayloads[0].attachments.length, 1);
+  assert.equal(sent.length, 2);
+  assert.equal(sent[0].text, 'Hold on~ I see your image, checking it now!');
+  assert.equal(sent[0].options.quotedMessageId, 'IMG-88');
+  assert.match(sent[1].text, /@Sam/);
+  assert.deepEqual(sent[1].options.mentions, ['Sam']);
+  assert.equal(sent[1].options.quotedMessageId, 'IMG-88');
+});

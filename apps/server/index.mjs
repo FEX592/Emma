@@ -3,7 +3,11 @@ import net from 'node:net';
 import { mkdir, chmod } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { loadPrivateEnv } from './lib/env.mjs';
+import { createLogger, installSignalLogFilter } from './lib/logger.mjs';
 import { createApp } from './server.mjs';
+
+const appLogger = createLogger();
+installSignalLogFilter(appLogger);
 
 dns.setDefaultResultOrder?.('ipv4first');
 net.setDefaultAutoSelectFamilyAttemptTimeout?.(5000);
@@ -122,7 +126,7 @@ const port = Number(process.env.EMMA_PORT || (isManagedContainer ? process.env.P
 if (!Number.isInteger(port) || port < 1024 || port > 65535) throw new Error('EMMA_PORT must be an integer from 1024 through 65535.');
 const allowRemote = process.env.EMMA_ALLOW_REMOTE === '1' || process.env.EMMA_ALLOW_REMOTE === 'true' || host === '0.0.0.0' || isManagedContainer;
 if (!['127.0.0.1', '::1', 'localhost', '0.0.0.0'].includes(host) && !allowRemote) throw new Error('Refusing non-loopback bind; set EMMA_ALLOW_REMOTE=1 only behind trusted authentication and TLS.');
-app = await createApp({ home, agentRoot, host, port, allowRemote });
+app = await createApp({ home, agentRoot, host, port, allowRemote, logger: appLogger });
 if (shuttingDown) {
   await app.close({ forceTimeoutMs: 2000 });
   process.exit(0);

@@ -65,12 +65,16 @@ export class ChatSelector {
     random = Math.random,
     now = () => Date.now(),
     ambientSampleRate = 0.25,
-    minAmbientIntervalMs = 45_000
+    minAmbientIntervalMs = 45_000,
+    appLogger = null,
+    store = null
   } = {}) {
     this.random = random;
     this.now = now;
     this.ambientSampleRate = Math.max(0, Math.min(1, Number(ambientSampleRate)));
     this.minAmbientIntervalMs = Math.max(0, Number(minAmbientIntervalMs) || 0);
+    this.appLogger = appLogger;
+    this.store = store;
     this.groupActivity = new Map();
   }
 
@@ -80,11 +84,13 @@ export class ChatSelector {
     this.groupActivity.set(chatId, { ...prev, lastAmbientCheckAt: this.now(), skippedSinceCheck: 0 });
   }
 
-  shouldSampleAmbientGroup(chatId, { isMediaOnly = false, mentionedOther = false, groupReadMode = 'random' } = {}) {
+  shouldSampleAmbientGroup(chatId, { isMediaOnly = false, mentionedOther = false, groupReadMode = 'adaptive' } = {}) {
+    if (groupReadMode === 'adaptive' || groupReadMode === 'continuous') {
+      return { shouldCheck: true, reason: groupReadMode === 'adaptive' ? 'ambient_adaptive' : 'ambient_continuous' };
+    }
     if (isMediaOnly) return { shouldCheck: false, reason: 'ambient_media_only' };
     if (mentionedOther) return { shouldCheck: false, reason: 'ambient_mentioned_other' };
     if (groupReadMode === 'tagged_only') return { shouldCheck: false, reason: 'ambient_tagged_only' };
-    if (groupReadMode === 'continuous') return { shouldCheck: true, reason: 'ambient_continuous' };
 
     const currentTime = this.now();
     const prev = this.groupActivity.get(chatId) || { lastAmbientCheckAt: 0, skippedSinceCheck: 0 };
@@ -113,12 +119,14 @@ export class ChatSelector {
     participants = [],
     transcript = [],
     agent,
+    store = this.store,
     hasModel = true,
     onMissingModel = null
   } = {}) {
     const chatId = message?.chatId;
     const isGroup = isGroupJid(chatId);
     const isMediaOnly = Boolean(message?.meta?.isMediaOnly && message?.meta?.mediaKind);
+    const readMode = policy?.groupReadMode || 'adaptive';
     const auth = evaluateChatAccess({
       senderNumber,
       chatId,
@@ -127,26 +135,37 @@ export class ChatSelector {
       policy
     });
     if (!auth.allowed) {
+      this.appLogger?.route?.('Inbound blocked by access policy', { chat: chatId, sender: senderName || senderNumber, reason: auth.reason });
       return { engage: false, allowed: false, isGroup, auth, reason: auth.reason };
     }
 
     if (!hasModel) {
       onMissingModel?.();
+      this.appLogger?.warn?.('ROUTE', 'Model missing — skipped inbound screening', { chat: chatId });
       return { engage: false, allowed: true, isGroup, auth, reason: 'provider_not_configured' };
     }
 
+    const chatPriorityRecord = store?.getChatPriority?.(chatId) || null;
     const isTagged = isGroup
       ? isDirectGroupTag({ message, text: message?.text || '', isOwner: auth.isOwner })
       : false;
-    const priority = !isGroup ? 'direct_dm' : isTagged ? 'tagged_group' : 'ambient_random';
+    const priority = !isGroup
+      ? 'direct_dm'
+      : isTagged
+        ? 'tagged_group'
+        : chatPriorityRecord?.priority === 'muted'
+          ? 'muted_chat'
+          : (readMode === 'random' ? 'ambient_random' : 'ambient_adaptive');
 
-    if (priority === 'ambient_random') {
+    // Only legacy 'random' or 'tagged_only' modes skip without calling the model; 'adaptive' & 'continuous' send every authorized message to the model.
+    if (priority === 'ambient_random' || (isGroup && !isTagged && readMode === 'tagged_only')) {
       const sample = this.shouldSampleAmbientGroup(chatId, {
         isMediaOnly,
         mentionedOther: Boolean(message?.meta?.mentionedOther),
-        groupReadMode: policy?.groupReadMode || 'random'
+        groupReadMode: readMode
       });
       if (!sample.shouldCheck) {
+        this.appLogger?.route?.('Group message buffered unread by mode rule', { chat: chatId, mode: readMode, reason: sample.reason });
         return { engage: false, allowed: true, isGroup, isTagged: false, priority, auth, reason: sample.reason };
       }
     }
@@ -158,16 +177,65 @@ export class ChatSelector {
       isOwner: auth.isOwner,
       mentionedOther: Boolean(message?.meta?.mentionedOther),
       mediaKind: message?.meta?.mediaKind || null,
+      attachments: message?.meta?.attachments || [],
+      quotedMessageId: message?.meta?.quotedMessageId || '',
       quotedText: message?.meta?.quotedText || '',
       quotedSenderName: message?.meta?.quotedSenderName || '',
+      messageId: message?.messageId || '',
       participants,
       transcript,
+      chatPriority: chatPriorityRecord,
       mayStartAgentTask: true,
       isTagged,
       priority
     });
 
+    // Apply any model-directed chat reading priority update cleanly.
+    if (store?.setChatPriority && chatId) {
+      if (screening?.readingPriority?.priority) {
+        store.setChatPriority(chatId, {
+          priority: screening.readingPriority.priority,
+          reason: screening.readingPriority.reason || undefined
+        });
+        this.appLogger?.route?.('Updated chat reading priority', {
+          chat: chatId,
+          priority: screening.readingPriority.priority,
+          reason: screening.readingPriority.reason || undefined
+        });
+      }
+    }
+
+    // Model may silently store an important observation from ambient chatter even when not replying.
+    if (screening?.memoryNote?.key && screening?.memoryNote?.content && store?.saveMemory) {
+      try {
+        const noteScope = screening.memoryNote.scope === 'global' && !auth.isOwner
+          ? 'chat'
+          : (screening.memoryNote.scope || (isGroup ? 'chat' : 'actor'));
+        const actorId = `whatsapp:${senderNumber || message?.senderJid || 'unknown'}`;
+        store.saveMemory(actorId, screening.memoryNote.key, screening.memoryNote.content, {
+          scope: noteScope,
+          conversationId: chatId,
+          kind: screening.memoryNote.kind || 'fact',
+          importance: Number.isInteger(screening.memoryNote.importance) ? screening.memoryNote.importance : 3,
+          pinned: Boolean(screening.memoryNote.pinned),
+          source: 'screening'
+        });
+        this.appLogger?.memory?.('Saved ambient observation from model screening', {
+          key: screening.memoryNote.key,
+          scope: noteScope,
+          chat: chatId
+        });
+      } catch {}
+    }
+
     if (!screening?.shouldReply) {
+      const decisionLabel = screening?.decision || (screening?.memoryNote ? 'note_memory' : 'defer');
+      this.appLogger?.route?.(`Model chose not to reply (${decisionLabel})`, {
+        chat: chatId,
+        sender: senderName || senderNumber,
+        priority,
+        reason: screening?.reason || 'watching'
+      });
       return {
         engage: false,
         allowed: true,
@@ -176,9 +244,21 @@ export class ChatSelector {
         priority,
         auth,
         screening,
-        reason: 'model_declined'
+        reason: screening?.decision === 'ignore' ? 'model_ignored' : 'model_declined'
       };
     }
+
+    if (store?.setChatPriority && chatId) {
+      store.setChatPriority(chatId, { markRead: true });
+    }
+
+    this.appLogger?.route?.('Model engaged — starting agent task', {
+      chat: chatId,
+      sender: senderName || senderNumber,
+      priority,
+      isTask: Boolean(screening?.isTask),
+      hasAck: Boolean(screening?.ack)
+    });
 
     return {
       engage: true,

@@ -5,6 +5,7 @@ import { randomUUID } from 'node:crypto';
 import { PairingCoordinator } from '../gateway/pairing.mjs';
 import { BaileysAdapter } from '../gateway/baileys.mjs';
 import { Store } from './lib/store.mjs';
+import { createLogger } from './lib/logger.mjs';
 import { redact, safeError, newSessionSecret, cookieValue, constantTimeEqual } from './lib/security.mjs';
 import { recoverStoredSettings, validateSettings, DEFAULT_CHAT_ACCESS, validateChatAccess } from './lib/settings.mjs';
 import { SECRET_KEYS, secretStatuses, setSecret, unsetSecret } from './lib/env.mjs';
@@ -90,7 +91,7 @@ function agentFailureReply(errorCode, taskId, failureDetails = {}, failureMessag
     AGENT_LOOP_STUCK: 'EMMA kept repeating the same action without progress and stopped.'
   }[errorCode] || `EMMA hit an error it has no friendly explanation for (${errorCode || 'UNKNOWN_ERROR'})${failureMessage ? `: ${String(failureMessage).slice(0, 240)}` : ''}.`;
   const facts = formatFailureDetails(failureDetails);
-  return `I could not complete that request. Problem: ${details}${facts ? ` Details: ${facts}.` : ''} Reference: ${String(taskId).slice(0, 8)}.`;
+  return `Ugh, seriously?! I couldn't finish that—don't glare at me like it's my fault! Problem: ${details}${facts ? ` Details: ${facts}.` : ''} Reference: ${String(taskId).slice(0, 8)}.`;
 }
 
 function send(res, code, body, headers = {}) {
@@ -120,32 +121,44 @@ function getRequestOrigin(req) {
   return `${proto}://${host}`;
 }
 
-export async function createApp({ home, agentRoot = null, publicDir = resolve('public'), host = '127.0.0.1', port = 3000, allowRemote = false, adapter, agentProvider = null, store: providedStore, chatSelector = null } = {}) {
+export async function createApp({ home, agentRoot = null, publicDir = resolve('public'), host = '127.0.0.1', port = 3000, allowRemote = false, adapter, agentProvider = null, store: providedStore, chatSelector = null, logger = null, autoTaskAck = undefined } = {}) {
   const remote = !['127.0.0.1', '::1', 'localhost'].includes(host);
   if (remote && !allowRemote) throw new Error('Non-loopback bind refused. Set EMMA_ALLOW_REMOTE=1 only behind trusted authentication and TLS.');
   const actualHome = home || process.env.EMMA_HOME || resolve(process.env.HOME || '.', '.emma');
   const actualAgentRoot = agentRoot ? resolveHomePath(agentRoot) : resolve('/');
+  const appLogger = logger || createLogger();
   const store = providedStore || await new Store(resolve(actualHome, 'data', 'emma.sqlite')).open();
-  const selector = chatSelector || new ChatSelector();
+  const selector = chatSelector || new ChatSelector({ appLogger, store });
   let agent;
-  const sendSafeReply = async (chatId, text, correlationId, mentions = []) => {
+  const sendSafeReply = async (chatId, text, correlationId, optionsOrMentions = []) => {
     try {
       const guarded = guardOutboundText(String(text || ''));
       if (!guarded.ok) {
+        appLogger.warn('WA_OUT', 'Blocked leaked internal output before sending to WhatsApp', { reason: guarded.reason, chat: chatId });
         store.diagnostic({ level: 'warn', code: 'OUTBOUND_LEAK_BLOCKED', summary: `Blocked leaked internal output before sending to WhatsApp (${guarded.reason}).`, correlationId });
         return;
       }
       const cleanText = guarded.text;
-      const hasMentions = Array.isArray(mentions) && mentions.length > 0;
+      const opts = Array.isArray(optionsOrMentions)
+        ? { mentions: optionsOrMentions, quotedMessageId: null }
+        : (optionsOrMentions && typeof optionsOrMentions === 'object' ? optionsOrMentions : {});
+      const mentions = Array.isArray(opts.mentions) ? opts.mentions : [];
+      const quotedMessageId = typeof opts.quotedMessageId === 'string' && opts.quotedMessageId.trim() ? opts.quotedMessageId.trim() : null;
+      const sendOpts = {
+        ...(mentions.length > 0 ? { mentions } : {}),
+        ...(quotedMessageId ? { quotedMessageId } : {})
+      };
+      const hasSendOpts = Object.keys(sendOpts).length > 0;
       if (selectedAdapter.sendTextWithTyping) {
-        if (hasMentions) await selectedAdapter.sendTextWithTyping(chatId, cleanText, { mentions });
+        if (hasSendOpts) await selectedAdapter.sendTextWithTyping(chatId, cleanText, sendOpts);
         else await selectedAdapter.sendTextWithTyping(chatId, cleanText);
-      } else if (hasMentions) {
-        await selectedAdapter.sendText(chatId, cleanText, { mentions });
+      } else if (hasSendOpts) {
+        await selectedAdapter.sendText(chatId, cleanText, sendOpts);
       } else {
         await selectedAdapter.sendText(chatId, cleanText);
       }
     } catch (error) {
+      appLogger.error('WA_OUT', 'WhatsApp could not send reply', { code: error.code || 'WHATSAPP_REPLY_FAILED', chat: chatId, error: error?.message });
       store.diagnostic({ level: 'error', code: error.code || 'WHATSAPP_REPLY_FAILED', summary: 'The agent result was ready, but WhatsApp could not send the reply.', correlationId });
     }
   };
@@ -163,7 +176,10 @@ export async function createApp({ home, agentRoot = null, publicDir = resolve('p
     const ownerNumbers = store.getSetting('whatsapp.allowedNumbers') || [];
     const policy = chatAccessPolicy(store);
     const auth = evaluateChatAccess({ senderNumber, chatId: message.chatId, text: message.text || '', ownerNumbers, policy });
-    if (!auth.allowed) return;
+    if (!auth.allowed) {
+      appLogger.route('Ignored unauthorized inbound message', { chat: message.chatId, sender: senderNumber || message.senderJid, reason: auth.reason });
+      return;
+    }
 
     const actorId = `whatsapp:${senderNumber || message.senderJid}`;
     const senderName = message?.meta?.pushName || (senderNumber ? `+${senderNumber}` : String(message.senderJid));
@@ -179,6 +195,16 @@ export async function createApp({ home, agentRoot = null, publicDir = resolve('p
       ? `[Replying to ${quoteSender}${String(message.meta.quotedText).slice(0, 300)}]\n`
       : '';
     const transcriptContent = `${quotePrefix}${baseText}`;
+    appLogger.waIn('Inbound WhatsApp message', {
+      chat: message.chatId,
+      sender: `${senderName} (${auth.role})`,
+      type: isGroup ? 'group' : 'dm',
+      media: message?.meta?.mediaKind || undefined,
+      attachments: message?.meta?.attachments?.length || undefined,
+      quoted: message?.meta?.quotedMessageId || undefined,
+      messageId: message?.messageId || undefined
+    }, transcriptContent);
+
     store.addConversationMessage({
       conversationId: message.chatId,
       senderId: actorId,
@@ -188,17 +214,16 @@ export async function createApp({ home, agentRoot = null, publicDir = resolve('p
       content: transcriptContent,
       messageId: message.messageId
     });
-
-    if (isMediaOnly && isGroup && !message?.meta?.mentionedSelf && !message?.meta?.repliedToSelf) {
-      return;
-    }
+    store.setChatPriority?.(message.chatId, { lastMessageAt: new Date().toISOString(), incrementUnread: true });
 
     if (!agentProvider) {
       if (!hasProviderCredential(settings)) {
+        appLogger.warn('MODEL', 'Model provider API key missing — message not screened', { provider: settings.provider });
         store.diagnostic({ level: 'warn', code: 'PROVIDER_NOT_CONFIGURED', summary: 'No model provider API key is configured; inbound WhatsApp message was not processed.', correlationId: message?.messageId });
         return;
       }
       if (settings.provider === 'custom' && !settings.endpoint) {
+        appLogger.warn('MODEL', 'Custom provider endpoint missing — message not screened');
         store.diagnostic({ level: 'warn', code: 'PROVIDER_ENDPOINT_NOT_CONFIGURED', summary: 'Custom provider endpoint is missing; inbound WhatsApp message was not processed.', correlationId: message?.messageId });
         return;
       }
@@ -218,9 +243,11 @@ export async function createApp({ home, agentRoot = null, publicDir = resolve('p
         participants,
         transcript: store.listConversationMessages(message.chatId, { limit: 8 }),
         agent,
+        store,
         hasModel: true
       });
     } catch (error) {
+      appLogger.warn('ROUTE', 'Model screening failed', { chat: message.chatId, code: error.code || 'WHATSAPP_SCREENING_FAILED', error: error.message });
       store.diagnostic({ level: 'warn', code: error.code || 'WHATSAPP_SCREENING_FAILED', summary: 'The inbound WhatsApp message could not be screened by the model; no reply was sent.', correlationId: message?.messageId, details: { retryable: Boolean(error.retryable) } });
       return;
     }
@@ -228,6 +255,18 @@ export async function createApp({ home, agentRoot = null, publicDir = resolve('p
 
     try { await selectedAdapter.sendTyping?.(message.chatId, 'composing'); }
     catch { store.diagnostic({ level: 'warn', code: 'WHATSAPP_TYPING_FAILED', summary: 'The agent could not start the WhatsApp typing indicator.', correlationId: message.messageId }); }
+
+    const screeningAck = typeof selection.screening?.ack === 'string' && selection.screening.ack.trim()
+      ? selection.screening.ack.trim()
+      : '';
+    if (screeningAck) {
+      await sendSafeReply(message.chatId, screeningAck, message.messageId, {
+        quotedMessageId: message.messageId || null
+      });
+    }
+    const shouldAutoAck = screeningAck
+      ? false
+      : (typeof autoTaskAck === 'boolean' ? autoTaskAck : (!agentProvider || Boolean(selection.screening?.isTask)));
 
     let progressCount = 0;
     let lastProgressAt = 0;
@@ -239,13 +278,24 @@ export async function createApp({ home, agentRoot = null, publicDir = resolve('p
       actorRole: auth.role,
       conversationId: message.chatId,
       participants,
+      attachments: message?.meta?.attachments || [],
+      triggerMessageId: message?.messageId || null,
+      autoTaskAck: shouldAutoAck,
       initialMessage: { role: 'user', content: taskGoal },
+      onAck: async (ackText, taskId) => {
+        await sendSafeReply(message.chatId, ackText, taskId, {
+          quotedMessageId: message.messageId || null
+        });
+      },
       onProgress: async (text, taskId) => {
         const now = Date.now();
         if (progressCount >= 3 || now - lastProgressAt < 8_000) return;
         progressCount += 1;
         lastProgressAt = now;
-        await sendSafeReply(message.chatId, `Update: ${text}`, taskId);
+        const formatted = /^Update:/i.test(text) ? text : `Update: ${text}`;
+        await sendSafeReply(message.chatId, formatted, taskId, {
+          quotedMessageId: message.messageId || null
+        });
       }
     });
     const runPromise = agent.running.get(task.id);
@@ -256,7 +306,11 @@ export async function createApp({ home, agentRoot = null, publicDir = resolve('p
         try { await selectedAdapter.sendTyping?.(message.chatId, 'paused'); } catch {}
         return;
       }
-      const mentions = agent.getTaskMentions?.(task.id) || [];
+      const replyOpts = agent.getTaskReplyOptions?.(task.id) || { mentions: agent.getTaskMentions?.(task.id) || [], quotedMessageId: null };
+      const rawQuoted = replyOpts.quotedMessageId;
+      const resolvedQuoted = rawQuoted && ['current', 'latest', 'self'].includes(String(rawQuoted).toLowerCase())
+        ? (message.messageId || null)
+        : (rawQuoted || (isGroup && !agentProvider && message.messageId ? message.messageId : null));
       store.addConversationMessage({
         conversationId: message.chatId,
         senderId: 'emma',
@@ -265,16 +319,22 @@ export async function createApp({ home, agentRoot = null, publicDir = resolve('p
         role: 'assistant',
         content: current.result
       });
-      await sendSafeReply(message.chatId, current.result, task.id, mentions);
+      await sendSafeReply(message.chatId, current.result, task.id, {
+        mentions: replyOpts.mentions || [],
+        quotedMessageId: resolvedQuoted
+      });
       selector.noteReplySent(message.chatId);
       return;
     }
     if (current?.status === 'failed') {
       const failure = store.getTaskFailure(task.id);
+      appLogger.error('TASK', 'WhatsApp agent task failed before reply', { taskId: task.id.slice(0, 8), code: current.errorCode, error: failure?.message });
       store.diagnostic({ level: 'error', code: current.errorCode || 'WHATSAPP_AGENT_FAILED', summary: `Agent task failed before a WhatsApp reply could be sent${failure?.message ? `: ${failure.message}` : '.'}`, correlationId: task.id, details: failure?.details || {} });
       const fallbackReply = agentFailureReply(current.errorCode, task.id, failure?.details, failure?.message);
       const reply = await agent.explainFailure(fallbackReply, current.errorCode);
-      await sendSafeReply(message.chatId, reply, task.id);
+      await sendSafeReply(message.chatId, reply, task.id, {
+        quotedMessageId: message.messageId || null
+      });
     }
   };
   const handleInbound = message => {
@@ -300,7 +360,7 @@ export async function createApp({ home, agentRoot = null, publicDir = resolve('p
     store.setPairing({ state: snapshot.state, mode: snapshot.adapter, sessionHint: hint, lastErrorCode: snapshot.lastErrorCode || null });
   };
   if (process.env.EMMA_WHATSAPP_MODE && process.env.EMMA_WHATSAPP_MODE !== 'live') throw new Error('Unsupported EMMA_WHATSAPP_MODE; remove it and use the live WhatsApp adapter.');
-  const selectedAdapter = adapter || new BaileysAdapter({ home: actualHome, onMessage: message => handleInbound(message), onState: onGatewayState });
+  const selectedAdapter = adapter || new BaileysAdapter({ home: actualHome, onMessage: message => handleInbound(message), onState: onGatewayState, appLogger });
   if (!selectedAdapter.liveIntegration) throw new Error('A live WhatsApp adapter is required.');
   if (selectedAdapter.liveIntegration && selectedAdapter.onMessage !== undefined) selectedAdapter.onMessage = message => handleInbound(message);
   if (selectedAdapter.liveIntegration && selectedAdapter.onState !== undefined) selectedAdapter.onState = onGatewayState;
@@ -322,7 +382,7 @@ export async function createApp({ home, agentRoot = null, publicDir = resolve('p
   // A crash or restart leaves tasks 'running' forever; close them honestly before accepting new work.
   const interruptedTasks = store.sweepStuckTasks();
   if (interruptedTasks) store.diagnostic({ level: 'warn', code: 'TASK_INTERRUPTED', summary: `${interruptedTasks} task(s) were interrupted by a restart and were marked failed.` });
-  agent = new AgentRuntime({ store, settings, workspace: actualAgentRoot, provider: agentProvider, gateway: selectedAdapter, reviewResponses: !agentProvider });
+  agent = new AgentRuntime({ store, settings, workspace: actualAgentRoot, provider: agentProvider, gateway: selectedAdapter, reviewResponses: !agentProvider, logger: appLogger });
   const server = httpCreateServer(async (req, res) => {
     const correlationId = randomUUID();
     try {

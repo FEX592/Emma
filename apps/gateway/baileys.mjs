@@ -1,10 +1,10 @@
 import dns from 'node:dns';
 import net from 'node:net';
 import https from 'node:https';
-import { mkdir, chmod, rm, readFile, stat, readdir } from 'node:fs/promises';
+import { mkdir, chmod, rm, readFile, writeFile, stat, readdir } from 'node:fs/promises';
 import { basename, extname, resolve, join } from 'node:path';
 import { randomUUID } from 'node:crypto';
-import makeWASocket, { DisconnectReason, useMultiFileAuthState } from 'plogme';
+import makeWASocket, { DisconnectReason, useMultiFileAuthState, downloadMediaMessage } from 'plogme';
 import { guardOutboundText } from '../agent/outbound-guard.mjs';
 
 dns.setDefaultResultOrder?.('ipv4first');
@@ -102,6 +102,25 @@ const EXTENSION_MIME_TYPES = {
 const IMAGE_EXTENSIONS = new Set(['.jpg', '.jpeg', '.png', '.bmp', '.heic']);
 const VIDEO_EXTENSIONS = new Set(['.mp4', '.mov', '.mkv', '.avi', '.webm', '.3gp', '.m4v', '.gif']);
 const AUDIO_EXTENSIONS = new Set(['.mp3', '.ogg', '.opus', '.wav', '.m4a', '.aac', '.flac', '.amr']);
+const TEXT_LIKE_MIMES = new Set(['application/json', 'application/xml', 'application/javascript', 'text/javascript', 'application/x-sh']);
+const MAX_MEDIA_DOWNLOAD_BYTES = 15 * 1024 * 1024;
+const MAX_MODEL_INLINE_BYTES = 6 * 1024 * 1024;
+const MAX_TEXT_PREVIEW_CHARS = 16_000;
+
+function extensionForMime(mime, fallback = '') {
+  const clean = String(mime || '').split(';')[0].trim().toLowerCase();
+  for (const [ext, candidate] of Object.entries(EXTENSION_MIME_TYPES)) {
+    if (candidate.split(';')[0].trim().toLowerCase() === clean) return ext;
+  }
+  return fallback;
+}
+
+function isTextLikeAttachment(mime, fileName = '') {
+  const cleanMime = String(mime || '').split(';')[0].trim().toLowerCase();
+  if (cleanMime.startsWith('text/') || TEXT_LIKE_MIMES.has(cleanMime)) return true;
+  const ext = extname(String(fileName || '')).toLowerCase();
+  return ['.txt', '.md', '.csv', '.json', '.xml', '.js', '.mjs', '.ts', '.py', '.sh', '.yml', '.yaml', '.log'].includes(ext);
+}
 
 function statusCode(error) { return Number(error?.output?.statusCode || error?.statusCode || error?.data?.statusCode || 0); }
 function unwrapMessage(message) {
@@ -206,8 +225,8 @@ function sanitizeSocketResult(value, seen = new WeakSet()) {
 }
 
 export class BaileysAdapter {
-  constructor({ home, onMessage = null, onState = null, logger = undefined, socketFactory = makeWASocket, authStateLoader = useMultiFileAuthState } = {}) {
-    this.kind = 'baileys'; this.liveIntegration = true; this.home = resolve(home); this.authDir = resolve(this.home, 'auth', 'baileys'); this.onMessage = onMessage; this.onState = onState; this.logger = createSafeLogger(logger); this.socketFactory = socketFactory; this.authStateLoader = authStateLoader; this.sock = null; this.authState = null; this.saveCreds = null; this.status = 'unpaired'; this.lastErrorCode = null; this.pendingPairing = null; this.connecting = null; this.reconnectTimer = null; this.reconnectAttempt = 0; this.pairingRetries = 0; this.preferIPv4 = process.env.EMMA_WA_FORCE_IPV4 === '1' || process.env.EMMA_WA_FORCE_IPV4 === 'true'; this.lidToPhone = new Map(); this.phoneToLid = new Map(); this.jidNames = new Map(); this.groupParticipants = new Map(); this.recentMessages = new Map(); this.connectionWaiters = new Set(); this.stopped = false;
+  constructor({ home, onMessage = null, onState = null, logger = undefined, appLogger = null, socketFactory = makeWASocket, authStateLoader = useMultiFileAuthState, mediaDownloader = undefined } = {}) {
+    this.kind = 'baileys'; this.liveIntegration = true; this.home = resolve(home); this.authDir = resolve(this.home, 'auth', 'baileys'); this.mediaDir = resolve(this.home, 'media', 'inbound'); this.onMessage = onMessage; this.onState = onState; this.appLogger = appLogger; this.logger = createSafeLogger(logger || appLogger?.asBaileysLogger?.()); this.socketFactory = socketFactory; this.authStateLoader = authStateLoader; this.customMediaDownloader = typeof mediaDownloader === 'function' ? mediaDownloader : null; this.mediaDownloader = this.customMediaDownloader || downloadMediaMessage; this.sock = null; this.authState = null; this.saveCreds = null; this.status = 'unpaired'; this.lastErrorCode = null; this.pendingPairing = null; this.connecting = null; this.reconnectTimer = null; this.reconnectAttempt = 0; this.pairingRetries = 0; this.preferIPv4 = process.env.EMMA_WA_FORCE_IPV4 === '1' || process.env.EMMA_WA_FORCE_IPV4 === 'true'; this.lidToPhone = new Map(); this.phoneToLid = new Map(); this.jidNames = new Map(); this.groupParticipants = new Map(); this.recentMessages = new Map(); this.connectionWaiters = new Set(); this.stopped = false;
   }
 
   rememberMessageKey(key, message = null, resolvedJid = null) {
@@ -426,9 +445,13 @@ export class BaileysAdapter {
       return null;
     };
 
+    const explicitlyResolved = new Set();
     for (const item of Array.isArray(explicitMentions) ? explicitMentions : []) {
       const target = resolveTarget(item);
-      if (target) resolvedJids.add(target);
+      if (target) {
+        resolvedJids.add(target);
+        explicitlyResolved.add(target);
+      }
     }
 
     // Match @DisplayName tokens (longest names first) and rewrite to WhatsApp's native @userId handle when resolved.
@@ -454,6 +477,20 @@ export class BaileysAdapter {
         if (entry.user === digits || jidUser(this.lidToPhone.get(entry.jid) || '') === digits) {
           resolvedJids.add(entry.jid);
         }
+      }
+    }
+
+    // If caller supplied explicit mentions without @tags in the message body, prepend native @user handles so WhatsApp highlights the tag.
+    if (explicitlyResolved.size > 0 && wireText.trim()) {
+      const missingTags = [];
+      for (const targetJid of explicitlyResolved) {
+        const user = jidUser(targetJid);
+        if (user && !new RegExp(`@${escapeRegex(user)}\\b`).test(wireText)) {
+          missingTags.push(`@${user}`);
+        }
+      }
+      if (missingTags.length > 0) {
+        wireText = `${missingTags.join(' ')} ${wireText}`;
       }
     }
 
@@ -546,6 +583,7 @@ export class BaileysAdapter {
       this.reconnectAttempt = 0;
       this.pairingRetries = 0;
       if (this.pendingPairing) this.pendingPairing = null;
+      this.appLogger?.gateway?.('WhatsApp gateway connected', { adapter: this.kind, state: 'paired' });
       this.settleConnectionWaiters(null, this.state());
     }
     if (connection === 'close') {
@@ -577,6 +615,7 @@ export class BaileysAdapter {
         }
         this.pendingPairing = null;
         this.status = TERMINAL_CODES.has(code) && code !== DisconnectReason.multideviceMismatch ? 'logged_out' : 'failed';
+        this.appLogger?.warn?.('GATEWAY', 'WhatsApp pairing closed before completion', { state: this.status, code: this.lastErrorCode });
         this.settleConnectionWaiters(Object.assign(new Error('WhatsApp pairing connection closed before completion.'), { code: this.lastErrorCode, retryable: this.status === 'failed' }));
         this.emitState();
         return;
@@ -585,11 +624,13 @@ export class BaileysAdapter {
       if (TERMINAL_CODES.has(code)) {
         this.pendingPairing = null;
         this.status = code === DisconnectReason.multideviceMismatch ? 'failed' : 'logged_out';
+        this.appLogger?.warn?.('GATEWAY', 'WhatsApp session terminated', { state: this.status, code: this.lastErrorCode });
       } else {
         if (this.pendingPairing && this.authState?.creds?.registered) {
           this.pendingPairing = null;
         }
         this.status = 'reconnecting';
+        this.appLogger?.gateway?.('WhatsApp connection closed — scheduling reconnect', { state: 'reconnecting', code: this.lastErrorCode || 'RESTART_REQUIRED' });
         if (!this.stopped) this.scheduleReconnect(isRestartRequired ? 150 : undefined);
       }
       this.settleConnectionWaiters(Object.assign(new Error('WhatsApp connection closed before becoming ready.'), { code: this.lastErrorCode, retryable: this.status === 'reconnecting' }));
@@ -619,6 +660,54 @@ export class BaileysAdapter {
     if (typeof overrideDelayMs !== 'number') this.reconnectAttempt += 1;
     this.reconnectTimer = setTimeout(() => { this.reconnectTimer = null; this.connect().catch(() => {}); }, delayMs);
     this.reconnectTimer.unref?.();
+  }
+
+  async extractInboundAttachment(rawMessage, unwrapped, mediaKind) {
+    if (!mediaKind || !unwrapped) return null;
+    const mediaObj = unwrapped[`${mediaKind}Message`];
+    if (!mediaObj || typeof mediaObj !== 'object') return null;
+    const mimetype = String(mediaObj.mimetype || (mediaKind === 'image' ? 'image/jpeg' : mediaKind === 'sticker' ? 'image/webp' : mediaKind === 'audio' ? 'audio/ogg' : mediaKind === 'video' ? 'video/mp4' : 'application/octet-stream'));
+    const rawFileName = mediaObj.fileName || `${mediaKind}${extensionForMime(mimetype, '')}`;
+    const safeFileName = basename(String(rawFileName)).replace(/[^A-Za-z0-9._-]/g, '_') || `${mediaKind}.bin`;
+    const declaredBytes = Number(mediaObj.fileLength || 0);
+    const hasDownloadKeys = Boolean(mediaObj.mediaKey || mediaObj.directPath || this.customMediaDownloader);
+    if (!hasDownloadKeys || !this.mediaDownloader) {
+      return { kind: mediaKind, mimetype, fileName: safeFileName, bytes: declaredBytes || 0, downloaded: false };
+    }
+    if (declaredBytes > MAX_MEDIA_DOWNLOAD_BYTES) {
+      this.appLogger?.warn?.('MEDIA', 'Skipping oversized inbound WhatsApp attachment', { kind: mediaKind, fileName: safeFileName, bytes: declaredBytes });
+      return { kind: mediaKind, mimetype, fileName: safeFileName, bytes: declaredBytes, downloaded: false, error: 'ATTACHMENT_TOO_LARGE' };
+    }
+    try {
+      const ctx = this.sock ? { logger: this.logger, reuploadRequest: this.sock.updateMediaMessage?.bind(this.sock) } : undefined;
+      const buf = await this.mediaDownloader(rawMessage, 'buffer', {}, ctx);
+      if (!Buffer.isBuffer(buf) || buf.byteLength === 0) return { kind: mediaKind, mimetype, fileName: safeFileName, bytes: 0, downloaded: false };
+      if (buf.byteLength > MAX_MEDIA_DOWNLOAD_BYTES) {
+        return { kind: mediaKind, mimetype, fileName: safeFileName, bytes: buf.byteLength, downloaded: false, error: 'ATTACHMENT_TOO_LARGE' };
+      }
+      await mkdir(this.mediaDir, { recursive: true, mode: 0o700 });
+      const savedName = `${Date.now()}-${randomUUID().slice(0, 8)}-${safeFileName}`;
+      const savedPath = join(this.mediaDir, savedName);
+      await writeFile(savedPath, buf, { mode: 0o600 });
+      const attachment = {
+        kind: mediaKind,
+        mimetype,
+        fileName: safeFileName,
+        bytes: buf.byteLength,
+        path: savedPath,
+        downloaded: true
+      };
+      if (isTextLikeAttachment(mimetype, safeFileName)) {
+        attachment.textPreview = buf.toString('utf8').slice(0, MAX_TEXT_PREVIEW_CHARS);
+      } else if (buf.byteLength <= MAX_MODEL_INLINE_BYTES && ['image', 'sticker', 'audio', 'document', 'video'].includes(mediaKind)) {
+        attachment.base64 = buf.toString('base64');
+      }
+      this.appLogger?.media?.('Inbound WhatsApp attachment ready for model', { kind: mediaKind, fileName: safeFileName, mimetype, bytes: buf.byteLength, path: savedPath });
+      return attachment;
+    } catch (error) {
+      this.appLogger?.warn?.('MEDIA', 'Failed to download inbound WhatsApp attachment', { kind: mediaKind, fileName: safeFileName, error: error?.message || 'download failed' });
+      return { kind: mediaKind, mimetype, fileName: safeFileName, bytes: declaredBytes || 0, downloaded: false, error: error?.message || 'DOWNLOAD_FAILED' };
+    }
   }
 
   async handleMessages({ messages, type }) {
@@ -680,17 +769,21 @@ export class BaileysAdapter {
         }
       }
 
+      const quotedMessageId = contextInfo?.stanzaId || '';
       const quotedParticipant = contextInfo?.participant || '';
       const quotedUser = jidUser(quotedParticipant);
       const repliedToSelf = Boolean(quotedUser && ((botUser && quotedUser === botUser) || (botLid && quotedUser === botLid)));
       const quotedSenderName = quotedParticipant && !repliedToSelf ? this.lookupName(quotedParticipant) : '';
       const quotedText = contextInfo?.quotedMessage ? messageText({ message: contextInfo.quotedMessage }) : '';
       const fileName = unwrapped?.documentMessage?.fileName || '';
+      const downloadedAttachment = mediaKind ? await this.extractInboundAttachment(message, unwrapped, mediaKind) : null;
+      const attachments = downloadedAttachment ? [downloadedAttachment] : [];
       const payload = { messageId: message.key.id || randomUUID(), chatId: jid, senderJid, text, timestamp: message.messageTimestamp || Math.floor(Date.now() / 1000), rawType: type };
       Object.defineProperty(payload, 'meta', {
         value: {
           pushName,
           senderLid: rawParticipant?.endsWith('@lid') ? rawParticipant : (rawJid?.endsWith('@lid') ? rawJid : null),
+          quotedMessageId,
           quotedText: quotedText ? String(quotedText).slice(0, 500) : '',
           quotedSenderName,
           mentionedSelf,
@@ -698,7 +791,8 @@ export class BaileysAdapter {
           mentionedJids,
           repliedToSelf,
           mediaKind,
-          fileName,
+          fileName: fileName || downloadedAttachment?.fileName || '',
+          attachments,
           isMediaOnly: Boolean(!text && mediaKind),
           botNumber: botUser || null,
           botLid: botLid || null
@@ -791,6 +885,12 @@ export class BaileysAdapter {
       ? await this.sock.sendMessage(jid, content, options)
       : await this.sock.sendMessage(jid, content);
     if (result?.key?.id) this.rememberMessageKey(result.key, result, jid);
+    this.appLogger?.waOut?.('Sent WhatsApp text', {
+      chat: jid,
+      quoted: quotedMessageId || undefined,
+      mentions: resolved.mentions.length || undefined,
+      messageId: result?.key?.id || undefined
+    }, resolved.wireText);
     return { messageId: result?.key?.id || null, accepted: true };
   }
   capabilities() {

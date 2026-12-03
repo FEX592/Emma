@@ -151,11 +151,21 @@ export class Store {
     this.ensureColumns('tasks', { result_type: "TEXT DEFAULT 'final'" });
     this.ensureColumns('agent_episodes', { status: "TEXT NOT NULL DEFAULT 'completed'", error_code: 'TEXT', conversation_id: 'TEXT' });
     this.db.exec(`
+      CREATE TABLE IF NOT EXISTS chat_reading_priorities (
+        chat_id TEXT PRIMARY KEY,
+        priority TEXT NOT NULL DEFAULT 'normal',
+        reason TEXT,
+        unread_count INTEGER NOT NULL DEFAULT 0,
+        last_message_at TEXT,
+        last_read_at TEXT,
+        updated_at TEXT NOT NULL
+      );
       CREATE INDEX IF NOT EXISTS agent_memory_actor_kind ON agent_memory(actor_id, kind);
       CREATE INDEX IF NOT EXISTS agent_episodes_conv_completed ON agent_episodes(conversation_id, completed_at DESC);
       CREATE INDEX IF NOT EXISTS tasks_conversation_created ON tasks(conversation_id, created_at DESC);
       CREATE INDEX IF NOT EXISTS tasks_status ON tasks(status);
       CREATE INDEX IF NOT EXISTS task_traces_task_created ON task_traces(task_id, created_at);
+      CREATE INDEX IF NOT EXISTS chat_reading_priorities_rank ON chat_reading_priorities(priority, unread_count DESC, updated_at DESC);
     `);
   }
 
@@ -268,8 +278,25 @@ export class Store {
     this.db.prepare(`INSERT INTO agent_memory(actor_id,memory_key,content,updated_at,kind,importance,pinned,source,created_at) VALUES(?,?,?,?,?,?,?,?,?)
       ON CONFLICT(actor_id,memory_key) DO UPDATE SET content=excluded.content,updated_at=excluded.updated_at,kind=excluded.kind,importance=excluded.importance,pinned=excluded.pinned,source=excluded.source`)
       .run(targetActor, targetKey, text, now, safeKind, safeImportance, pinned ? 1 : 0, source, now);
+    const pruned = this.pruneMemories(targetActor);
     const resolvedScope = targetActor === GLOBAL_ACTOR ? 'global' : targetActor.startsWith('chat:') ? 'chat' : 'actor';
-    return { key: targetKey, scope: resolvedScope, merged: Boolean(duplicate), kind: safeKind, importance: safeImportance, pinned: Boolean(pinned) };
+    return { key: targetKey, scope: resolvedScope, merged: Boolean(duplicate), pruned, kind: safeKind, importance: safeImportance, pinned: Boolean(pinned) };
+  }
+
+  // Controlled memory budget: keep pinned, preference, rule, and high-importance records intact while pruning stale low-value noise.
+  pruneMemories(targetActor, { maxUnpinned = 80 } = {}) {
+    const cap = Math.max(20, Math.min(300, Number(maxUnpinned) || 80));
+    const candidates = this.db.prepare(`
+      SELECT memory_key AS key
+      FROM agent_memory
+      WHERE actor_id = ? AND pinned = 0 AND kind NOT IN ('preference', 'rule') AND importance <= 3
+      ORDER BY importance DESC, use_count DESC, COALESCE(last_used_at, updated_at) DESC
+    `).all(targetActor);
+    if (candidates.length <= cap) return 0;
+    const toRemove = candidates.slice(cap);
+    const del = this.db.prepare('DELETE FROM agent_memory WHERE actor_id=? AND memory_key=?');
+    for (const row of toRemove) del.run(targetActor, row.key);
+    return toRemove.length;
   }
 
   memoryRows(actorId, conversationId = null) {
@@ -398,7 +425,7 @@ export class Store {
 
   listConversationMessages(conversationId, { limit = 20, maxChars = 6000 } = {}) {
     if (!conversationId) return [];
-    const rows = this.db.prepare(`SELECT sender_id AS senderId,sender_name AS senderName,sender_role AS senderRole,role,content,created_at AS createdAt
+    const rows = this.db.prepare(`SELECT sender_id AS senderId,sender_name AS senderName,sender_role AS senderRole,role,content,message_id AS messageId,created_at AS createdAt
       FROM conversation_messages WHERE conversation_id=? ORDER BY created_at DESC LIMIT ?`)
       .all(String(conversationId).slice(0, 200), Math.max(1, Math.min(50, limit))).reverse();
     const selected = [];
@@ -411,6 +438,52 @@ export class Store {
       used += size;
     }
     return selected;
+  }
+
+  getChatPriority(chatId) {
+    if (!chatId) return { chatId: '', priority: 'normal', reason: null, unreadCount: 0, lastMessageAt: null, lastReadAt: null, updatedAt: null };
+    const row = this.db.prepare(`
+      SELECT chat_id AS chatId, priority, reason, unread_count AS unreadCount, last_message_at AS lastMessageAt, last_read_at AS lastReadAt, updated_at AS updatedAt
+      FROM chat_reading_priorities WHERE chat_id=?
+    `).get(String(chatId).slice(0, 200));
+    return row || { chatId: String(chatId), priority: 'normal', reason: null, unreadCount: 0, lastMessageAt: null, lastReadAt: null, updatedAt: null };
+  }
+
+  setChatPriority(chatId, { priority = undefined, reason = undefined, incrementUnread = false, markRead = false, lastMessageAt = undefined } = {}) {
+    if (!chatId) return null;
+    const id = String(chatId).slice(0, 200);
+    const current = this.getChatPriority(id);
+    const validPriorities = new Set(['high', 'normal', 'low', 'muted']);
+    const nextPriority = priority !== undefined
+      ? (validPriorities.has(String(priority).toLowerCase()) ? String(priority).toLowerCase() : 'normal')
+      : current.priority;
+    const nextReason = reason !== undefined ? (reason ? redact(String(reason).slice(0, 240)) : null) : current.reason;
+    const now = new Date().toISOString();
+    const nextUnread = markRead ? 0 : Math.max(0, (current.unreadCount || 0) + (incrementUnread ? 1 : 0));
+    const nextLastMsg = lastMessageAt !== undefined ? lastMessageAt : current.lastMessageAt;
+    const nextLastRead = markRead ? now : current.lastReadAt;
+    this.db.prepare(`
+      INSERT INTO chat_reading_priorities(chat_id, priority, reason, unread_count, last_message_at, last_read_at, updated_at)
+      VALUES(?,?,?,?,?,?,?)
+      ON CONFLICT(chat_id) DO UPDATE SET
+        priority=excluded.priority,
+        reason=excluded.reason,
+        unread_count=excluded.unread_count,
+        last_message_at=excluded.last_message_at,
+        last_read_at=excluded.last_read_at,
+        updated_at=excluded.updated_at
+    `).run(id, nextPriority, nextReason, nextUnread, nextLastMsg, nextLastRead, now);
+    return this.getChatPriority(id);
+  }
+
+  listChatPriorities(limit = 50) {
+    const rows = this.db.prepare(`
+      SELECT chat_id AS chatId, priority, reason, unread_count AS unreadCount, last_message_at AS lastMessageAt, last_read_at AS lastReadAt, updated_at AS updatedAt
+      FROM chat_reading_priorities
+      ORDER BY CASE priority WHEN 'high' THEN 0 WHEN 'normal' THEN 1 WHEN 'low' THEN 2 ELSE 3 END, unread_count DESC, COALESCE(last_message_at, updated_at) DESC
+      LIMIT ?
+    `).all(Math.max(1, Math.min(100, limit)));
+    return rows;
   }
 
   // The last few tasks in this chat, including failures and why they failed, so a follow-up like "why did it fail?" has something to work from.

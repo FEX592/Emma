@@ -209,6 +209,7 @@ test('DMs check worth-replying directly, ambient group chatter is sampled random
   const modernGroup = '120363025246125486@g.us';
 
   await call('/api/whatsapp/allowlist', { method: 'PUT', body: { numbers: [owner] } });
+  await call('/api/whatsapp/access', { method: 'PUT', body: { groupReadMode: 'random' } });
 
   // 1. DM "ok" checks directly with model and stays quiet when not worth replying
   await adapter.receive({ senderJid: `${contact}@s.whatsapp.net`, chatId: `${contact}@s.whatsapp.net`, text: 'ok' });
