@@ -403,7 +403,7 @@ export async function createApp({ home, agentRoot = null, publicDir = resolve('p
       }
       const shouldAutoAck = (screeningAck || quietAction)
         ? false
-        : (typeof autoTaskAck === 'boolean' ? autoTaskAck : (!agentProvider || Boolean(selection.screening?.isTask)));
+        : (typeof autoTaskAck === 'boolean' ? autoTaskAck : false);
 
       let progressCount = 0;
       let lastProgressAt = 0;

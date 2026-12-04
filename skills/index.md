@@ -9,7 +9,7 @@ Whenever a skill is created, updated, or removed in `skills/`, update the summar
 | Skill File | Purpose & When to Use |
 |---|---|
 | `skills/memory-protocol.md` | How to classify (`preference`, `rule`, `fact`, `person`, `project`, `lesson`), scope (`actor`, `chat`, `global`), save, update, query, dedupe, and delete durable memories without storing secrets. |
-| `skills/self-diagnostics-and-repair.md` | How to investigate task/tool failures using `diagnose`, perform safe repairs using `repair`, and execute minimal test-verified code/config fixes (`npm test` / `pnpm test`). |
+| `skills/self-diagnostics-and-repair.md` | How to investigate task/tool failures using `diagnose`, perform safe repairs using `repair`, and execute minimal test-verified code/config fixes with `pnpm test`. |
 | `skills/whatsapp-groups-and-contacts.md` | How to look up groups (`find_group`, `list_groups`), resolve contacts, tag members natively (`@Name` + `mentions`) without leaking raw JIDs, send any media/file type, and safely manage group participants. |
 | `skills/README.md` | Directory policy explaining runtime preloading and the separation between `skills/` and `sockets/`. |
 

@@ -447,7 +447,7 @@ test('BaileysAdapter and server ignore self/echo messages and label DM/group quo
   assert.match(taskPrompts[0], /"isSelf":true/);
 });
 
-test('rethinkAction and reviewResponse expose why EMMA is replying to her own message and block wasteful self-replies while allowing purposeful previous chaining', async t => {
+test('rethinkAction and reviewResponse prevent self-replies while preserving useful human-directed follow-ups', async t => {
   const { dir, store } = await makeTempRuntimeEnv(t);
   const dmJid = '15551234567@s.whatsapp.net';
   const sentOps = [];
@@ -503,12 +503,12 @@ test('rethinkAction and reviewResponse expose why EMMA is replying to her own me
           return { type: 'tool_call', tool: 'whatsapp_operation', arguments: { operation: 'react', jid: dmJid, messageId: 'EMMA-OWN-1', emoji: '😂' } };
         }
         if (mainStep === 2) {
-          // 2. Model rethink receives selfReplyContext showing isReplyingToOwnMessage & whyNote when quoting EMMA-OWN-1.
+          // 2. The explicit self-quote is blocked deterministically before any socket call.
           assert.match(messages[1].content, /Pre-action rethink BLOCKED self-reaction/);
           return { type: 'tool_call', tool: 'whatsapp_operation', arguments: { operation: 'send_text', jid: dmJid, quotedMessageId: 'EMMA-OWN-1', text: 'Oh totally agree with that person!' } };
         }
         // 3. Draft final quoting EMMA-OWN-1 hits reviewResponse with selfReplyContext and is allowed to silence as self_reply_unnecessary even in DM.
-        assert.match(messages[1].content, /do not answer yourself as a third party/);
+        assert.match(messages[1].content, /Do not reply to or quote yourself/);
         return { type: 'final', text: 'Replying to my own note anyway.', quotedMessageId: 'EMMA-OWN-1' };
       }
     }
@@ -525,15 +525,13 @@ test('rethinkAction and reviewResponse expose why EMMA is replying to her own me
   assert.equal(done.status, 'completed');
   assert.equal(done.resultType, 'no_reply');
   assert.equal(sentOps.length, 0);
-  assert.equal(rethinkSeen.length, 1);
-  assert.equal(rethinkSeen[0].isReplyingToOwnMessage, true);
-  assert.match(rethinkSeen[0].targetOwnMessageText, /Already sent the build log summary/);
-  assert.match(rethinkSeen[0].whyNote, /Quoting\/replying to EMMA's own earlier message/);
+  assert.equal(rethinkSeen.length, 0, 'self-replies must be stopped before the model-assisted check');
+  assert.equal(store.listTaskTraces(task.id).some(tr => tr.event === 'tool.rethink_blocked' && tr.details.reason === 'self_message_reply'), true);
   assert.equal(reviewSeen.length, 1);
   assert.equal(reviewSeen[0].isReplyingToOwnMessage, true);
   assert.equal(reviewSeen[0].matchSource, 'transcript_assistant');
 
-  // Purposeful chaining onto EMMA's own ack with quotedMessageId='previous' stays allowed when reviewer sees why & approves.
+  // A useful distinct follow-up remains deliverable, but it must not quote EMMA's own acknowledgment.
   let chainReview = null;
   const chainAgent = new AgentRuntime({
     store,
@@ -565,6 +563,19 @@ test('rethinkAction and reviewResponse expose why EMMA is replying to her own me
   assert.equal(chainReview.isReplyingToOwnMessage, true);
   assert.equal(chainReview.matchSource, 'previous_sent_alias');
   assert.match(chainReview.whyNote, /chaining a distinct follow-up bubble/);
+
+  // Final response review deterministically redirects a self-quote to the human trigger.
+  const redirected = await chainAgent.reviewResponse({
+    task: { conversationId: dmJid, goal: 'Answer the follow-up' },
+    context: {
+      triggerMessageId: 'HUMAN-FOLLOWUP-1',
+      transcript: [{ messageId: 'EMMA-OWN-1', role: 'assistant', senderId: 'emma', content: 'Already sent the build log summary.' }],
+      toolResults: [], sentToCurrentChat: [], participants: [], memories: []
+    },
+    proposal: { type: 'final', text: 'Here is the answer you asked for.', quotedMessageId: 'EMMA-OWN-1' }
+  });
+  assert.equal(redirected.action, 'send');
+  assert.equal(redirected.quotedMessageId, 'HUMAN-FOLLOWUP-1');
 });
 
 test('outbound and inbound guardrails block duplicate send_text/final loops, false-positive acks on casual chat, and duplicate messageId replays', async t => {
@@ -697,5 +708,4 @@ test('outbound and inbound guardrails block duplicate send_text/final loops, fal
   assert.equal(serverSent.length, 1);
   assert.equal(serverSent[0].text, "@FEX I'm good, stop being extra 😏");
 });
-
 

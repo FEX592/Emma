@@ -2,11 +2,11 @@
 
 ## Decision
 
-The documented dependency is admitted as `plogme@2.2.17` from npm, pinned by the lockfile integrity shown below. EMMA loads it only through `apps/gateway/baileys.mjs`; the live adapter is required at runtime. Tests inject mocked adapters and do not establish account-side connectivity.
+The documented dependency is admitted as `plogme@2.2.17` from the JavaScript package registry, pinned in `pnpm-lock.yaml` by the integrity shown below. pnpm is the only supported package manager. EMMA loads the dependency only through `apps/gateway/baileys.mjs`; the live adapter is required at runtime. Tests inject mocked adapters and do not establish account-side connectivity.
 
 The package is a maintained Baileys fork, not the official WhiskeySockets package. Its exported surface was checked from the exact tarball: `makeWASocket`, `useMultiFileAuthState`, `DisconnectReason`, credential events, connection updates, message upserts, pairing-code requests, and `sendMessage` are present. The package's bundled lifecycle script only checks the Node engine. The production gateway does not call optional fork-specific helpers or expose the raw socket to the agent or browser.
 
-The dependency audit for the installed tree reported zero known npm advisories at review time. Static inspection also found fork-specific optional network helpers, including `fetchLatestBaileysVersion` targeting `pair.crysnovax.link`; EMMA does not call that helper. Live WhatsApp traffic still necessarily reaches WhatsApp endpoints through the protocol client. A changed package version requires this review again.
+The dependency audit for the installed tree reported zero known advisories at review time. Static inspection also found fork-specific optional network helpers, including `fetchLatestBaileysVersion` targeting `pair.crysnovax.link`; EMMA does not call that helper. Live WhatsApp traffic still necessarily reaches WhatsApp endpoints through the protocol client. A changed package version requires this review again.
 
 ## Runtime controls
 
@@ -21,15 +21,15 @@ The dependency audit for the installed tree reported zero known npm advisories a
 
 - Package: `plogme`
 - Version: `2.2.17`
-- npm integrity: `sha512-d9bCb59agUmA5pi+5cUjEn0YyNGmPpGjFIfE8GhebJ3rnMaReQ697eTPPxiBe4GHBdgJfF2T7Am1ouFYPegnDA==`
+- Registry integrity (recorded in `pnpm-lock.yaml`): `sha512-d9bCb59agUmA5pi+5cUjEn0YyNGmPpGjFIfE8GhebJ3rnMaReQ697eTPPxiBe4GHBdgJfF2T7Am1ouFYPegnDA==`
 - Node requirement: `>=20.0.0`; EMMA requires Node `>=22.13.0`.
-- Package repository declared by npm: `https://github.com/crysnovax/bailey`
+- Package repository declared by registry metadata: `https://github.com/crysnovax/bailey`
 - Static dependency audit: `pnpm audit --prod` reported zero advisories for the installed tree at review time.
 
 ## Source notes
 
-- [plogme npm package](https://www.npmjs.com/package/plogme) — package identity, version, installation, and exported usage.
-- [plogme npm tarball](https://registry.npmjs.org/plogme/-/plogme-2.2.17.tgz) — exact source artifact reviewed for exports, scripts, and network helpers.
+- [plogme registry package](https://www.npmjs.com/package/plogme) — package identity, version, installation, and exported usage.
+- [plogme source tarball](https://registry.npmjs.org/plogme/-/plogme-2.2.17.tgz) — exact source artifact reviewed for exports, scripts, and network helpers.
 - [Baileys QR authentication guide](https://baileys.wiki/authentication/qr-code) — connection update and QR lifecycle concepts shared by the fork.
 - [Baileys pairing-code guide](https://baileys.wiki/authentication/pairing-code) — phone format and pairing-code flow reference.
 - [Baileys session-management guide](https://baileys.wiki/authentication/session-management) — credential persistence and private auth-state guidance.

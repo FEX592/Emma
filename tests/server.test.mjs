@@ -472,6 +472,18 @@ test('WhatsApp receives concise progress proposals before the final reply', asyn
   assert.equal(adapter.sent[1].text, 'The task is complete.');
 });
 
+test('task without a useful triage acknowledgment receives one final text without a synthetic extra ack', async t => {
+  const agentProvider = {
+    screenInbound: async () => ({ shouldReply: true, decision: 'engage', isTask: true }),
+    complete: async () => ({ type: 'final', text: 'The task is complete.' })
+  };
+  const { call, adapter } = await serve(t, { agentProvider });
+  const number = '15551234567';
+  await call('/api/whatsapp/allowlist', { method: 'PUT', body: { numbers: [number] } });
+  await adapter.receive({ messageId: 'NO-ACK-1', senderJid: `${number}@s.whatsapp.net`, chatId: `${number}@s.whatsapp.net`, text: 'Check this quickly' });
+  assert.deepEqual(adapter.sent, [{ chatId: `${number}@s.whatsapp.net`, text: 'The task is complete.' }]);
+});
+
 test('provider key can be saved and removed without returning its value', async t => {
   const { call } = await serve(t);
   const testValue = 'integration-secret-value-123456';
@@ -690,7 +702,6 @@ test('server outbound firewall blocks leaked tool JSON or thinking tags before s
   assert.equal(second.adapter.sent.some(m => m.text.includes('"write_file"')), false);
   assert.equal(app.store.listDiagnostics().length >= 0, true);
 });
-
 
 
 

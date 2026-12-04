@@ -66,7 +66,7 @@ Requirements:
 
 - Node.js 22.13.0 or newer.
 - Git.
-- pnpm 11.25.0 (installed directly with npm).
+- pnpm 11.25.0 (the only supported package manager; install using the official pnpm installer).
 - A configured provider key for live model tasks.
 
 ### Install prerequisites on native Linux
@@ -84,7 +84,7 @@ nvm use 22.13.0
 pnpm --version
 ```
 
-Installing pnpm directly avoids Corepack signature/key mismatches. The final commands must report Node.js `v22.13.0` or newer and pnpm `11.25.0`. If `pnpm` is not found after opening a new terminal, run `source "$HOME/.bashrc"` once or start a new shell.
+Install pnpm with its official installer instead of relying on Corepack or another package-manager CLI. The final commands must report Node.js `v22.13.0` or newer and pnpm `11.25.0`. If `pnpm` is not found after opening a new terminal, run `source "$HOME/.bashrc"` once or start a new shell.
 
 ### Install prerequisites on WSL 2
 
