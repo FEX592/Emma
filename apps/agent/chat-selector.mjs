@@ -18,6 +18,18 @@ export function isAccessPolicyRequest(text) {
     && /\b(?:group|groups|number|contact|people|person|chat|chats|dm|dms|privacy|private|tools|everyone)\b/i.test(value);
 }
 
+export function isOwnerChatPolicyInstruction(text) {
+  const value = String(text || '').trim();
+  if (!value || value.length > 2000) return false;
+  const interaction = String.raw`(?:chat|talk|message|reply|respond|contact|dm|join)`;
+  const target = String.raw`(?:group|groups|chat|chats|dm|dms|contact|contacts|person|people|number|everyone|anyone|here|there|this|that|@[\w.-]+|\+?\d{8,15})`;
+  const givesDirection = new RegExp(String.raw`\b(?:from\s+now\s+on|going\s+forward|please|i\s+want\s+you\s+to|you\s+can|you\s+may|you\s+should|you\s+must|only|exclusively|never|don't|do\s+not|stop|avoid)\b[\s\S]{0,120}\b${interaction}\b`, 'i');
+  const changesAccess = new RegExp(String.raw`\b(?:allow|permit|whitelist|block|ban|unblock|mute|unmute|restrict|limit|enable|disable|grant|revoke|authorize)\b[\s\S]{0,100}\b${target}\b`, 'i');
+  const changesNamedContact = /\b(?:allow|permit|whitelist|block|ban|unblock|mute|unmute|restrict|limit|grant|revoke|authorize)\s+(?:(?:this|that|the)\s+)?[A-Z][\w'-]{1,}/i;
+  const directsInteraction = new RegExp(String.raw`\b${interaction}\b[\s\S]{0,80}\b(?:only|exclusively|never|don't|do\s+not|stop|avoid|to|with|in)\b`, 'i');
+  return givesDirection.test(value) || changesAccess.test(value) || changesNamedContact.test(value) || directsInteraction.test(value);
+}
+
 export function evaluateChatAccess({ senderNumber, chatId, text = '', ownerNumbers, policy }) {
   if (!Array.isArray(ownerNumbers) || ownerNumbers.length === 0) {
     return { allowed: false, isOwner: false, role: 'none', reason: 'no_owners_configured' };
@@ -178,13 +190,19 @@ export class ChatSelector {
       return { engage: false, allowed: false, isGroup, auth, reason: auth.reason };
     }
 
+    const chatPriorityRecord = store?.getChatPriority?.(chatId) || null;
+    const ownerPolicyInstruction = Boolean(auth.isOwner && isOwnerChatPolicyInstruction(message?.text || ''));
+    if (chatPriorityRecord?.priority === 'muted' && !ownerPolicyInstruction) {
+      this.appLogger?.route?.('Inbound skipped because chat is muted', { chat: chatId, sender: senderName || senderNumber });
+      return { engage: false, allowed: true, isGroup, auth, priority: 'muted_chat', reason: 'muted_chat' };
+    }
+
     if (!hasModel) {
       onMissingModel?.();
       this.appLogger?.warn?.('ROUTE', 'Model missing — skipped inbound screening', { chat: chatId });
       return { engage: false, allowed: true, isGroup, auth, reason: 'provider_not_configured' };
     }
 
-    const chatPriorityRecord = store?.getChatPriority?.(chatId) || null;
     const isTagged = isGroup
       ? isDirectGroupTag({ message, text: message?.text || '', isOwner: auth.isOwner })
       : false;
@@ -216,7 +234,7 @@ export class ChatSelector {
     const lastMessageWasSelf = Boolean(lastPrior && (lastPrior.role === 'assistant' || lastPrior.senderId === 'emma'));
     const repliedToSelf = Boolean(message?.meta?.repliedToSelf);
 
-    const screening = await agent.screenInboundMessage({
+    let screening = await agent.screenInboundMessage({
       text: transcriptContent,
       isGroup,
       senderName,
@@ -237,6 +255,19 @@ export class ChatSelector {
       isTagged,
       priority
     });
+
+    // A clear owner policy instruction must reach the tool loop even if the triage model
+    // mistakenly treats it as ordinary conversation or chooses to watch silently.
+    if (ownerPolicyInstruction) {
+      screening = {
+        ...(screening || {}),
+        shouldReply: true,
+        decision: 'engage',
+        isTask: true,
+        quietAction: false,
+        reason: 'owner_chat_policy_instruction'
+      };
+    }
 
     // Apply any model-directed chat reading priority update cleanly.
     if (store?.setChatPriority && chatId) {

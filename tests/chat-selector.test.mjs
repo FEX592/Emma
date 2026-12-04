@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { ChatSelector, evaluateChatAccess, isDirectGroupTag } from '../apps/agent/chat-selector.mjs';
+import { ChatSelector, evaluateChatAccess, isDirectGroupTag, isOwnerChatPolicyInstruction } from '../apps/agent/chat-selector.mjs';
 import { DEFAULT_CHAT_ACCESS } from '../apps/server/lib/settings.mjs';
 
 test('evaluateChatAccess enforces owner allowlist, muted groups, and DM/group policies first', () => {
@@ -136,4 +136,46 @@ test('ChatSelector checks DMs and tagged group messages directly while reading a
   });
   assert.equal(taggedOnly.engage, false);
   assert.equal(taggedOnly.reason, 'ambient_tagged_only');
+});
+
+test('muted chats skip screening, but clear owner chat-policy instructions still become tasks', async () => {
+  const group = '120363025246125486@g.us';
+  let screenCalls = 0;
+  const store = {
+    getChatPriority: () => ({ chatId: group, priority: 'muted', unreadCount: 2 }),
+    setChatPriority() {}
+  };
+  const agent = {
+    async screenInboundMessage() {
+      screenCalls += 1;
+      return { shouldReply: false, decision: 'watch', reason: 'triage_would_ignore' };
+    }
+  };
+  const selector = new ChatSelector({ store });
+  const ownerNumbers = ['15551234567'];
+
+  const ordinaryMessage = await selector.select({
+    message: { chatId: group, senderJid: '15557654321@s.whatsapp.net', text: '@EMMA are you there?', meta: { mentionedSelf: true } },
+    transcriptContent: '@EMMA are you there?', senderNumber: '15557654321', senderName: 'Sam',
+    ownerNumbers, policy: DEFAULT_CHAT_ACCESS, agent, store
+  });
+  assert.equal(ordinaryMessage.engage, false);
+  assert.equal(ordinaryMessage.reason, 'muted_chat');
+  assert.equal(screenCalls, 0, 'muted chats must not reach model screening, even when tagged');
+
+  const instruction = 'From now on, do not reply in this group unless I tag you.';
+  assert.equal(isOwnerChatPolicyInstruction(instruction), true);
+  assert.equal(isOwnerChatPolicyInstruction('Block Sarah from messaging me.'), true);
+  assert.equal(isOwnerChatPolicyInstruction('I do not like group chats.'), false);
+  assert.equal(isOwnerChatPolicyInstruction('We were talking about the group earlier.'), false);
+  const ownerMessage = await selector.select({
+    message: { chatId: group, senderJid: `${ownerNumbers[0]}@s.whatsapp.net`, text: instruction },
+    transcriptContent: instruction, senderNumber: ownerNumbers[0], senderName: 'Owner',
+    ownerNumbers, policy: DEFAULT_CHAT_ACCESS, agent, store
+  });
+  assert.equal(screenCalls, 1);
+  assert.equal(ownerMessage.engage, true);
+  assert.equal(ownerMessage.screening.isTask, true);
+  assert.equal(ownerMessage.screening.reason, 'owner_chat_policy_instruction');
+  assert.equal(ownerMessage.actionIntent.needsAction, true);
 });

@@ -288,6 +288,45 @@ test('owner access policies gate DMs, blocked numbers, muted groups, and non-own
   assert.equal(offeredByActor[1].includes('manage_chat_access'), true);
 });
 
+test('owner natural-language chat boundary instruction is persisted and takes effect', async t => {
+  const owner = '15551234567';
+  const member = '15557654321';
+  const group = '120363025246125486@g.us';
+  let screenCalls = 0;
+  let policyToolCalls = 0;
+  const agentProvider = {
+    screenInbound: async () => {
+      screenCalls += 1;
+      return { shouldReply: false, decision: 'watch', reason: 'triage_would_watch' };
+    },
+    complete: async (_messages, tools) => {
+      if (policyToolCalls === 0) {
+        policyToolCalls += 1;
+        assert.equal(tools.some(tool => tool.name === 'manage_chat_access'), true);
+        return { type: 'tool_call', tool: 'manage_chat_access', arguments: { action: 'mute_group' } };
+      }
+      return { type: 'final', text: 'Got it—I’ll keep quiet here unless you tag me.' };
+    }
+  };
+  const { call, adapter, app } = await serve(t, { agentProvider });
+  await call('/api/whatsapp/allowlist', { method: 'PUT', body: { numbers: [owner] } });
+
+  await adapter.receive({
+    messageId: 'OWNER-MUTE-HINT-1',
+    senderJid: `${owner}@s.whatsapp.net`,
+    chatId: group,
+    text: "From now on, don't reply in this group unless I tag you."
+  });
+  const task = app.store.listTasks(1)[0];
+  await app.agent.running.get(task.id);
+  assert.equal(policyToolCalls, 1);
+  assert.deepEqual(app.store.getSetting('whatsapp.chatAccess').blockedGroupJids, [group]);
+
+  await adapter.receive({ messageId: 'MEMBER-AFTER-MUTE', senderJid: `${member}@s.whatsapp.net`, chatId: group, text: 'EMMA are you there?' });
+  assert.equal(screenCalls, 1, 'the later group message must be rejected before model screening');
+  assert.equal(adapter.sent.length, 1, 'only the owner-directed confirmation is sent');
+});
+
 test('an in-flight reply is sent even if the owner list changes during generation', async t => {
   let finishModel;
   let markStarted;
@@ -702,6 +741,5 @@ test('server outbound firewall blocks leaked tool JSON or thinking tags before s
   assert.equal(second.adapter.sent.some(m => m.text.includes('"write_file"')), false);
   assert.equal(app.store.listDiagnostics().length >= 0, true);
 });
-
 
 
