@@ -1,6 +1,6 @@
 # EMMA
 
-EMMA is a local-first WhatsApp agent with a private local control dashboard. The Node.js runtime uses persistent task, memory, and episode storage; preloads `skills/` and `sockets/` references; and connects to WhatsApp through the live `plogme` gateway. Every new inbound text notification is screened by the configured model. When screening engages, any valid WhatsApp sender can start a full-tool task; there are no sender-role or contact-allowlist gates on tools. The dashboard does not submit or approve tasks.
+EMMA is a local-first WhatsApp agent with a private local control dashboard. The Node.js runtime uses persistent task, memory, and episode storage; preloads `skills/` and `sockets/` references; and connects to WhatsApp through the live `plogme` gateway. Every eligible new inbound text notification is screened by the configured model only after persisted DM/group access and mute rules pass. The model decides whether a useful reply or action is warranted; owner-defined access and group-reading rules are enforced before screening. Non-owner tools follow the owner-configured `chat` or `full` setting. The dashboard does not submit or approve tasks.
 
 EMMA is designed around a larger hybrid architecture:
 
@@ -27,14 +27,14 @@ The current build includes:
 - OpenAI, Anthropic, and custom OpenAI-compatible provider adapters.
 - SQLite persistence for settings, tasks, messages, traces, diagnostics, and audit events.
 - Direct filesystem and shell access throughout the environment visible to EMMA's Linux/proot process; production configures the agent root as `/`.
-- Tools for filesystem and shell execution within the process-visible filesystem. There is no bubblewrap layer, app-level role gate, or fixed agent-step ceiling; shell commands have a 120-second default timeout, a 10-minute maximum, and bounded captured output so runaway commands cannot hold the agent forever.
+- Tools for filesystem and shell execution within the process-visible filesystem. There is no bubblewrap layer or fixed agent-step ceiling; tool access is scoped by actor role and owner-configured chat setting. Shell commands have a 120-second default timeout, a 10-minute maximum, and bounded captured output so runaway commands cannot hold the agent forever.
 - Iterative model/tool turns, with automatic continuation after plan proposals.
 - Optional concise WhatsApp progress updates for meaningful milestones.
 - Dynamically preloaded `skills/` and `sockets/` references on each model call; the two directories remain separate.
-- Persistent actor-scoped memories and completed-task episodes retrieved by relevance.
+- Persistent actor-scoped memories and episodes; only the current person and global standing rules preload automatically. Shared-chat records require explicit relevant searches, and another person’s memories require a per-chat owner-created link plus an exact-label query.
 - Same-origin local dashboard protection and loopback-first binding.
-- Model screening of every new inbound WhatsApp text notification, including messages from unlisted contacts and disabled groups; old history and media-only messages are not screened.
-- Model screening remains the engagement decision for inbound text; an engaged sender receives the full agent runtime and WhatsApp gateway operations.
+- Model screening of authorized new inbound WhatsApp text messages; blocked/disabled/allowlist-filtered chats, self-echoes, duplicates, and muted chats are skipped before model triage. Old history and media-only messages are not screened.
+- Model triage decides whether to reply after hard access checks; owner-defined DM/group policies and non-owner tool settings are authoritative. Inbound text-screening failure produces no reply.
 - No browser agent-task submission or approval routes.
 - Secret storage in a private `.env` file with `0600` permissions.
 - A live `plogme@2.2.17` WhatsApp adapter with pairing-code authentication, auth persistence, reconnect handling, inbound text normalization, and outbound text dispatch.
@@ -54,7 +54,7 @@ Provider API keys, WhatsApp authentication files, QR strings, pairing codes, ses
 
 **Never put a secret in a chat message, prompt, model context, generated code, workspace file, README, issue, screenshot, terminal transcript, diagnostic report, or Git commit.**
 
-Dashboard/API protections mask configured provider values and keep auth files out of ordinary UI responses. **Those protections do not isolate the autonomous agent.** Agent shell and filesystem tools run with the environment and filesystem available to the EMMA process; an engaged WhatsApp sender can ask the model to read, alter, or transmit accessible data. Model screening is not authorization or a security boundary. Do not place valuable credentials or private data in the same environment unless you accept that exposure risk. Keep the host/device isolated, use a disposable proot with only necessary data, and rotate any credential that may have been exposed. These are operational cautions, not added runtime permission gates.
+Dashboard/API protections mask configured provider values and keep auth files out of ordinary UI responses. **Those protections do not isolate the autonomous agent.** Agent shell and filesystem tools run with the environment and filesystem available to the EMMA process; a sender whose chat passes owner policy and whose tool access is enabled can ask the model to read, alter, or transmit accessible data. Model screening is not a replacement for the persisted runtime access gates. Do not place valuable credentials or private data in the same environment unless you accept that exposure risk. Keep the host/device isolated, use a disposable proot with only necessary data, and rotate any credential that may have been exposed. These are operational cautions, not added runtime permission gates.
 
 Secret names such as `OPENAI_API_KEY` may appear in configuration and status output. Secret values must remain private on the machine.
 
@@ -210,7 +210,7 @@ Shows service health, gateway state, recent redacted diagnostics, and audit acti
 
 ### Agent owner numbers
 
-The dashboard retains legacy owner-number settings for configuration compatibility. **They do not authorize or restrict inbound agent tasks or tool use.** Any sender whose message screening chooses to engage may invoke the full runtime. Do not rely on these settings to protect the agent or its data.
+Configured owner numbers establish owner identity for policy management. DMs default to `all` and may be `allowlist` or `owners_only`; groups default to `all` and may be `allowlist` or `disabled`. Blocked contacts/groups and per-chat mutes are checked before screening. Non-owner tools default to `chat` (memory tools only); an owner may explicitly set `full`. These are real application-level controls, and the model cannot override them.
 
 ### WhatsApp gateway
 
@@ -220,16 +220,16 @@ The adapter must confirm a linked session before EMMA reports WhatsApp connectiv
 
 ### WhatsApp agent
 
-Every new incoming text notification is screened by the configured model. If it chooses engagement, the message starts a normal tool-using task regardless of sender role, contact, or group settings. The provider/model is therefore the only engagement filter, not an authorization boundary. Tasks can access the process-visible filesystem and execute commands, manage persistent memory, and use the gateway operations available to the connected WhatsApp socket. Provider failure or invalid screening produces no reply. The local dashboard has no browser task submission, inspection, or approval endpoints. Delivery is retried only for durable retryable failures; sent or in-flight messages are not blindly replayed after restart.
+Every eligible inbound text message passes persisted owner-defined access rules before model screening. DM policy (`all`, `allowlist`, `owners_only`), group policy (`all`, `allowlist`, `disabled`), blocked-number/group lists, group reading mode (`adaptive`, `continuous`, `random`, `tagged_only`), and per-chat mute are applied literally. `tagged_only` skips every untagged group message; `random` samples ambient group messages; `adaptive` and `continuous` screen each authorized group message. The model may choose to stay quiet but cannot loosen or persistently change these settings; only an explicit owner action through the owner-only settings tool can. Owner settings are passed in the screening/task context and are not reset to defaults on startup. Provider failure or invalid screening produces no reply. The local dashboard has no browser task submission, inspection, or approval endpoints. Delivery is retried only for durable retryable failures; sent or in-flight messages are not blindly replayed after restart.
 
 Available agent tools:
 
 - Filesystem tools for listing, reading, writing, moving, and deleting files available to the process.
 - `run_command`: invoke shell commands directly in EMMA's configured Linux environment.
-- Persistent memory tools for saving, searching, and deleting actor-scoped facts; completed tasks are also stored as searchable episodes.
+- Persistent memory tools for saving, searching, and deleting actor-scoped memories; only the current actor and global standing rules are automatically retrieved. Shared-chat memories/episodes require an explicit query. Owner-only `manage_memory_links` links a person’s memories to one chat; retrieval requires the exact linked label plus a specific query and never returns a bulk memory list.
 - `whatsapp_operation`: discover public methods from the installed connected socket and invoke them through the gateway; convenience actions include text/media sending and common group/contact operations.
 
-Agent tasks share the same process-visible filesystem and environment. Production configures `/` as the root. Commands run directly through `/bin/sh -c`, inherit the process environment, use a 120-second default timeout (up to 10 minutes), and capture at most 128 KiB per output stream; the agent loop has no fixed step ceiling. The actual boundary is the enclosing Linux/proot/container and process OS privileges: this does not grant Android-host root or escape the enclosing environment. Any sender engaged by screening can exercise these capabilities, so this mode is intentionally high-risk.
+Agent tasks share the same process-visible filesystem and environment. Production configures `/` as the root. Commands run directly through `/bin/sh -c`, inherit the process environment, use a 120-second default timeout (up to 10 minutes), and capture at most 128 KiB per output stream; the agent loop has no fixed step ceiling. The actual boundary is the enclosing Linux/proot/container and process OS privileges: this does not grant Android-host root or escape the enclosing environment. An owner can explicitly grant non-owners `full` tools; those tasks can exercise these capabilities, so that setting is intentionally high-risk. The default non-owner setting is `chat`.
 
 For WhatsApp-related requests, each task call receives dynamically loaded skill and socket Markdown references. `skills/` contains reusable task guidance; `sockets/` contains technical integration references, including `sockets/bailey/`. The gateway keeps ownership of the raw socket but exposes discoverable public method calls through `whatsapp_operation`; the installed package defines what methods exist.
 
@@ -265,7 +265,7 @@ Runtime proposal parsing and tool schemas provide structure, not a security boun
 
 ## Agent task state
 
-Tool-using tasks are created when the model screens an inbound text and chooses to engage; no sender authorization is applied. Task state, traces, and completed-task episodes are stored internally in SQLite; task submission, inspection, and approval are not exposed as browser routes. Task states include:
+Tool-using tasks are created only after persisted owner-defined DM/group access rules, blocked lists and mute settings pass, and model screening chooses to engage. Screening cannot relax those rules; a screening failure produces no reply. Task state, traces, and completed-task episodes are stored internally in SQLite; task submission, inspection, and approval are not exposed as browser routes. Task states include:
 
 ```text
 queued
@@ -317,7 +317,7 @@ Security boundaries currently enforced include:
 - Loopback binding by default.
 - Same-origin mutation checks.
 - Inbound screening sends every new text notification to the configured model; model/provider failure produces no reply.
-- Model-selected engagement starts full agent tasks for any sender; owner/contact settings do not restrict tools.
+- Eligible model-selected engagement starts tasks only after persisted chat-access rules pass; non-owner tools default to `chat` and can be explicitly widened to `full` by an owner.
 - Message text is disclosed to the configured model provider; history and media-only messages are excluded from this screening path.
 - **No application-level authorization or approval boundary protects agent tools.**
 - HttpOnly, SameSite local session cookie.

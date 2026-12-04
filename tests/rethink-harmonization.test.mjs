@@ -300,7 +300,7 @@ test('chatting screening and agent loop harmonize on autonomous necessary action
 
   // Agent loop ran the necessary save_memory tool quietly without sending composing typing or interrupting the group!
   assert.match(capturedTaskPrompt, /QUIET AUTONOMOUS ACTION MODE \(quietAction=true\)/);
-  assert.equal(app.store.searchMemory('whatsapp:15551234567', '22:00 UTC', { conversationId: '120363025246125486@g.us' }).length, 1);
+  assert.equal(app.store.searchMemory('whatsapp:15551234567', '22:00 UTC', { conversationId: '120363025246125486@g.us', scope: 'chat' }).length, 1);
   assert.equal(sent.length, 0);
   assert.equal(typingEvents.length, 0);
 });

@@ -360,12 +360,14 @@ test('store keeps the failure cause and details for diagnostics', async () => {
   assert.equal(store.getTaskFailure('missing'), null);
 });
 
-test('owners receive full runtime tools including manage_chat_access while non-owners default to chat/memory tools unless granted full access', async t => {
+test('owners receive full runtime tools including chat and memory-link management while non-owners remain scoped', async t => {
   const { home, store } = await setup(); t.after(async () => { store.close(); await rm(home, { recursive: true, force: true }); });
   assert.deepEqual(toolsFor('unknown-user').map(tool => tool.name), ['save_memory', 'search_memory', 'delete_memory', 'search_episodes']);
   assert.equal(toolsFor('unknown-user', { nonOwnerTools: 'full' }).some(tool => tool.name === 'write_file'), true);
   assert.equal(toolsFor('unknown-user', { nonOwnerTools: 'full' }).some(tool => tool.name === 'manage_chat_access'), false);
   assert.equal(toolsFor('owner').some(tool => tool.name === 'manage_chat_access'), true);
+  assert.equal(toolsFor('owner').some(tool => tool.name === 'manage_memory_links'), true);
+  assert.equal(toolsFor('unknown-user').some(tool => tool.name === 'manage_memory_links'), false);
 
   let offered; let prompt; let systemPrompt; let calls = 0;
   const provider = { async complete(messages, tools) {
@@ -378,8 +380,9 @@ test('owners receive full runtime tools including manage_chat_access while non-o
   const created = await agent.createTask({ goal: 'Create notes.txt', actorId, actorRole: 'owner' });
   for (let i = 0; i < 20 && store.getTask(created.id).status !== 'completed'; i += 1) await new Promise(resolve => setTimeout(resolve, 10));
   assert.equal(store.getTask(created.id).status, 'completed');
-  assert.deepEqual(offered.sort(), ['delete_memory', 'diagnose', 'list_files', 'manage_chat_access', 'read_file', 'repair', 'run_command', 'save_memory', 'search_episodes', 'search_memory', 'whatsapp_operation', 'write_file']);
+  assert.deepEqual(offered.sort(), ['delete_memory', 'diagnose', 'list_files', 'manage_chat_access', 'manage_memory_links', 'read_file', 'repair', 'run_command', 'save_memory', 'search_episodes', 'search_memory', 'whatsapp_operation', 'write_file']);
   assert.match(prompt, /Use tools iteratively/);
+  assert.match(prompt, /Authoritative saved chat settings for this task/);
   assert.match(systemPrompt, new RegExp(join(home, 'workspace').replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
   assert.equal(await readFile(join(home, 'workspace', 'notes.txt'), 'utf8'), 'shared');
   await assert.rejects(executeTool('write_file', { path: '../another-agent/notes.txt', content: 'escape' }, {
@@ -426,14 +429,46 @@ test('3-tier memory scopes isolate actor facts, share chat facts, and restrict g
   await executeTool('save_memory', { key: 'org.rule', content: 'Always greet warmly', scope: 'global', kind: 'rule', pinned: true }, ownerCtx);
 
   const bobContext = store.memoryContext({ actorId: bobCtx.actorId, conversationId: group, goal: 'Friday meetup' });
-  assert.equal(bobContext.some(item => item.key === 'group.topic'), true, 'Bob shares chat memory');
+  assert.equal(bobContext.some(item => item.key === 'group.topic'), false, 'chat memories are not automatically preloaded');
+  assert.equal(store.searchMemory(bobCtx.actorId, 'Friday meetup', { conversationId: group, scope: 'chat' }).some(item => item.key === 'group.topic'), true, 'specific shared-chat memory can be searched explicitly');
   assert.equal(bobContext.some(item => item.key === 'org.rule'), true, 'Bob sees global rule');
   assert.equal(bobContext.some(item => item.key === 'alice.drink'), false, 'Bob does not see Alice personal actor memory');
 
   const sharedTask = store.createTask({ actorId: aliceCtx.actorId, actorRole: 'participant', conversationId: group, goal: 'Pick Friday restaurant' });
   store.recordEpisode({ actorId: aliceCtx.actorId, conversationId: group, taskId: sharedTask.id, goal: 'Pick Friday restaurant', outcome: 'Selected Terra Kulture' });
-  const bobEpisodes = store.searchEpisodes(bobCtx.actorId, 'Friday restaurant', 8, group);
-  assert.equal(bobEpisodes.some(item => item.outcome === 'Selected Terra Kulture'), true, 'group participants share chat episodes');
+  const bobEpisodes = store.searchEpisodes(bobCtx.actorId, 'Friday restaurant', 8);
+  assert.equal(bobEpisodes.some(item => item.outcome === 'Selected Terra Kulture'), false, 'other actors episodes are not automatically included');
+  const sharedEpisodes = store.searchEpisodes(bobCtx.actorId, 'Friday restaurant', 8, group);
+  assert.equal(sharedEpisodes.some(item => item.outcome === 'Selected Terra Kulture'), true, 'a specific explicit shared-chat episode search is available');
+});
+
+test('linked-person memory requires an owner-created current-chat link and a narrow query', async t => {
+  const { home, store } = await setup(); t.after(async () => { store.close(); await rm(home, { recursive: true, force: true }); });
+  const owner = 'whatsapp:15559999999';
+  const alice = 'whatsapp:15551111111';
+  const chat = '120363025246125486@g.us';
+  store.saveMemory(alice, 'preference.coffee', 'Prefers oat milk in coffee', { kind: 'preference' });
+  store.saveMemory(alice, 'fact.address', 'Lives at private address 123 Example Road', { kind: 'fact' });
+  store.saveMemory('whatsapp:15552222222', 'preference.coffee', 'Prefers black coffee', { kind: 'preference' });
+
+  assert.deepEqual(store.searchMemory(owner, 'coffee', { about: 'Alice', conversationId: chat }), [], 'unlinked memory is inaccessible');
+  store.linkMemoryPerson(owner, alice, 'Alice', chat);
+  assert.deepEqual(store.searchMemory(owner, '', { about: 'Alice', conversationId: chat }), [], 'empty query never lists a linked person’s memories');
+  const found = store.searchMemory(owner, 'coffee', { about: 'Alice', conversationId: chat });
+  assert.deepEqual(found.map(row => row.key), ['preference.coffee']);
+  assert.equal(store.searchMemory('whatsapp:15552222222', 'coffee', { about: 'Alice', linkOwnerActorId: owner, conversationId: chat }).length, 1, 'other participants can retrieve only owner-linked relevant memories in this chat');
+  assert.equal(store.searchMemory(owner, 'coffee', { about: 'Alice', conversationId: 'another-chat' }).length, 0, 'links do not cross chats');
+  assert.equal(store.memoryContext({ actorId: owner, conversationId: chat, goal: 'coffee' }).some(row => row.key === 'preference.coffee'), false, 'linked person memory is not auto-preloaded');
+  assert.equal(store.unlinkMemoryPerson(owner, 'Alice', chat), true);
+  assert.equal(store.searchMemory(owner, 'coffee', { about: 'Alice', conversationId: chat }).length, 0);
+});
+
+test('manage_memory_links is owner-only', async t => {
+  const { home, store } = await setup(); t.after(async () => { store.close(); await rm(home, { recursive: true, force: true }); });
+  const args = { action: 'link', personActorId: 'whatsapp:15551111111', label: 'Alice' };
+  await assert.rejects(executeTool('manage_memory_links', args, { workspace: home, store, taskId: 'm1', actorId: 'whatsapp:15552222222', actorRole: 'participant', conversationId: 'group@g.us' }), { code: 'ACCESS_DENIED' });
+  const linked = await executeTool('manage_memory_links', args, { workspace: home, store, taskId: 'm2', actorId: 'whatsapp:15559999999', actorRole: 'owner', conversationId: 'group@g.us' });
+  assert.equal(linked.linked, true);
 });
 
 test('manage_chat_access tool is owner-only and persists chat access rules', async t => {
@@ -502,7 +537,7 @@ test('completed tasks become durable episodes and relevant episodes preload next
   const two = await agent.createTask({ goal: 'What forecast did I prepare for London?', actorId: 'shared-user' });
   for (let i=0; i<30 && !['completed','failed'].includes(store.getTask(two.id).status); i++) await new Promise(resolve => setTimeout(resolve,10));
   assert.equal(store.searchEpisodes('shared-user', 'weather')[0].taskId, one.id);
-  assert.match(prompts[1], /Relevant episodes from prior tasks/);
+  assert.match(prompts[1], /Relevant episodes from this actor's prior tasks only/);
   assert.match(prompts[1], /Forecast saved for London/);
 });
 
@@ -841,8 +876,8 @@ test('AgentRuntime scopes active callable tools in prompts by actor role and kee
   for (let i = 0; i < 30 && !['completed', 'failed'].includes(store.getTask(guestTask.id).status); i += 1) await new Promise(resolve => setTimeout(resolve, 10));
 
   assert.equal(seen.length, 2);
-  assert.match(seen[0].system, /## Active callable tools for this task \(12\)/);
-  assert.match(seen[0].user, /Allowed tool names ONLY \(12\):/);
+  assert.match(seen[0].system, /## Active callable tools for this task \(13\)/);
+  assert.match(seen[0].user, /Allowed tool names ONLY \(13\):/);
   const whatsappTool = seen[0].tools.find(tool => tool.name === 'whatsapp_operation');
   assert.equal(whatsappTool.arguments.properties.socketArgs.items.type, 'string');
 

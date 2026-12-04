@@ -89,7 +89,7 @@ test('store manages controlled memory pruning, reading priorities, unread counts
   assert.equal(history[0].messageId, 'MSG-QUOTE-99');
 });
 
-test('ChatSelector defaults to adaptive model-driven screening for every message including media and note_memory', async t => {
+test('ChatSelector defaults to adaptive screening and model triage cannot rewrite persisted chat priorities', async t => {
   const dir = await mkdtemp(join(tmpdir(), 'emma-selector-adaptive-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const store = new Store(join(dir, 'emma.sqlite'));
@@ -136,8 +136,9 @@ test('ChatSelector defaults to adaptive model-driven screening for every message
   assert.equal(screened.length, 1);
   assert.equal(screened[0].priority, 'ambient_adaptive');
   assert.equal(screened[0].attachments.length, 1);
-  assert.equal(store.getChatPriority(group)?.priority, 'high');
-  assert.equal(store.searchMemory('15557654321', 'latency', { conversationId: group }).length, 1);
+  assert.equal(store.getChatPriority(group)?.priority, 'normal', 'a model suggestion cannot persistently change the owner-controlled reading priority');
+  assert.equal(screened[0].chatSettings.groupReadMode, 'adaptive');
+  assert.equal(store.searchMemory('15557654321', 'latency', { conversationId: group, scope: 'chat' }).length, 1);
 });
 
 test('BaileysAdapter downloads inbound attachments to EMMA_HOME and supports quoted replies with explicit @mentions', async t => {

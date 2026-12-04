@@ -145,6 +145,15 @@ export class Store {
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS memory_person_links (
+        owner_actor_id TEXT NOT NULL,
+        person_actor_id TEXT NOT NULL,
+        person_label TEXT NOT NULL,
+        conversation_id TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        PRIMARY KEY(owner_actor_id, person_actor_id, conversation_id)
+      );
+      CREATE INDEX IF NOT EXISTS memory_person_links_owner_chat ON memory_person_links(owner_actor_id, conversation_id);
       CREATE INDEX IF NOT EXISTS agent_episodes_actor_completed ON agent_episodes(actor_id, completed_at DESC);
       CREATE INDEX IF NOT EXISTS conversation_messages_conv_created ON conversation_messages(conversation_id, created_at DESC);
       CREATE INDEX IF NOT EXISTS inbound_messages_status_updated ON inbound_messages(status, updated_at);
@@ -325,14 +334,15 @@ export class Store {
     return toRemove.length;
   }
 
-  memoryRows(actorId, conversationId = null) {
+  memoryRows(actorId, conversationId = null, { scope = null } = {}) {
     const actor = String(actorId || 'local-owner').slice(0, 160);
     const chatActor = conversationId ? `chat:${String(conversationId).slice(0, 150)}` : null;
-    const rows = chatActor
-      ? this.db.prepare(`SELECT actor_id AS actorId,memory_key AS key,content,kind,importance,pinned,source,updated_at AS updatedAt,last_used_at AS lastUsedAt,use_count AS useCount
-          FROM agent_memory WHERE actor_id IN (?,?,?)`).all(actor, chatActor, GLOBAL_ACTOR)
-      : this.db.prepare(`SELECT actor_id AS actorId,memory_key AS key,content,kind,importance,pinned,source,updated_at AS updatedAt,last_used_at AS lastUsedAt,use_count AS useCount
-          FROM agent_memory WHERE actor_id IN (?,?)`).all(actor, GLOBAL_ACTOR);
+    const columns = 'SELECT actor_id AS actorId,memory_key AS key,content,kind,importance,pinned,source,updated_at AS updatedAt,last_used_at AS lastUsedAt,use_count AS useCount FROM agent_memory WHERE actor_id=?';
+    let rows;
+    if (scope === 'chat') rows = chatActor ? this.db.prepare(columns).all(chatActor) : [];
+    else if (scope === 'actor') rows = this.db.prepare(columns).all(actor);
+    else if (scope === 'global') rows = this.db.prepare(columns).all(GLOBAL_ACTOR);
+    else rows = this.db.prepare(`${columns.slice(0, columns.lastIndexOf(' WHERE'))} WHERE actor_id IN (?,?)`).all(actor, GLOBAL_ACTOR);
     return rows.map(row => ({
       ...row,
       pinned: Boolean(row.pinned),
@@ -348,10 +358,17 @@ export class Store {
       .slice(0, limit);
   }
 
-  searchMemory(actorId, query = '', { limit = 20, kind = null, touch = false, conversationId = null, scope = null } = {}) {
+  searchMemory(actorId, query = '', { limit = 20, kind = null, touch = false, conversationId = null, scope = null, about = null, linkOwnerActorId = null } = {}) {
+    if (about) {
+      const label = normalizeText(about);
+      if (!label || !String(query || '').trim()) return [];
+      const link = this.listMemoryPersonLinks(linkOwnerActorId || actorId, conversationId).find(item => normalizeText(item.label) === label);
+      if (!link) return [];
+      return this.searchMemory(link.personActorId, query, { limit: Math.min(8, limit), kind, touch, scope: 'actor' });
+    }
     const terms = searchTerms(query);
-    const ranked = this.memoryRows(actorId, conversationId)
-      .filter(row => (!kind || row.kind === kind) && (!scope || row.scope === scope))
+    const ranked = this.memoryRows(actorId, conversationId, { scope })
+      .filter(row => (!kind || row.kind === kind))
       .map(row => {
         const match = relevance(`${row.key} ${row.content} ${row.kind}`, terms);
         const scopeBoost = row.scope === 'chat' ? 0.5 : row.scope === 'global' ? 0.25 : 0;
@@ -371,7 +388,26 @@ export class Store {
     for (const row of rows) statement.run(now, row.actorId, row.key);
   }
 
-  // Memory the task should start with: standing core memories first (global + chat + actor), then whatever matches the request, bounded stably.
+  linkMemoryPerson(ownerActorId, personActorId, label, conversationId) {
+    const owner = String(ownerActorId || '').slice(0, 160);
+    const person = String(personActorId || '').slice(0, 160);
+    const name = String(label || '').trim().slice(0, 80);
+    const chat = String(conversationId || '').slice(0, 200);
+    if (!owner || !person || !name || !chat || owner === person) throw new TypeError('A distinct person actor, label, and current conversation are required.');
+    this.db.prepare(`INSERT INTO memory_person_links(owner_actor_id,person_actor_id,person_label,conversation_id,created_at) VALUES(?,?,?,?,?) ON CONFLICT(owner_actor_id,person_actor_id,conversation_id) DO UPDATE SET person_label=excluded.person_label,created_at=excluded.created_at`).run(owner, person, name, chat, new Date().toISOString());
+    return { linked: true, label: name, personActorId: person, conversationId: chat };
+  }
+
+  unlinkMemoryPerson(ownerActorId, label, conversationId) {
+    return Boolean(this.db.prepare('DELETE FROM memory_person_links WHERE owner_actor_id=? AND conversation_id=? AND lower(person_label)=lower(?)').run(String(ownerActorId || '').slice(0,160), String(conversationId || '').slice(0,200), String(label || '').trim()).changes);
+  }
+
+  listMemoryPersonLinks(ownerActorId, conversationId) {
+    if (!ownerActorId || !conversationId) return [];
+    return this.db.prepare('SELECT person_actor_id AS personActorId,person_label AS label,conversation_id AS conversationId,created_at AS createdAt FROM memory_person_links WHERE owner_actor_id=? AND conversation_id=? ORDER BY person_label').all(String(ownerActorId).slice(0,160), String(conversationId).slice(0,200));
+  }
+
+  // Memory the task should start with: standing core memories first (global + actor only), then relevant actor/global memories, bounded stably.
   memoryContext(actorIdOrOpts, maybeGoal = '') {
     const opts = actorIdOrOpts && typeof actorIdOrOpts === 'object'
       ? actorIdOrOpts

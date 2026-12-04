@@ -239,6 +239,7 @@ export class ChatSelector {
       isGroup,
       senderName,
       isOwner: auth.isOwner,
+      chatSettings: policy,
       mentionedOther: Boolean(message?.meta?.mentionedOther),
       mediaKind: message?.meta?.mediaKind || null,
       attachments: message?.meta?.attachments || [],
@@ -269,20 +270,7 @@ export class ChatSelector {
       };
     }
 
-    // Apply any model-directed chat reading priority update cleanly.
-    if (store?.setChatPriority && chatId) {
-      if (screening?.readingPriority?.priority) {
-        store.setChatPriority(chatId, {
-          priority: screening.readingPriority.priority,
-          reason: screening.readingPriority.reason || undefined
-        });
-        this.appLogger?.route?.('Updated chat reading priority', {
-          chat: chatId,
-          priority: screening.readingPriority.priority,
-          reason: screening.readingPriority.reason || undefined
-        });
-      }
-    }
+    // Model suggestions cannot mutate persisted reading rules; only explicit owner tool actions may do that.
 
     // Model may react naturally with an emoji on WhatsApp (even when staying quiet in chat).
     if (screening?.reactionEmoji && message?.messageId && agent?.gateway?.executeOperation && chatId) {
