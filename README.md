@@ -27,7 +27,7 @@ The current build includes:
 - OpenAI, Anthropic, and custom OpenAI-compatible provider adapters.
 - SQLite persistence for settings, tasks, messages, traces, diagnostics, and audit events.
 - Direct filesystem and shell access throughout the environment visible to EMMA's Linux/proot process; production configures the agent root as `/`.
-- Tools for unbounded listing, reading, writing, deleting, moving, and shell-command execution within the process-visible filesystem. There is no bubblewrap layer, app-level role gate, fixed step ceiling, or default command timeout.
+- Tools for filesystem and shell execution within the process-visible filesystem. There is no bubblewrap layer, app-level role gate, or fixed agent-step ceiling; shell commands have a 120-second default timeout, a 10-minute maximum, and bounded captured output so runaway commands cannot hold the agent forever.
 - Iterative model/tool turns, with automatic continuation after plan proposals.
 - Optional concise WhatsApp progress updates for meaningful milestones.
 - Dynamically preloaded `skills/` and `sockets/` references on each model call; the two directories remain separate.
@@ -40,6 +40,7 @@ The current build includes:
 - A live `plogme@2.2.17` WhatsApp adapter with pairing-code authentication, auth persistence, reconnect handling, inbound text normalization, and outbound text dispatch.
 - A versioned EMMA operating prompt loaded by the agent runtime.
 - A Baileys reference library under `sockets/bailey/`.
+- Durable inbound/outbound message state with atomic duplicate claims, retryable delivery failures, and idempotency keys for acknowledgements, progress, final replies, follow-ups, and failure replies.
 
 ## WhatsApp runtime
 
@@ -219,7 +220,7 @@ The adapter must confirm a linked session before EMMA reports WhatsApp connectiv
 
 ### WhatsApp agent
 
-Every new incoming text notification is screened by the configured model. If it chooses engagement, the message starts a normal tool-using task regardless of sender role, contact, or group settings. The provider/model is therefore the only engagement filter, not an authorization boundary. Tasks can access the process-visible filesystem and execute commands, manage persistent memory, and use the gateway operations available to the connected WhatsApp socket. Provider failure or invalid screening produces no reply. The local dashboard has no browser task submission, inspection, or approval endpoints.
+Every new incoming text notification is screened by the configured model. If it chooses engagement, the message starts a normal tool-using task regardless of sender role, contact, or group settings. The provider/model is therefore the only engagement filter, not an authorization boundary. Tasks can access the process-visible filesystem and execute commands, manage persistent memory, and use the gateway operations available to the connected WhatsApp socket. Provider failure or invalid screening produces no reply. The local dashboard has no browser task submission, inspection, or approval endpoints. Delivery is retried only for durable retryable failures; sent or in-flight messages are not blindly replayed after restart.
 
 Available agent tools:
 
@@ -228,7 +229,7 @@ Available agent tools:
 - Persistent memory tools for saving, searching, and deleting actor-scoped facts; completed tasks are also stored as searchable episodes.
 - `whatsapp_operation`: discover public methods from the installed connected socket and invoke them through the gateway; convenience actions include text/media sending and common group/contact operations.
 
-Agent tasks share the same process-visible filesystem and environment. Production configures `/` as the root. Commands run directly through `/bin/sh -c`, inherit the process environment, and have no default timeout or output truncation; the agent loop has no fixed step ceiling. The actual boundary is the enclosing Linux/proot/container and process OS privileges: this does not grant Android-host root or escape the enclosing environment. Any sender engaged by screening can exercise these capabilities, so this mode is intentionally high-risk.
+Agent tasks share the same process-visible filesystem and environment. Production configures `/` as the root. Commands run directly through `/bin/sh -c`, inherit the process environment, use a 120-second default timeout (up to 10 minutes), and capture at most 128 KiB per output stream; the agent loop has no fixed step ceiling. The actual boundary is the enclosing Linux/proot/container and process OS privileges: this does not grant Android-host root or escape the enclosing environment. Any sender engaged by screening can exercise these capabilities, so this mode is intentionally high-risk.
 
 For WhatsApp-related requests, each task call receives dynamically loaded skill and socket Markdown references. `skills/` contains reusable task guidance; `sockets/` contains technical integration references, including `sockets/bailey/`. The gateway keeps ownership of the raw socket but exposes discoverable public method calls through `whatsapp_operation`; the installed package defines what methods exist.
 
@@ -273,7 +274,9 @@ completed
 failed
 ```
 
-Every task has an ID, actor, conversation ID, goal, timestamps, result or error code, and trace records. The runtime has no fixed model/tool turn ceiling or default command timeout. Genuine provider, operating-system, or infrastructure limits can still stop a task.
+Every task has an ID, actor, conversation ID, goal, timestamps, result or error code, and trace records. The runtime has no fixed model/tool turn ceiling and does not add a human approval gate: plan review remains informational and the agent continues autonomously. Genuine provider, operating-system, infrastructure, command-timeout, and bounded-output limits can still stop a task.
+
+Inbound messages and outbound deliveries are durable SQLite records. An inbound message is claimed atomically after access checks, so duplicate socket events or process restarts cannot create duplicate tasks. A failed outbound send is marked retryable and may be attempted again; successful, delivering, and exhausted records are not duplicated. The server emits at most one automatic progress update per inbound task, while model-driven tool execution and autonomous continuation remain enabled.
 
 ## Socket documentation
 

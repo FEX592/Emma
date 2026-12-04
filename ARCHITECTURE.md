@@ -8,7 +8,7 @@
 
 `apps/agent/engine.mjs` loads the operating prompt plus Markdown references in `skills/` and `sockets/` for model calls. These directories remain separate: skills are reusable task instructions; sockets document integrations and gateway capabilities. It provides filesystem tools, direct shell command execution, memory operations, task traces, and an iterative model/tool loop without a fixed step ceiling. Completed tasks are recorded as actor-scoped episodes. Memory and episode search use relevance ranking.
 
-Production configures the agent root as `/` within the Linux/proot environment. Commands execute directly through `/bin/sh -c`, inherit the Node process environment, have no default command timeout, and do not truncate command output. File operations can traverse symlinks. The agent's effective access is what the operating system and enclosing proot/container provide; this does not confer Android-host root or escape the enclosing environment. There is no replacement application approval/permission layer.
+Production configures the agent root as `/` within the Linux/proot environment. Commands execute directly through `/bin/sh -c`, inherit the Node process environment, use a 120-second default timeout capped at 10 minutes, and capture at most 128 KiB per output stream. File operations can traverse symlinks. The agent's effective access is what the operating system and enclosing proot/container provide; this does not confer Android-host root or escape the enclosing environment. There is no replacement application approval/permission layer.
 
 ## Material security warning
 
@@ -17,6 +17,8 @@ This configuration is intentionally unrestricted at the application level. Any W
 ## Reliability, memory and self-diagnosis
 
 Tool errors are returned to the model as observations (with a normalized code such as `WHATSAPP_RATE_LIMITED`) and only a run of four consecutive failures, or six identical calls, fails a task. Every failure keeps its real code and message, is recorded as a failed episode, and appears in the next task's "Recent conversation in this chat" block. An unexpected exception can no longer leave a task `running`; tasks interrupted by a restart are closed at startup. The `diagnose` tool (recent failures, one task by Reference, system health) and the `repair` tool (reconnect WhatsApp, dedupe memory, close stuck tasks) let EMMA inspect and fix itself; code fixes go through the shell and `pnpm test` per `skills/self-diagnostics-and-repair.md`. Raw WhatsApp IDs are replaced by group names or `+number` in replies unless an ID was requested. Group lookup is by name (`find_group`), with a one-minute cache and one retry on rate limits.
+
+Inbound and outbound WhatsApp records are durable SQLite state machines. Access checks happen before an inbound message is atomically claimed; duplicate events therefore do not create duplicate tasks, while retryable interrupted work can be claimed again. Outbound acknowledgements, progress, final, follow-up, and failure messages use dedupe keys and are marked sent only after the adapter accepts them. Delivery failures remain retryable without replaying sent or in-flight messages. Automatic server progress is limited to one update per inbound task; this is reliability control, not a restriction on autonomous model/tool continuation.
 
 ## Persistence and identity
 

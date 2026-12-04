@@ -114,12 +114,12 @@ test('gateway advertises and dispatches supported media, contact and group opera
   await fixture.adapter.initialize(); await fixture.adapter.connect(); fixture.adapter.status = 'paired';
   const capabilities = await fixture.adapter.executeOperation({ operation:'discover' });
   for (const method of ['sendMessage','groupMetadata','groupFetchAllParticipating','onWhatsApp','profilePictureUrl','groupParticipantsUpdate','send_media']) assert.equal(capabilities.includes(method), true, `missing ${method}`);
-  assert.deepEqual(await fixture.adapter.executeOperation({ operation:'send_text', jid:'123@s.whatsapp.net', text:'Hi' }), { messageId:'outbound-1', accepted:true });
+	assert.deepEqual(await fixture.adapter.executeOperation({ operation:'send_text', jid:'1234567890@s.whatsapp.net', text:'Hi' }), { messageId:'outbound-1', accepted:true });
   const media = join(fixture.home,'picture.png'); const { writeFile } = await import('node:fs/promises'); await writeFile(media, Buffer.from([1,2,3]));
-  assert.deepEqual(await fixture.adapter.executeOperation({ operation:'send_media', jid:'123@s.whatsapp.net', mediaType:'image', path:media, caption:'Look' }), { messageId:'outbound-1', accepted:true, mediaType:'image' });
+	assert.deepEqual(await fixture.adapter.executeOperation({ operation:'send_media', jid:'1234567890@s.whatsapp.net', mediaType:'image', path:media, caption:'Look' }), { messageId:'outbound-1', accepted:true, mediaType:'image' });
   assert.deepEqual(Buffer.from(fixture.socket.sent.at(-1).content.image), Buffer.from([1,2,3]));
   assert.equal(fixture.socket.sent.at(-1).content.caption, 'Look');
-  assert.deepEqual(await fixture.adapter.executeOperation({ operation:'sendMessage', socketArgs:['123@s.whatsapp.net', { text:'via generic socket method' }] }), { key:{ id:'outbound-1', remoteJid:'123@s.whatsapp.net' }, content:{ text:'via generic socket method' } });
+	assert.deepEqual(await fixture.adapter.executeOperation({ operation:'sendMessage', socketArgs:['1234567890@s.whatsapp.net', { text:'via generic socket method' }] }), { key:{ id:'outbound-1', remoteJid:'1234567890@s.whatsapp.net' }, content:{ text:'via generic socket method' } });
   assert.deepEqual(await fixture.adapter.executeOperation({ operation:'group_metadata', jid:'group@g.us' }), { id:'group@g.us', subject:'Test group', description:null, owner:null, size:0, announceOnly:false, participants:[], participantsTruncated:false });
   const listed = await fixture.adapter.executeOperation({ operation:'list_groups' });
   assert.deepEqual(listed.groups, [{ id:'group@g.us', subject:'Test group', size:1 }]);
@@ -488,5 +488,4 @@ test('gateway supports reactions, edits, deletes, read receipts, polls, location
 
   await adapter.shutdown();
 });
-
 

@@ -201,6 +201,19 @@ function canonicalPhoneJid(value) {
   const match = trimmed.match(/^([1-9]\d{7,14})(?::\d+)?@(?:s\.whatsapp\.net|c\.us)$/i);
   return match ? `${match[1]}@s.whatsapp.net` : null;
 }
+function withOperationTimeout(work, timeoutMs = 30_000) {
+  let timer;
+  return Promise.race([
+    Promise.resolve().then(work),
+    new Promise((_, reject) => {
+      timer = setTimeout(() => reject(Object.assign(new Error('WhatsApp operation timed out.'), { code: 'WHATSAPP_OPERATION_TIMEOUT', retryable: true })), timeoutMs);
+      timer.unref?.();
+    })
+  ]).finally(() => clearTimeout(timer));
+}
+function scrubRawWhatsAppIds(text) {
+  return String(text || '').replace(/\b[0-9]{8,15}(?::[0-9]+)?@(s\.whatsapp\.net|c\.us|g\.us|lid|broadcast|newsletter)\b/gi, '[contact]');
+}
 function escapeRegex(value) {
   return String(value).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
@@ -253,7 +266,7 @@ function sanitizeSocketResult(value, seen = new WeakSet()) {
 
 export class BaileysAdapter {
   constructor({ home, onMessage = null, onState = null, logger = undefined, appLogger = null, socketFactory = makeWASocket, authStateLoader = useMultiFileAuthState, mediaDownloader = undefined, antiBan = undefined } = {}) {
-    this.kind = 'baileys'; this.liveIntegration = true; this.home = resolve(home); this.authDir = resolve(this.home, 'auth', 'baileys'); this.mediaDir = resolve(this.home, 'media', 'inbound'); this.onMessage = onMessage; this.onState = onState; this.appLogger = appLogger; this.logger = createSafeLogger(logger || appLogger?.asBaileysLogger?.()); this.socketFactory = socketFactory; this.authStateLoader = authStateLoader; this.customMediaDownloader = typeof mediaDownloader === 'function' ? mediaDownloader : null; this.mediaDownloader = this.customMediaDownloader || downloadMediaMessage; this.sock = null; this.authState = null; this.saveCreds = null; this.status = 'unpaired'; this.lastErrorCode = null; this.pendingPairing = null; this.connecting = null; this.reconnectTimer = null; this.reconnectAttempt = 0; this.pairingRetries = 0; this.preferIPv4 = process.env.EMMA_WA_FORCE_IPV4 === '1' || process.env.EMMA_WA_FORCE_IPV4 === 'true'; this.lidToPhone = new Map(); this.phoneToLid = new Map(); this.jidNames = new Map(); this.groupParticipants = new Map(); this.groupMetadataCache = new Map(); this.recentMessages = new Map(); this.sentMessageIds = new Set(); this.readMessageIds = new Set(); this.connectionWaiters = new Set(); this.stopped = false;
+    this.kind = 'baileys'; this.liveIntegration = true; this.home = resolve(home); this.authDir = resolve(this.home, 'auth', 'baileys'); this.mediaDir = resolve(this.home, 'media', 'inbound'); this.onMessage = onMessage; this.onState = onState; this.appLogger = appLogger; this.logger = createSafeLogger(logger || appLogger?.asBaileysLogger?.()); this.socketFactory = socketFactory; this.authStateLoader = authStateLoader; this.customMediaDownloader = typeof mediaDownloader === 'function' ? mediaDownloader : null; this.mediaDownloader = this.customMediaDownloader || downloadMediaMessage; this.sock = null; this.authState = null; this.saveCreds = null; this.pendingCredSaves = new Set(); this.status = 'unpaired'; this.lastErrorCode = null; this.pendingPairing = null; this.connecting = null; this.reconnectTimer = null; this.reconnectAttempt = 0; this.pairingRetries = 0; this.preferIPv4 = process.env.EMMA_WA_FORCE_IPV4 === '1' || process.env.EMMA_WA_FORCE_IPV4 === 'true'; this.lidToPhone = new Map(); this.phoneToLid = new Map(); this.jidNames = new Map(); this.groupParticipants = new Map(); this.groupMetadataCache = new Map(); this.recentMessages = new Map(); this.sentMessageIds = new Set(); this.readMessageIds = new Set(); this.connectionWaiters = new Set(); this.stopped = false;
     this.antiBan = antiBan instanceof WhatsAppAntiBanRegulator
       ? antiBan
       : new WhatsAppAntiBanRegulator({ logger: appLogger, ...(antiBan && typeof antiBan === 'object' ? antiBan : {}) });
@@ -678,9 +691,11 @@ export class BaileysAdapter {
       }
       sock.ev.on('creds.update', (...args) => {
         if (sock === this.sock) {
-          Promise.resolve(this.saveCreds?.(...args)).catch(error => {
+          const save = Promise.resolve(this.saveCreds?.(...args)).catch(error => {
             this.logger?.error?.({ errorCode: error?.code || 'CREDS_SAVE_FAILED', message: error?.message }, 'Failed to persist WhatsApp credentials');
           });
+          this.pendingCredSaves.add(save);
+          save.finally(() => this.pendingCredSaves.delete(save)).catch(() => {});
         }
       });
       sock.ev.on('contacts.upsert', contacts => { if (sock === this.sock) this.rememberContacts(contacts); });
@@ -1048,7 +1063,7 @@ export class BaileysAdapter {
   }
   async sendText(jid, text, { mentions = [], quotedMessageId = null, fromMe = false, participant = undefined, typing = true } = {}) {
     if (!this.sock || this.status !== 'paired') throw Object.assign(new Error('Baileys session is not connected.'), { code: 'SESSION_NOT_PAIRED' });
-    const guarded = guardOutboundText(String(text || ''));
+    const guarded = guardOutboundText(scrubRawWhatsAppIds(String(text || '')));
     if (!guarded.ok) {
       throw Object.assign(new Error(`Blocked outbound internal/leaked content (${guarded.reason}).`), { code: 'OUTBOUND_LEAK_BLOCKED', details: { reason: guarded.reason } });
     }
@@ -1070,9 +1085,9 @@ export class BaileysAdapter {
         typing: typing !== false,
         sendPresence: (state, targetJid) => this.sendTyping(targetJid, state)
       },
-      async () => (Object.keys(options).length
+      async () => withOperationTimeout(() => (Object.keys(options).length
         ? this.sock.sendMessage(jid, content, options)
-        : this.sock.sendMessage(jid, content))
+        : this.sock.sendMessage(jid, content)))
     );
     if (result?.key?.id) this.rememberMessageKey({ ...result.key, fromMe: true }, result, jid);
     this.appLogger?.waOut?.('Sent WhatsApp text', {
@@ -1139,7 +1154,7 @@ export class BaileysAdapter {
       const data = await readFile(path);
       const content = { [effectiveType]: data };
       if (caption) {
-        const guardedCaption = guardOutboundText(String(caption));
+        const guardedCaption = guardOutboundText(scrubRawWhatsAppIds(String(caption)));
         if (!guardedCaption.ok) {
           throw Object.assign(new Error(`Blocked outbound internal/leaked caption (${guardedCaption.reason}).`), { code: 'OUTBOUND_LEAK_BLOCKED', details: { reason: guardedCaption.reason } });
         }
@@ -1168,9 +1183,9 @@ export class BaileysAdapter {
       }
       const sent = await this.antiBan.schedule(
         { chatId: jid, kind: 'message', text: content.caption || '', typing: false },
-        async () => (Object.keys(sendOptions).length
+        async () => withOperationTimeout(() => (Object.keys(sendOptions).length
           ? this.sock.sendMessage(jid, content, sendOptions)
-          : this.sock.sendMessage(jid, content))
+          : this.sock.sendMessage(jid, content)))
       );
       if (sent?.key?.id) this.rememberMessageKey({ ...sent.key, fromMe: true }, sent, jid);
       this.appLogger?.waOut?.('Sent WhatsApp media/file', {
@@ -1397,6 +1412,17 @@ export class BaileysAdapter {
         }
         return arg;
       });
+      const mutatingSocketOp = !READ_ONLY_SAFE_SOCKET_METHODS.has(op);
+      if (mutatingSocketOp && ['sendMessage', 'relayMessage'].includes(op)) {
+        const rawTarget = parsedArgs[0];
+        const validTarget = typeof rawTarget === 'string' && (
+          canonicalPhoneJid(rawTarget)
+          || /^[0-9]+(?:-[0-9]+)?@g\.us$/i.test(rawTarget.trim())
+          || /^[0-9]+@(?:lid|broadcast|newsletter)$/i.test(rawTarget.trim())
+        );
+        if (!validTarget) throw Object.assign(new Error('A validated WhatsApp target JID is required for this operation.'), { code: 'WHATSAPP_JID_INVALID' });
+        if (canonicalPhoneJid(rawTarget)) parsedArgs[0] = canonicalPhoneJid(rawTarget);
+      }
       if (op === 'sendMessage' && parsedArgs[1] && typeof parsedArgs[1] === 'object') {
         for (const field of ['text', 'caption']) {
           if (typeof parsedArgs[1][field] === 'string' && parsedArgs[1][field]) {
@@ -1433,7 +1459,7 @@ export class BaileysAdapter {
             typing: isTextReply,
             sendPresence: isTextReply ? (presenceState, chat) => this.sendTyping(chat, presenceState) : null
           },
-          async () => this.sock[op](...parsedArgs)
+          async () => withOperationTimeout(() => this.sock[op](...parsedArgs))
         );
       }
       if (result?.key?.id && !READ_ONLY_SAFE_SOCKET_METHODS.has(op)) {
@@ -1459,6 +1485,7 @@ export class BaileysAdapter {
       try { socket.end?.(); } catch {}
       try { socket.ws?.close?.(); } catch {}
     }
+    await Promise.allSettled([...this.pendingCredSaves]);
     this.status = this.authState?.creds?.registered ? 'reconnecting' : 'unpaired';
   }
   async disconnect() {
@@ -1616,4 +1643,3 @@ export class BaileysAdapter {
     return this.listSessions();
   }
 }
-

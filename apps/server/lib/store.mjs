@@ -121,8 +121,34 @@ export class Store {
         message_id TEXT,
         created_at TEXT NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS inbound_messages (
+        conversation_id TEXT NOT NULL,
+        message_id TEXT NOT NULL,
+        status TEXT NOT NULL,
+        attempts INTEGER NOT NULL DEFAULT 0,
+        task_id TEXT,
+        last_error TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY(conversation_id, message_id)
+      );
+      CREATE TABLE IF NOT EXISTS outbound_messages (
+        dedupe_key TEXT PRIMARY KEY,
+        conversation_id TEXT NOT NULL,
+        inbound_message_id TEXT,
+        task_id TEXT,
+        kind TEXT NOT NULL,
+        status TEXT NOT NULL,
+        attempts INTEGER NOT NULL DEFAULT 0,
+        sent_message_id TEXT,
+        last_error TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
       CREATE INDEX IF NOT EXISTS agent_episodes_actor_completed ON agent_episodes(actor_id, completed_at DESC);
       CREATE INDEX IF NOT EXISTS conversation_messages_conv_created ON conversation_messages(conversation_id, created_at DESC);
+      CREATE INDEX IF NOT EXISTS inbound_messages_status_updated ON inbound_messages(status, updated_at);
+      CREATE INDEX IF NOT EXISTS outbound_messages_status_updated ON outbound_messages(status, updated_at);
       INSERT OR IGNORE INTO pairing_state(singleton,state,mode,updated_at,session_hint,last_error_code)
       VALUES (1,'unpaired','baileys',datetime('now'),'No WhatsApp session is paired.',NULL);
     `);
@@ -421,6 +447,55 @@ export class Store {
       .run(id, conv, String(senderId || 'unknown').slice(0, 160), senderName ? redact(String(senderName).slice(0, 80)) : null, String(senderRole || 'user').slice(0, 40), String(role || 'user').slice(0, 20), redact(content).slice(0, 2000), messageId ? String(messageId).slice(0, 120) : null, new Date().toISOString());
     this.db.prepare(`DELETE FROM conversation_messages WHERE conversation_id=? AND id NOT IN (SELECT id FROM conversation_messages WHERE conversation_id=? ORDER BY created_at DESC LIMIT 250)`).run(conv, conv);
     return id;
+  }
+
+  claimInboundMessage({ conversationId, messageId }) {
+    if (!conversationId || !messageId) return { claimed: true, status: 'untracked' };
+    const conv = String(conversationId).slice(0, 200);
+    const msg = String(messageId).slice(0, 120);
+    const now = new Date().toISOString();
+    const insert = this.db.prepare(`INSERT OR IGNORE INTO inbound_messages(conversation_id,message_id,status,attempts,created_at,updated_at) VALUES(?,?,?,?,?,?)`)
+      .run(conv, msg, 'processing', 1, now, now);
+    const row = this.db.prepare('SELECT conversation_id AS conversationId,message_id AS messageId,status,attempts,task_id AS taskId FROM inbound_messages WHERE conversation_id=? AND message_id=?')
+      .get(conv, msg);
+    if (!row) return { claimed: false };
+    if (insert.changes !== 1 && row.status === 'retryable' && Number(row.attempts || 0) < 3) {
+      this.db.prepare('UPDATE inbound_messages SET status=?,attempts=attempts+1,updated_at=? WHERE conversation_id=? AND message_id=?')
+        .run('processing', now, conv, msg);
+      return { claimed: true, ...this.db.prepare('SELECT conversation_id AS conversationId,message_id AS messageId,status,attempts,task_id AS taskId FROM inbound_messages WHERE conversation_id=? AND message_id=?').get(conv, msg) };
+    }
+    if (insert.changes !== 1) return { claimed: false, ...row };
+    return { claimed: true, ...row };
+  }
+
+  updateInboundMessage({ conversationId, messageId, status, taskId = null, error = null }) {
+    if (!conversationId || !messageId) return null;
+    const valid = new Set(['processing', 'task_created', 'completed', 'ignored', 'retryable']);
+    const next = valid.has(status) ? status : 'retryable';
+    return this.db.prepare(`UPDATE inbound_messages SET status=?,task_id=COALESCE(?,task_id),last_error=?,updated_at=? WHERE conversation_id=? AND message_id=?`)
+      .run(next, taskId, error ? redact(String(error).slice(0, 300)) : null, new Date().toISOString(), String(conversationId).slice(0, 200), String(messageId).slice(0, 120));
+  }
+
+  claimOutbound({ dedupeKey, conversationId, inboundMessageId = null, taskId = null, kind = 'reply' }) {
+    if (!dedupeKey || !conversationId) return { claimed: true, status: 'untracked' };
+    const key = String(dedupeKey).slice(0, 300);
+    const now = new Date().toISOString();
+    const insert = this.db.prepare(`INSERT OR IGNORE INTO outbound_messages(dedupe_key,conversation_id,inbound_message_id,task_id,kind,status,attempts,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?)`)
+      .run(key, String(conversationId).slice(0, 200), inboundMessageId ? String(inboundMessageId).slice(0, 120) : null, taskId ? String(taskId).slice(0, 120) : null, String(kind).slice(0, 40), 'delivering', 1, now, now);
+    let row = this.db.prepare('SELECT dedupe_key AS dedupeKey,status,attempts,sent_message_id AS sentMessageId FROM outbound_messages WHERE dedupe_key=?').get(key);
+    if (insert.changes !== 1 && row?.status === 'retryable' && Number(row.attempts || 0) < 3) {
+      this.db.prepare('UPDATE outbound_messages SET status=?,attempts=attempts+1,updated_at=? WHERE dedupe_key=?').run('delivering', now, key);
+      row = this.db.prepare('SELECT dedupe_key AS dedupeKey,status,attempts,sent_message_id AS sentMessageId FROM outbound_messages WHERE dedupe_key=?').get(key);
+      return { claimed: true, ...row };
+    }
+    return { claimed: Boolean(row && insert.changes === 1), ...row };
+  }
+
+  finishOutbound({ dedupeKey, status = 'sent', sentMessageId = null, error = null }) {
+    if (!dedupeKey) return null;
+    const next = status === 'sent' ? 'sent' : 'retryable';
+    return this.db.prepare('UPDATE outbound_messages SET status=?,sent_message_id=COALESCE(?,sent_message_id),last_error=?,updated_at=? WHERE dedupe_key=?')
+      .run(next, sentMessageId ? String(sentMessageId).slice(0, 120) : null, error ? redact(String(error).slice(0, 300)) : null, new Date().toISOString(), String(dedupeKey).slice(0, 300));
   }
 
   listConversationMessages(conversationId, { limit = 20, maxChars = 6000 } = {}) {

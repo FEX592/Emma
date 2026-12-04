@@ -707,12 +707,13 @@ async function assertNoSymlink(target, base) {
 
 async function runCommand(args, { workspace, store, taskId, activeChildren = null }) {
   if (typeof args.command !== 'string' || !args.command.trim()) throw new AgentError('COMMAND_INVALID', 'Provide a non-empty shell command.');
-  const timeoutMs = args.timeoutMs;
-  if (timeoutMs !== undefined && (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1)) throw new AgentError('COMMAND_TIMEOUT_INVALID', 'Command timeout must be a positive safe integer or omitted.');
+  const timeoutMs = args.timeoutMs === undefined ? 120_000 : args.timeoutMs;
+  if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 600_000) throw new AgentError('COMMAND_TIMEOUT_INVALID', 'Command timeout must be a positive safe integer no greater than 600000 ms.');
+  const maxCaptureBytes = 128 * 1024;
   const root = resolve(workspace);
   const rootInfo = await stat(root).catch(() => null);
   if (!rootInfo?.isDirectory()) throw new AgentError('WORKSPACE_NOT_FOUND', 'The configured agent root was not found.');
-  store.audit({ action: 'agent.command.start', correlationId: taskId, details: { timeoutMs: timeoutMs ?? 'unbounded', commandLength: args.command.length } });
+  store.audit({ action: 'agent.command.start', correlationId: taskId, details: { timeoutMs, commandLength: args.command.length } });
   return await new Promise((resolvePromise, rejectPromise) => {
     let stdout = ''; let stderr = ''; let stdoutTruncated = false; let stderrTruncated = false; let timedOut = false; let killTimer = null;
     const child = spawn('/bin/sh', ['-c', args.command], { cwd: root, env: process.env, detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
@@ -731,12 +732,20 @@ async function runCommand(args, { workspace, store, taskId, activeChildren = nul
       if (killTimer) clearTimeout(killTimer);
     };
     const capture = (current, chunk, setValue, setTruncated) => {
-      setValue(current + chunk.toString('utf8'));
-      setTruncated(false);
+      const incoming = chunk.toString('utf8');
+      const combined = current + incoming;
+      if (Buffer.byteLength(combined, 'utf8') <= maxCaptureBytes) setValue(combined);
+      else {
+        const bytes = Buffer.from(combined, 'utf8');
+        const head = bytes.subarray(0, Math.floor(maxCaptureBytes * 0.7)).toString('utf8');
+        const tail = bytes.subarray(-Math.floor(maxCaptureBytes * 0.3)).toString('utf8');
+        setValue(`${head}\n…[output truncated]…\n${tail}`);
+        setTruncated(true);
+      }
     };
     child.stdout.on('data', chunk => capture(stdout, chunk, value => { stdout = value; }, value => { stdoutTruncated ||= value; }));
     child.stderr.on('data', chunk => capture(stderr, chunk, value => { stderr = value; }, value => { stderrTruncated ||= value; }));
-    const timer = timeoutMs === undefined ? null : setTimeout(() => {
+    const timer = setTimeout(() => {
       timedOut = true;
       try { process.kill(-child.pid, 'SIGTERM'); } catch {}
       killTimer = setTimeout(() => { try { process.kill(-child.pid, 'SIGKILL'); } catch {} }, 1500);

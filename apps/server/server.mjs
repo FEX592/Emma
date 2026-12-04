@@ -149,6 +149,17 @@ export async function createApp({ home, agentRoot = null, publicDir = resolve('p
         : (optionsOrMentions && typeof optionsOrMentions === 'object' ? optionsOrMentions : {});
       const mentions = Array.isArray(opts.mentions) ? opts.mentions : [];
       const quotedMessageId = typeof opts.quotedMessageId === 'string' && opts.quotedMessageId.trim() ? opts.quotedMessageId.trim() : null;
+      const dedupeKey = typeof opts.dedupeKey === 'string' && opts.dedupeKey.trim() ? opts.dedupeKey.trim() : null;
+      if (dedupeKey) {
+        const claim = store.claimOutbound?.({
+          dedupeKey,
+          conversationId: chatId,
+          inboundMessageId: opts.inboundMessageId || null,
+          taskId: opts.taskId || correlationId || null,
+          kind: opts.kind || 'reply'
+        });
+        if (claim && !claim.claimed) return { ok: false, duplicate: true, messageId: claim.sentMessageId || null, text: '', quotedMessageId };
+      }
       const sendOpts = {
         ...(mentions.length > 0 ? { mentions } : {}),
         ...(quotedMessageId ? { quotedMessageId } : {}),
@@ -173,9 +184,11 @@ export async function createApp({ home, agentRoot = null, publicDir = resolve('p
           ? await selectedAdapter.sendText(chatId, cleanText, sendOpts)
           : await selectedAdapter.sendText(chatId, cleanText);
       }
+      store.finishOutbound?.({ dedupeKey, status: 'sent', sentMessageId: sendRes?.messageId || null });
       return { ok: true, messageId: sendRes?.messageId || null, text: cleanText, quotedMessageId };
     } catch (error) {
       appLogger.error('WA_OUT', 'WhatsApp could not send reply', { code: error.code || 'WHATSAPP_REPLY_FAILED', chat: chatId, error: error?.message });
+      store.finishOutbound?.({ dedupeKey, status: 'retryable', error: error?.message || 'send failed' });
       store.diagnostic({ level: 'error', code: error.code || 'WHATSAPP_REPLY_FAILED', summary: 'The agent result was ready, but WhatsApp could not send the reply.', correlationId });
       return { ok: false, messageId: null, text: '', quotedMessageId: null };
     } finally {
@@ -184,7 +197,6 @@ export async function createApp({ home, agentRoot = null, publicDir = resolve('p
       else activeRepliesByChat.set(chatId, remaining);
     }
   };
-  const claimedInboundMessageKeys = new Set();
   const chatQueues = new Map();
   let shuttingDown = false;
   let closingPromise = null;
@@ -216,25 +228,6 @@ export async function createApp({ home, agentRoot = null, publicDir = resolve('p
       return;
     }
 
-    if (message?.messageId) {
-      const claimKey = `${message.chatId}:${message.messageId}`;
-      const alreadyClaimed = claimedInboundMessageKeys.has(claimKey) || Boolean(selector.isProcessedMessage?.(message.messageId));
-      const alreadyStored = Boolean(store.getConversationMessageById?.(message.chatId, message.messageId));
-      if (alreadyClaimed || alreadyStored) {
-        appLogger.route('Ignored duplicate inbound message', {
-          chat: message.chatId,
-          sender: senderNumber || message.senderJid,
-          messageId: message.messageId
-        });
-        return;
-      }
-      claimedInboundMessageKeys.add(claimKey);
-      if (claimedInboundMessageKeys.size > 5000) {
-        const oldest = claimedInboundMessageKeys.values().next().value;
-        if (oldest !== undefined) claimedInboundMessageKeys.delete(oldest);
-      }
-    }
-
     if (!isReplyDestination({ senderNumber, chatId: message.chatId })) return;
 
     const ownerNumbers = store.getSetting('whatsapp.allowedNumbers') || [];
@@ -243,6 +236,15 @@ export async function createApp({ home, agentRoot = null, publicDir = resolve('p
     if (!auth.allowed) {
       appLogger.route('Ignored unauthorized inbound message', { chat: message.chatId, sender: senderNumber || message.senderJid, reason: auth.reason });
       return;
+    }
+
+    if (message?.messageId) {
+      const claim = store.claimInboundMessage?.({ conversationId: message.chatId, messageId: message.messageId });
+      const alreadyStored = Boolean(store.getConversationMessageById?.(message.chatId, message.messageId));
+      if ((claim && !claim.claimed) || (!claim && alreadyStored)) {
+        appLogger.route('Ignored duplicate inbound message', { chat: message.chatId, sender: senderNumber || message.senderJid, messageId: message.messageId });
+        return;
+      }
     }
 
     const actorId = `whatsapp:${senderNumber || message.senderJid}`;
@@ -358,6 +360,7 @@ export async function createApp({ home, agentRoot = null, publicDir = resolve('p
     try {
       const initialSent = [];
       const sentTextsForInbound = [];
+      let deliveryFailed = false;
       let sentCountForMessage = 0;
       let lastBotMessageId = null;
       const recordSentMessage = (content, messageId = null) => {
@@ -383,7 +386,10 @@ export async function createApp({ home, agentRoot = null, publicDir = resolve('p
         : '';
       if (screeningAck && !quietAction) {
         const ackRes = await sendSafeReply(message.chatId, screeningAck, message.messageId, {
-          quotedMessageId: message.messageId || null
+          quotedMessageId: message.messageId || null,
+          dedupeKey: `${message.chatId}:${message.messageId}:screening-ack`,
+          inboundMessageId: message.messageId,
+          kind: 'ack'
         });
         if (ackRes?.ok) {
           recordSentMessage(ackRes.text || screeningAck, ackRes.messageId || null);
@@ -393,7 +399,7 @@ export async function createApp({ home, agentRoot = null, publicDir = resolve('p
             ...(ackRes.messageId ? { messageId: ackRes.messageId } : {}),
             ...(ackRes.quotedMessageId ? { quotedMessageId: ackRes.quotedMessageId } : {})
           });
-        }
+        } else deliveryFailed = true;
       }
       const shouldAutoAck = (screeningAck || quietAction)
         ? false
@@ -435,26 +441,35 @@ export async function createApp({ home, agentRoot = null, publicDir = resolve('p
         initialMessage: { role: 'user', content: taskGoal },
         onAck: async (ackText, taskId) => {
           const ackRes = await sendSafeReply(message.chatId, ackText, taskId, {
-            quotedMessageId: message.messageId || null
+            quotedMessageId: message.messageId || null,
+            dedupeKey: `${message.chatId}:${message.messageId}:task-ack`,
+            inboundMessageId: message.messageId,
+            taskId,
+            kind: 'ack'
           });
           if (ackRes?.ok) recordSentMessage(ackRes.text || ackText, ackRes.messageId || null);
           return ackRes;
         },
         onProgress: async (text, taskId) => {
           const now = Date.now();
-          if (progressCount >= 3 || now - lastProgressAt < 8_000) return null;
+          if (progressCount >= 1 || now - lastProgressAt < 8_000) return null;
           progressCount += 1;
           lastProgressAt = now;
           const formatted = /^Update:/i.test(text) ? text : `Update: ${text}`;
           const progressQuote = lastBotMessageId || message.messageId || null;
           const progressRes = await sendSafeReply(message.chatId, formatted, taskId, {
             quotedMessageId: progressQuote,
-            fromMe: Boolean(lastBotMessageId && progressQuote === lastBotMessageId)
+            fromMe: Boolean(lastBotMessageId && progressQuote === lastBotMessageId),
+            dedupeKey: `${message.chatId}:${message.messageId}:progress`,
+            inboundMessageId: message.messageId,
+            taskId,
+            kind: 'progress'
           });
           if (progressRes?.ok) recordSentMessage(progressRes.text || formatted, progressRes.messageId || null);
           return progressRes;
         }
       });
+      store.updateInboundMessage?.({ conversationId: message.chatId, messageId: message.messageId, status: 'task_created', taskId: task.id });
       const runPromise = agent.running.get(task.id);
       if (runPromise) await runPromise.catch(() => {});
       const current = store.getTask(task.id);
@@ -501,28 +516,37 @@ export async function createApp({ home, agentRoot = null, publicDir = resolve('p
           const primaryRes = await sendSafeReply(message.chatId, current.result, task.id, {
             mentions: replyOpts.mentions || [],
             quotedMessageId: primaryQuote.quotedMessageId,
-            fromMe: primaryQuote.fromMe
+            fromMe: primaryQuote.fromMe,
+            dedupeKey: `${message.chatId}:${message.messageId}:final`,
+            inboundMessageId: message.messageId,
+            taskId: task.id,
+            kind: 'final'
           });
           if (primaryRes?.ok) {
             recordSentMessage(current.result, primaryRes.messageId || null);
           } else {
-            recordSentMessage(current.result, null);
+            deliveryFailed = true;
           }
         }
-        for (const extra of followUps) {
+        for (const [followUpIndex, extra] of followUps.entries()) {
           const extraQuote = resolveQuoteTarget(extra.quotedMessageId, true);
           const extraRes = await sendSafeReply(message.chatId, extra.text, task.id, {
             mentions: extra.mentions || replyOpts.mentions || [],
             quotedMessageId: extraQuote.quotedMessageId,
-            fromMe: extraQuote.fromMe
+            fromMe: extraQuote.fromMe,
+            dedupeKey: `${message.chatId}:${message.messageId}:followup:${followUpIndex}`,
+            inboundMessageId: message.messageId,
+            taskId: task.id,
+            kind: 'followup'
           });
           if (extraRes?.ok) {
             recordSentMessage(extra.text, extraRes.messageId || null);
-          }
+          } else deliveryFailed = true;
         }
-        selector.noteReplySent(message.chatId);
-        selector.noteProcessedMessage(message.messageId);
-        return;
+          selector.noteReplySent(message.chatId);
+          selector.noteProcessedMessage(message.messageId);
+          store.updateInboundMessage?.({ conversationId: message.chatId, messageId: message.messageId, status: deliveryFailed ? 'retryable' : 'completed', taskId: task.id, error: deliveryFailed ? 'One or more outbound replies were not delivered.' : null });
+          return;
       }
       if (current?.status === 'failed') {
         const failure = store.getTaskFailure(task.id);
@@ -530,9 +554,14 @@ export async function createApp({ home, agentRoot = null, publicDir = resolve('p
         store.diagnostic({ level: 'error', code: current.errorCode || 'WHATSAPP_AGENT_FAILED', summary: `Agent task failed before a WhatsApp reply could be sent${failure?.message ? `: ${failure.message}` : '.'}`, correlationId: task.id, details: failure?.details || {} });
         const fallbackReply = agentFailureReply(current.errorCode, task.id, failure?.details, failure?.message);
         const reply = await agent.explainFailure(fallbackReply, current.errorCode);
-        await sendSafeReply(message.chatId, reply, task.id, {
-          quotedMessageId: message.messageId || null
+        const failureRes = await sendSafeReply(message.chatId, reply, task.id, {
+          quotedMessageId: message.messageId || null,
+          dedupeKey: `${message.chatId}:${message.messageId}:failure`,
+          inboundMessageId: message.messageId,
+          taskId: task.id,
+          kind: 'failure'
         });
+        store.updateInboundMessage?.({ conversationId: message.chatId, messageId: message.messageId, status: failureRes?.ok ? 'completed' : 'retryable', taskId: task.id, error: failureRes?.ok ? null : 'Failure reply was not delivered.' });
       }
     } finally {
       if (typingKeepalive) clearInterval(typingKeepalive);

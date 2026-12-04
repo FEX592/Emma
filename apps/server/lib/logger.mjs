@@ -183,14 +183,17 @@ export function createLogger({ level, stream = process.stdout, colors } = {}) {
   return logger;
 }
 
-function sanitizeBaileysFields(obj) {
+function sanitizeBaileysFields(obj, seen = new WeakSet()) {
   if (!obj || typeof obj !== 'object') return null;
+  if (seen.has(obj)) return '[circular]';
+  seen.add(obj);
   const out = {};
+  const secretKey = /(?:token|secret|pass|password|auth|credential|cookie|pairing|qr|private|identity|session|noise|signed.*key|registration)/i;
   for (const [key, value] of Object.entries(obj)) {
-    if (['msg', 'level', 'time', 'pid', 'hostname', 'creds', 'keys', 'noiseKey', 'signedIdentityKey', 'signedPreKey', 'advSecretKey', 'session', '_chains', 'registrationId', 'qr'].includes(key)) continue;
+    if (['msg', 'level', 'time', 'pid', 'hostname', 'creds', 'keys', 'noiseKey', 'signedIdentityKey', 'signedPreKey', 'advSecretKey', 'session', '_chains', 'registrationId', 'qr'].includes(key) || secretKey.test(key)) continue;
     if (Buffer.isBuffer(value) || value instanceof Uint8Array) continue;
     if (value && typeof value === 'object' && ('_chains' in value || 'currentRatchet' in value || 'ephemeralKeyPair' in value)) continue;
-    out[key] = value;
+    out[key] = value && typeof value === 'object' ? sanitizeBaileysFields(value, seen) : value;
   }
   return Object.keys(out).length ? out : null;
 }

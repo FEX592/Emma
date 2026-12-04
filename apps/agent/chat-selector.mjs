@@ -159,7 +159,7 @@ export class ChatSelector {
   } = {}) {
     const chatId = message?.chatId;
     const msgId = message?.messageId;
-    if (msgId && this.isProcessedMessage(msgId)) {
+    if (msgId && !this.tryClaimMessage(msgId)) {
       this.appLogger?.route?.('Skipped duplicate inbound message (reply loop guard)', { chat: chatId, messageId: msgId });
       return { engage: false, allowed: true, isGroup: isGroupJid(chatId), reason: 'duplicate_message_guard' };
     }
@@ -273,17 +273,23 @@ export class ChatSelector {
     // Model may silently store an important observation from ambient chatter even when not replying.
     if (screening?.memoryNote?.key && screening?.memoryNote?.content && store?.saveMemory) {
       try {
+        const noteKind = ['preference', 'rule', 'fact', 'person', 'project', 'lesson'].includes(screening.memoryNote.kind)
+          ? screening.memoryNote.kind
+          : 'fact';
+        const noteContent = String(screening.memoryNote.content).trim().slice(0, 800);
+        const trustedDurableNote = auth.isOwner && noteKind !== 'rule' && noteKind !== 'preference';
         const noteScope = screening.memoryNote.scope === 'global' && !auth.isOwner
           ? 'chat'
           : (screening.memoryNote.scope || (isGroup ? 'chat' : 'actor'));
         const actorId = `whatsapp:${senderNumber || message?.senderJid || 'unknown'}`;
-        store.saveMemory(actorId, screening.memoryNote.key, screening.memoryNote.content, {
+        if (!noteContent) return { engage: false, allowed: true, isGroup, isTagged, priority, auth, screening, reason: 'empty_memory_note' };
+        store.saveMemory(actorId, String(screening.memoryNote.key).slice(0, 80), noteContent, {
           scope: noteScope,
           conversationId: chatId,
-          kind: screening.memoryNote.kind || 'fact',
-          importance: Number.isInteger(screening.memoryNote.importance) ? screening.memoryNote.importance : 3,
-          pinned: Boolean(screening.memoryNote.pinned),
-          source: 'screening'
+          kind: trustedDurableNote ? noteKind : 'fact',
+          importance: trustedDurableNote && Number.isInteger(screening.memoryNote.importance) ? screening.memoryNote.importance : 1,
+          pinned: false,
+          source: 'screening_untrusted'
         });
         this.appLogger?.memory?.('Saved ambient observation from model screening', {
           key: screening.memoryNote.key,

@@ -6,7 +6,7 @@ The supplied EMMA material selects the npm package `plogme@2.2.17`, which is a B
 
 ## EMMA admission procedure
 
-1. Choose an exact owner-approved version; do not install an unpinned edge build.
+1. Use the exact pinned version selected by the project; do not install an unpinned edge build.
 2. Install with lifecycle scripts disabled for review, inspect the lockfile and dependency tree, and run the project supply-chain checks.
 3. Inspect the installed package exports and TypeScript declarations.
 4. Create one adapter module that imports Baileys; do not scatter imports across EMMA.
