@@ -57,6 +57,66 @@ test('system prompt and runtime prompt enforce native first-person presence, str
   assert.match(seenUser, /Pre-action rethink & strict chat boundaries/);
 });
 
+test('EMMA system prompt includes current WhatsApp status and observed offline-to-online transitions', async t => {
+  const { dir, store } = await makeTempRuntimeEnv(t);
+  let gatewayState = 'paired';
+  let seenSystem = '';
+  const agent = new AgentRuntime({
+    store,
+    settings: baseSettings,
+    workspace: dir,
+    gateway: { state: () => ({ state: gatewayState }) },
+    provider: {
+      async complete(messages) {
+        seenSystem = messages[0].content;
+        return { type: 'final', text: 'I know my connection status.' };
+      }
+    }
+  });
+  agent.recordGatewayConnectionState('paired', '2026-12-04T20:00:00.000Z');
+  gatewayState = 'reconnecting';
+  agent.recordGatewayConnectionState('reconnecting', '2026-12-04T20:01:00.000Z');
+  gatewayState = 'paired';
+  agent.recordGatewayConnectionState('paired', '2026-12-04T20:02:00.000Z');
+
+  const task = await agent.createTask({ goal: 'Tell me whether you are connected', conversationId: '15551234567@s.whatsapp.net' });
+  await agent.running.get(task.id);
+  assert.match(seenSystem, /Current connection: online and connected/);
+  assert.match(seenSystem, /went offline at 2026-12-04T20:01:00.000Z/);
+  assert.match(seenSystem, /came back online at 2026-12-04T20:02:00.000Z/);
+});
+
+test('an explicit request to speak uses EMMA voice delivery and exposes no tools to the model', async t => {
+  const { dir, store } = await makeTempRuntimeEnv(t);
+  let observedTools;
+  let seenSystem = '';
+  const agent = new AgentRuntime({
+    store,
+    settings: { ...baseSettings, voiceEnabled: true },
+    workspace: dir,
+    provider: {
+      async complete(messages, tools) {
+        observedTools = tools;
+        seenSystem = messages[0].content;
+        return { type: 'final', text: 'I’m right here.', delivery: 'voice', speechText: 'I am right here.' };
+      }
+    }
+  });
+  const task = await agent.createTask({ goal: 'I asked you to speak.', conversationId: '15551234567@s.whatsapp.net' });
+  await agent.running.get(task.id);
+
+  assert.deepEqual(observedTools, []);
+  assert.match(seenSystem, /built into your reply system; not a callable tool/i);
+  assert.match(seenSystem, /explicitly asked for a spoken reply/i);
+  assert.deepEqual(agent.getTaskReplyOptions(task.id), {
+    mentions: [],
+    quotedMessageId: null,
+    delivery: 'voice',
+    speechText: 'I am right here.',
+    emotion: 'Neutral'
+  });
+});
+
 test('pre-action rethink blocks unsolicited group-member DMs without triggering acks and allows explicit owner DM requests', async t => {
   const { dir, store } = await makeTempRuntimeEnv(t);
   const groupJid = '120363025246125486@g.us';
@@ -708,4 +768,3 @@ test('outbound and inbound guardrails block duplicate send_text/final loops, fal
   assert.equal(serverSent.length, 1);
   assert.equal(serverSent[0].text, "@FEX I'm good, stop being extra 😏");
 });
-

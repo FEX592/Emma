@@ -1950,6 +1950,13 @@ function runtimeSystemPrompt(root, tools = null) {
   return `${readFileSync(new URL('../../config/emma-system-prompt.md', import.meta.url), 'utf8')}${activeToolsSection}${toolSection}\n\n## Preloaded skills and capability references\n${skills}\n\n## Preloaded socket reference\n${sockets}${activeToolsSection}\n\nRuntime-resolved proot root: ${root}`;
 }
 
+function explicitlyRequestsVoiceReply(text) {
+  const value = String(text || '').toLowerCase();
+  if (/\b(?:don't|do not|never|not)\b.{0,24}\b(?:speak|voice|audio)\b/.test(value)) return false;
+  return /\b(?:voice note|voice message|audio reply|voice reply|send me (?:a )?voice|reply (?:to me )?(?:in|with) (?:a )?voice|speak to me|talk to me|speak aloud|say .{1,60} out loud|use your voice|please speak|just speak|(?:please|could you|can you|i want you to|i asked you to)\s+(?:just\s+)?(?:speak|talk|say it))\b/.test(value)
+    || /^\s*(?:please\s+)?(?:speak|talk|use your voice)[.!?\s]*$/i.test(value);
+}
+
 const DEFAULT_SASSY_ACKS = [
   'Ugh, fine, I\'m on it—stop staring at me while I work~',
   'Yeah, yeah, message received! Give me a second before your code melts~',
@@ -1977,8 +1984,31 @@ export class AgentRuntime {
     this.taskReplyOptions = new Map();
     this.taskFollowUps = new Map();
     this.voiceDeliveryFeedback = new Map();
+    this.gatewayOnlineState = null;
+    this.gatewayStateTransitions = [];
     this.activeChildren = new Set();
     this.stopping = false;
+  }
+  recordGatewayConnectionState(state, at = new Date().toISOString()) {
+    if (typeof state !== 'string' || !state) return;
+    const online = state === 'paired';
+    if (this.gatewayOnlineState === null) {
+      this.gatewayOnlineState = online;
+      return;
+    }
+    if (online === this.gatewayOnlineState) return;
+    this.gatewayOnlineState = online;
+    this.gatewayStateTransitions.push({ online, at });
+    if (this.gatewayStateTransitions.length > 12) this.gatewayStateTransitions.shift();
+  }
+  gatewayConnectionPrompt() {
+    const state = typeof this.gateway?.state === 'function' ? this.gateway.state()?.state : null;
+    const online = state === 'paired';
+    const current = online ? 'online and connected' : `offline or reconnecting (${state || 'status unknown'})`;
+    const changes = this.gatewayStateTransitions.map(event =>
+      `${event.online ? 'came back online' : 'went offline'} at ${event.at}`
+    );
+    return `## WhatsApp connection awareness\nCurrent connection: ${current}. Treat this as operational context, not as a message to send automatically. Recent connection changes: ${changes.length ? changes.join('; ') : 'none observed since this process started'}. If asked about availability, describe only these observed states; never imply messages were received or delivered while offline.`;
   }
   async shutdown({ timeoutMs = 1500 } = {}) {
     this.stopping = true;
@@ -2674,7 +2704,9 @@ Return strictly ONE JSON object:
   async _run(taskId, { onAck = null, onProgress = null, onOutboundAction = null, participants = null, attachments = [], triggerMessageId = null, autoTaskAck = false, initialSent = [], isTagged = false, screeningContext = null } = {}) {
     const task = this.store.getTask(taskId); if (!task) throw new AgentError('TASK_NOT_FOUND', 'Task not found.');
     const chatAccess = validateChatAccess(this.store.getSetting('whatsapp.chatAccess') || DEFAULT_CHAT_ACCESS);
-    const tools = toolsFor(task.actorRole, { nonOwnerTools: chatAccess.nonOwnerTools });
+    const voiceRequested = explicitlyRequestsVoiceReply(task.goal);
+    const voiceReplyForced = voiceRequested && Boolean(this.settings?.voiceEnabled);
+    const tools = voiceRequested ? [] : toolsFor(task.actorRole, { nonOwnerTools: chatAccess.nonOwnerTools });
     const ownerPolicyTask = ['owner', 'local-owner'].includes(task.actorRole) && screeningContext?.reason === 'owner_chat_policy_instruction';
     const acceptedInboundTask = screeningContext?.acceptedInbound === true;
     const enforceCurrentGroupPolicy = () => {
@@ -2941,10 +2973,13 @@ Return strictly ONE JSON object:
       this.logger?.model?.(`Requesting model step ${step}`, { taskId: taskId.slice(0, 8), provider: this.settings?.provider, model: this.settings?.model, attachments: context.attachments.length || undefined });
       const userPromptMsg = { role: 'user', content: promptForTask(task, context, tools) };
       if (context.attachments.length > 0) userPromptMsg.attachments = context.attachments;
-      const messages = [{ role: 'system', content: runtimeSystemPrompt(this.workspace, tools) }, userPromptMsg];
+      const messages = [{ role: 'system', content: `${runtimeSystemPrompt(this.workspace, tools)}\n\n${this.gatewayConnectionPrompt()}` }, userPromptMsg];
       messages[0].content += this.settings?.voiceEnabled
-        ? '\n\n## Voice reply option\nYou may choose either text or a voice note for each final reply. Choose voice only when it suits the moment; otherwise choose text. Choosing voice asks the server to attempt a voice note; do not claim the audio was delivered merely because you chose voice. For voice, return JSON fields {"delivery":"voice","text":"clean user-facing WhatsApp text","speechText":"plain words intended for synthesis","voice":{"emotion":"Neutral|Calm|Happy|Sad|Angry|Fearful|PleasantSurprised"}}. Keep text fully free of speech markup, style names, and emotion tags. speechText is sent ONLY to the TTS provider, never displayed or sent as WhatsApp text. Do not invent inline tags; voice emotion is metadata and the configured provider uses only styles it advertises.'
+        ? `\n\n## Voice reply mode (built into your reply system; not a callable tool)\nYou may choose either text or a voice note for each final reply. Choose voice only when it suits the moment; otherwise choose text. ${voiceReplyForced ? 'The user explicitly asked for a spoken reply: answer that request directly as a voice reply now. Do not explore files, call tools, or take unrelated actions; voice is the delivery mode for your reply.' : 'Choosing voice asks the server to synthesize and deliver your final reply; do not call tools to create or send the voice note.'} Do not claim the audio was delivered merely because you chose voice. For voice, return JSON fields {"delivery":"voice","text":"clean user-facing WhatsApp text","speechText":"plain words intended for synthesis","voice":{"emotion":"Neutral|Calm|Happy|Sad|Angry|Fearful|PleasantSurprised"}}. Keep text fully free of speech markup, style names, and emotion tags. speechText is sent ONLY to the TTS provider, never displayed or sent as WhatsApp text. Do not invent inline tags; voice emotion is metadata and the configured provider uses only styles it advertises.`
         : '\n\nVoice replies are disabled. Always return a normal text final response.';
+      if (voiceRequested && !this.settings?.voiceEnabled) {
+        messages[0].content += '\n\nThe user explicitly asked for voice delivery, which is disabled. Do not call tools or attempt to synthesize audio; respond briefly in text that voice replies are currently disabled.';
+      }
       if (context.voiceDeliveryFailure) {
         messages[0].content += `\n\n## Observed voice delivery result for this chat\nThe last attempted voice note failed (${context.voiceDeliveryFailure}); the server switched the reply to the clean text fallback. This is an observed delivery result, not a preflight check and not proof that voice will fail permanently. Do not claim the voice note was delivered. Prefer text until the TTS settings are changed or the user explicitly asks you to retry voice.`;
       }

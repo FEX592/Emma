@@ -706,6 +706,7 @@ export async function createApp({ home, agentRoot = null, publicDir = resolve('p
   };
   const onGatewayState = snapshot => {
     if (!snapshot?.state || !['unpaired', 'pairing', 'reconnecting', 'paired', 'logged_out', 'failed'].includes(snapshot.state)) return;
+    agent?.recordGatewayConnectionState?.(snapshot.state);
     const hint = snapshot.state === 'paired'
       ? 'Live WhatsApp session connected.'
       : snapshot.state === 'pairing'
@@ -739,6 +740,7 @@ export async function createApp({ home, agentRoot = null, publicDir = resolve('p
   const interruptedTasks = store.sweepStuckTasks();
   if (interruptedTasks) store.diagnostic({ level: 'warn', code: 'TASK_INTERRUPTED', summary: `${interruptedTasks} task(s) were interrupted by a restart and were marked failed.` });
   agent = new AgentRuntime({ store, settings, workspace: actualAgentRoot, provider: agentProvider, gateway: selectedAdapter, reviewResponses: !agentProvider, logger: appLogger });
+  agent.recordGatewayConnectionState?.(selectedAdapter.state?.().state);
   const scheduler = new ScheduledTaskService({
     store,
     agent,
