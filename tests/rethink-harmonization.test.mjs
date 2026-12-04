@@ -301,3 +301,266 @@ test('chatting screening and agent loop harmonize on autonomous necessary action
   assert.equal(sent.length, 0);
   assert.equal(typingEvents.length, 0);
 });
+
+test('BaileysAdapter and server ignore self/echo messages and label DM/group quotes of EMMA own messages clearly', async t => {
+  const { BaileysAdapter } = await import('../apps/gateway/baileys.mjs');
+  const home = await mkdtemp(join(tmpdir(), 'emma-self-baileys-'));
+  t.after(() => rm(home, { recursive: true, force: true }));
+
+  const received = [];
+  let sock;
+  const adapter = new BaileysAdapter({
+    home,
+    onMessage: m => received.push(m),
+    antiBan: { delay: async () => {}, minTypingMs: 0, maxTypingMs: 0 },
+    authStateLoader: async () => ({
+      state: { creds: { registered: true, me: { id: '15550001111:1@s.whatsapp.net', lid: '999999@lid' } }, keys: {} },
+      saveCreds: async () => {}
+    }),
+    socketFactory: () => {
+      sock = {
+        ev: { on() {}, off() {} },
+        user: { id: '15550001111:1@s.whatsapp.net', lid: '999999@lid' },
+        sendPresenceUpdate: async () => {},
+        sendMessage: async (jid, content) => ({ key: { id: 'EMMA-DM-1', remoteJid: jid }, message: { conversation: content.text || '' } }),
+        end() {}
+      };
+      return sock;
+    }
+  });
+  await adapter.initialize();
+  await adapter.connect();
+  adapter.status = 'paired';
+
+  const dmJid = '15551234567@s.whatsapp.net';
+  const sent = await adapter.sendText(dmJid, 'Check build 88 in logs');
+  assert.equal(sent.messageId, 'EMMA-DM-1');
+
+  // Echoes of EMMA's own sent message ID or own bot PN/LID (even with fromMe omitted) must be suppressed cleanly.
+  await adapter.handleMessages({
+    type: 'notify',
+    messages: [
+      { key: { remoteJid: dmJid, id: 'EMMA-DM-1', fromMe: false }, message: { conversation: 'Check build 88 in logs' } },
+      { key: { remoteJid: '120363025246125486@g.us', participant: '999999@lid', id: 'ECHO-LID', fromMe: false }, message: { conversation: 'echo from own lid' } }
+    ]
+  });
+  assert.equal(received.length, 0);
+
+  // In 1-on-1 DMs, WhatsApp omits contextInfo.participant when user quotes EMMA's message; adapter must still detect repliedToSelf=true & quotedSenderName='EMMA'.
+  await adapter.handleMessages({
+    type: 'notify',
+    messages: [{
+      key: { remoteJid: dmJid, id: 'USER-DM-REPLY-1', fromMe: false },
+      pushName: 'Owner',
+      message: {
+        extendedTextMessage: {
+          text: 'Did build 88 actually fail?',
+          contextInfo: { stanzaId: 'EMMA-DM-1', quotedMessage: { conversation: 'Check build 88 in logs' } }
+        }
+      }
+    }]
+  });
+  assert.equal(received.length, 1);
+  assert.equal(received[0].meta.repliedToSelf, true);
+  assert.equal(received[0].meta.quotedSenderName, 'EMMA');
+
+  // Verify server.mjs processInbound suppresses assistant echoes and formats [Replying to EMMA (your own earlier message): ...] for screening & agent loop.
+  const srvDir = await mkdtemp(join(tmpdir(), 'emma-self-srv-'));
+  t.after(() => rm(srvDir, { recursive: true, force: true }));
+  const fakeSent = [];
+  const fakeAdapter = {
+    kind: 'baileys',
+    liveIntegration: true,
+    onMessage: null,
+    onState: null,
+    initialize: async () => {},
+    shutdown: async () => {},
+    state: () => ({ state: 'paired', adapter: 'baileys', registered: true }),
+    capabilities: () => ['send_text'],
+    sendTyping: async () => {},
+    sendText: async (jid, text) => {
+      fakeSent.push({ jid, text });
+      return { ok: true, messageId: `BOT-SRV-${fakeSent.length}` };
+    },
+    receive: msg => fakeAdapter.onMessage(msg)
+  };
+  const screenPayloads = [];
+  const taskPrompts = [];
+  const provider = {
+    async complete(messages) {
+      const sys = messages[0].content;
+      if (sys.includes('## Inbound WhatsApp message screening')) {
+        screenPayloads.push(JSON.parse(messages[1].content));
+        return { shouldReply: true, decision: 'engage', isTask: false };
+      }
+      taskPrompts.push(messages[1].content);
+      return { type: 'final', text: 'Yep, my note meant build 88 failed lint—fixing it now~' };
+    }
+  };
+  const app = await createApp({ home: srvDir, agentRoot: srvDir, adapter: fakeAdapter, agentProvider: provider, chatSelector: new ChatSelector({ store: null }), host: '127.0.0.1', port: 0 });
+  t.after(() => app.close());
+  await app.store.setSetting('whatsapp.allowedNumbers', ['15551234567']);
+
+  // Store an earlier EMMA message in DB and verify echo is dropped while user quote is attributed to EMMA's own earlier message.
+  app.store.addConversationMessage({
+    conversationId: dmJid,
+    senderId: 'emma',
+    senderName: 'EMMA',
+    senderRole: 'assistant',
+    role: 'assistant',
+    content: 'Build 88 failed on lint step.',
+    messageId: 'EMMA-STORED-1'
+  });
+
+  // Duplicate echo of EMMA-STORED-1 must be ignored (0 replies, 0 screening calls)
+  await fakeAdapter.receive({
+    messageId: 'EMMA-STORED-1',
+    chatId: dmJid,
+    senderJid: dmJid,
+    text: 'Build 88 failed on lint step.'
+  });
+  assert.equal(screenPayloads.length, 0);
+  assert.equal(fakeSent.length, 0);
+
+  // User quotes EMMA-STORED-1 without adapter setting repliedToSelf; server detects assistant messageId from store.
+  const quotedInbound = {
+    messageId: 'USER-Q-1',
+    chatId: dmJid,
+    senderJid: dmJid,
+    text: 'Which lint error?'
+  };
+  Object.defineProperty(quotedInbound, 'meta', {
+    value: { quotedMessageId: 'EMMA-STORED-1', quotedText: 'Build 88 failed on lint step.', pushName: 'Owner' },
+    enumerable: false
+  });
+  await fakeAdapter.receive(quotedInbound);
+
+  assert.equal(screenPayloads.length, 1);
+  assert.equal(screenPayloads[0].repliedToSelf, true);
+  assert.equal(screenPayloads[0].quotedSenderName, 'EMMA');
+  assert.match(screenPayloads[0].incomingText, /^\[Replying to EMMA \(your own earlier message\): Build 88 failed on lint step\.\]/);
+  assert.equal(screenPayloads[0].recentTranscript.some(entry => entry.messageId === 'EMMA-STORED-1' && entry.isSelf === true), true);
+  assert.match(taskPrompts[0], /"inboundQuotedSelf":true/);
+  assert.match(taskPrompts[0], /"isSelf":true/);
+});
+
+test('rethinkAction and reviewResponse expose why EMMA is replying to her own message and block wasteful self-replies while allowing purposeful previous chaining', async t => {
+  const { dir, store } = await makeTempRuntimeEnv(t);
+  const dmJid = '15551234567@s.whatsapp.net';
+  const sentOps = [];
+  const gateway = {
+    state: () => ({ state: 'paired', adapter: 'baileys', registered: true }),
+    capabilities: () => ['send_text', 'react'],
+    isSelfMessageId: id => id === 'EMMA-OWN-1',
+    executeOperation: async args => {
+      sentOps.push(args);
+      return { ok: true, messageId: `OUT-${sentOps.length}` };
+    }
+  };
+
+  store.addConversationMessage({
+    conversationId: dmJid,
+    senderId: 'emma',
+    senderName: 'EMMA',
+    senderRole: 'assistant',
+    role: 'assistant',
+    content: 'Already sent the build log summary.',
+    messageId: 'EMMA-OWN-1'
+  });
+
+  const rethinkSeen = [];
+  const reviewSeen = [];
+  let mainStep = 0;
+  const agent = new AgentRuntime({
+    store,
+    settings: baseSettings,
+    workspace: dir,
+    gateway,
+    reviewResponses: true,
+    rethinkActions: true,
+    provider: {
+      async complete(messages) {
+        const sys = messages[0].content;
+        if (sys.includes('## Pre-action rethink check')) {
+          const payload = JSON.parse(messages[1].content);
+          rethinkSeen.push(payload.proposedAction.selfReplyContext);
+          if (payload.proposedAction.selfReplyContext?.isReplyingToOwnMessage) {
+            return { action: 'rethink', reason: 'self_reply_mistake', feedback: 'That message is your own—do not answer yourself as a third party.' };
+          }
+          return { action: 'proceed' };
+        }
+        if (sys.includes('Pre-send response review guardrail')) {
+          const payload = JSON.parse(messages[1].content);
+          reviewSeen.push(payload.selfReplyContext);
+          return { action: 'silent', reason: 'self_reply_unnecessary' };
+        }
+        mainStep += 1;
+        if (mainStep === 1) {
+          // 1. Self-reaction to EMMA-OWN-1 is deterministically blocked by rethinkAction before socket call.
+          return { type: 'tool_call', tool: 'whatsapp_operation', arguments: { operation: 'react', jid: dmJid, messageId: 'EMMA-OWN-1', emoji: '😂' } };
+        }
+        if (mainStep === 2) {
+          // 2. Model rethink receives selfReplyContext showing isReplyingToOwnMessage & whyNote when quoting EMMA-OWN-1.
+          assert.match(messages[1].content, /Pre-action rethink BLOCKED self-reaction/);
+          return { type: 'tool_call', tool: 'whatsapp_operation', arguments: { operation: 'send_text', jid: dmJid, quotedMessageId: 'EMMA-OWN-1', text: 'Oh totally agree with that person!' } };
+        }
+        // 3. Draft final quoting EMMA-OWN-1 hits reviewResponse with selfReplyContext and is allowed to silence as self_reply_unnecessary even in DM.
+        assert.match(messages[1].content, /do not answer yourself as a third party/);
+        return { type: 'final', text: 'Replying to my own note anyway.', quotedMessageId: 'EMMA-OWN-1' };
+      }
+    }
+  });
+
+  const task = await agent.createTask({
+    goal: 'Check follow-up',
+    actorId: 'whatsapp:15551234567',
+    actorRole: 'owner',
+    conversationId: dmJid
+  });
+  await agent.running.get(task.id);
+  const done = store.getTask(task.id);
+  assert.equal(done.status, 'completed');
+  assert.equal(done.resultType, 'no_reply');
+  assert.equal(sentOps.length, 0);
+  assert.equal(rethinkSeen.length, 1);
+  assert.equal(rethinkSeen[0].isReplyingToOwnMessage, true);
+  assert.match(rethinkSeen[0].targetOwnMessageText, /Already sent the build log summary/);
+  assert.match(rethinkSeen[0].whyNote, /Quoting\/replying to EMMA's own earlier message/);
+  assert.equal(reviewSeen.length, 1);
+  assert.equal(reviewSeen[0].isReplyingToOwnMessage, true);
+  assert.equal(reviewSeen[0].matchSource, 'transcript_assistant');
+
+  // Purposeful chaining onto EMMA's own ack with quotedMessageId='previous' stays allowed when reviewer sees why & approves.
+  let chainReview = null;
+  const chainAgent = new AgentRuntime({
+    store,
+    settings: baseSettings,
+    workspace: dir,
+    gateway,
+    reviewResponses: true,
+    rethinkActions: false,
+    provider: {
+      async complete(messages) {
+        if (messages[0].content.includes('Pre-send response review guardrail')) {
+          chainReview = JSON.parse(messages[1].content).selfReplyContext;
+          return { action: 'send', text: 'Finished inspecting those logs—build 89 passed cleanly~', quotedMessageId: 'previous' };
+        }
+        return { type: 'final', text: 'Finished inspecting those logs—build 89 passed cleanly~', quotedMessageId: 'previous' };
+      }
+    }
+  });
+  const chainTask = await chainAgent.createTask({
+    goal: 'Did build 89 pass?',
+    actorId: 'whatsapp:15551234567',
+    actorRole: 'owner',
+    conversationId: dmJid,
+    initialSent: [{ kind: 'ack', text: 'Hold on, checking build 89~', messageId: 'ACK-89' }]
+  });
+  await chainAgent.running.get(chainTask.id);
+  const chainDone = store.getTask(chainTask.id);
+  assert.equal(chainDone.resultType, 'final');
+  assert.equal(chainReview.isReplyingToOwnMessage, true);
+  assert.equal(chainReview.matchSource, 'previous_sent_alias');
+  assert.match(chainReview.whyNote, /chaining a distinct follow-up bubble/);
+});
+

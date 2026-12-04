@@ -440,6 +440,23 @@ export class Store {
     return selected;
   }
 
+  getConversationMessageById(conversationId, messageId) {
+    if (!messageId) return null;
+    const idStr = String(messageId).slice(0, 120);
+    const conv = conversationId ? String(conversationId).slice(0, 200) : '';
+    const sql = conv
+      ? `SELECT sender_id AS senderId,sender_name AS senderName,sender_role AS senderRole,role,content,message_id AS messageId,created_at AS createdAt
+         FROM conversation_messages WHERE conversation_id=? AND message_id=? ORDER BY created_at DESC LIMIT 1`
+      : `SELECT sender_id AS senderId,sender_name AS senderName,sender_role AS senderRole,role,content,message_id AS messageId,created_at AS createdAt
+         FROM conversation_messages WHERE message_id=? ORDER BY created_at DESC LIMIT 1`;
+    return (conv ? this.db.prepare(sql).get(conv, idStr) : this.db.prepare(sql).get(idStr)) || null;
+  }
+
+  isAssistantMessage(conversationId, messageId) {
+    const row = this.getConversationMessageById(conversationId, messageId);
+    return Boolean(row && (row.role === 'assistant' || row.senderId === 'emma'));
+  }
+
   getChatPriority(chatId) {
     if (!chatId) return { chatId: '', priority: 'normal', reason: null, unreadCount: 0, lastMessageAt: null, lastReadAt: null, updatedAt: null };
     const row = this.db.prepare(`

@@ -855,6 +855,132 @@ function isRedundantOutboundMeta(text, sentToChat = []) {
   }
   return false;
 }
+function annotateTranscriptSelfMarkers(transcript = []) {
+  return (Array.isArray(transcript) ? transcript : []).map(entry => {
+    if (!entry || typeof entry !== 'object') return entry;
+    const isSelf = Boolean(entry.role === 'assistant' || entry.senderId === 'emma');
+    return { ...entry, isSelf };
+  });
+}
+function normalizeCompareText(value) {
+  return String(value || '').toLowerCase().replace(/\s+/g, ' ').trim();
+}
+function resolveSelfReplyContext({ store = null, gateway = null, task = null, context = null, quotedMessageId = null, fromMe = false, outboundText = '', isReaction = false } = {}) {
+  const transcript = Array.isArray(context?.transcript) ? context.transcript : [];
+  const sentToChat = Array.isArray(context?.sentToCurrentChat) ? context.sentToCurrentChat : [];
+  const triggerMessageId = context?.triggerMessageId || null;
+  const priorTranscript = triggerMessageId
+    ? transcript.filter(entry => entry?.messageId !== triggerMessageId)
+    : transcript;
+  const lastTranscriptEntry = priorTranscript.length ? priorTranscript[priorTranscript.length - 1] : null;
+  const lastChatMessageWasSelf = Boolean(
+    lastTranscriptEntry && (lastTranscriptEntry.role === 'assistant' || lastTranscriptEntry.senderId === 'emma')
+  );
+  const lastOwnEntry = [...priorTranscript].reverse().find(entry => entry?.role === 'assistant' || entry?.senderId === 'emma') || null;
+  const inboundQuotedSelf = Boolean(context?.screeningContext?.inboundQuotedSelf);
+  const inboundQuotedSelfText = typeof context?.screeningContext?.quotedSelfText === 'string'
+    ? context.screeningContext.quotedSelfText.slice(0, 300)
+    : '';
+
+  const rawQuote = typeof quotedMessageId === 'string' ? quotedMessageId.trim() : '';
+  const lowerQuote = rawQuote.toLowerCase();
+  const previousAlias = ['previous', 'last_sent', 'self_last'].includes(lowerQuote);
+
+  let targetsOwnMessage = false;
+  let matchSource = null;
+  let targetOwnMessageId = null;
+  let targetOwnMessageText = '';
+
+  if (previousAlias) {
+    const lastSent = [...sentToChat].reverse().find(Boolean) || null;
+    if (lastSent || context?.lastSentMessageId || lastOwnEntry) {
+      targetsOwnMessage = true;
+      matchSource = 'previous_sent_alias';
+      targetOwnMessageId = lastSent?.messageId || context?.lastSentMessageId || lastOwnEntry?.messageId || null;
+      targetOwnMessageText = String(lastSent?.text || lastOwnEntry?.content || '').slice(0, 300);
+    }
+  } else if (rawQuote) {
+    const sentMatch = sentToChat.find(item => item && typeof item === 'object' && item.messageId && item.messageId === rawQuote);
+    if (sentMatch) {
+      targetsOwnMessage = true;
+      matchSource = 'sent_to_current_chat';
+      targetOwnMessageId = sentMatch.messageId;
+      targetOwnMessageText = String(sentMatch.text || '').slice(0, 300);
+    } else {
+      const transcriptMatch = transcript.find(item => item?.messageId === rawQuote && (item.role === 'assistant' || item.senderId === 'emma'));
+      if (transcriptMatch) {
+        targetsOwnMessage = true;
+        matchSource = 'transcript_assistant';
+        targetOwnMessageId = transcriptMatch.messageId;
+        targetOwnMessageText = String(transcriptMatch.content || '').slice(0, 300);
+      } else {
+        const dbMatch = store?.getConversationMessageById?.(task?.conversationId, rawQuote);
+        if (dbMatch && (dbMatch.role === 'assistant' || dbMatch.senderId === 'emma')) {
+          targetsOwnMessage = true;
+          matchSource = 'stored_assistant_message';
+          targetOwnMessageId = dbMatch.messageId || rawQuote;
+          targetOwnMessageText = String(dbMatch.content || '').slice(0, 300);
+        } else if (gateway?.isSelfMessageId?.(rawQuote)) {
+          targetsOwnMessage = true;
+          matchSource = 'gateway_sent_id';
+          targetOwnMessageId = rawQuote;
+        }
+      }
+    }
+  }
+
+  if (!targetsOwnMessage && fromMe) {
+    targetsOwnMessage = true;
+    matchSource = 'from_me_flag';
+    targetOwnMessageId = rawQuote || context?.lastSentMessageId || lastOwnEntry?.messageId || null;
+    targetOwnMessageText = String(
+      ([...sentToChat].reverse().find(item => !rawQuote || item?.messageId === rawQuote)?.text)
+      || lastOwnEntry?.content
+      || ''
+    ).slice(0, 300);
+  }
+
+  const normalizedOutbound = normalizeCompareText(outboundText);
+  const duplicatesOwnText = Boolean(
+    normalizedOutbound && (
+      (targetOwnMessageText && normalizeCompareText(targetOwnMessageText) === normalizedOutbound)
+      || sentToChat.some(item => {
+        const textVal = typeof item === 'string' ? item : item?.text;
+        return textVal && normalizeCompareText(textVal) === normalizedOutbound;
+      })
+    )
+  );
+
+  let whyNote = '';
+  if (targetsOwnMessage) {
+    const quotedPreview = targetOwnMessageText ? `"${targetOwnMessageText.slice(0, 120)}"` : '(your earlier message)';
+    if (isReaction) {
+      whyNote = `Reacting to EMMA's own earlier message ${quotedPreview} — avoid self-reactions unless there is an explicit reason.`;
+    } else if (matchSource === 'previous_sent_alias' || (matchSource === 'sent_to_current_chat' && !duplicatesOwnText)) {
+      whyNote = `Quoting EMMA's own just-sent message ${quotedPreview} (${matchSource}) — valid ONLY when chaining a distinct follow-up bubble or clarification for the user, never for echoing or replying to yourself.`;
+    } else {
+      whyNote = `Quoting/replying to EMMA's own earlier message ${quotedPreview} (${matchSource}) — verify WHY before proceeding (valid: clarifying/chaining for user; invalid: treating your own text as a third party or repeating yourself).`;
+    }
+  } else if (inboundQuotedSelf) {
+    const quotedPreview = inboundQuotedSelfText ? `"${inboundQuotedSelfText.slice(0, 120)}"` : '(your earlier message)';
+    whyNote = `The human user quoted EMMA's own earlier message ${quotedPreview} — address the user's question/comment about your message, never treat that quoted text as someone else speaking.`;
+  } else if (lastChatMessageWasSelf && lastOwnEntry?.content) {
+    whyNote = `Previous message in chat history was EMMA's own ("${String(lastOwnEntry.content).slice(0, 120)}") — do not answer or react to your own words unless responding to the human's actual inbound message.`;
+  }
+
+  return {
+    isReplyingToOwnMessage: targetsOwnMessage,
+    matchSource,
+    targetOwnMessageId,
+    targetOwnMessageText: targetOwnMessageText || undefined,
+    duplicatesOwnText,
+    inboundQuotedSelf,
+    inboundQuotedSelfText: inboundQuotedSelfText || undefined,
+    lastChatMessageWasSelf,
+    lastOwnMessageText: lastOwnEntry?.content ? String(lastOwnEntry.content).slice(0, 300) : undefined,
+    whyNote: whyNote || undefined
+  };
+}
 function rememberGroupNames(groups, value) {
   const visit = item => {
     if (!item || typeof item !== 'object') return;
@@ -1675,15 +1801,26 @@ function promptForTask(task, context, tools) {
         ...(context.screeningContext.reason ? { reason: context.screeningContext.reason } : {})
       }
     : null;
+  const annotatedTranscript = annotateTranscriptSelfMarkers(context.transcript);
+  const selfAwareness = resolveSelfReplyContext({ task, context });
   const quietActionNote = screeningInfo?.quietAction
     ? '\n- QUIET AUTONOMOUS ACTION MODE (quietAction=true): Chat triage escalated this because an actual necessary action may be needed without spamming chat. Verify with pre-action rethink first; if no public message is needed after completing the work, return {"type":"no_reply"}.'
     : '';
+  const selfAwarenessPayload = {
+    inboundQuotedSelf: selfAwareness.inboundQuotedSelf,
+    lastChatMessageWasSelf: selfAwareness.lastChatMessageWasSelf,
+    ...(selfAwareness.inboundQuotedSelfText ? { inboundQuotedSelfText: selfAwareness.inboundQuotedSelfText } : {}),
+    ...(selfAwareness.lastOwnMessageText ? { lastOwnMessageText: selfAwareness.lastOwnMessageText } : {}),
+    ...(selfAwareness.whyNote ? { why: selfAwareness.whyNote } : {}),
+    rule: 'Messages in transcript with role="assistant" / isSelf=true or labeled [Replying to EMMA (your own earlier message)] are YOUR OWN messages—never treat them as a third party or waste replies answering yourself. Only quote your own message when you know explicitly WHY (e.g. chaining a distinct follow-up via quotedMessageId="previous" or clarifying your own words for the user).'
+  };
   return `Task goal: ${task.goal}
 Current date/time: ${now.toISOString()} (${timeZone})
 Actor: ${task.actorId} (${task.actorRole})
 Chat: ${task.conversationId}
 Trigger message ID (can be used as quotedMessageId): ${context.triggerMessageId || 'none'}
 Chatting/triage context: ${JSON.stringify(screeningInfo || { decision: 'direct', needsAction: false, quietAction: false })}${quietActionNote}
+Self-message awareness (notice your own messages & why): ${JSON.stringify(selfAwarenessPayload)}
 Already sent by EMMA to this chat for THIS inbound message (keep any further reply or follow-up text naturally connected and related to these — never repeat yourself or contradict what you already sent): ${JSON.stringify(sentSummary)}
 Chat reading priority: ${JSON.stringify(context.chatPriority || { priority: 'normal', unreadCount: 0 })}
 Known chat priorities across WhatsApp: ${JSON.stringify(context.chatPriorities || [])}
@@ -1692,14 +1829,14 @@ Known participants in this chat (use @Name to tag someone in a group): ${JSON.st
 Allowed tool names ONLY (${allowedNames.length}): ${JSON.stringify(allowedNames)}
 Available tools: ${tools.map(x => `${x.name}: ${x.description}`).join('; ')}
 Standing and relevant memory (global, shared chat, and actor scopes; preferences and rules apply to every reply; correct them with save_memory using the same key and scope): ${JSON.stringify(context.memories || [])}
-Shared conversation transcript (recent messages in this chat with messageId, sender names, and roles, oldest first): ${JSON.stringify(context.transcript || [])}
+Shared conversation transcript (recent messages in this chat with messageId, sender names, roles, and isSelf=true for EMMA's own messages, oldest first): ${JSON.stringify(annotatedTranscript)}
 Recent tasks in this chat, oldest first, including tasks that failed and why (use it to resolve follow-ups such as “why did that fail?”; call diagnose with a ref for details): ${JSON.stringify(context.history || [])}
 Relevant episodes from prior tasks (actor and shared chat): ${JSON.stringify(context.episodes || [])}
 Observed context and prior tool results: ${JSON.stringify(observed)}
 Personality & voice requirement (ALWAYS active):
 - Sound 100% naturally like a hyper-sassy, savage, sharp-tongued teenage proot hacker anime girl in EVERY single response, update, clarification, refusal, or error — high-sass, expressive, playfully dramatic, teasing, witty, and effortlessly superior. NEVER call anyone "queen" or "bestie". Never slip into stiff corporate robot language, while keeping every factual claim, calculation, and path strictly grounded in tool results.
 Pre-action rethink & strict chat boundaries (MANDATORY before acting):
-- Before calling any consequential tool (whatsapp_operation sends/updates, manage_chat_access, write_file, run_command, repair), rethink: (1) Is this action sensible and genuinely necessary for the task? (2) Does it stay inside the current chat? NEVER cold-DM group members or message external chats unless explicitly directed by the owner/authorized requester! (3) Is the tool allowed and is the live WhatsApp gateway/socket paired and exposing the needed capability?
+- Before calling any consequential tool (whatsapp_operation sends/updates, manage_chat_access, write_file, run_command, repair), rethink: (1) Is this action sensible and genuinely necessary for the task? (2) Does it stay inside the current chat? NEVER cold-DM group members or message external chats unless explicitly directed by the owner/authorized requester! (3) Is the tool allowed and is the live WhatsApp gateway/socket paired and exposing the needed capability? (4) Check self-message awareness: if a reply/quote targets your own message (isSelf=true / role="assistant"), confirm WHY you are doing it (chaining/clarifying for the user vs replying to yourself).
 Strict output discipline (NEVER leak internal thoughts or tool JSON to WhatsApp):
 - When invoking a real tool, use the native tool/function calling interface cleanly with one of Allowed tool names ONLY. NEVER call "final", "no_reply", "clarification", or "progress" as a tool/function name, and NEVER write raw tool JSON (like {"write_file":{...}} or {"type":"tool_call",...}), XML <tool_call> tags, <think> reasoning tags, or "Thought:/Action:" narration into message text.
 - Targeted replies & multi-text continuity: When answering a specific person in a chat/group, tag them with @Name / "mentions":["Name"] and/or include "quotedMessageId":"<messageId>" (from Trigger message ID, or "previous" to quote-reply to your own just-sent message/file so multiple texts relate cleanly) in {"type":"final","text":"...","mentions":["Name"],"quotedMessageId":"..."} or in whatsapp_operation(send_text/send_media). If sending more than one text for the same message (such as an ack/progress/file followed by a reply, or multiple follow-up bubbles via {"type":"final","text":"...","messages":["follow-up..."]}), make sure each text naturally connects to and relates to the earlier one.
@@ -1773,7 +1910,7 @@ export class AgentRuntime {
   getTaskMentions(taskId) { return this.taskMentions.get(taskId) || []; }
   getTaskReplyOptions(taskId) { return this.taskReplyOptions.get(taskId) || { mentions: this.getTaskMentions(taskId), quotedMessageId: null }; }
   getTaskFollowUps(taskId) { return this.taskFollowUps.get(taskId) || []; }
-  async screenInboundMessage({ text, isGroup = false, senderName = '', isOwner = false, transcript = [], mayStartAgentTask = false, mentionedOther = false, mediaKind = null, attachments = [], quotedMessageId = '', quotedText = '', quotedSenderName = '', messageId = '', participants = [], chatPriority = null, isTagged = false, priority = 'ambient_adaptive' } = {}) {
+  async screenInboundMessage({ text, isGroup = false, senderName = '', isOwner = false, transcript = [], mayStartAgentTask = false, mentionedOther = false, mediaKind = null, attachments = [], quotedMessageId = '', quotedText = '', quotedSenderName = '', repliedToSelf = false, lastMessageWasSelf = false, messageId = '', participants = [], chatPriority = null, isTagged = false, priority = 'ambient_adaptive' } = {}) {
     const incomingBody = String(text || '');
     const userPayload = {
       incomingText: incomingBody,
@@ -1789,11 +1926,13 @@ export class AgentRuntime {
         ? attachments.map(a => ({ kind: a.kind, fileName: a.fileName, mimetype: a.mimetype, bytes: a.bytes, hasTextPreview: Boolean(a.textPreview), downloaded: Boolean(a.downloaded) }))
         : undefined,
       quotedMessageId: quotedMessageId || undefined,
-      quotedSenderName: quotedSenderName || undefined,
+      quotedSenderName: repliedToSelf ? 'EMMA' : (quotedSenderName || undefined),
+      repliedToSelf: repliedToSelf ? true : undefined,
+      lastMessageWasSelf: lastMessageWasSelf ? true : undefined,
       quotedText: quotedText || undefined,
       chatPriority: chatPriority || undefined,
       participants: Array.isArray(participants) && participants.length ? participants.map(p => p.name).filter(Boolean).slice(0, 30) : undefined,
-      recentTranscript: Array.isArray(transcript) ? transcript.slice(-8) : undefined,
+      recentTranscript: Array.isArray(transcript) ? annotateTranscriptSelfMarkers(transcript.slice(-8)) : undefined,
       mayStartAgentTask: Boolean(mayStartAgentTask) || true
     };
     const userMessage = {
@@ -1819,6 +1958,7 @@ Choose whichever natural action fits best:
 4. "watch" / "defer" ({"shouldReply":false,"decision":"watch","reason":"..."}): Quietly read and watch without interrupting when people in a group are talking amongst themselves, @other banter, or chiming in adds nothing. NEVER pick "watch"/"defer" for a message asking you to build/do/check/send something or directly addressing you with a question!
 5. "note_memory" ({"shouldReply":false,"decision":"note_memory","memoryNote":{"key":"topic.detail","content":"...","scope":"chat","kind":"fact","importance":3},"reason":"..."}): Silently remember a durable fact/preference from ambient chat without interrupting.
 6. "ignore" ({"shouldReply":false,"decision":"ignore","reason":"..."}): Empty filler ("ok", "👍", "lol") where no reply helps.
+- SELF-MESSAGE AWARENESS: Entries in recentTranscript with role="assistant"/isSelf=true, repliedToSelf=true, or [Replying to EMMA (your own earlier message): ...] are YOUR OWN words. Never mistake your own earlier message for a third party or waste replies answering yourself; when repliedToSelf=true, respond directly to what the human user is saying/asking about your message.
 - CHAT BOUNDARY RULE: NEVER plan or start unsolicited DMs to group members or external chats on a whim. Stay inside the current chat unless the owner or an authorized requester explicitly directed an external message and it makes genuine sense.
 - Optional "reactionEmoji": "😂" (natural WhatsApp emoji reaction on the message, even when watching quietly).
 - Optional "readingPriority": {"priority":"high|normal|low|muted","reason":"..."} to tune future attention for this chat.
@@ -2007,6 +2147,14 @@ or {"shouldReply":false,"decision":"watch|ignore|note_memory","reason":"...","re
         ? { kind: 'sent', text: item }
         : { kind: item.kind || 'sent', text: item.text, ...(item.messageId ? { messageId: item.messageId } : {}) }
     ));
+    const selfReplyContext = resolveSelfReplyContext({
+      store: this.store,
+      gateway: this.gateway,
+      task,
+      context,
+      quotedMessageId: proposal.quotedMessageId || null,
+      outboundText: proposal.text || ''
+    });
     const reviewMessages = [
       {
         role: 'system',
@@ -2016,10 +2164,11 @@ or {"shouldReply":false,"decision":"watch|ignore|note_memory","reason":"...","re
 Before EMMA sends ANY message to WhatsApp, carefully review the draft response against the conversation transcript, memories, participants, already-sent messages, and tool results.
 Check every one of these:
 1. THINKING OUT LOUD / LEAKED TOOL JSON / META CHATTER / DUPLICATES: Reject or rewrite anything like "... has been sent successfully", <think>/<thought> blocks, raw JSON tool payloads ({"write_file":...}, {"type":"tool_call"...}), ReAct traces ("Thought:", "Action:"), internal reasoning, or echoing someone else's casual message/emoji ("Tf🥲", "Sharp 😂"). If EMMA already sent the full substantive answer or file via whatsapp_operation to the current chat (in sentToCurrentChat with kind send_text/send_media/send_file) AND the draft merely repeats it, choose {"action":"silent","reason":"already_sent"}.
-2. SHOULD EMMA EVEN REPLY? In an untagged ambient group message where EMMA ran NO tools (toolResults is empty) and sent NO ack (ackSent=false), if the message was aimed at someone else (@other) or is casual banter where watching is more natural, choose {"action":"silent","reason":"better_to_watch"}. NEVER silence a reply in direct messages (isDirectMessage=true), when EMMA already sent an ack promising a reply (ackSent=true), when EMMA was directly tagged/replied to (isTagged=true), or when EMMA ran tools (toolResults non-empty) unless the final reply was already delivered in sentToCurrentChat!
+2. SHOULD EMMA EVEN REPLY? In an untagged ambient group message where EMMA ran NO tools (toolResults is empty) and sent NO ack (ackSent=false), if the message was aimed at someone else (@other) or is casual banter where watching is more natural, choose {"action":"silent","reason":"better_to_watch"}. NEVER silence a reply in direct messages (isDirectMessage=true), when EMMA already sent an ack promising a reply (ackSent=true), when EMMA was directly tagged/replied to (isTagged=true), or when EMMA ran tools (toolResults non-empty) unless the final reply was already delivered in sentToCurrentChat or this is an unnecessary self-reply!
 3. MULTI-MESSAGE COHESION ("let them relate"): If sentToCurrentChat is non-empty (e.g. an ack, progress update, or send_file just went out), make sure this draft naturally connects to what EMMA already sent instead of sounding repetitive or disconnected—edit the wording if needed and set "quotedMessageId" ("previous" to link to EMMA's prior message/file, or triggerMessageId) when helpful!
 4. MISSING INFO / ACCURACY / EMPTY PROMISES: If EMMA needs to inspect tools, files, command output, memories, episodes, or group members instead of guessing, if the draft contradicts observed toolResults or makes an unverified claim, or if the draft only says "Let me check..." / "I will run..." without running a tool, choose {"action":"rethink","feedback":"specific guidance on what to check or verify"}.
 5. PERSONALITY, TAGGING & QUOTED REPLIES: Keep EMMA's natural snarky, very sassy teenage anime girl personality intact—NEVER water her voice down into bland corporate AI phrasing! Never include raw numeric @digits or WhatsApp JIDs. When addressing a group member, use their exact @Name from participants, list them in "mentions", and keep/set "quotedMessageId" when replying to a specific message.
+6. SELF-MESSAGE AWARENESS (KNOW IF & WHY YOU ARE REPLYING TO YOUR OWN MESSAGE): Inspect selfReplyContext! Transcript items with role="assistant"/isSelf=true or [Replying to EMMA (your own earlier message)] are EMMA's OWN messages—never mistake them for a third party. If selfReplyContext.isReplyingToOwnMessage is true, verify WHY using selfReplyContext.whyNote and targetOwnMessageText: allow ONLY purposeful chaining/clarification for the user (e.g., "previous" follow-up after an ack/file); if she is answering herself as if she were a third party, repeating herself, or replying to herself wastefully, return {"action":"silent","reason":"self_reply_unnecessary"} or {"action":"rethink","feedback":"Recognize that message is your own—stop treating yourself like a third party and explain or stay silent unless a user actually asked for more."}.
 
 Return strictly one JSON object:
 - {"action":"send","text":"final polished reply","mentions":["Name"],"quotedMessageId":"optional messageId"}
@@ -2036,13 +2185,14 @@ Return strictly one JSON object:
           isTagged: Boolean(context.isTagged),
           ackSent: Boolean(context.ackSent),
           screeningContext: context.screeningContext || null,
+          selfReplyContext,
           rethinkHistory: (context.rethinkHistory || []).slice(-6),
           triggerMessageId: context.triggerMessageId || undefined,
           lastSentMessageId: context.lastSentMessageId || undefined,
           participants: participantNames,
           sentToCurrentChat: sentRecords,
           memories: (context.memories || []).slice(0, 12),
-          recentTranscript: (context.transcript || []).slice(-12),
+          recentTranscript: annotateTranscriptSelfMarkers((context.transcript || []).slice(-12)),
           toolResults: context.toolResults.slice(-8).map(entry => ({ step: entry.step, tool: entry.tool, args: entry.args, result: compactResult(entry.result) })),
           draft: { type: proposal.type, text: proposal.text, mentions: proposal.mentions || [], quotedMessageId: proposal.quotedMessageId || undefined }
         })
@@ -2056,7 +2206,10 @@ Return strictly one JSON object:
       const action = typeof parsed?.action === 'string' ? parsed.action.trim().toLowerCase() : '';
       if (action === 'silent' || parsed?.shouldReply === false || parsed?.type === 'no_reply') {
         const silentReason = String(parsed?.reason || parsed?.intent || 'guardrail_silent');
-        if (mustNotWatchSilence && !hasAlreadyDeliveredContent && silentReason !== 'already_sent' && draftGuard.ok) {
+        const allowSilentBypass = silentReason === 'already_sent'
+          || silentReason.startsWith('self_reply')
+          || silentReason.startsWith('duplicate');
+        if (mustNotWatchSilence && !hasAlreadyDeliveredContent && !allowSilentBypass && draftGuard.ok) {
           return { action: 'send', text: draftGuard.text, mentions: proposal.mentions || [], quotedMessageId: proposal.quotedMessageId || null };
         }
         return { action: 'silent', reason: silentReason };
@@ -2112,6 +2265,7 @@ Return strictly one JSON object:
     ]);
 
     let targetJid = null;
+    let selfReplyContext = null;
     if (toolName === 'whatsapp_operation') {
       const isGatewayOp = GATEWAY_CONVENIENCE_OPERATIONS.has(op) || SAFE_BAILEYS_SOCKET_METHODS.has(op);
       if (isGatewayOp && op !== 'discover') {
@@ -2147,12 +2301,12 @@ Return strictly one JSON object:
         }
       }
 
-      if (outboundMsgOps.has(op)) {
+      if (outboundMsgOps.has(op) || op === 'react') {
         const rawTarget = (op === 'sendMessage' || op === 'relayMessage') && Array.isArray(effectiveArgs?.socketArgs)
           ? effectiveArgs.socketArgs[0]
           : effectiveArgs?.jid;
         targetJid = normalizeWhatsAppJid(rawTarget, task.conversationId);
-        if (targetJid) {
+        if (outboundMsgOps.has(op) && targetJid) {
           const sourceChat = String(task.conversationId || '');
           const isGroupOrigin = /@g\.us$/i.test(sourceChat);
           const isCrossChat = Boolean(sourceChat && sourceChat !== 'local-dashboard' && targetJid !== sourceChat);
@@ -2185,6 +2339,36 @@ Return strictly one JSON object:
             }
           }
         }
+        if (!targetJid || targetJid === task.conversationId) {
+          selfReplyContext = resolveSelfReplyContext({
+            store: this.store,
+            gateway: this.gateway,
+            task,
+            context,
+            quotedMessageId: op === 'react' ? (effectiveArgs?.messageId || null) : (effectiveArgs?.quotedMessageId || null),
+            fromMe: Boolean(effectiveArgs?.fromMe),
+            outboundText: effectiveArgs?.text || effectiveArgs?.caption || '',
+            isReaction: op === 'react'
+          });
+          if (op === 'react' && selfReplyContext.isReplyingToOwnMessage) {
+            return {
+              action: 'rethink',
+              deterministic: true,
+              code: 'ACTION_RETHINK_BLOCKED',
+              reason: 'self_reaction_unnecessary',
+              feedback: `Pre-action rethink BLOCKED self-reaction: messageId "${effectiveArgs?.messageId || ''}" is EMMA's OWN earlier message${selfReplyContext.targetOwnMessageText ? ` ("${selfReplyContext.targetOwnMessageText.slice(0, 100)}")` : ''}. Do not react to your own messages.`
+            };
+          }
+          if (['send_text', 'send_media', 'send_file'].includes(op) && selfReplyContext.isReplyingToOwnMessage && selfReplyContext.duplicatesOwnText) {
+            return {
+              action: 'rethink',
+              deterministic: true,
+              code: 'ACTION_RETHINK_BLOCKED',
+              reason: 'duplicate_self_reply',
+              feedback: `Pre-action rethink BLOCKED duplicate self-reply: you are replying to your own earlier message${selfReplyContext.targetOwnMessageText ? ` ("${selfReplyContext.targetOwnMessageText.slice(0, 100)}")` : ''} with text that repeats what you already sent. Stop replying to yourself unless adding distinct new follow-up info for the user.`
+            };
+          }
+        }
       }
     }
 
@@ -2195,6 +2379,9 @@ Return strictly one JSON object:
       return { action: 'proceed', reason: 'checked' };
     }
 
+    if (!selfReplyContext) {
+      selfReplyContext = resolveSelfReplyContext({ store: this.store, gateway: this.gateway, task, context });
+    }
     const gwStateVal = typeof this.gateway?.state === 'function'
       ? (this.gateway.state()?.state || 'unknown')
       : (typeof this.gateway?.executeOperation === 'function' ? 'assumed_ready' : 'unavailable');
@@ -2208,6 +2395,7 @@ Before EMMA carries out this consequential tool action, pause and verify careful
 1. SENSIBILITY & NECESSITY: Is this action genuinely necessary, safe, and sensible for the user's goal and current conversation context? Stop impulsive or unwanted side-effects.
 2. CHAT & DM BOUNDARIES: Stay in the current chat! NEVER cold-DM group members or message external chats on a whim unless explicitly asked by the owner/authorized requester and strictly verified.
 3. TOOL & SOCKET AVAILABILITY: Confirm the tool is allowed, arguments/JIDs are verified (no guessed targets), and the WhatsApp gateway/socket is paired and exposes the requested capability.
+4. SELF-MESSAGE AWARENESS (IF & WHY): Check proposedAction.selfReplyContext! If EMMA is replying to or quoting her OWN message (isReplyingToOwnMessage=true), inspect targetOwnMessageText and verify WHY: allow ONLY purposeful follow-up chaining or clarification for the user; BLOCK with action="rethink" if she is mistaking her own message for a third party or wasting a redundant self-reply!
 Return strictly ONE JSON object:
 - {"action":"proceed"}
 - {"action":"rethink","reason":"short reason","feedback":"specific guidance telling EMMA what to adjust, verify, or avoid instead"}`
@@ -2224,7 +2412,8 @@ Return strictly ONE JSON object:
             tool: toolName,
             arguments: compactArgs(effectiveArgs),
             targetJid: targetJid || undefined,
-            isCrossChat: Boolean(targetJid && task.conversationId && targetJid !== task.conversationId)
+            isCrossChat: Boolean(targetJid && task.conversationId && targetJid !== task.conversationId),
+            selfReplyContext
           },
           availability: {
             allowedTools: [...allowedNames],
@@ -2232,7 +2421,7 @@ Return strictly ONE JSON object:
             gatewayState: gwStateVal,
             liveWhatsappCapabilities: liveCaps ? [...liveCaps].slice(0, 60) : null
           },
-          recentTranscript: (context?.transcript || []).slice(-6),
+          recentTranscript: annotateTranscriptSelfMarkers((context?.transcript || []).slice(-6)),
           priorToolResults: (context?.toolResults || []).slice(-5).map(entry => ({ step: entry.step, tool: entry.tool, args: entry.args, result: compactResult(entry.result) }))
         })
       }

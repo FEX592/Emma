@@ -253,14 +253,50 @@ function sanitizeSocketResult(value, seen = new WeakSet()) {
 
 export class BaileysAdapter {
   constructor({ home, onMessage = null, onState = null, logger = undefined, appLogger = null, socketFactory = makeWASocket, authStateLoader = useMultiFileAuthState, mediaDownloader = undefined, antiBan = undefined } = {}) {
-    this.kind = 'baileys'; this.liveIntegration = true; this.home = resolve(home); this.authDir = resolve(this.home, 'auth', 'baileys'); this.mediaDir = resolve(this.home, 'media', 'inbound'); this.onMessage = onMessage; this.onState = onState; this.appLogger = appLogger; this.logger = createSafeLogger(logger || appLogger?.asBaileysLogger?.()); this.socketFactory = socketFactory; this.authStateLoader = authStateLoader; this.customMediaDownloader = typeof mediaDownloader === 'function' ? mediaDownloader : null; this.mediaDownloader = this.customMediaDownloader || downloadMediaMessage; this.sock = null; this.authState = null; this.saveCreds = null; this.status = 'unpaired'; this.lastErrorCode = null; this.pendingPairing = null; this.connecting = null; this.reconnectTimer = null; this.reconnectAttempt = 0; this.pairingRetries = 0; this.preferIPv4 = process.env.EMMA_WA_FORCE_IPV4 === '1' || process.env.EMMA_WA_FORCE_IPV4 === 'true'; this.lidToPhone = new Map(); this.phoneToLid = new Map(); this.jidNames = new Map(); this.groupParticipants = new Map(); this.groupMetadataCache = new Map(); this.recentMessages = new Map(); this.readMessageIds = new Set(); this.connectionWaiters = new Set(); this.stopped = false;
+    this.kind = 'baileys'; this.liveIntegration = true; this.home = resolve(home); this.authDir = resolve(this.home, 'auth', 'baileys'); this.mediaDir = resolve(this.home, 'media', 'inbound'); this.onMessage = onMessage; this.onState = onState; this.appLogger = appLogger; this.logger = createSafeLogger(logger || appLogger?.asBaileysLogger?.()); this.socketFactory = socketFactory; this.authStateLoader = authStateLoader; this.customMediaDownloader = typeof mediaDownloader === 'function' ? mediaDownloader : null; this.mediaDownloader = this.customMediaDownloader || downloadMediaMessage; this.sock = null; this.authState = null; this.saveCreds = null; this.status = 'unpaired'; this.lastErrorCode = null; this.pendingPairing = null; this.connecting = null; this.reconnectTimer = null; this.reconnectAttempt = 0; this.pairingRetries = 0; this.preferIPv4 = process.env.EMMA_WA_FORCE_IPV4 === '1' || process.env.EMMA_WA_FORCE_IPV4 === 'true'; this.lidToPhone = new Map(); this.phoneToLid = new Map(); this.jidNames = new Map(); this.groupParticipants = new Map(); this.groupMetadataCache = new Map(); this.recentMessages = new Map(); this.sentMessageIds = new Set(); this.readMessageIds = new Set(); this.connectionWaiters = new Set(); this.stopped = false;
     this.antiBan = antiBan instanceof WhatsAppAntiBanRegulator
       ? antiBan
       : new WhatsAppAntiBanRegulator({ logger: appLogger, ...(antiBan && typeof antiBan === 'object' ? antiBan : {}) });
   }
 
+  recordSentMessageId(messageId) {
+    if (!messageId || typeof messageId !== 'string') return;
+    if (this.sentMessageIds.has(messageId)) this.sentMessageIds.delete(messageId);
+    this.sentMessageIds.add(messageId);
+    while (this.sentMessageIds.size > 2000) {
+      const oldest = this.sentMessageIds.values().next().value;
+      if (oldest === undefined) break;
+      this.sentMessageIds.delete(oldest);
+    }
+  }
+
+  isSelfMessageId(messageId) {
+    return Boolean(messageId && this.sentMessageIds.has(String(messageId)));
+  }
+
+  isSelfMessage(messageOrMeta) {
+    if (!messageOrMeta || typeof messageOrMeta !== 'object') return false;
+    if (messageOrMeta.fromMe || messageOrMeta.key?.fromMe || messageOrMeta.meta?.fromSelf) return true;
+    const msgId = messageOrMeta.messageId || messageOrMeta.key?.id;
+    if (this.isSelfMessageId(msgId)) return true;
+    const botUser = jidUser(this.sock?.user?.id || this.authState?.creds?.me?.id || '');
+    const botLid = jidUser(this.sock?.user?.lid || this.authState?.creds?.me?.lid || '');
+    const senderCandidates = [
+      messageOrMeta.senderJid,
+      messageOrMeta.meta?.senderLid,
+      messageOrMeta.key?.participantPn,
+      messageOrMeta.key?.participant
+    ];
+    for (const candidate of senderCandidates) {
+      const u = jidUser(candidate);
+      if (u && ((botUser && u === botUser) || (botLid && u === botLid))) return true;
+    }
+    return false;
+  }
+
   rememberMessageKey(key, message = null, resolvedJid = null) {
     if (!key?.id) return;
+    if (key.fromMe) this.recordSentMessageId(key.id);
     const remoteJid = resolvedJid || key.remoteJid || '';
     const stored = { key: { ...key, ...(remoteJid ? { remoteJid } : {}) }, message: message || null };
     const entries = [];
@@ -851,7 +887,15 @@ export class BaileysAdapter {
         groupMap.set(participantKey, { ...prev, name: pushName || prev.name || this.lookupName(participantKey) || '' });
         this.groupParticipants.set(jid, groupMap);
       }
-      if ((!text && !mediaKind) || !jid || message?.key?.fromMe) continue;
+      const senderUser = jidUser(rawSender) || jidUser(senderJid);
+      const participantUser = jidUser(rawParticipant);
+      const isSelfSender = Boolean(
+        message?.key?.fromMe
+        || (senderUser && ((botUser && senderUser === botUser) || (botLid && senderUser === botLid)))
+        || (participantUser && ((botUser && participantUser === botUser) || (botLid && participantUser === botLid)))
+        || (message?.key?.id && this.isSelfMessageId(message.key.id))
+      );
+      if ((!text && !mediaKind) || !jid || isSelfSender) continue;
       this.antiBan.recordInbound(jid);
       const contextInfo = extractContextInfo(unwrapped);
       const mentionedJids = Array.isArray(contextInfo?.mentionedJid) ? contextInfo.mentionedJid : [];
@@ -877,8 +921,17 @@ export class BaileysAdapter {
       const quotedMessageId = contextInfo?.stanzaId || '';
       const quotedParticipant = contextInfo?.participant || '';
       const quotedUser = jidUser(quotedParticipant);
-      const repliedToSelf = Boolean(quotedUser && ((botUser && quotedUser === botUser) || (botLid && quotedUser === botLid)));
-      const quotedSenderName = quotedParticipant && !repliedToSelf ? this.lookupName(quotedParticipant) : '';
+      const quotedRecord = quotedMessageId
+        ? (this.recentMessages.get(`${jid}:${quotedMessageId}`) || this.recentMessages.get(`id:${quotedMessageId}`) || null)
+        : null;
+      const repliedToSelf = Boolean(
+        (quotedUser && ((botUser && quotedUser === botUser) || (botLid && quotedUser === botLid)))
+        || quotedRecord?.key?.fromMe === true
+        || (quotedMessageId && this.isSelfMessageId(quotedMessageId))
+      );
+      const quotedSenderName = repliedToSelf
+        ? 'EMMA'
+        : (quotedParticipant ? this.lookupName(quotedParticipant) : '');
       let quotedText = contextInfo?.quotedMessage ? messageText({ message: contextInfo.quotedMessage }) : '';
       if (quotedText) {
         const quotedCtx = extractContextInfo(contextInfo?.quotedMessage);
@@ -915,6 +968,7 @@ export class BaileysAdapter {
           fileName: fileName || downloadedAttachment?.fileName || '',
           attachments,
           isMediaOnly: Boolean(!text && mediaKind),
+          fromSelf: false,
           botNumber: botUser || null,
           botLid: botLid || null
         },
@@ -1020,7 +1074,7 @@ export class BaileysAdapter {
         ? this.sock.sendMessage(jid, content, options)
         : this.sock.sendMessage(jid, content))
     );
-    if (result?.key?.id) this.rememberMessageKey(result.key, result, jid);
+    if (result?.key?.id) this.rememberMessageKey({ ...result.key, fromMe: true }, result, jid);
     this.appLogger?.waOut?.('Sent WhatsApp text', {
       chat: jid,
       quoted: quotedMessageId || undefined,
@@ -1118,7 +1172,7 @@ export class BaileysAdapter {
           ? this.sock.sendMessage(jid, content, sendOptions)
           : this.sock.sendMessage(jid, content))
       );
-      if (sent?.key?.id) this.rememberMessageKey(sent.key, sent, jid);
+      if (sent?.key?.id) this.rememberMessageKey({ ...sent.key, fromMe: true }, sent, jid);
       this.appLogger?.waOut?.('Sent WhatsApp media/file', {
         chat: jid,
         mediaType: effectiveType,
@@ -1155,7 +1209,7 @@ export class BaileysAdapter {
         { chatId: jid, kind: 'control' },
         async () => this.sock.sendMessage(jid, editContent)
       );
-      if (sent?.key?.id) this.rememberMessageKey(sent.key, sent, jid);
+      if (sent?.key?.id) this.rememberMessageKey({ ...sent.key, fromMe: true }, sent, jid);
       return { messageId: sent?.key?.id || record.key.id, editedMessageId: record.key.id, accepted: true };
     }
     if (op === 'delete_message') {
@@ -1217,7 +1271,7 @@ export class BaileysAdapter {
         { chatId: jid, kind: 'message', typing: false },
         async () => this.sock.sendMessage(jid, { poll: { name: guardedTitle.text, values: pollValues, selectableCount: count } })
       );
-      if (sent?.key?.id) this.rememberMessageKey(sent.key, sent, jid);
+      if (sent?.key?.id) this.rememberMessageKey({ ...sent.key, fromMe: true }, sent, jid);
       return { messageId: sent?.key?.id || null, accepted: true };
     }
     if (op === 'send_location') {
@@ -1234,7 +1288,7 @@ export class BaileysAdapter {
         { chatId: jid, kind: 'message', typing: false },
         async () => this.sock.sendMessage(jid, { location })
       );
-      if (sent?.key?.id) this.rememberMessageKey(sent.key, sent, jid);
+      if (sent?.key?.id) this.rememberMessageKey({ ...sent.key, fromMe: true }, sent, jid);
       return { messageId: sent?.key?.id || null, accepted: true };
     }
     if (op === 'send_presence') {
@@ -1382,7 +1436,9 @@ export class BaileysAdapter {
           async () => this.sock[op](...parsedArgs)
         );
       }
-      if (result?.key?.id) this.rememberMessageKey(result.key, result, typeof parsedArgs[0] === 'string' ? parsedArgs[0] : undefined);
+      if (result?.key?.id && !READ_ONLY_SAFE_SOCKET_METHODS.has(op)) {
+        this.rememberMessageKey({ ...result.key, fromMe: true }, result, typeof parsedArgs[0] === 'string' ? parsedArgs[0] : undefined);
+      }
       return sanitizeSocketResult(result);
     }
     throw Object.assign(new Error(`Unsupported WhatsApp operation: ${op}`), { code: 'WHATSAPP_OPERATION_UNSUPPORTED' });

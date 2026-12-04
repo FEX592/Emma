@@ -196,6 +196,13 @@ export class ChatSelector {
       }
     }
 
+    const priorEntries = Array.isArray(transcript)
+      ? transcript.filter(entry => !msgId || entry?.messageId !== msgId)
+      : [];
+    const lastPrior = priorEntries.length ? priorEntries[priorEntries.length - 1] : null;
+    const lastMessageWasSelf = Boolean(lastPrior && (lastPrior.role === 'assistant' || lastPrior.senderId === 'emma'));
+    const repliedToSelf = Boolean(message?.meta?.repliedToSelf);
+
     const screening = await agent.screenInboundMessage({
       text: transcriptContent,
       isGroup,
@@ -206,7 +213,9 @@ export class ChatSelector {
       attachments: message?.meta?.attachments || [],
       quotedMessageId: message?.meta?.quotedMessageId || '',
       quotedText: message?.meta?.quotedText || '',
-      quotedSenderName: message?.meta?.quotedSenderName || '',
+      quotedSenderName: repliedToSelf ? 'EMMA' : (message?.meta?.quotedSenderName || ''),
+      repliedToSelf,
+      lastMessageWasSelf,
       messageId: message?.messageId || '',
       participants,
       transcript,
@@ -307,7 +316,8 @@ export class ChatSelector {
       needsAction: Boolean(screening?.isTask || wantsAutonomousAction),
       quietAction,
       suggestedAction: typeof screening?.suggestedAction === 'string' ? screening.suggestedAction : '',
-      reason: typeof screening?.reason === 'string' ? screening.reason : ''
+      reason: typeof screening?.reason === 'string' ? screening.reason : '',
+      ...(repliedToSelf ? { inboundQuotedSelf: true, quotedSelfText: String(message?.meta?.quotedText || '').slice(0, 300) } : {})
     };
 
     let delayed = false;

@@ -193,6 +193,28 @@ export async function createApp({ home, agentRoot = null, publicDir = resolve('p
     if (!agent || !selectedAdapter?.sendText) return;
     const isMediaOnly = Boolean(message?.meta?.isMediaOnly && message?.meta?.mediaKind);
     if ((!message?.text && !isMediaOnly) || !message?.chatId) return;
+
+    const senderLidUser = message?.meta?.senderLid ? String(message.meta.senderLid).split('@')[0].split(':')[0] : null;
+    const botNumber = message?.meta?.botNumber ? String(message.meta.botNumber).split('@')[0].split(':')[0] : null;
+    const botLid = message?.meta?.botLid ? String(message.meta.botLid).split('@')[0].split(':')[0] : null;
+    const isSelfSender = Boolean(
+      message?.fromMe
+      || message?.key?.fromMe
+      || message?.meta?.fromSelf
+      || selectedAdapter.isSelfMessage?.(message)
+      || (message?.messageId && store.isAssistantMessage?.(message.chatId, message.messageId))
+      || (senderNumber && botNumber && senderNumber === botNumber)
+      || (senderLidUser && botLid && senderLidUser === botLid)
+    );
+    if (isSelfSender) {
+      appLogger.route('Ignored self/echo inbound message', {
+        chat: message.chatId,
+        sender: senderNumber || message.senderJid,
+        messageId: message?.messageId || undefined
+      });
+      return;
+    }
+
     if (!isReplyDestination({ senderNumber, chatId: message.chatId })) return;
 
     const ownerNumbers = store.getSetting('whatsapp.allowedNumbers') || [];
@@ -212,9 +234,19 @@ export async function createApp({ home, agentRoot = null, publicDir = resolve('p
     const baseText = message.text
       ? (mediaLabel ? `${message.text} ${mediaLabel}` : message.text)
       : mediaLabel;
-    const quoteSender = message?.meta?.quotedSenderName ? `${message.meta.quotedSenderName}: ` : '';
-    const quotePrefix = message?.meta?.quotedText
-      ? `[Replying to ${quoteSender}${String(message.meta.quotedText).slice(0, 300)}]\n`
+    const quotedRecord = message?.meta?.quotedMessageId
+      ? store.getConversationMessageById?.(message.chatId, message.meta.quotedMessageId)
+      : null;
+    const repliedToSelf = Boolean(
+      message?.meta?.repliedToSelf
+      || (quotedRecord && (quotedRecord.role === 'assistant' || quotedRecord.senderId === 'emma'))
+    );
+    const effectiveQuotedText = message?.meta?.quotedText || quotedRecord?.content || '';
+    const quoteSender = repliedToSelf
+      ? 'EMMA (your own earlier message): '
+      : (message?.meta?.quotedSenderName ? `${message.meta.quotedSenderName}: ` : '');
+    const quotePrefix = effectiveQuotedText
+      ? `[Replying to ${quoteSender}${String(effectiveQuotedText).slice(0, 300)}]\n`
       : '';
     const transcriptContent = `${quotePrefix}${baseText}`;
     appLogger.waIn('Inbound WhatsApp message', {
@@ -224,6 +256,7 @@ export async function createApp({ home, agentRoot = null, publicDir = resolve('p
       media: message?.meta?.mediaKind || undefined,
       attachments: message?.meta?.attachments?.length || undefined,
       quoted: message?.meta?.quotedMessageId || undefined,
+      repliedToSelf: repliedToSelf || undefined,
       messageId: message?.messageId || undefined
     }, transcriptContent);
 
@@ -253,10 +286,22 @@ export async function createApp({ home, agentRoot = null, publicDir = resolve('p
 
     const participants = selectedAdapter.getChatParticipants?.(message.chatId) || [];
 
+    const selectionMessage = repliedToSelf && !message?.meta?.repliedToSelf
+      ? {
+          ...message,
+          meta: {
+            ...(message?.meta || {}),
+            repliedToSelf: true,
+            quotedSenderName: 'EMMA',
+            quotedText: effectiveQuotedText
+          }
+        }
+      : message;
+
     let selection;
     try {
       selection = await selector.select({
-        message,
+        message: selectionMessage,
         transcriptContent,
         senderNumber,
         senderName,
@@ -346,7 +391,12 @@ export async function createApp({ home, agentRoot = null, publicDir = resolve('p
         autoTaskAck: shouldAutoAck,
         initialSent,
         isTagged: Boolean(selection.isTagged),
-        screeningContext: selection.actionIntent || null,
+        screeningContext: selection.actionIntent
+          ? {
+              ...selection.actionIntent,
+              ...(repliedToSelf ? { inboundQuotedSelf: true, quotedSelfText: String(effectiveQuotedText).slice(0, 300) } : {})
+            }
+          : (repliedToSelf ? { inboundQuotedSelf: true, quotedSelfText: String(effectiveQuotedText).slice(0, 300) } : null),
         onOutboundAction: targetJid => {
           if (targetJid) selector.noteReplySent(targetJid);
         },
