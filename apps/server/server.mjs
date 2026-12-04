@@ -457,9 +457,10 @@ export async function createApp({ home, agentRoot = null, publicDir = resolve('p
         screeningContext: selection.actionIntent
           ? {
               ...selection.actionIntent,
+              acceptedInbound: allowAcceptedInbound,
               ...(repliedToSelf ? { inboundQuotedSelf: true, quotedSelfText: String(effectiveQuotedText).slice(0, 300) } : {})
             }
-          : (repliedToSelf ? { inboundQuotedSelf: true, quotedSelfText: String(effectiveQuotedText).slice(0, 300) } : null),
+          : { acceptedInbound: allowAcceptedInbound, ...(repliedToSelf ? { inboundQuotedSelf: true, quotedSelfText: String(effectiveQuotedText).slice(0, 300) } : {}) },
         onOutboundAction: (targetJid, actionResult) => {
           if (targetJid) selector.noteReplySent(targetJid);
           if (targetJid === message.chatId) {

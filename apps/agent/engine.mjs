@@ -2659,8 +2659,9 @@ Return strictly ONE JSON object:
     const chatAccess = validateChatAccess(this.store.getSetting('whatsapp.chatAccess') || DEFAULT_CHAT_ACCESS);
     const tools = toolsFor(task.actorRole, { nonOwnerTools: chatAccess.nonOwnerTools });
     const ownerPolicyTask = ['owner', 'local-owner'].includes(task.actorRole) && screeningContext?.reason === 'owner_chat_policy_instruction';
+    const acceptedInboundTask = screeningContext?.acceptedInbound === true;
     const enforceCurrentGroupPolicy = () => {
-      if (!String(task.conversationId || '').toLowerCase().endsWith('@g.us') || ownerPolicyTask) return;
+      if (!String(task.conversationId || '').toLowerCase().endsWith('@g.us') || ownerPolicyTask || acceptedInboundTask) return;
       const currentPolicy = validateChatAccess(this.store.getSetting('whatsapp.chatAccess') || DEFAULT_CHAT_ACCESS);
       const groupJid = normalizeGroupJid(task.conversationId) || task.conversationId;
       if (currentPolicy.blockedGroupJids.includes(groupJid)) throw new AgentError('GROUP_POLICY_CHANGED', 'The group is now blocked by the owner policy; EMMA stopped this task before taking another action.');
