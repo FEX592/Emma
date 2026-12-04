@@ -3,7 +3,7 @@ import { readdir, readFile, stat, lstat, mkdir, writeFile, rename, realpath } fr
 import { readFileSync, readdirSync } from 'node:fs';
 import { spawn } from 'node:child_process';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
-import { DEFAULT_CHAT_ACCESS, validateChatAccess } from '../server/lib/settings.mjs';
+import { DEFAULT_CHAT_ACCESS, normalizeGroupJid, validateChatAccess } from '../server/lib/settings.mjs';
 import {
   EMMA_CORE_TOOLS,
   TOOL_ALIASES,
@@ -2655,6 +2655,17 @@ Return strictly ONE JSON object:
     const task = this.store.getTask(taskId); if (!task) throw new AgentError('TASK_NOT_FOUND', 'Task not found.');
     const chatAccess = validateChatAccess(this.store.getSetting('whatsapp.chatAccess') || DEFAULT_CHAT_ACCESS);
     const tools = toolsFor(task.actorRole, { nonOwnerTools: chatAccess.nonOwnerTools });
+    const ownerPolicyTask = ['owner', 'local-owner'].includes(task.actorRole) && screeningContext?.reason === 'owner_chat_policy_instruction';
+    const enforceCurrentGroupPolicy = () => {
+      if (!String(task.conversationId || '').toLowerCase().endsWith('@g.us') || ownerPolicyTask) return;
+      const currentPolicy = validateChatAccess(this.store.getSetting('whatsapp.chatAccess') || DEFAULT_CHAT_ACCESS);
+      const groupJid = normalizeGroupJid(task.conversationId) || task.conversationId;
+      if (currentPolicy.blockedGroupJids.includes(groupJid)) throw new AgentError('GROUP_POLICY_CHANGED', 'The group is now blocked by the owner policy; EMMA stopped this task before taking another action.');
+      if (currentPolicy.groupPolicy === 'disabled') throw new AgentError('GROUP_POLICY_CHANGED', 'Group messaging is now disabled by the owner policy; EMMA stopped this task before taking another action.');
+      if (currentPolicy.groupPolicy === 'allowlist' && !currentPolicy.groupJids.includes(groupJid)) throw new AgentError('GROUP_POLICY_CHANGED', 'This group is no longer on the owner allowlist; EMMA stopped this task before taking another action.');
+      if (this.store.getChatPriority?.(task.conversationId)?.priority === 'muted') throw new AgentError('GROUP_POLICY_CHANGED', 'This group is now muted by the owner policy; EMMA stopped this task before taking another action.');
+    };
+    enforceCurrentGroupPolicy();
     const fail = error => {
       const normalized = normalizeError(error);
       this.logger?.error?.('TASK', `Task ${taskId.slice(0, 8)} failed`, { code: normalized.code, message: normalized.message });
@@ -2773,6 +2784,7 @@ Return strictly ONE JSON object:
       return null;
     };
     const executeToolCall = async (call, step, stepId) => {
+      enforceCurrentGroupPolicy();
       const signature = `${call.tool}:${safeJson(call.arguments)}`;
       repeated = signature === lastSignature ? repeated + 1 : 1; lastSignature = signature;
       if (repeated >= MAX_REPEATED_ACTIONS) throw fail(new AgentError('AGENT_LOOP_STUCK', `The same ${call.tool} call was repeated ${repeated} times without progress.`));
@@ -2967,6 +2979,7 @@ Return strictly ONE JSON object:
         return completeSilently(proposal.intent || 'model_no_reply');
       }
       if (proposal.type === 'final' || proposal.type === 'clarification') {
+        enforceCurrentGroupPolicy();
         if (isRedundantOutboundMeta(proposal.text, sentToCurrentChat)) {
           return completeSilently('suppressed_redundant_meta');
         }
@@ -3062,6 +3075,7 @@ Return strictly ONE JSON object:
         return this.store.getTask(taskId);
       }
       if (proposal.type === 'progress') {
+        enforceCurrentGroupPolicy();
         const progressGuard = guardOutboundText(proposal.text);
         if (!progressGuard.ok || isDeferredActionPromise(progressGuard.text) && detectLeakedInternalOutput(proposal.text).leaked) {
           this.store.addTaskTrace({ taskId, stepId, event: 'progress.suppressed_leak', details: { reason: progressGuard.reason || 'leak' } });

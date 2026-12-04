@@ -1,4 +1,4 @@
-import { DEFAULT_CHAT_ACCESS, validateChatAccess } from '../server/lib/settings.mjs';
+import { DEFAULT_CHAT_ACCESS, normalizeGroupJid, validateChatAccess } from '../server/lib/settings.mjs';
 
 export function phoneNumberFromJid(jid) {
   if (typeof jid !== 'string') return null;
@@ -37,8 +37,9 @@ export function evaluateChatAccess({ senderNumber, chatId, text = '', ownerNumbe
   const normalizedPolicy = validateChatAccess(policy || DEFAULT_CHAT_ACCESS);
   const isOwner = Boolean(senderNumber && ownerNumbers.includes(senderNumber));
   const isGroup = isGroupJid(chatId);
+  const policyChatId = normalizeGroupJid(chatId) || chatId;
   if (isOwner) {
-    if (isGroup && normalizedPolicy.blockedGroupJids.includes(chatId) && !isAccessPolicyRequest(text)) {
+    if (isGroup && normalizedPolicy.blockedGroupJids.includes(policyChatId) && !isAccessPolicyRequest(text)) {
       return { allowed: false, isOwner: true, role: 'owner', reason: 'group_muted' };
     }
     return { allowed: true, isOwner: true, role: 'owner', reason: 'owner' };
@@ -47,9 +48,9 @@ export function evaluateChatAccess({ senderNumber, chatId, text = '', ownerNumbe
     return { allowed: false, isOwner: false, role: 'none', reason: 'blocked_number' };
   }
   if (isGroup) {
-    if (normalizedPolicy.blockedGroupJids.includes(chatId)) return { allowed: false, isOwner: false, role: 'none', reason: 'group_muted' };
+    if (normalizedPolicy.blockedGroupJids.includes(policyChatId)) return { allowed: false, isOwner: false, role: 'none', reason: 'group_muted' };
     if (normalizedPolicy.groupPolicy === 'disabled') return { allowed: false, isOwner: false, role: 'none', reason: 'groups_disabled' };
-    if (normalizedPolicy.groupPolicy === 'allowlist' && !normalizedPolicy.groupJids.includes(chatId)) {
+    if (normalizedPolicy.groupPolicy === 'allowlist' && !normalizedPolicy.groupJids.includes(policyChatId)) {
       return { allowed: false, isOwner: false, role: 'none', reason: 'group_not_allowed' };
     }
     return { allowed: true, isOwner: false, role: 'participant', reason: 'group_allowed' };

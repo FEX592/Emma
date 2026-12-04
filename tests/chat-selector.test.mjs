@@ -11,6 +11,13 @@ test('evaluateChatAccess enforces owner allowlist, muted groups, and DM/group po
   assert.equal(evaluateChatAccess({ senderNumber: '15557654321', chatId: '15557654321@s.whatsapp.net', ownerNumbers: ['15551234567'], policy: { ...DEFAULT_CHAT_ACCESS, dmPolicy: 'owners_only' } }).reason, 'owners_only');
 });
 
+test('group policy comparisons canonicalize group-domain casing', () => {
+  const group = '120363025246125486@g.us';
+  const policy = { ...DEFAULT_CHAT_ACCESS, groupPolicy: 'allowlist', groupJids: ['120363025246125486@G.US'] };
+  assert.equal(evaluateChatAccess({ senderNumber: '15557654321', chatId: '120363025246125486@G.US', ownerNumbers: ['15551234567'], policy }).allowed, true);
+  assert.equal(evaluateChatAccess({ senderNumber: '15557654321', chatId: group, ownerNumbers: ['15551234567'], policy: { ...DEFAULT_CHAT_ACCESS, blockedGroupJids: ['120363025246125486@G.US'] } }).reason, 'group_muted');
+});
+
 test('ChatSelector checks DMs and tagged group messages directly while reading ambient groups randomly', async () => {
   let clock = 100_000;
   const rolls = [0.9, 0.1, 0.1, 0.8];

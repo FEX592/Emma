@@ -1,5 +1,5 @@
 import { CronExpressionParser } from 'cron-parser';
-import { DEFAULT_CHAT_ACCESS, validateChatAccess } from './settings.mjs';
+import { DEFAULT_CHAT_ACCESS, normalizeGroupJid, validateChatAccess } from './settings.mjs';
 import { isGroupJid, phoneNumberFromJid } from '../../agent/chat-selector.mjs';
 
 const MAX_GOAL_LENGTH = 4000;
@@ -175,9 +175,10 @@ export class ScheduledTaskService {
     const policy = validateChatAccess(this.store.getSetting('whatsapp.chatAccess') || DEFAULT_CHAT_ACCESS);
     if (this.store.getChatPriority?.(chatId)?.priority === 'muted') return { allowed: false, reason: 'chat_muted' };
     if (isGroupJid(chatId)) {
-      if (policy.blockedGroupJids.includes(chatId)) return { allowed: false, reason: 'group_blocked' };
+      const policyChatId = normalizeGroupJid(chatId) || chatId;
+      if (policy.blockedGroupJids.includes(policyChatId)) return { allowed: false, reason: 'group_blocked' };
       if (policy.groupPolicy === 'disabled') return { allowed: false, reason: 'groups_disabled' };
-      if (policy.groupPolicy === 'allowlist' && !policy.groupJids.includes(chatId)) return { allowed: false, reason: 'group_not_allowed' };
+      if (policy.groupPolicy === 'allowlist' && !policy.groupJids.includes(policyChatId)) return { allowed: false, reason: 'group_not_allowed' };
       return { allowed: true, reason: 'group_allowed' };
     }
     const number = phoneNumberFromJid(chatId);

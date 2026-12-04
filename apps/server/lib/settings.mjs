@@ -71,9 +71,14 @@ function normalizeGroupList(input, fieldName) {
     const value = typeof raw === 'string' ? raw.trim() : '';
     if (!value) continue;
     if (!/^[^@\s]+@g\.us$/i.test(value)) throw new TypeError(`Invalid group JID in ${fieldName}.`);
-    out.push(value);
+    out.push(normalizeGroupJid(value));
   }
   return [...new Set(out)];
+}
+
+export function normalizeGroupJid(value) {
+  const text = String(value || '').trim();
+  return /^[^@\s]+@g\.us$/i.test(text) ? `${text.slice(0, text.indexOf('@'))}@g.us` : null;
 }
 
 export function validateChatAccess(input = {}) {
@@ -97,4 +102,3 @@ export function validateChatAccess(input = {}) {
     nonOwnerTools
   };
 }
-

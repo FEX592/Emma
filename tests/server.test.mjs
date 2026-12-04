@@ -349,7 +349,7 @@ test('an in-flight reply is sent even if the owner list changes during generatio
   assert.equal(app.store.listDiagnostics().some(event => event.code === 'WHATSAPP_REPLY_WITHHELD'), false);
 });
 
-test('an in-flight group reply is sent after group policy changes', async t => {
+test('an in-flight group reply is withheld after group policy changes', async t => {
   let finishModel;
   let markStarted;
   const started = new Promise(resolve => { markStarted = resolve; });
@@ -364,8 +364,8 @@ test('an in-flight group reply is sent after group policy changes', async t => {
   app.store.setSetting('whatsapp.chatAccess', { dmPolicy: 'all', groupPolicy: 'allowlist', nonOwnerTools: 'chat', directNumbers: [], blockedNumbers: [], groupJids: [], blockedGroupJids: [] });
   finishModel({ type: 'final', text: 'Completed group reply.' });
   await inbound;
-  assert.deepEqual(adapter.sent, [{ chatId: group, text: 'Completed group reply.' }]);
-  assert.equal(app.store.listDiagnostics().some(event => event.code === 'WHATSAPP_REPLY_WITHHELD'), false);
+  assert.deepEqual(adapter.sent, []);
+  assert.equal(app.store.listDiagnostics().some(event => event.code === 'WHATSAPP_REPLY_WITHHELD'), true);
 });
 
 test('provider failures create a safe diagnostic visible to the local dashboard', async t => {

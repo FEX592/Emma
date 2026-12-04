@@ -8,7 +8,7 @@ import { runWithNaturalTyping } from '../gateway/anti-ban.mjs';
 import { Store } from './lib/store.mjs';
 import { createLogger } from './lib/logger.mjs';
 import { redact, safeError, newSessionSecret, cookieValue, constantTimeEqual } from './lib/security.mjs';
-import { recoverStoredSettings, validateSettings, DEFAULT_CHAT_ACCESS, validateChatAccess } from './lib/settings.mjs';
+import { recoverStoredSettings, validateSettings, DEFAULT_CHAT_ACCESS, normalizeGroupJid, validateChatAccess } from './lib/settings.mjs';
 import { SECRET_KEYS, secretStatuses, setSecret, unsetSecret } from './lib/env.mjs';
 import { AgentRuntime } from '../agent/engine.mjs';
 import { guardOutboundText } from '../agent/outbound-guard.mjs';
@@ -135,10 +135,29 @@ export async function createApp({ home, agentRoot = null, publicDir = resolve('p
   const selector = chatSelector || new ChatSelector({ appLogger, store });
   let agent;
   const activeRepliesByChat = new Map();
+  const currentGroupReplyAllowed = chatId => {
+    if (!isGroupJid(chatId)) return { allowed: true, reason: 'not_group' };
+    const policy = chatAccessPolicy(store);
+    const groupJid = normalizeGroupJid(chatId) || chatId;
+    if (policy.blockedGroupJids.includes(groupJid)) return { allowed: false, reason: 'group_blocked' };
+    if (policy.groupPolicy === 'disabled') return { allowed: false, reason: 'groups_disabled' };
+    if (policy.groupPolicy === 'allowlist' && !policy.groupJids.includes(groupJid)) return { allowed: false, reason: 'group_not_allowed' };
+    if (store.getChatPriority?.(chatId)?.priority === 'muted') return { allowed: false, reason: 'chat_muted' };
+    return { allowed: true, reason: 'group_allowed' };
+  };
   const sendSafeReply = async (chatId, text, correlationId, optionsOrMentions = []) => {
     const activeCount = activeRepliesByChat.get(chatId) || 0;
     activeRepliesByChat.set(chatId, activeCount + 1);
     try {
+      const opts = Array.isArray(optionsOrMentions)
+        ? { mentions: optionsOrMentions, quotedMessageId: null }
+        : (optionsOrMentions && typeof optionsOrMentions === 'object' ? optionsOrMentions : {});
+      const destination = currentGroupReplyAllowed(chatId);
+      if (!destination.allowed && !opts.allowOwnerPolicyChange) {
+        appLogger.route('Withheld outbound group reply after policy changed', { chat: chatId, reason: destination.reason });
+        store.diagnostic({ level: 'warn', code: 'WHATSAPP_REPLY_WITHHELD', summary: 'The outbound group reply was withheld because the current owner group policy no longer allows this destination.', correlationId, details: { reason: destination.reason } });
+        return { ok: false, messageId: null, text: '', quotedMessageId: null, withheld: true };
+      }
       const guarded = guardOutboundText(String(text || ''));
       if (!guarded.ok) {
         appLogger.warn('WA_OUT', 'Blocked leaked internal output before sending to WhatsApp', { reason: guarded.reason, chat: chatId });
@@ -146,9 +165,6 @@ export async function createApp({ home, agentRoot = null, publicDir = resolve('p
         return { ok: false, messageId: null, text: '', quotedMessageId: null };
       }
       const cleanText = guarded.text;
-      const opts = Array.isArray(optionsOrMentions)
-        ? { mentions: optionsOrMentions, quotedMessageId: null }
-        : (optionsOrMentions && typeof optionsOrMentions === 'object' ? optionsOrMentions : {});
       const mentions = Array.isArray(opts.mentions) ? opts.mentions : [];
       const quotedMessageId = typeof opts.quotedMessageId === 'string' && opts.quotedMessageId.trim() ? opts.quotedMessageId.trim() : null;
       const dedupeKey = typeof opts.dedupeKey === 'string' && opts.dedupeKey.trim() ? opts.dedupeKey.trim() : null;
@@ -348,7 +364,13 @@ export async function createApp({ home, agentRoot = null, publicDir = resolve('p
     if (!selection?.engage) return;
 
     const quietAction = Boolean(selection.actionIntent?.quietAction);
+    const allowOwnerPolicyChange = Boolean(auth.isOwner && selection.actionIntent?.reason === 'owner_chat_policy_instruction');
 
+    if (!quietAction && !allowOwnerPolicyChange && !currentGroupReplyAllowed(message.chatId).allowed) {
+      appLogger.route('Withheld task because group policy changed before typing started', { chat: message.chatId });
+      store.diagnostic({ level: 'warn', code: 'WHATSAPP_REPLY_WITHHELD', summary: 'The task was stopped because the current owner group policy no longer allows this destination.', correlationId: message?.messageId });
+      return;
+    }
     if (!quietAction) {
       try { await selectedAdapter.sendTyping?.(message.chatId, 'composing'); }
       catch { store.diagnostic({ level: 'warn', code: 'WHATSAPP_TYPING_FAILED', summary: 'The agent could not start the WhatsApp typing indicator.', correlationId: message.messageId }); }
@@ -356,7 +378,7 @@ export async function createApp({ home, agentRoot = null, publicDir = resolve('p
 
     const typingKeepalive = !quietAction && typeof selectedAdapter.sendTyping === 'function'
       ? setInterval(() => {
-          if (shuttingDown || activeRepliesByChat.has(message.chatId)) return;
+          if (shuttingDown || activeRepliesByChat.has(message.chatId) || !currentGroupReplyAllowed(message.chatId).allowed) return;
           Promise.resolve(selectedAdapter.sendTyping(message.chatId, 'composing')).catch(() => {});
         }, 9_000)
       : null;
@@ -394,7 +416,8 @@ export async function createApp({ home, agentRoot = null, publicDir = resolve('p
           quotedMessageId: message.messageId || null,
           dedupeKey: `${message.chatId}:${message.messageId}:screening-ack`,
           inboundMessageId: message.messageId,
-          kind: 'ack'
+          kind: 'ack',
+          allowOwnerPolicyChange
         });
         if (ackRes?.ok) {
           recordSentMessage(ackRes.text || screeningAck, ackRes.messageId || null);
@@ -450,7 +473,8 @@ export async function createApp({ home, agentRoot = null, publicDir = resolve('p
             dedupeKey: `${message.chatId}:${message.messageId}:task-ack`,
             inboundMessageId: message.messageId,
             taskId,
-            kind: 'ack'
+            kind: 'ack',
+            allowOwnerPolicyChange
           });
           if (ackRes?.ok) recordSentMessage(ackRes.text || ackText, ackRes.messageId || null);
           return ackRes;
@@ -468,7 +492,8 @@ export async function createApp({ home, agentRoot = null, publicDir = resolve('p
             dedupeKey: `${message.chatId}:${message.messageId}:progress`,
             inboundMessageId: message.messageId,
             taskId,
-            kind: 'progress'
+            kind: 'progress',
+            allowOwnerPolicyChange
           });
           if (progressRes?.ok) recordSentMessage(progressRes.text || formatted, progressRes.messageId || null);
           return progressRes;
@@ -525,7 +550,8 @@ export async function createApp({ home, agentRoot = null, publicDir = resolve('p
             dedupeKey: `${message.chatId}:${message.messageId}:final`,
             inboundMessageId: message.messageId,
             taskId: task.id,
-            kind: 'final'
+            kind: 'final',
+            allowOwnerPolicyChange
           });
           if (primaryRes?.ok) {
             recordSentMessage(current.result, primaryRes.messageId || null);
@@ -542,7 +568,8 @@ export async function createApp({ home, agentRoot = null, publicDir = resolve('p
             dedupeKey: `${message.chatId}:${message.messageId}:followup:${followUpIndex}`,
             inboundMessageId: message.messageId,
             taskId: task.id,
-            kind: 'followup'
+            kind: 'followup',
+            allowOwnerPolicyChange
           });
           if (extraRes?.ok) {
             recordSentMessage(extra.text, extraRes.messageId || null);
@@ -565,7 +592,8 @@ export async function createApp({ home, agentRoot = null, publicDir = resolve('p
           dedupeKey: `${message.chatId}:${message.messageId}:failure`,
           inboundMessageId: message.messageId,
           taskId: task.id,
-          kind: 'failure'
+          kind: 'failure',
+          allowOwnerPolicyChange
         });
         store.updateInboundMessage?.({ conversationId: message.chatId, messageId: message.messageId, status: failureRes?.ok ? 'completed' : 'retryable', taskId: task.id, error: failureRes?.ok ? null : 'Failure reply was not delivered.' });
       }
