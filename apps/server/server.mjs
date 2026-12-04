@@ -1,6 +1,6 @@
 import { createServer as httpCreateServer } from 'node:http';
-import { readFile, stat } from 'node:fs/promises';
-import { extname, resolve, sep } from 'node:path';
+import { mkdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { extname, join, resolve, sep } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { PairingCoordinator } from '../gateway/pairing.mjs';
 import { BaileysAdapter } from '../gateway/baileys.mjs';
@@ -11,6 +11,7 @@ import { redact, safeError, newSessionSecret, cookieValue, constantTimeEqual } f
 import { recoverStoredSettings, validateSettings, DEFAULT_CHAT_ACCESS, normalizeGroupJid, validateChatAccess } from './lib/settings.mjs';
 import { SECRET_KEYS, secretStatuses, setSecret, unsetSecret } from './lib/env.mjs';
 import { AgentRuntime } from '../agent/engine.mjs';
+import { TTSProvider } from '../agent/tts.mjs';
 import { guardOutboundText } from '../agent/outbound-guard.mjs';
 import { ChatSelector, evaluateChatAccess, isGroupJid, phoneNumberFromJid } from '../agent/chat-selector.mjs';
 import { ScheduledTaskService } from './lib/scheduler.mjs';
@@ -212,6 +213,33 @@ export async function createApp({ home, agentRoot = null, publicDir = resolve('p
       const remaining = (activeRepliesByChat.get(chatId) || 1) - 1;
       if (remaining <= 0) activeRepliesByChat.delete(chatId);
       else activeRepliesByChat.set(chatId, remaining);
+    }
+  };
+  const sendSafeVoiceReply = async (chatId, speechText, emotion, correlationId, options = {}) => {
+    const destination = currentGroupReplyAllowed(chatId);
+    if (!destination.allowed && !options.allowOwnerPolicyChange && !options.allowAcceptedInbound) return { ok: false, withheld: true };
+    if (!agent?.settings?.voiceEnabled || !selectedAdapter?.executeOperation) return { ok: false, fallbackText: true };
+    let filePath = null;
+    const dedupeKey = options.dedupeKey || null;
+    try {
+      const generated = await new TTSProvider({ settings: agent.settings }).synthesize({ text: speechText, emotion });
+      const directory = join(actualHome, 'media', 'outbound');
+      await mkdir(directory, { recursive: true, mode: 0o700 });
+      filePath = join(directory, `voice-${randomUUID()}.ogg`);
+      await writeFile(filePath, generated.audio, { mode: 0o600, flag: 'wx' });
+      if (dedupeKey) {
+        const claim = store.claimOutbound?.({ dedupeKey, conversationId: chatId, inboundMessageId: options.inboundMessageId || null, taskId: options.taskId || correlationId || null, kind: 'voice' });
+        if (claim && !claim.claimed) return { ok: false, duplicate: true };
+      }
+      const sent = await selectedAdapter.executeOperation({ operation: 'send_media', jid: chatId, mediaType: 'audio', path: filePath, ptt: true, mimetype: generated.mimetype, quotedMessageId: options.quotedMessageId || undefined, fromMe: Boolean(options.fromMe) });
+      store.finishOutbound?.({ dedupeKey, status: 'sent', sentMessageId: sent?.messageId || null });
+      return { ok: true, messageId: sent?.messageId || null };
+    } catch (error) {
+      store.finishOutbound?.({ dedupeKey, status: 'retryable', error: error?.message || 'TTS failed' });
+      appLogger.warn('TTS', 'Voice note could not be delivered; clean text fallback will be used', { code: error.code || 'TTS_FAILED' });
+      return { ok: false, fallbackText: true };
+    } finally {
+      if (filePath) await rm(filePath, { force: true }).catch(() => {});
     }
   };
   const chatQueues = new Map();
@@ -552,21 +580,37 @@ export async function createApp({ home, agentRoot = null, publicDir = resolve('p
           .filter(Boolean);
         const currentNorm = String(current.result || '').trim().toLowerCase().replace(/\s+/g, ' ');
         if (currentNorm && !alreadySentFinalNorm.includes(currentNorm)) {
-          const primaryRes = await sendSafeReply(message.chatId, current.result, task.id, {
-            mentions: replyOpts.mentions || [],
-            quotedMessageId: primaryQuote.quotedMessageId,
-            fromMe: primaryQuote.fromMe,
-            dedupeKey: `${message.chatId}:${message.messageId}:final`,
-            inboundMessageId: message.messageId,
-            taskId: task.id,
-            kind: 'final',
-            allowOwnerPolicyChange,
-            allowAcceptedInbound
-          });
-          if (primaryRes?.ok) {
-            recordSentMessage(current.result, primaryRes.messageId || null);
-          } else {
-            deliveryFailed = true;
+          let voiceSent = false;
+          let voiceFallback = false;
+          if (replyOpts.delivery === 'voice') {
+            const voiceRes = await sendSafeVoiceReply(message.chatId, replyOpts.speechText || current.result, replyOpts.emotion, task.id, {
+              quotedMessageId: primaryQuote.quotedMessageId,
+              fromMe: primaryQuote.fromMe,
+              dedupeKey: `${message.chatId}:${message.messageId}:final:voice`,
+              inboundMessageId: message.messageId,
+              taskId: task.id,
+              allowOwnerPolicyChange,
+              allowAcceptedInbound
+            });
+            voiceSent = Boolean(voiceRes?.ok);
+            voiceFallback = Boolean(voiceRes?.fallbackText);
+            if (voiceSent) recordSentMessage(current.result, voiceRes.messageId || null);
+            else if (!voiceFallback && !voiceRes?.duplicate) deliveryFailed = true;
+          }
+          if (!voiceSent && (replyOpts.delivery !== 'voice' || voiceFallback)) {
+            const primaryRes = await sendSafeReply(message.chatId, current.result, task.id, {
+              mentions: replyOpts.mentions || [],
+              quotedMessageId: primaryQuote.quotedMessageId,
+              fromMe: primaryQuote.fromMe,
+              dedupeKey: `${message.chatId}:${message.messageId}:final`,
+              inboundMessageId: message.messageId,
+              taskId: task.id,
+              kind: 'final',
+              allowOwnerPolicyChange,
+              allowAcceptedInbound
+            });
+            if (primaryRes?.ok) recordSentMessage(current.result, primaryRes.messageId || null);
+            else deliveryFailed = true;
           }
         }
         for (const [followUpIndex, extra] of followUps.entries()) {

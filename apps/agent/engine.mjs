@@ -654,6 +654,12 @@ export function validateProposal(rawValue, taskId, stepId, availableTools = TOOL
     }
     if (!text) throw new AgentError('MODEL_PROPOSAL_INVALID', 'Response text is required.');
     proposal.text = text;
+    if (value.delivery === 'voice') proposal.delivery = 'voice';
+    if (typeof value.speechText === 'string' && value.speechText.trim()) proposal.speechText = value.speechText.trim().slice(0, 2000);
+    if (value.voice && typeof value.voice === 'object' && !Array.isArray(value.voice)) {
+      const emotion = String(value.voice.emotion || 'Neutral');
+      if (/^(Angry|Calm|Fearful|Happy|Neutral|Sad|PleasantSurprised)$/i.test(emotion)) proposal.emotion = emotion;
+    }
     if (Array.isArray(value.mentions) && value.mentions.length) {
       proposal.mentions = value.mentions.filter(item => typeof item === 'string' && item.trim()).map(item => item.trim()).slice(0, 20);
     }
@@ -2924,6 +2930,9 @@ Return strictly ONE JSON object:
       const userPromptMsg = { role: 'user', content: promptForTask(task, context, tools) };
       if (context.attachments.length > 0) userPromptMsg.attachments = context.attachments;
       const messages = [{ role: 'system', content: runtimeSystemPrompt(this.workspace, tools) }, userPromptMsg];
+      messages[0].content += this.settings?.voiceEnabled
+        ? '\n\n## Voice reply option\nYou may choose either text or a voice note for each final reply. Choose voice only when it suits the moment; otherwise choose text. For voice, return JSON fields {"delivery":"voice","text":"clean user-facing WhatsApp text","speechText":"plain words intended for synthesis","voice":{"emotion":"Neutral|Calm|Happy|Sad|Angry|Fearful|PleasantSurprised"}}. Keep text fully free of speech markup, style names, and emotion tags. speechText is sent ONLY to the TTS provider, never displayed or sent as WhatsApp text. Do not invent inline tags; voice emotion is metadata and the configured provider uses only styles it advertises.'
+        : '\n\nVoice replies are disabled. Always return a normal text final response.';
       let raw; let repairCause = null;
       try { raw = await this.provider.complete(messages, tools); }
       catch (error) {
@@ -3052,7 +3061,15 @@ Return strictly ONE JSON object:
         if (!text.trim()) return completeSilently('empty_after_scrub');
         if (candidateMentions.length) this.taskMentions.set(taskId, candidateMentions);
         else this.taskMentions.delete(taskId);
-        this.taskReplyOptions.set(taskId, { mentions: candidateMentions, quotedMessageId: candidateQuoted });
+        this.taskReplyOptions.set(taskId, {
+          mentions: candidateMentions,
+          quotedMessageId: candidateQuoted,
+          ...(proposal.delivery === 'voice' && this.settings?.voiceEnabled ? {
+            delivery: 'voice',
+            speechText: typeof proposal.speechText === 'string' ? proposal.speechText : text,
+            emotion: proposal.emotion || 'Neutral'
+          } : {})
+        });
         const cleanFollowUps = [];
         for (const item of Array.isArray(proposal.followUps) ? proposal.followUps : []) {
           const itemGuard = guardOutboundText(item.text);
@@ -3125,5 +3142,3 @@ Return strictly ONE JSON object:
     }
   }
 }
-
-export { TOOL_DEFINITIONS };

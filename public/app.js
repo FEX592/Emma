@@ -240,6 +240,9 @@ function updateEndpointField() {
   $('#endpoint-help').textContent = isCustom ? 'Required · base URLs ending in /v1 are completed automatically · key: CUSTOM_API_KEY' : 'Optional · no credentials in URL';
   form.elements.endpoint.required = isCustom;
   form.elements.endpoint.placeholder = isCustom ? 'https://integrate.api.nvidia.com/v1' : 'https://api.example.com/v1';
+  const nvidiaTts = form.elements.ttsProvider.value === 'nvidia-nim';
+  form.elements.ttsEndpoint.placeholder = nvidiaTts ? 'http://localhost:9000 or https://<host>:9000' : 'https://api.openai.com/v1';
+  form.elements.ttsModel.disabled = nvidiaTts;
 }
 
 function updateModelPreview() {
@@ -251,7 +254,8 @@ async function refreshSettings() {
   try {
     const data = await api('/api/settings');
     const form = $('#settings-form');
-    for (const key of ['provider', 'model', 'endpoint', 'requestTimeoutMs', 'maxRetries']) form.elements[key].value = data[key];
+    for (const key of ['provider', 'model', 'endpoint', 'requestTimeoutMs', 'maxRetries', 'ttsProvider', 'ttsModel', 'ttsEndpoint', 'ttsVoice', 'ttsLanguage']) form.elements[key].value = data[key];
+    form.elements.voiceEnabled.checked = Boolean(data.voiceEnabled);
     updateEndpointField();
     updateModelPreview();
     $('#model-status').textContent = data.provider;
@@ -296,6 +300,18 @@ async function refreshSecrets() {
       option.value = entry.name;
       option.textContent = entry.name;
       select.append(option);
+    }
+    const ttsKey = secrets.find(entry => entry.name === 'TTS_API_KEY');
+    const ttsKeyStatus = $('#tts-key-status');
+    const ttsKeyRemove = $('#tts-key-remove');
+    if (ttsKey) {
+      ttsKeyStatus.textContent = ttsKey.configured ? 'Key configured' : 'No key saved';
+      ttsKeyStatus.classList.toggle('set', Boolean(ttsKey.configured));
+      ttsKeyRemove.hidden = !ttsKey.configured;
+    } else {
+      ttsKeyStatus.textContent = 'TTS key support unavailable — update/restart EMMA';
+      ttsKeyStatus.classList.remove('set');
+      ttsKeyRemove.hidden = true;
     }
   } catch (error) { say(error.message, true); }
 }
@@ -393,7 +409,7 @@ $('#settings-form').addEventListener('submit', event => {
   event.preventDefault();
   withAction(async () => {
     const form = event.currentTarget;
-    const payload = { provider: form.elements.provider.value, model: form.elements.model.value.trim(), endpoint: form.elements.endpoint.value.trim(), requestTimeoutMs: Number(form.elements.requestTimeoutMs.value), maxRetries: Number(form.elements.maxRetries.value) };
+    const payload = { provider: form.elements.provider.value, model: form.elements.model.value.trim(), endpoint: form.elements.endpoint.value.trim(), requestTimeoutMs: Number(form.elements.requestTimeoutMs.value), maxRetries: Number(form.elements.maxRetries.value), voiceEnabled: form.elements.voiceEnabled.checked, ttsProvider: form.elements.ttsProvider.value, ttsModel: form.elements.ttsModel.value.trim() || 'tts-1', ttsEndpoint: form.elements.ttsEndpoint.value.trim(), ttsVoice: form.elements.ttsVoice.value.trim(), ttsLanguage: form.elements.ttsLanguage.value.trim() };
     await api('/api/settings', { method: 'PUT', body: JSON.stringify(payload) });
     $('#settings-message').textContent = 'Saved locally';
     await refreshSettings();
@@ -413,6 +429,26 @@ $('#secret-form').addEventListener('submit', event => {
     say('Key stored locally');
   });
 });
+$('#tts-key-form').addEventListener('submit', event => {
+  event.preventDefault();
+  const form = event.currentTarget;
+  withAction(async () => {
+    const value = form.elements.value.value;
+    await api('/api/env/TTS_API_KEY', { method: 'PUT', body: JSON.stringify({ value }) });
+    form.reset();
+    $('#tts-key-message').textContent = 'Saved securely; the value is never returned';
+    await refreshSecrets();
+    say('TTS provider key saved locally');
+  });
+});
+$('#tts-key-remove').addEventListener('click', () => {
+  if (!window.confirm('Remove TTS_API_KEY from EMMA? Voice providers that require authentication will stop working.')) return;
+  withAction(async () => {
+    await api('/api/env/TTS_API_KEY', { method: 'DELETE' });
+    await refreshSecrets();
+    say('TTS provider key removed');
+  });
+});
 $('#refresh-button').addEventListener('click', () => Promise.all([refreshStatus(), refreshSessions(), refreshAllowlist(), refreshSettings(), refreshSecrets(), refreshActivity()]));
 $('#activity-refresh').addEventListener('click', refreshActivity);
 $('#current-time').textContent = new Date().toLocaleDateString(undefined, { weekday: 'short', month: 'short', day: 'numeric' });
@@ -420,3 +456,4 @@ await Promise.all([refreshStatus(), refreshSessions(), refreshAllowlist(), refre
 setInterval(refreshStatus, 8000);
 setInterval(refreshSessions, 15000);
 setInterval(refreshActivity, 8000);
+$('#settings-form').elements.ttsProvider.addEventListener('change', updateEndpointField);

@@ -167,6 +167,11 @@ input::placeholder, textarea::placeholder { color: var(--faint); }
 .secret-footer { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 .security-footnote { margin-top: 16px; padding-top: 12px; border-top: 1px solid var(--line); color: var(--muted); font-size: 12px; }
 .security-footnote span { padding-right: 8px; color: var(--positive); }
+.tts-key-setup { display: grid; gap: 12px; margin-top: 22px; padding-top: 20px; border-top: 1px solid var(--line); }
+.tts-key-setup .panel-top { margin-bottom: 0; }
+.tts-key-setup h3 { margin: 0; font-size: 16px; font-weight: 500; }
+.tts-key-setup p { margin: 0; }
+.key-actions { display: flex; align-items: center; gap: 8px; }
 .activity-panel { margin-bottom: 20px; }
 .activity-panel .panel-top { margin-bottom: 16px; }
 .text-button { padding: 8px; border: 0; background: transparent; color: var(--secondary); font-size: 13px; }

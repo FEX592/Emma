@@ -547,7 +547,7 @@ export function detectLeakedInternalOutput(text) {
 }
 
 export function guardOutboundText(rawText) {
-  const stripped = stripPrivateReasoning(rawText);
+  const stripped = stripPrivateReasoning(rawText).replace(SPEECH_STYLE_MARKERS_RE, '').replace(/[ \t]{2,}/g, ' ').trim();
   if (!stripped) return { ok: false, text: '', reason: 'empty_after_strip' };
   const leak = detectLeakedInternalOutput(stripped);
   if (leak.leaked) {
@@ -555,3 +555,5 @@ export function guardOutboundText(rawText) {
   }
   return { ok: true, text: stripped, reason: null };
 }
+const SPEECH_STYLE_NAMES = '(?:emotion|style|prosody|neutral|calm|happy|sad|angry|fearful|pleasant[_ -]?surprised|whisper|shouting|excited|curious|empathetic)';
+const SPEECH_STYLE_MARKERS_RE = new RegExp(`(?:<\\/?${SPEECH_STYLE_NAMES}\\b[^>]*>|<\\|${SPEECH_STYLE_NAMES}\\|>|\\[\\/?${SPEECH_STYLE_NAMES}(?::[^\\]]+)?\\])`, 'gi');

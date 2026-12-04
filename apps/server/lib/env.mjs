@@ -2,7 +2,7 @@ import { readFile, writeFile, rename, chmod } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { mkdir } from 'node:fs/promises';
 
-export const SECRET_KEYS = ['ANTHROPIC_API_KEY', 'OPENAI_API_KEY', 'CUSTOM_API_KEY'];
+export const SECRET_KEYS = ['ANTHROPIC_API_KEY', 'OPENAI_API_KEY', 'CUSTOM_API_KEY', 'TTS_API_KEY'];
 
 function parseEnvValue(raw) {
   if (raw.startsWith('"') && raw.endsWith('"')) {

@@ -98,8 +98,23 @@
               <label class="wide"><span id="endpoint-label">API endpoint</span><span class="optional" id="endpoint-help">Optional · no credentials in URL</span><input name="endpoint" maxlength="512" type="url" placeholder="https://api.example.com/v1"></label>
               <label>Request timeout <span class="optional">1,000–120,000 ms</span><input name="requestTimeoutMs" type="number" min="1000" max="120000" step="1000"></label>
               <label>Retry limit <span class="optional">Transient errors only</span><input name="maxRetries" type="number" min="0" max="5" step="1"></label>
+              <div class="wide"><label class="check-label"><input name="voiceEnabled" type="checkbox"> Allow EMMA to choose voice notes</label><small class="field-help">Voice is optional per reply. Failed synthesis falls back to clean text.</small></div>
+              <label>TTS provider<select name="ttsProvider"><option value="openai-compatible">OpenAI-compatible speech</option><option value="nvidia-nim">NVIDIA Speech NIM (native)</option></select></label>
+              <label>TTS model<input name="ttsModel" maxlength="128" placeholder="tts-1"></label>
+              <label class="wide">TTS endpoint<input name="ttsEndpoint" maxlength="512" type="url" placeholder="https://api.openai.com/v1 or http://localhost:9000"></label>
+              <label>TTS voice<input name="ttsVoice" maxlength="128" placeholder="alloy or Magpie-Multilingual.EN-US.Aria"></label>
+              <label>Language<input name="ttsLanguage" maxlength="128" placeholder="en-US"></label>
+              <p class="field-help wide">NVIDIA uses its native multipart synthesis endpoint and live voice catalog. Emotional styles are used only when the running voice catalog advertises them. Voice output is converted to Opus for WhatsApp.</p>
               <div class="form-footer wide"><span id="settings-message" role="status"></span><button class="button primary" type="submit">Save settings <span aria-hidden="true">→</span></button></div>
             </form>
+            <section class="tts-key-setup" aria-labelledby="tts-key-heading">
+              <div class="panel-top"><div><div class="eyebrow">Text-to-speech credentials</div><h3 id="tts-key-heading">TTS provider API key</h3></div><span id="tts-key-status" class="secret-status">Checking…</span></div>
+              <p class="field-help">For OpenAI-compatible speech, enter the API key for that TTS service. For NVIDIA Speech NIM, enter a key only if your NIM endpoint requires authentication. This is stored as <code>TTS_API_KEY</code>, used only for voice requests, and never shown again.</p>
+              <form id="tts-key-form" class="secret-form">
+                <label for="tts-api-key">API key<input id="tts-api-key" name="value" type="password" autocomplete="new-password" minlength="1" maxlength="4096" required placeholder="Paste your TTS provider key"></label>
+                <div class="secret-footer"><span id="tts-key-message" role="status">Key is stored locally with restricted permissions.</span><div class="key-actions"><button class="button secondary" type="submit">Save TTS key</button><button class="text-button warn" id="tts-key-remove" type="button" hidden>Remove key</button></div></div>
+              </form>
+            </section>
           </article>
           <article class="panel secrets-panel"><div class="panel-top"><div><div class="eyebrow">Local environment</div><h2>Provider keys</h2></div><span class="lock-icon" aria-hidden="true">▣</span></div><p class="panel-intro">Only configured status is shown. Secret values are never returned to this page.</p><div id="secret-list" class="secret-list"></div><form id="secret-form" class="secret-form"><label>Set or replace a key<select name="name" id="secret-name"></select></label><label>Secret value<input name="value" type="password" autocomplete="new-password" minlength="1" maxlength="4096" required placeholder="Paste a provider key"></label><div class="secret-footer"><span id="secret-message" role="status">Saved to the local runtime directory.</span><button class="button secondary" type="submit">Save key</button></div></form><div class="security-footnote"><span>●</span> Not shown again after saving · file permissions 0600</div></article>
         </section>
