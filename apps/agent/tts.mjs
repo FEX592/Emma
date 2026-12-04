@@ -27,6 +27,24 @@ function safeEndpointForLog(rawUrl) {
   }
 }
 
+function normalizeBearerToken(raw) {
+  const value = String(raw || '').trim();
+  if (!value) return '';
+  return value.replace(/^Bearer\s+/i, '').trim();
+}
+
+function sanitizeSpeechForSynthesis(text) {
+  const base = String(text || '').trim();
+  if (!base) return '';
+  const cleaned = base
+    .replace(/[\uFE0F\u200D]/g, '')
+    .replace(/\p{Extended_Pictographic}/gu, '')
+    .replace(/[*_`~]+/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return cleaned || base;
+}
+
 function extractProviderErrorDetail(rawText) {
   const raw = String(rawText || '').trim();
   if (!raw) return '';
@@ -53,6 +71,36 @@ function endpointFor(settings, effectiveProvider = resolveEffectiveTtsProvider(s
   if (effectiveProvider === 'nvidia-nim' && url.pathname.endsWith('/v1')) return `${url.origin}${url.pathname}${suffix.slice(3)}`;
   if (effectiveProvider === 'openai-compatible' && url.pathname.endsWith('/v1')) return `${url.origin}${url.pathname}${suffix}`;
   return `${url.toString().replace(/\/$/, '')}${suffix}`;
+}
+
+function listVoicesEndpointFor(synthesizeUrl) {
+  const url = new URL(synthesizeUrl);
+  url.pathname = url.pathname.replace(/\/v1\/audio\/synthesize$/, '/v1/audio/list_voices');
+  return url.toString();
+}
+
+function pickVoiceFromCatalog(catalog, language = 'en-US') {
+  if (!catalog || typeof catalog !== 'object') return '';
+  const langNorm = String(language || 'en-US').trim().toLowerCase();
+  const langShort = langNorm.split('-')[0];
+  const collect = value => {
+    if (Array.isArray(value)) return value.filter(v => typeof v === 'string' && v.trim());
+    if (value && typeof value === 'object') {
+      const candidates = [];
+      for (const [k, v] of Object.entries(value)) {
+        if (k.toLowerCase() === langNorm || k.toLowerCase().startsWith(`${langShort}-`)) {
+          if (Array.isArray(v)) candidates.unshift(...v.filter(x => typeof x === 'string' && x.trim()));
+          else if (v && typeof v === 'object' && Array.isArray(v.voices)) candidates.unshift(...v.voices.filter(x => typeof x === 'string' && x.trim()));
+        } else {
+          candidates.push(...collect(v));
+        }
+      }
+      return candidates;
+    }
+    return [];
+  };
+  const candidates = collect(catalog.voices || catalog);
+  return candidates.find(v => v.toLowerCase().includes(langNorm)) || candidates.find(v => v.toLowerCase().includes(langShort)) || candidates[0] || '';
 }
 
 function wrapRawPcmAsWav(pcm, sampleRateHz = 44_100, channels = 1, bitsPerSample = 16) {
@@ -126,7 +174,7 @@ export class TTSProvider {
   async synthesize({ text } = {}) {
     const guarded = guardOutboundText(String(text || ''));
     if (!guarded.ok) throw Object.assign(new Error('Speech text was empty or contained blocked internal content.'), { code: 'TTS_TEXT_INVALID' });
-    const clean = guarded.text;
+    const clean = sanitizeSpeechForSynthesis(guarded.text);
     const settings = this.settings;
     if (!settings?.ttsEndpoint) throw Object.assign(new Error('TTS endpoint is not configured.'), { code: 'TTS_ENDPOINT_NOT_CONFIGURED' });
     const effectiveProvider = resolveEffectiveTtsProvider(settings);
@@ -136,40 +184,79 @@ export class TTSProvider {
     const timer = setTimeout(() => controller.abort(), settings.requestTimeoutMs || 30_000);
     timer.unref?.();
     try {
-      let response;
-      const headers = {};
-      if (this.env.TTS_API_KEY) headers.authorization = `Bearer ${this.env.TTS_API_KEY}`;
+      const apiKey = normalizeBearerToken(this.env.TTS_API_KEY)
+        || (effectiveProvider === 'nvidia-nim' ? normalizeBearerToken(this.env.NVIDIA_API_KEY) : '');
+      const authHeaders = apiKey ? { authorization: `Bearer ${apiKey}` } : {};
       const encoding = settings.ttsEncoding || 'LINEAR_PCM';
       const sampleRateHz = Number(settings.ttsSampleRateHz) || 44_100;
       const rawVoice = typeof settings.ttsVoice === 'string' ? settings.ttsVoice.trim() : '';
       const nvidiaVoice = rawVoice === 'alloy' ? '' : rawVoice;
-      try {
-        if (effectiveProvider === 'nvidia-nim') {
-          const form = new FormData();
-          form.set('text', clean.slice(0, 2000));
-          form.set('language', settings.ttsLanguage || 'en-US');
-          form.set('voice', nvidiaVoice);
-          form.set('encoding', encoding);
-          form.set('sample_rate_hz', String(sampleRateHz));
-          response = await this.fetch(url, { method: 'POST', headers, body: form, signal: controller.signal });
-        } else {
-          headers['content-type'] = 'application/json';
-          response = await this.fetch(url, {
+
+      const sendRequest = async voiceOverride => {
+        try {
+          if (effectiveProvider === 'nvidia-nim') {
+            const form = new FormData();
+            form.set('text', clean.slice(0, 2000));
+            form.set('language', settings.ttsLanguage || 'en-US');
+            form.set('voice', voiceOverride);
+            form.set('encoding', encoding);
+            form.set('sample_rate_hz', String(sampleRateHz));
+            return await this.fetch(url, { method: 'POST', headers: { ...authHeaders }, body: form, signal: controller.signal });
+          }
+          return await this.fetch(url, {
             method: 'POST',
-            headers,
+            headers: { ...authHeaders, 'content-type': 'application/json' },
             signal: controller.signal,
             body: JSON.stringify({ model: settings.ttsModel, input: clean, voice: rawVoice || 'alloy', response_format: 'wav' })
           });
+        } catch (err) {
+          if (err?.name === 'AbortError') throw err;
+          const detail = redact(String(err?.cause?.message || err?.message || 'Network request failed')).slice(0, 240);
+          throw Object.assign(new Error(`TTS request failed: ${detail}`), {
+            code: 'TTS_PROVIDER_FAILED',
+            detail,
+            endpoint,
+            provider: effectiveProvider
+          });
         }
-      } catch (err) {
-        if (err?.name === 'AbortError') throw err;
-        const detail = redact(String(err?.cause?.message || err?.message || 'Network request failed')).slice(0, 240);
-        throw Object.assign(new Error(`TTS request failed: ${detail}`), {
-          code: 'TTS_PROVIDER_FAILED',
-          detail,
-          endpoint,
-          provider: effectiveProvider
-        });
+      };
+
+      let response = await sendRequest(nvidiaVoice);
+
+      // Some NVIDIA NIM deployments (e.g. Magpie Multilingual) reject empty voice=""; recover via /v1/audio/list_voices once.
+      if (effectiveProvider === 'nvidia-nim' && !nvidiaVoice && (response.status === 400 || response.status === 422)) {
+        const firstErrText = await response.text?.().catch(() => '');
+        const firstDetail = extractProviderErrorDetail(firstErrText);
+        let fallbackVoice = '';
+        try {
+          const listRes = await this.fetch(listVoicesEndpointFor(url), { method: 'GET', headers: { ...authHeaders }, signal: controller.signal });
+          if (listRes?.ok) {
+            const catalog = await listRes.json().catch(() => null);
+            fallbackVoice = pickVoiceFromCatalog(catalog, settings.ttsLanguage || 'en-US');
+          }
+        } catch {}
+        if (!fallbackVoice && /voice/i.test(firstDetail)) {
+          fallbackVoice = 'Magpie-Multilingual.EN-US.Aria';
+        }
+        if (fallbackVoice) {
+          const retryResponse = await sendRequest(fallbackVoice);
+          if (retryResponse.ok || retryResponse.status === 202) {
+            response = retryResponse;
+          } else {
+            const retryErrText = await retryResponse.text?.().catch(() => '');
+            const retryDetail = extractProviderErrorDetail(retryErrText) || firstDetail;
+            const code = retryResponse.status === 401 || retryResponse.status === 403 ? 'TTS_AUTH_FAILED' : 'TTS_PROVIDER_FAILED';
+            throw Object.assign(
+              new Error(`TTS provider request failed (HTTP ${retryResponse.status})${retryDetail ? `: ${retryDetail}` : '.'}`),
+              { code, status: retryResponse.status, detail: retryDetail || `HTTP ${retryResponse.status}`, endpoint, provider: effectiveProvider }
+            );
+          }
+        } else {
+          throw Object.assign(
+            new Error(`TTS provider request failed (HTTP ${response.status})${firstDetail ? `: ${firstDetail}` : '.'}`),
+            { code: 'TTS_PROVIDER_FAILED', status: response.status, detail: firstDetail || `HTTP ${response.status}`, endpoint, provider: effectiveProvider }
+          );
+        }
       }
 
       // NVIDIA NVCF may respond 202 Accepted when cold-starting; poll status URL briefly.
@@ -180,7 +267,7 @@ export class TTSProvider {
         const location = response.headers?.get?.('location') || (reqId ? `https://api.nvcf.nvidia.com/v2/nvcf/pexec/status/${encodeURIComponent(reqId)}` : '');
         if (!location) break;
         await new Promise(resolve => setTimeout(resolve, 600));
-        response = await this.fetch(location, { method: 'GET', headers: this.env.TTS_API_KEY ? { authorization: `Bearer ${this.env.TTS_API_KEY}` } : {}, signal: controller.signal });
+        response = await this.fetch(location, { method: 'GET', headers: { ...authHeaders }, signal: controller.signal });
       }
 
       if (!response.ok) {

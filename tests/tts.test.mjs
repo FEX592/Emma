@@ -167,5 +167,29 @@ test('NVIDIA NIM clears OpenAI alloy default, auto-detects NVCF URLs, polls 202 
     () => offlineProvider.synthesize({ text: 'Hello' }),
     err => err.code === 'TTS_PROVIDER_FAILED' && /ENOTFOUND/.test(err.message)
   );
+
+  // 4. Strips emojis/markdown, supports NVIDIA_API_KEY + Bearer prefix trimming, and recovers from empty-voice 422 via list_voices.
+  const recoveryCalls = [];
+  const recoverProvider = new TTSProvider({
+    settings: { ...DEFAULT_SETTINGS, ttsProvider: 'nvidia-nim', ttsEndpoint: 'https://877104f7-e885-42b9-8de8-f6e4c6303969.invocation.api.nvcf.nvidia.com/v1/audio/synthesize', ttsVoice: '' },
+    env: { NVIDIA_API_KEY: 'Bearer nvapi-clean-key' },
+    fetchImpl: async (url, options) => {
+      recoveryCalls.push({ url: String(url), method: options.method, headers: options.headers, voice: options.body?.get?.('voice'), text: options.body?.get?.('text') });
+      if (String(url).endsWith('/v1/audio/list_voices')) {
+        return new Response(JSON.stringify({ 'en-US': { voices: ['Magpie-Multilingual.EN-US.Aria'] } }), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      if (options.body.get('voice') === '') {
+        return new Response(JSON.stringify({ detail: 'voice must not be empty' }), { status: 422 });
+      }
+      return new Response(wavSilence(44100), { status: 200 });
+    }
+  });
+  const recovered = await recoverProvider.synthesize({ text: 'Stop teasing me~ **seriously** 😏' });
+  assert.equal(recovered.audio.subarray(0, 4).toString(), 'OggS');
+  assert.equal(recoveryCalls.length, 3);
+  assert.equal(recoveryCalls[0].headers.authorization, 'Bearer nvapi-clean-key');
+  assert.equal(recoveryCalls[0].text, 'Stop teasing me seriously');
+  assert.equal(recoveryCalls[2].voice, 'Magpie-Multilingual.EN-US.Aria');
 });
+
 

@@ -440,10 +440,10 @@ function updateEndpointField() {
     : 'Use the OpenAI-compatible TTS service base URL, usually ending in /v1.';
 
   $('#tts-voice-label').textContent = nvidiaTts ? 'Voice (voice)' : 'TTS voice';
-  form.elements.ttsVoice.placeholder = nvidiaTts ? 'Leave blank for default or enter voice ID' : 'alloy';
+  form.elements.ttsVoice.placeholder = nvidiaTts ? 'Magpie-Multilingual.EN-US.Aria' : 'alloy';
   form.elements.ttsVoice.required = !nvidiaTts;
   $('#tts-voice-help').textContent = nvidiaTts
-    ? 'Sent directly as multipart field -F "voice=..." (empty allowed if using service default).'
+    ? 'Sent as multipart field -F "voice=..." (e.g. Magpie-Multilingual.EN-US.Aria; leave blank only if your endpoint defines a default).'
     : 'Required voice identifier for OpenAI-compatible speech.';
 
   $('#tts-key-help').innerHTML = nvidiaTts
@@ -467,6 +467,9 @@ async function refreshSettings() {
     const form = $('#settings-form');
     for (const key of ['provider', 'model', 'endpoint', 'requestTimeoutMs', 'maxRetries', 'ttsProvider', 'ttsModel', 'ttsEndpoint', 'ttsVoice', 'ttsLanguage', 'ttsEncoding', 'ttsSampleRateHz']) {
       if (form.elements[key] && data[key] !== undefined) form.elements[key].value = data[key];
+    }
+    if (form.elements.ttsProvider.value === 'nvidia-nim' && form.elements.ttsVoice.value.trim() === 'alloy') {
+      form.elements.ttsVoice.value = '';
     }
     updateEndpointField();
     updateModelPreview();
