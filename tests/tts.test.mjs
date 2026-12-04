@@ -44,8 +44,8 @@ test('OpenAI-compatible speech adapter sends JSON and returns converted Opus voi
 test('NVIDIA NIM uses native multipart API and only requests an emotion voice exposed by list_voices', async () => {
   const calls = [];
   const provider = new TTSProvider({
-    settings: { ...common, ttsProvider: 'nvidia-nim', ttsEndpoint: 'http://nim.example:9000', ttsVoice: 'Magpie-Multilingual.EN-US.Aria', ttsLanguage: 'en-US' },
-    env: {},
+    settings: { ...common, ttsProvider: 'nvidia-nim', ttsEndpoint: 'https://example-function-id.invocation.api.nvcf.nvidia.com', ttsVoice: 'Magpie-Multilingual.EN-US.Aria', ttsLanguage: 'en-US' },
+    env: { TTS_API_KEY: 'nvidia-test-key' },
     fetchImpl: async (url, options) => {
       calls.push({ url: String(url), options });
       if (String(url).endsWith('/v1/audio/list_voices')) return Response.json({ 'en-US': { voices: ['Magpie-Multilingual.EN-US.Aria', 'Magpie-Multilingual.EN-US.Aria.Happy'] } });
@@ -53,8 +53,10 @@ test('NVIDIA NIM uses native multipart API and only requests an emotion voice ex
     }
   });
   const result = await provider.synthesize({ text: '[happy]Glad to help.[/happy]', emotion: 'Happy' });
-  assert.equal(calls[0].url, 'http://nim.example:9000/v1/audio/list_voices');
-  assert.equal(calls[1].url, 'http://nim.example:9000/v1/audio/synthesize');
+  assert.equal(calls[0].url, 'https://example-function-id.invocation.api.nvcf.nvidia.com/v1/audio/list_voices');
+  assert.equal(calls[0].options.headers.authorization, 'Bearer nvidia-test-key');
+  assert.equal(calls[1].url, 'https://example-function-id.invocation.api.nvcf.nvidia.com/v1/audio/synthesize');
+  assert.equal(calls[1].options.headers.authorization, 'Bearer nvidia-test-key');
   assert.equal(calls[1].options.body.get('voice'), 'Magpie-Multilingual.EN-US.Aria.Happy');
   assert.equal(calls[1].options.body.get('text'), 'Glad to help.');
   assert.equal(result.audio.subarray(0, 4).toString(), 'OggS');

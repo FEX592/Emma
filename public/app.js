@@ -241,7 +241,10 @@ function updateEndpointField() {
   form.elements.endpoint.required = isCustom;
   form.elements.endpoint.placeholder = isCustom ? 'https://integrate.api.nvidia.com/v1' : 'https://api.example.com/v1';
   const nvidiaTts = form.elements.ttsProvider.value === 'nvidia-nim';
-  form.elements.ttsEndpoint.placeholder = nvidiaTts ? 'http://localhost:9000 or https://<host>:9000' : 'https://api.openai.com/v1';
+  form.elements.ttsEndpoint.placeholder = nvidiaTts ? 'https://YOUR-FUNCTION-ID.invocation.api.nvcf.nvidia.com' : 'https://api.openai.com/v1';
+  $('#tts-endpoint-help').textContent = nvidiaTts
+    ? 'For NVIDIA-hosted NIM, paste the invocation URL shown on the model API page and save its NVIDIA API key in the TTS key box below. A self-hosted NIM can use its reachable base URL.'
+    : 'Use the OpenAI-compatible TTS service base URL, usually ending in /v1.';
   form.elements.ttsModel.disabled = nvidiaTts;
 }
 
