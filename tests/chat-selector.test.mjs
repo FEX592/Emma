@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { ChatSelector, evaluateChatAccess, isDirectGroupTag, isOwnerChatPolicyInstruction } from '../apps/agent/chat-selector.mjs';
+import { ChatSelector, evaluateChatAccess, isAccessPolicyRequest, isDirectGroupTag, isOwnerChatPolicyInstruction } from '../apps/agent/chat-selector.mjs';
 import { DEFAULT_CHAT_ACCESS } from '../apps/server/lib/settings.mjs';
 
 test('evaluateChatAccess enforces owner allowlist, muted groups, and DM/group policies first', () => {
@@ -172,6 +172,8 @@ test('muted chats skip screening, but clear owner chat-policy instructions still
 
   const instruction = 'From now on, do not reply in this group unless I tag you.';
   assert.equal(isOwnerChatPolicyInstruction(instruction), true);
+  assert.equal(isOwnerChatPolicyInstruction('I gave you permission to text in this GC.'), true);
+  assert.equal(isAccessPolicyRequest('I gave you permission to text in this GC.'), true);
   assert.equal(isOwnerChatPolicyInstruction('Block Sarah from messaging me.'), true);
   assert.equal(isOwnerChatPolicyInstruction('I do not like group chats.'), false);
   assert.equal(isOwnerChatPolicyInstruction('We were talking about the group earlier.'), false);

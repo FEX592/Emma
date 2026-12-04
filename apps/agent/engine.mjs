@@ -1120,6 +1120,9 @@ function manageChatAccess(args, { store, taskId, actorRole, conversationId }) {
     const jid = cleanGroup(args.groupJid ?? args.target);
     next.blockedGroupJids = next.blockedGroupJids.filter(x => x !== jid);
     if (!next.groupJids.includes(jid)) next.groupJids.push(jid);
+    // An explicit owner permission for one group remains narrow: reopen only
+    // the listed groups through allowlist mode when groups were globally off.
+    if (next.groupPolicy === 'disabled') next.groupPolicy = 'allowlist';
   } else if (action === 'mute_group') {
     const jid = cleanGroup(args.groupJid ?? args.target);
     next.groupJids = next.groupJids.filter(x => x !== jid);

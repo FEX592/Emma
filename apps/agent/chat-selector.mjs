@@ -14,17 +14,17 @@ export function isGroupJid(jid) {
 
 export function isAccessPolicyRequest(text) {
   const value = String(text || '');
-  return /\b(?:private|allow|enable|add|remove|block|disable|grant|revoke|restrict|authorize|authorized|access|manage|let|talk|chat|reply|respond|join|mute|unmute|turn\s+on|switch\s+to|set\s+up)\b/i.test(value)
-    && /\b(?:group|groups|number|contact|people|person|chat|chats|dm|dms|privacy|private|tools|everyone)\b/i.test(value);
+  return /\b(?:private|allow|enable|add|remove|block|disable|grant|revoke|restrict|authorize|authorized|permission|permitted|access|manage|let|talk|text|chat|reply|respond|join|mute|unmute|turn\s+on|switch\s+to|set\s+up)\b/i.test(value)
+    && /\b(?:group|groups|gc|number|contact|people|person|chat|chats|dm|dms|privacy|private|tools|everyone)\b/i.test(value);
 }
 
 export function isOwnerChatPolicyInstruction(text) {
   const value = String(text || '').trim();
   if (!value || value.length > 2000) return false;
   const interaction = String.raw`(?:chat|talk|message|reply|respond|contact|dm|join)`;
-  const target = String.raw`(?:group|groups|chat|chats|dm|dms|contact|contacts|person|people|number|everyone|anyone|here|there|this|that|@[\w.-]+|\+?\d{8,15})`;
+  const target = String.raw`(?:group|groups|group\s+chat|groupchat|gc|chat|chats|dm|dms|contact|contacts|person|people|number|everyone|anyone|here|there|this|that|@[\w.-]+|\+?\d{8,15})`;
   const givesDirection = new RegExp(String.raw`\b(?:from\s+now\s+on|going\s+forward|please|i\s+want\s+you\s+to|you\s+can|you\s+may|you\s+should|you\s+must|only|exclusively|never|don't|do\s+not|stop|avoid)\b[\s\S]{0,120}\b${interaction}\b`, 'i');
-  const changesAccess = new RegExp(String.raw`\b(?:allow|permit|whitelist|block|ban|unblock|mute|unmute|restrict|limit|enable|disable|grant|revoke|authorize)\b[\s\S]{0,100}\b${target}\b`, 'i');
+  const changesAccess = new RegExp(String.raw`\b(?:allow|permit|whitelist|block|ban|unblock|mute|unmute|restrict|limit|enable|disable|grant|revoke|authorize|permission|permitted)\b[\s\S]{0,100}\b${target}\b`, 'i');
   const changesNamedContact = /\b(?:allow|permit|whitelist|block|ban|unblock|mute|unmute|restrict|limit|grant|revoke|authorize)\s+(?:(?:this|that|the)\s+)?[A-Z][\w'-]{1,}/i;
   const directsInteraction = new RegExp(String.raw`\b${interaction}\b[\s\S]{0,80}\b(?:only|exclusively|never|don't|do\s+not|stop|avoid|to|with|in)\b`, 'i');
   return givesDirection.test(value) || changesAccess.test(value) || changesNamedContact.test(value) || directsInteraction.test(value);

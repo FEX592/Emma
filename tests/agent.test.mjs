@@ -518,6 +518,11 @@ test('manage_chat_access tool is owner-only and persists chat access rules', asy
   assert.equal(policy.nonOwnerTools, 'full');
   assert.deepEqual(policy.directNumbers, ['15552223333']);
   assert.deepEqual(policy.blockedGroupJids, ['120363025246125486@g.us']);
+
+  await executeTool('manage_chat_access', { action: 'set_policy', groupPolicy: 'disabled' }, owner);
+  const reopened = await executeTool('manage_chat_access', { action: 'allow_group', target: '120363025246125486@g.us' }, { ...owner, taskId: 'a3', conversationId: '120363025246125486@g.us' });
+  assert.equal(reopened.chatAccess.groupPolicy, 'allowlist');
+  assert.deepEqual(reopened.chatAccess.groupJids, ['120363025246125486@g.us']);
 });
 
 test('run_command runs directly in proot with environment, unrestricted paths and optional timeout', async t => {
