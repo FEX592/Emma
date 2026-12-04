@@ -4,6 +4,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { BaileysAdapter, typingDelayMs } from '../apps/gateway/baileys.mjs';
+import { evaluateChatAccess, phoneNumberFromJid } from '../apps/agent/chat-selector.mjs';
 
 class Events {
   constructor() { this.handlers = new Map(); }
@@ -77,6 +78,21 @@ test('live adapter unwraps ephemeral messages and uses phone JIDs when WhatsApp 
     message: { ephemeralMessage: { message: { extendedTextMessage: { text: 'hello through a wrapper' } } } }
   }] });
   assert.deepEqual(received, [{ messageId: 'in-lid', chatId: '15551234567@s.whatsapp.net', senderJid: '15551234567@s.whatsapp.net', text: 'hello through a wrapper', timestamp: received[0].timestamp, rawType: 'notify' }]);
+});
+
+test('live adapter resolves a group LID through participantAlt so the configured owner stays owner', async t => {
+  const received = []; const fixture = await setup({ onMessage: message => received.push(message) }); t.after(() => rm(fixture.home, { recursive: true, force: true }));
+  await fixture.adapter.initialize();
+  await fixture.adapter.handleMessages({ type: 'notify', messages: [{
+    key: { remoteJid: '120363025246125486@g.us', participant: '987654321@lid', participantAlt: '15551234567@s.whatsapp.net', id: 'group-owner-lid' },
+    message: { conversation: 'Owner message' }
+  }] });
+
+  assert.equal(received[0].senderJid, '15551234567@s.whatsapp.net');
+  const senderNumber = phoneNumberFromJid(received[0].senderJid);
+  const access = evaluateChatAccess({ senderNumber, chatId: received[0].chatId, ownerNumbers: ['15551234567'], policy: null });
+  assert.equal(access.role, 'owner');
+  assert.equal(access.isOwner, true);
 });
 
 test('live adapter sends only through validated text dispatch', async t => {
@@ -488,4 +504,3 @@ test('gateway supports reactions, edits, deletes, read receipts, polls, location
 
   await adapter.shutdown();
 });
-

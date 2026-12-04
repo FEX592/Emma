@@ -875,20 +875,21 @@ export class BaileysAdapter {
       let text = messageText(message);
       const rawJid = message?.key?.remoteJid;
       const alternateJid = message?.key?.remoteJidAlt;
+      const rawParticipant = message?.key?.participant || null;
+      const alternateParticipantJid = message?.key?.participantAlt || message?.key?.participantPn || null;
       if (rawJid?.endsWith('@lid') && alternateJid) {
         this.lidToPhone.set(rawJid, alternateJid);
         this.phoneToLid.set(alternateJid, rawJid);
       }
-      if (message?.key?.participant?.endsWith('@lid') && message?.key?.participantPn) {
-        this.lidToPhone.set(message.key.participant, message.key.participantPn);
-        this.phoneToLid.set(message.key.participantPn, message.key.participant);
+      if (rawParticipant?.endsWith('@lid') && alternateParticipantJid) {
+        this.lidToPhone.set(rawParticipant, alternateParticipantJid);
+        this.phoneToLid.set(alternateParticipantJid, rawParticipant);
       }
       const jid = rawJid?.endsWith('@lid') ? (alternateJid || this.lidToPhone.get(rawJid) || rawJid) : rawJid;
       if (message?.key?.id) {
         this.rememberMessageKey(message.key, message, jid || undefined);
       }
-      const rawParticipant = message?.key?.participant || null;
-      const rawSender = message?.key?.participantPn || rawParticipant || alternateJid || jid;
+      const rawSender = alternateParticipantJid || rawParticipant || alternateJid || jid;
       const senderJid = rawSender?.endsWith('@lid') ? (this.lidToPhone.get(rawSender) || rawSender) : rawSender;
       const pushName = typeof message?.pushName === 'string' ? message.pushName.trim() : '';
       if (pushName) {
