@@ -380,10 +380,9 @@ test('provider failures create a safe diagnostic visible to the local dashboard'
   assert.match(event.summary, /failed before a WhatsApp reply could be sent/);
   assert.doesNotMatch(event.summary, /Please answer|CUSTOM_API_KEY|test-nim-key/);
   assert.equal(adapter.sent.length, 1);
-  assert.match(adapter.sent[0].text, /The model provider rejected the request/);
-  assert.match(adapter.sent[0].text, /Check the selected model and endpoint settings/);
-  assert.match(adapter.sent[0].text, /Reference: [a-f0-9]{8}\./);
-  assert.equal(calls, 1, 'an unavailable provider must not be called again to explain its own failure');
+  assert.match(adapter.sent[0].text, /could not finish|try again/i);
+  assert.doesNotMatch(adapter.sent[0].text, /PROVIDER_BAD_REQUEST|HTTP 400|Reference:|CUSTOM_API_KEY/);
+  assert.equal(calls, 2, 'the API failure should be offered to the model for a plain-language explanation');
 });
 
 test('unknown tool requests get one correction instead of failing the task', async t => {
@@ -401,7 +400,7 @@ test('unknown tool requests get one correction instead of failing the task', asy
   assert.match(adapter.sent[0].text, /Done using the tools I actually have/);
 });
 
-test('exhausted tool failures are rewritten by the model with no tools and keep the real error code', async t => {
+test('exhausted tool failures are explained by the model without exposing internal error identifiers', async t => {
   let calls = 0;
   let rewriteMessages;
   let rewriteTools;
@@ -410,7 +409,7 @@ test('exhausted tool failures are rewritten by the model with no tools and keep 
     if (calls <= 4) return { type: 'tool_call', tool: 'read_file', arguments: { path: `/definitely/missing-${calls}` } };
     rewriteMessages = messages;
     rewriteTools = tools;
-    return { type: 'final', text: 'I could not finish because the file does not exist (WORKSPACE_NOT_FOUND).' };
+    return { type: 'final', text: 'I could not finish because the file does not exist. Please check the path and try again.' };
   } };
   const { call, adapter } = await serve(t, { agentProvider });
   const number = '15551234567';
@@ -421,12 +420,12 @@ test('exhausted tool failures are rewritten by the model with no tools and keep 
   assert.equal(rewriteMessages[0].role, 'system');
   assert.match(rewriteMessages[0].content, /## Preloaded skills and capability references/);
   assert.match(rewriteMessages[0].content, /## Preloaded socket reference/);
-  assert.match(rewriteMessages[1].content, /Reference: [a-f0-9]{8}\./);
+  assert.match(rewriteMessages[1].content, /WORKSPACE_NOT_FOUND/);
   assert.match(adapter.sent[0].text, /I could not finish because the file does not exist/);
-  assert.match(adapter.sent[0].text, /Reference: [a-f0-9]{8}\./);
+  assert.doesNotMatch(adapter.sent[0].text, /WORKSPACE_NOT_FOUND|Reference: [a-f0-9]{8}\./);
 });
 
-test('a model rewrite that drops the error code is replaced by the factual diagnostic', async t => {
+test('a vague model failure rewrite is replaced by a safe status update', async t => {
   let calls = 0;
   const agentProvider = { complete: async () => {
     calls += 1;
@@ -437,8 +436,8 @@ test('a model rewrite that drops the error code is replaced by the factual diagn
   const number = '15551234567';
   await call('/api/whatsapp/allowlist', { method: 'PUT', body: { numbers: [number] } });
   await adapter.receive({ senderJid: `${number}@s.whatsapp.net`, chatId: `${number}@s.whatsapp.net`, text: 'Please answer' });
-  assert.match(adapter.sent[0].text, /WORKSPACE_NOT_FOUND|file was not found/i);
-  assert.doesNotMatch(adapter.sent[0].text, /Something went wrong, sorry/);
+  assert.match(adapter.sent[0].text, /could not finish|try again/i);
+  assert.doesNotMatch(adapter.sent[0].text, /WORKSPACE_NOT_FOUND|Reference: [a-f0-9]{8}\./);
 });
 
 test('failure explanation is delivered even if the historical allowlist changes during generation', async t => {
@@ -466,13 +465,14 @@ test('failure explanation is delivered even if the historical allowlist changes 
   assert.equal(app.store.listDiagnostics().some(event => event.code === 'WHATSAPP_REPLY_WITHHELD'), false);
 });
 
-test('WhatsApp failure reply includes the HTTP status, URL and model so the owner can fix the settings', async t => {
+test('WhatsApp provider failures are not sent raw when the model cannot explain them', async t => {
   const agentProvider = { complete: async () => { throw Object.assign(new Error('x'), { code: 'PROVIDER_ENDPOINT_OR_MODEL_NOT_FOUND', details: { status: 404, endpoint: 'https://nim.example/api/chat/completions', model: 'my-model', providerDetail: 'no provider error detail was returned' } }); } };
   const { call, app, adapter } = await serve(t, { agentProvider });
   const number = '15551234567';
   await call('/api/whatsapp/allowlist', { method: 'PUT', body: { numbers: [number] } });
   await adapter.receive({ senderJid: `${number}@s.whatsapp.net`, chatId: `${number}@s.whatsapp.net`, text: 'Please answer' });
-  assert.match(adapter.sent[0].text, /Details: HTTP 404 · URL https:\/\/nim\.example\/api\/chat\/completions · model my-model · provider sent no error text\./);
+  assert.match(adapter.sent[0].text, /could not finish|try again/i);
+  assert.doesNotMatch(adapter.sent[0].text, /PROVIDER_ENDPOINT_OR_MODEL_NOT_FOUND|HTTP 404|nim\.example|my-model|Reference:/);
   const event = app.store.listDiagnostics().find(item => item.code === 'PROVIDER_ENDPOINT_OR_MODEL_NOT_FOUND');
   assert.equal(event.details.status, '404');
   assert.equal(event.details.model, 'my-model');

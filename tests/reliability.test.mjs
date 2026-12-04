@@ -66,6 +66,30 @@ test('a failing tool is fed back to the model and the task still completes', asy
   assert.match(seen[1], /WHATSAPP_RATE_LIMITED/);
 });
 
+test('failure explanation sends provider API diagnostics to the model but not directly to the chat', async t => {
+  const { home, store } = await setup(); t.after(async () => { store.close(); await rm(home, { recursive: true, force: true }); });
+  let received = '';
+  const provider = { async complete(messages) {
+    received = messages[1].content;
+    return { type: 'final', text: 'The model service had a temporary problem, so I could not finish. Please try again shortly.' };
+  } };
+  const agent = new AgentRuntime({ store, settings, workspace: join(home, 'w'), provider });
+  const reply = await agent.explainFailure('Problem: PROVIDER_TRANSIENT Details: HTTP 503 · URL https://model.example · Reference: fbad88ba.', 'PROVIDER_TRANSIENT', 'Safe fallback.');
+  assert.match(received, /PROVIDER_TRANSIENT/);
+  assert.match(received, /HTTP 503/);
+  assert.match(reply, /temporary problem/);
+  assert.doesNotMatch(reply, /PROVIDER_TRANSIENT|HTTP 503|fbad88ba|https:\/\//);
+});
+
+test('failure explanation uses a non-technical fallback when the model API is unavailable', async t => {
+  const { home, store } = await setup(); t.after(async () => { store.close(); await rm(home, { recursive: true, force: true }); });
+  const provider = { async complete() { throw new Error('HTTP 503 PROVIDER_TRANSIENT api_key=secret-value'); } };
+  const agent = new AgentRuntime({ store, settings, workspace: join(home, 'w'), provider });
+  const reply = await agent.explainFailure('Technical diagnostic with HTTP 503 and secret.', 'PROVIDER_TRANSIENT', 'Please retry in a moment.');
+  assert.equal(reply, 'Please retry in a moment.');
+  assert.doesNotMatch(reply, /HTTP|PROVIDER_|secret|Technical diagnostic/);
+});
+
 test('repeated tool failures fail the task with the real code, and the failure is remembered as an episode', async t => {
   const { home, store } = await setup(); t.after(async () => { store.close(); await rm(home, { recursive: true, force: true }); });
   const gateway = { async executeOperation() { throw new TypeError('Cannot read properties of undefined'); } };

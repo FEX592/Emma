@@ -49,6 +49,7 @@ function validateAllowedNumbers(input) {
 }
 
 function formatFailureDetails(d = {}) {
+  d = d && typeof d === 'object' ? d : {};
   const parts = [];
   if (d.status) parts.push(`HTTP ${d.status}`);
   if (d.received) parts.push(`received "${d.received}"`);
@@ -553,8 +554,9 @@ export async function createApp({ home, agentRoot = null, publicDir = resolve('p
         const failure = store.getTaskFailure(task.id);
         appLogger.error('TASK', 'WhatsApp agent task failed before reply', { taskId: task.id.slice(0, 8), code: current.errorCode, error: failure?.message });
         store.diagnostic({ level: 'error', code: current.errorCode || 'WHATSAPP_AGENT_FAILED', summary: `Agent task failed before a WhatsApp reply could be sent${failure?.message ? `: ${failure.message}` : '.'}`, correlationId: task.id, details: failure?.details || {} });
-        const fallbackReply = agentFailureReply(current.errorCode, task.id, failure?.details, failure?.message);
-        const reply = await agent.explainFailure(fallbackReply, current.errorCode);
+        const diagnostic = agentFailureReply(current.errorCode, task.id, failure?.details, failure?.message);
+        const safeFallback = 'Ugh, I hit a snag and could not finish that. Please try again in a moment.';
+        const reply = await agent.explainFailure(diagnostic, current.errorCode, safeFallback);
         const failureRes = await sendSafeReply(message.chatId, reply, task.id, {
           quotedMessageId: message.messageId || null,
           dedupeKey: `${message.chatId}:${message.messageId}:failure`,
