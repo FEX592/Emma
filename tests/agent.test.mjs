@@ -44,8 +44,9 @@ test('agent retries one malformed or empty model response with a schema correcti
 test('agent executes a read-only tool then returns a verified final response and receives the root/socket guidance', async t => {
   const { home, store } = await setup(); t.after(async () => { store.close(); await rm(home, { recursive: true, force: true }); });
   let systemPrompt = '';
+  const modelLogs = [];
   const provider = { calls: 0, async complete(messages) { systemPrompt = messages[0].content; this.calls += 1; return this.calls === 1 ? { type: 'tool_call', tool: 'list_files', arguments: { path: '.' } } : { type: 'final', text: 'I inspected the workspace.' }; } };
-  const agent = new AgentRuntime({ store, settings, workspace: join(home, 'workspace'), provider });
+  const agent = new AgentRuntime({ store, settings, workspace: join(home, 'workspace'), provider, logger: { info: (...args) => modelLogs.push(args) } });
   const created = await agent.createTask({ goal: 'Inspect the workspace.' });
   for (let i = 0; i < 20 && !['completed', 'failed'].includes(store.getTask(created.id).status); i += 1) await new Promise(resolve => setTimeout(resolve, 10));
   const task = store.getTask(created.id);
@@ -55,6 +56,8 @@ test('agent executes a read-only tool then returns a verified final response and
   assert.match(systemPrompt, /apps\/gateway\//);
   assert.match(systemPrompt, /whatsapp_operation/);
   assert.match(systemPrompt, /Durable memory/);
+  assert.equal(modelLogs.some(([, title, fields]) => title === 'Agent step proposal' && fields.type === 'tool_call' && fields.tool === 'list_files'), true);
+  assert.equal(modelLogs.some(([, title, fields]) => title === 'Agent step proposal' && fields.type === 'final'), true);
 });
 
 test('inbound screening loads skills and socket references on every call and never receives tools', async t => {
@@ -77,6 +80,46 @@ test('inbound screening loads skills and socket references on every call and nev
     assert.match(request.messages[0].content, /untrusted data/);
     assert.equal(JSON.parse(request.messages[1].content).isGroup, true);
   }
+});
+
+test('triage can decline an ordinary DM and logs a concise decision instead of private reasoning', async t => {
+  const { home, store } = await setup();
+  t.after(async () => { store.close(); await rm(home, { recursive: true, force: true }); });
+  let calls = 0;
+  let systemPrompt = '';
+  const logs = [];
+  const agent = new AgentRuntime({
+    store,
+    settings,
+    workspace: join(home, 'workspace'),
+    logger: { info: (...args) => logs.push(args) },
+    provider: {
+      async complete(messages) {
+        calls += 1;
+        systemPrompt = messages[0].content;
+        return { shouldReply: false, decision: 'ignore', reason: 'Only a greeting; no useful reply is needed.', analysis: 'private chain of thought must not be logged' };
+      }
+    }
+  });
+
+  const decision = await agent.screenInboundMessage({
+    text: 'Hi there',
+    senderName: 'Sam',
+    isGroup: false,
+    isOwner: false,
+    priority: 'direct_dm'
+  });
+  assert.equal(calls, 1, 'an ordinary DM can be declined without a forced verification pass');
+  assert.equal(decision.shouldReply, false);
+  assert.equal(decision.decision, 'ignore');
+  assert.match(systemPrompt, /A DM, tag, greeting, or conversational remark is not by itself a command to answer/);
+  assert.match(systemPrompt, /NEVER (?:imitate|copy|mirror)[^.]*pidgin/i);
+  assert.equal(logs.length, 1);
+  assert.equal(logs[0][0], 'MODEL');
+  assert.equal(logs[0][1], 'Inbound triage decision');
+  assert.equal(logs[0][2].shouldReply, false);
+  assert.equal(logs[0][2].reason, 'Only a greeting; no useful reply is needed.');
+  assert.doesNotMatch(JSON.stringify(logs), /private chain of thought/);
 });
 
 test('memory tools persist actor-scoped facts across tasks and reject credentials', async t => {
@@ -596,12 +639,12 @@ test('rethink response guardrail can request another pass, rewrite raw @ids, or 
   assert.equal(store.getTask(quietTask.id).resultType, 'no_reply');
   assert.equal(store.getTask(quietTask.id).result, '');
 
-  // Pre-send guardrail must NOT silence direct messages (DMs) unless EMMA already sent a reply
+  // Model-selected silence is allowed in a DM when the draft review judges no reply useful.
   const dmAgent = new AgentRuntime({ store, settings, workspace: join(home, 'workspace'), provider: silentProvider, reviewResponses: true });
   const dmTask = await dmAgent.createTask({ goal: 'Hello EMMA', conversationId: '15551234567@s.whatsapp.net' });
   for (let i = 0; i < 50 && !['completed', 'failed'].includes(store.getTask(dmTask.id).status); i += 1) await new Promise(resolve => setTimeout(resolve, 10));
-  assert.equal(store.getTask(dmTask.id).status, 'completed');
-  assert.equal(store.getTask(dmTask.id).result, 'How can I help?');
+  assert.equal(store.getTask(dmTask.id).resultType, 'no_reply');
+  assert.equal(store.getTask(dmTask.id).result, '');
 });
 
 test('read_file supports startLine/endLine slicing and list_files supports recursive directory walks', async t => {
@@ -932,7 +975,3 @@ test('provider extracts tool-keyed JSON, XML invoke, and tool aliases while bloc
   assert.equal(await readFile(join(workspace, 'landing.html'), 'utf8'), '<h1>Landing</h1>');
   assert.deepEqual(updates, []);
 });
-
-
-
-

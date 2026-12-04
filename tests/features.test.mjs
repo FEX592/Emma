@@ -305,10 +305,10 @@ test('AgentRuntime supports quoted proposals, immediate task acks, progress upda
     provider: {
       complete: async (messages) => {
         // Task ack generation vs task loop
-        if (messages[0].content.includes('acknowledging that you accepted')) {
+        if (messages[0].content.includes('ONE short natural sentence acknowledging')) {
           return { type: 'final', text: 'Ugh, fine—starting on that right now, twerp~' };
         }
-        assert.match(messages[1].content, /sassy|proot hacker/i);
+        assert.match(messages[1].content, /English-dub anime heroine voice/i);
         step += 1;
         if (step === 1) return { type: 'tool_call', tool: 'list_files', arguments: {} };
         if (step === 2) return { type: 'progress', text: 'Checking your messy files right now~' };
@@ -616,7 +616,7 @@ test('screenInboundMessage recovers from eager tool_call, re-checks tagged_group
     provider: {
       complete: async (messages) => {
         recheckCalls += 1;
-        if (messages.some(m => String(m.content).includes('Verification check:'))) {
+        if (messages.some(m => String(m.content).includes('Independent relevance recheck:'))) {
           return { shouldReply: true, decision: 'engage', isTask: true, ack: 'Ugh, fine—building your page now~' };
         }
         return { shouldReply: false, decision: 'watch', reason: 'watching' };
@@ -694,7 +694,7 @@ test('screenInboundMessage recovers from eager tool_call, re-checks tagged_group
   assert.equal(Date.now() - started >= 180, true);
 });
 
-test('reviewResponse never lets better_to_watch silence a reply after ackSent, tool execution, or direct tagging', async t => {
+test('reviewResponse allows the model to stay quiet after weighing an ack, tool action, and direct tag', async t => {
   const dir = await mkdtemp(join(tmpdir(), 'emma-review-guard-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const store = new Store(join(dir, 'emma.sqlite'));
@@ -724,8 +724,8 @@ test('reviewResponse never lets better_to_watch silence a reply after ackSent, t
     proposal: { type: 'final', text: 'Here you go @FEX, landing page is ready~', mentions: ['FEX'], quotedMessageId: 'MSG-TASK' },
     sentToCurrentChat: [{ kind: 'ack', text: 'Hold on, building it now~', messageId: 'ACK-1' }]
   });
-  assert.equal(decision.action, 'send');
-  assert.match(decision.text, /landing page is ready/);
+  assert.equal(decision.action, 'silent');
+  assert.equal(decision.reason, 'better_to_watch');
 
   // However, if already_sent explicitly signals content was already delivered via send_file/send_text, silent is allowed.
   const dupRuntime = new AgentRuntime({
@@ -879,5 +879,3 @@ test('BaileysAdapter cleans raw numeric @digits mentions inside quotedText', asy
   assert.equal(inbound[0].meta.repliedToSelf, true);
   assert.equal(inbound[0].meta.quotedText, 'Whatever @EMMA, keep moving~');
 });
-
-
