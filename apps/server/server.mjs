@@ -218,7 +218,7 @@ export async function createApp({ home, agentRoot = null, publicDir = resolve('p
   const sendSafeVoiceReply = async (chatId, speechText, emotion, correlationId, options = {}) => {
     const destination = currentGroupReplyAllowed(chatId);
     if (!destination.allowed && !options.allowOwnerPolicyChange && !options.allowAcceptedInbound) return { ok: false, withheld: true };
-    if (!agent?.settings?.voiceEnabled || !selectedAdapter?.executeOperation) return { ok: false, fallbackText: true };
+    if (!selectedAdapter?.executeOperation) return { ok: false, fallbackText: true };
     let filePath = null;
     const dedupeKey = options.dedupeKey || null;
     try {
@@ -850,7 +850,7 @@ export async function createApp({ home, agentRoot = null, publicDir = resolve('p
       if (isApi && req.method === 'GET' && url.pathname === '/api/settings') return send(res, 200, settings);
       if (isApi && req.method === 'PUT' && url.pathname === '/api/settings') {
         const next = validateSettings(await bodyJson(req));
-        const ttsSettingsChanged = ['voiceEnabled', 'ttsProvider', 'ttsModel', 'ttsEndpoint', 'ttsVoice', 'ttsLanguage'].some(key => settings[key] !== next[key]);
+        const ttsSettingsChanged = ['voiceEnabled', 'ttsProvider', 'ttsModel', 'ttsEndpoint', 'ttsVoice', 'ttsLanguage', 'ttsEncoding', 'ttsSampleRateHz'].some(key => settings[key] !== next[key]);
         settings = next;
         agent.settings = settings; agent.provider.settings = settings;
         if (ttsSettingsChanged) agent.clearVoiceDeliveryFeedback?.();

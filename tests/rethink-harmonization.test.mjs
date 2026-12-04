@@ -769,3 +769,165 @@ test('outbound and inbound guardrails block duplicate send_text/final loops, fal
   assert.equal(serverSent.length, 1);
   assert.equal(serverSent[0].text, "@FEX I'm good, stop being extra 😏");
 });
+
+test('EMMA has unconditional right to choose voice whenever she wants across chat, tools, and response review', async t => {
+  const { dir, store } = await makeTempRuntimeEnv(t);
+  const { DEFAULT_SETTINGS } = await import('../apps/server/lib/settings.mjs');
+  assert.equal(DEFAULT_SETTINGS.voiceEnabled, true);
+
+  const promptMd = await readFile(new URL('../config/emma-system-prompt.md', import.meta.url), 'utf8');
+  assert.match(promptMd, /always have the full right to use your voice whenever you want/i);
+  assert.match(promptMd, /feel completely free to reply with a voice note anytime you feel like it/i);
+  assert.doesNotMatch(promptMd, /when voice replies are enabled|if voice is disabled/i);
+
+  // 1. Even with baseSettings (no voiceEnabled flag, or even voiceEnabled: false), triage & runtime give full voice freedom.
+  let triageSystemPrompt = '';
+  let casualSystemPrompt = '';
+  const triageAgent = new AgentRuntime({
+    store,
+    settings: { ...baseSettings, voiceEnabled: false },
+    workspace: dir,
+    provider: {
+      async complete(messages) {
+        const sys = messages[0].content;
+        if (sys.includes('## Inbound WhatsApp message screening')) {
+          triageSystemPrompt = sys;
+          return { shouldReply: true, decision: 'engage', isTask: false };
+        }
+        casualSystemPrompt = sys;
+        return {
+          type: 'final',
+          text: 'Honestly, evenings feel way better when I get to tease you in person~',
+          delivery: 'voice',
+          speechText: 'Honestly, evenings feel way better when I get to tease you in person.'
+        };
+      }
+    }
+  });
+  const screenDecision = await triageAgent.screenInboundMessage({
+    chatId: '15551234567@s.whatsapp.net',
+    senderId: '15551234567',
+    senderName: 'Owner',
+    text: 'Hey EMMA how was your evening?'
+  });
+  assert.equal(screenDecision.shouldReply, true);
+  assert.match(triageSystemPrompt, /always have the right to deliver your final reply as a voice note anytime you feel like it/i);
+
+  const casualTask = await triageAgent.createTask({
+    goal: 'Hey EMMA how was your evening?',
+    conversationId: '15551234567@s.whatsapp.net'
+  });
+  await triageAgent.running.get(casualTask.id);
+  assert.match(casualSystemPrompt, /unconditional right to choose either text or a voice note whenever you want/i);
+  assert.doesNotMatch(casualSystemPrompt, /Voice replies are disabled/i);
+  assert.deepEqual(triageAgent.getTaskReplyOptions(casualTask.id), {
+    mentions: [],
+    quotedMessageId: null,
+    delivery: 'voice',
+    speechText: 'Honestly, evenings feel way better when I get to tease you in person.',
+    emotion: 'Neutral'
+  });
+
+  // 2. Tools remain available on normal tasks, and EMMA can wrap up tool output with a voice note,
+  // while reviewResponses preserves delivery='voice' and syncs speechText when polishing text.
+  let step = 0;
+  let observedTools = [];
+  let seenReviewPayload = null;
+  const toolVoiceAgent = new AgentRuntime({
+    store,
+    settings: baseSettings,
+    workspace: dir,
+    reviewResponses: true,
+    provider: {
+      async complete(messages, tools) {
+        const sys = messages[0].content;
+        if (sys.includes('## Pre-send response review guardrail')) {
+          seenReviewPayload = JSON.parse(messages[1].content);
+          return { action: 'send', text: 'I checked the workspace folder and it is totally clean~' };
+        }
+        step += 1;
+        if (step === 1) {
+          observedTools = tools;
+          return { type: 'tool_call', tool: 'list_files', arguments: { path: '.' } };
+        }
+        return {
+          type: 'final',
+          text: 'Workspace is clean.',
+          delivery: 'voice',
+          speechText: 'Workspace is clean.'
+        };
+      }
+    }
+  });
+
+  const toolTask = await toolVoiceAgent.createTask({
+    goal: 'Check what files are in here',
+    actorId: 'whatsapp:15551234567',
+    actorRole: 'owner',
+    conversationId: '15551234567@s.whatsapp.net'
+  });
+  await toolVoiceAgent.running.get(toolTask.id);
+  assert.equal(observedTools.length > 0, true, 'non-voice-keyword tasks must still expose tools');
+  assert.equal(seenReviewPayload.voiceAvailable, true);
+  assert.equal(seenReviewPayload.draft.delivery, 'voice');
+  assert.deepEqual(toolVoiceAgent.getTaskReplyOptions(toolTask.id), {
+    mentions: [],
+    quotedMessageId: null,
+    delivery: 'voice',
+    speechText: 'I checked the workspace folder and it is totally clean~',
+    emotion: 'Neutral'
+  });
+
+  // 3. reviewResponse can upgrade a text draft to voice or downgrade a voice draft to text cleanly.
+  const upgradedAgent = new AgentRuntime({
+    store,
+    settings: baseSettings,
+    workspace: dir,
+    reviewResponses: true,
+    provider: {
+      async complete(messages) {
+        if (messages[0].content.includes('## Pre-send response review guardrail')) {
+          return { action: 'send', text: 'Oh please, you missed me~', delivery: 'voice' };
+        }
+        return { type: 'final', text: 'Oh please, you missed me~' };
+      }
+    }
+  });
+  const upgradedTask = await upgradedAgent.createTask({ goal: 'Just checking in', conversationId: '15551234567@s.whatsapp.net' });
+  await upgradedAgent.running.get(upgradedTask.id);
+  assert.deepEqual(upgradedAgent.getTaskReplyOptions(upgradedTask.id), {
+    mentions: [],
+    quotedMessageId: null,
+    delivery: 'voice',
+    speechText: 'Oh please, you missed me~',
+    emotion: 'Neutral'
+  });
+
+  const downgradedAgent = new AgentRuntime({
+    store,
+    settings: baseSettings,
+    workspace: dir,
+    reviewResponses: true,
+    provider: {
+      async complete(messages) {
+        if (messages[0].content.includes('## Pre-send response review guardrail')) {
+          return { action: 'send', text: 'Here is the exact command: node --version', delivery: 'text' };
+        }
+        return {
+          type: 'final',
+          text: 'Here is the exact command: node --version',
+          delivery: 'voice',
+          speechText: 'Here is the exact command.'
+        };
+      }
+    }
+  });
+  const downgradedTask = await downgradedAgent.createTask({ goal: 'Send the version command', conversationId: '15551234567@s.whatsapp.net' });
+  await downgradedAgent.running.get(downgradedTask.id);
+  assert.deepEqual(downgradedAgent.getTaskReplyOptions(downgradedTask.id), {
+    mentions: [],
+    quotedMessageId: null
+  });
+});
+
+

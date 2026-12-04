@@ -4,8 +4,8 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="dark">
-  <meta name="description" content="Local EMMA WhatsApp gateway controls, agent owner numbers, access settings, and diagnostics.">
-  <title>EMMA — WhatsApp control</title>
+  <meta name="description" content="Local EMMA WhatsApp gateway controls, agent owner numbers, runtime and NVIDIA TTS settings, and diagnostics.">
+  <title>EMMA — Overview</title>
   <link rel="stylesheet" href="/styles.css">
   <script type="module" src="/app.js"></script>
 </head>
@@ -13,117 +13,498 @@
   <a class="skip-link" href="#main">Skip to main content</a>
   <div class="shell">
     <aside class="rail" aria-label="Main navigation">
-      <a class="brand" href="#overview" aria-label="EMMA overview"><span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i></span><span>EMMA<span class="brand-caption">WhatsApp control</span></span></a>
-      <div class="rail-label">Control</div>
-      <a class="nav-item active" href="#overview">Overview</a>
-      <a class="nav-item" href="#gateway">Gateway</a>
-      <a class="nav-item" href="#sessions">Sessions</a>
-      <a class="nav-item" href="#access">Agent owners</a>
-      <a class="nav-item" href="#settings">Settings</a>
-      <a class="nav-item" href="#activity">Activity</a>
+      <a class="brand" href="#overview" data-route="overview" aria-label="EMMA overview">
+        <span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i></span>
+        <span>EMMA<span class="brand-caption">WhatsApp control</span></span>
+      </a>
+      <div class="rail-label">Pages</div>
+      <nav class="rail-nav" aria-label="Dashboard pages">
+        <a class="nav-item active" href="#overview" data-route="overview" aria-current="page">Overview</a>
+        <a class="nav-item" href="#gateway" data-route="gateway">Gateway</a>
+        <a class="nav-item" href="#sessions" data-route="sessions">Sessions</a>
+        <a class="nav-item" href="#access" data-route="access">Agent owners</a>
+        <a class="nav-item" href="#settings" data-route="settings">Settings</a>
+        <a class="nav-item" href="#activity" data-route="activity">Activity</a>
+      </nav>
       <div class="rail-bottom"><span class="tiny-dot"></span><span>Local service</span><span class="version">v0.1.0</span></div>
     </aside>
 
     <main class="main" id="main">
-      <header class="topbar"><div class="crumb">EMMA <span>/</span> WhatsApp control</div><div class="host-label"><span class="tiny-dot"></span> Private service <code id="host-label">127.0.0.1</code></div></header>
-      <div class="content" id="overview">
-        <section class="page-head">
-          <div><div class="eyebrow">Local operations <span id="current-time"></span></div><h1>WhatsApp control</h1><p class="lede">Manage the live connection and configure agent owners. Owners control who else EMMA may answer.</p></div>
-          <div class="service-badge"><span class="beacon" id="service-beacon"></span><span><strong id="service-status">Checking service</strong><small>Control plane</small></span></div>
-        </section>
+      <header class="topbar">
+        <div class="crumb">EMMA <span>/</span> <strong id="topbar-page">Overview</strong></div>
+        <div class="topbar-right">
+          <div class="host-label"><span class="tiny-dot"></span> Private service <code id="host-label">127.0.0.1</code></div>
+          <button class="icon-button" id="refresh-button" type="button" title="Refresh dashboard data" aria-label="Refresh dashboard data">↻</button>
+        </div>
+      </header>
+
+      <div class="content">
         <div id="alert-stack" class="alert-stack" aria-live="polite"></div>
 
-        <section class="status-strip" aria-label="System status">
-          <div class="status-item"><span class="status-label">WhatsApp</span><strong id="session-status">Not paired</strong><small id="session-updated">Live gateway</small></div>
-          <div class="status-item"><span class="status-label">Agent owners</span><strong id="allow-count">0</strong><small>Zero means no WhatsApp access</small></div>
-          <div class="status-item"><span class="status-label">Model provider</span><strong id="model-status">OpenAI</strong><small id="model-sub">Configure in settings</small></div>
-        </section>
-
-        <section class="gateway-layout" id="gateway" aria-labelledby="gateway-heading">
-          <article class="panel gateway-panel">
-            <div class="panel-top"><div><div class="eyebrow">Live transport <span class="live-tag"><span class="tiny-dot"></span> Required</span></div><h2 id="gateway-heading">WhatsApp gateway</h2></div><button class="icon-button" id="refresh-button" type="button" title="Refresh status" aria-label="Refresh status">↻</button></div>
-            <div class="gateway-content">
-              <div class="connection-diagram" id="connection-diagram" role="img" aria-label="Connection from the local EMMA service to WhatsApp on your phone"><span class="connection-node"><span class="brand-mark large" aria-hidden="true"><i></i><i></i><i></i></span><span>EMMA</span><small>This device</small></span><span class="connection-link" aria-hidden="true"><i></i></span><span class="connection-node phone-node"><span class="phone-glyph" aria-hidden="true"><svg viewBox="0 0 18 22"><rect x="3" y="1.5" width="12" height="19" rx="2"></rect><path d="M7 4h4M8 17.5h2"></path></svg></span><span>WhatsApp</span><small>Your phone</small></span></div>
-              <div class="gateway-details"><div class="state-line"><span class="beacon" id="pair-beacon"></span><span id="pair-state-label">Not paired</span><span class="state-pill" id="state-pill">Not paired</span></div><h3 id="pair-title">No linked session</h3><p id="pair-copy">Link the live WhatsApp device. No messages receive replies until you configure owner numbers below.</p>
-                <label id="phone-number-wrap" class="pair-phone" hidden>Phone number with country code<input id="phone-number" inputmode="numeric" autocomplete="tel" placeholder="15551234567" maxlength="15"></label>
-                <div id="pair-code-wrap" class="pair-code-wrap" hidden><span class="pair-code-label">Pairing code · keep private</span><code id="pair-code"></code><span id="pair-expiry"></span></div>
-                <div class="action-row"><button class="button primary" id="pair-start" type="button">Start pairing <span aria-hidden="true">→</span></button><button class="button secondary" id="pair-reconnect" type="button" hidden>Reconnect</button><button class="button danger" id="pair-reset" type="button" hidden>Reset session</button></div>
-              </div>
+        <!-- PAGE: OVERVIEW -->
+        <section class="page-view" id="page-overview" data-page="overview" aria-labelledby="overview-heading">
+          <div class="page-head">
+            <div>
+              <div class="eyebrow">Operations summary <span id="current-time"></span></div>
+              <h1 id="overview-heading">Overview</h1>
+              <p class="lede">Live snapshot of your local WhatsApp gateway, owner access rules, model &amp; NVIDIA TTS runtime, and recent audit activity.</p>
             </div>
-            <div class="notice"><span class="notice-icon" aria-hidden="true">i</span><p><strong>Credentials stay local.</strong> WhatsApp auth is stored under <code>EMMA_HOME/auth</code>. Keep pairing codes and auth files private.</p></div>
-          </article>
-          <aside class="panel detail-panel"><div class="eyebrow">Connection details</div><h3>Gateway health</h3><dl class="detail-list"><div><dt>Adapter</dt><dd id="detail-adapter">baileys</dd></div><div><dt>Transport</dt><dd id="detail-live">Starting</dd></div><div><dt>Retry policy</dt><dd>Transient only</dd></div><div><dt>Session storage</dt><dd>Private local files</dd></div><div><dt>Last transition</dt><dd id="detail-updated">—</dd></div></dl><p class="side-note"><span class="tiny-dot amber"></span><span>The browser never receives auth state or raw socket data.</span></p></aside>
+            <div class="service-badge">
+              <span class="beacon" id="service-beacon"></span>
+              <span><strong id="service-status">Checking service</strong><small>Control plane</small></span>
+            </div>
+          </div>
+
+          <section class="status-strip" aria-label="System status">
+            <div class="status-item">
+              <span class="status-label">WhatsApp</span>
+              <strong id="session-status">Not paired</strong>
+              <small id="session-updated">Live gateway</small>
+            </div>
+            <div class="status-item">
+              <span class="status-label">Agent owners</span>
+              <strong id="allow-count">0</strong>
+              <small id="allow-sub">Zero means no WhatsApp access</small>
+            </div>
+            <div class="status-item">
+              <span class="status-label">Model provider</span>
+              <strong id="model-status">OpenAI</strong>
+              <small id="model-sub">Configure in settings</small>
+            </div>
+            <div class="status-item">
+              <span class="status-label">Voice / TTS</span>
+              <strong id="tts-status">OpenAI TTS</strong>
+              <small id="tts-sub">Always allowed · text fallback</small>
+            </div>
+          </section>
+
+          <section class="overview-grid" aria-label="Section summaries">
+            <article class="panel summary-panel">
+              <div class="panel-top">
+                <div>
+                  <div class="eyebrow">Transport &amp; Storage</div>
+                  <h2>Gateway &amp; sessions</h2>
+                </div>
+                <span class="state-pill" id="overview-pair-pill">Not paired</span>
+              </div>
+              <dl class="detail-list compact">
+                <div><dt>Adapter</dt><dd id="overview-adapter">baileys</dd></div>
+                <div><dt>Saved sessions</dt><dd id="overview-session-count" class="tabular">0 saved</dd></div>
+                <div><dt>Session hint</dt><dd id="overview-session-hint">No active WhatsApp link</dd></div>
+              </dl>
+              <div class="summary-actions">
+                <a class="button secondary small" href="#gateway" data-route="gateway">Open Gateway →</a>
+                <a class="button secondary small" href="#sessions" data-route="sessions">Manage Sessions →</a>
+              </div>
+            </article>
+
+            <article class="panel summary-panel">
+              <div class="panel-top">
+                <div>
+                  <div class="eyebrow">Access Control</div>
+                  <h2>Owner policy</h2>
+                </div>
+                <span class="access-tag" id="overview-access-tag">Locked</span>
+              </div>
+              <dl class="detail-list compact">
+                <div><dt>Owner numbers</dt><dd id="overview-owner-count" class="tabular">0 configured</dd></div>
+                <div><dt>Access mode</dt><dd>Owner-controlled WhatsApp rules</dd></div>
+                <div><dt>Non-owner default</dt><dd>Safe chat &amp; memory tools</dd></div>
+              </dl>
+              <div class="summary-actions">
+                <a class="button secondary small" href="#access" data-route="access">Configure Owners →</a>
+              </div>
+            </article>
+
+            <article class="panel summary-panel">
+              <div class="panel-top">
+                <div>
+                  <div class="eyebrow">Model &amp; Speech</div>
+                  <h2>Runtime &amp; NVIDIA TTS</h2>
+                </div>
+                <span class="state-pill" id="overview-tts-pill">Needs endpoint</span>
+              </div>
+              <dl class="detail-list compact">
+                <div><dt>Chat provider</dt><dd id="overview-chat-provider">openai · gpt-4o-mini</dd></div>
+                <div><dt>TTS provider</dt><dd id="overview-tts-provider">openai-compatible</dd></div>
+                <div><dt>TTS key (TTS_API_KEY)</dt><dd id="overview-tts-key-state">Checking…</dd></div>
+              </dl>
+              <div class="summary-actions">
+                <a class="button secondary small" href="#settings" data-route="settings">Open Settings →</a>
+              </div>
+            </article>
+
+            <article class="panel summary-panel">
+              <div class="panel-top">
+                <div>
+                  <div class="eyebrow">Diagnostics</div>
+                  <h2>Latest activity</h2>
+                </div>
+                <span class="section-index tabular" id="overview-event-count">0 events</span>
+              </div>
+              <div id="overview-event-list" class="mini-event-list">
+                <div class="empty-state compact">No events recorded yet</div>
+              </div>
+              <div class="summary-actions">
+                <a class="button secondary small" href="#activity" data-route="activity">View Full Activity →</a>
+              </div>
+            </article>
+          </section>
         </section>
 
-        <section class="sessions-layout" id="sessions" aria-labelledby="sessions-heading">
-          <article class="panel sessions-panel">
+        <!-- PAGE: GATEWAY -->
+        <section class="page-view" id="page-gateway" data-page="gateway" aria-labelledby="gateway-page-heading" hidden>
+          <div class="page-head">
+            <div>
+              <div class="eyebrow">Live transport</div>
+              <h1 id="gateway-page-heading">WhatsApp gateway</h1>
+              <p class="lede">Link a live WhatsApp session via pairing code, monitor socket health, or reset local credentials.</p>
+            </div>
+          </div>
+
+          <div class="gateway-layout">
+            <article class="panel gateway-panel" aria-labelledby="gateway-heading">
+              <div class="panel-top">
+                <div>
+                  <div class="eyebrow">Transport link <span class="live-tag"><span class="tiny-dot"></span> Required</span></div>
+                  <h2 id="gateway-heading">Device pairing</h2>
+                </div>
+              </div>
+              <div class="gateway-content">
+                <div class="connection-diagram" id="connection-diagram" role="img" aria-label="Connection from the local EMMA service to WhatsApp on your phone">
+                  <span class="connection-node"><span class="brand-mark large" aria-hidden="true"><i></i><i></i><i></i></span><span>EMMA</span><small>This device</small></span>
+                  <span class="connection-link" aria-hidden="true"><i></i></span>
+                  <span class="connection-node phone-node">
+                    <span class="phone-glyph" aria-hidden="true"><svg viewBox="0 0 18 22"><rect x="3" y="1.5" width="12" height="19" rx="2"></rect><path d="M7 4h4M8 17.5h2"></path></svg></span>
+                    <span>WhatsApp</span><small>Your phone</small>
+                  </span>
+                </div>
+                <div class="gateway-details">
+                  <div class="state-line">
+                    <span class="beacon" id="pair-beacon"></span>
+                    <span id="pair-state-label">Not paired</span>
+                    <span class="state-pill" id="state-pill">Not paired</span>
+                  </div>
+                  <h3 id="pair-title">No linked session</h3>
+                  <p id="pair-copy">Link the live WhatsApp device. No messages receive replies until you configure owner numbers on the Agent owners page.</p>
+                  <label id="phone-number-wrap" class="pair-phone" hidden>
+                    Phone number with country code
+                    <input id="phone-number" inputmode="numeric" autocomplete="tel" placeholder="15551234567" maxlength="15">
+                  </label>
+                  <div id="pair-code-wrap" class="pair-code-wrap" hidden>
+                    <span class="pair-code-label">Pairing code · keep private</span>
+                    <code id="pair-code"></code>
+                    <span id="pair-expiry"></span>
+                  </div>
+                  <div class="action-row">
+                    <button class="button primary" id="pair-start" type="button">Start pairing <span aria-hidden="true">→</span></button>
+                    <button class="button secondary" id="pair-reconnect" type="button" hidden>Reconnect</button>
+                    <button class="button danger" id="pair-reset" type="button" hidden>Reset session</button>
+                  </div>
+                </div>
+              </div>
+              <div class="notice">
+                <span class="notice-icon" aria-hidden="true">i</span>
+                <p><strong>Credentials stay local.</strong> WhatsApp auth is stored under <code>EMMA_HOME/auth</code>. Keep pairing codes and auth files private.</p>
+              </div>
+            </article>
+
+            <aside class="panel detail-panel">
+              <div class="eyebrow">Connection details</div>
+              <h3>Gateway health</h3>
+              <dl class="detail-list">
+                <div><dt>Adapter</dt><dd id="detail-adapter">baileys</dd></div>
+                <div><dt>Transport</dt><dd id="detail-live">Starting</dd></div>
+                <div><dt>Retry policy</dt><dd>Transient only</dd></div>
+                <div><dt>Session storage</dt><dd>Private local files</dd></div>
+                <div><dt>Last transition</dt><dd id="detail-updated" class="tabular">—</dd></div>
+              </dl>
+              <p class="side-note"><span class="tiny-dot amber"></span><span>The browser never receives auth state or raw socket data.</span></p>
+            </aside>
+          </div>
+        </section>
+
+        <!-- PAGE: SESSIONS -->
+        <section class="page-view" id="page-sessions" data-page="sessions" aria-labelledby="sessions-page-heading" hidden>
+          <div class="page-head">
+            <div>
+              <div class="eyebrow">Session storage <span class="session-count-badge tabular" id="session-count-badge">0 saved</span></div>
+              <h1 id="sessions-page-heading">WhatsApp sessions</h1>
+              <p class="lede">Inspect, verify, or remove WhatsApp credential directories stored on disk.</p>
+            </div>
+            <div class="session-top-actions">
+              <button class="button secondary small" id="check-sessions-button" type="button" title="Check existing sessions on disk">↻ Check sessions</button>
+            </div>
+          </div>
+
+          <article class="panel sessions-panel" aria-labelledby="sessions-heading">
             <div class="panel-top">
               <div>
-                <div class="eyebrow">Session storage <span class="session-count-badge" id="session-count-badge">0 saved</span></div>
+                <div class="eyebrow">Local auth files</div>
                 <h2 id="sessions-heading">Existing WhatsApp sessions</h2>
               </div>
-              <div class="session-top-actions">
-                <button class="button secondary small" id="check-sessions-button" type="button" title="Check existing sessions on disk">
-                  <span class="icon" aria-hidden="true">↻</span> Check sessions
-                </button>
-              </div>
             </div>
-            <p class="panel-intro">Inspect and manage WhatsApp sessions stored on this device. If a session gets stuck, desynced, or needs to be swapped, check its active status or delete it to remove auth keys and start fresh.</p>
+            <p class="panel-intro">If a session gets stuck, desynced, or needs to be swapped, verify its disk state or delete it to clear auth keys and pair fresh on the Gateway page.</p>
             <div id="sessions-container" class="sessions-container" aria-live="polite">
               <div class="empty-state">Checking session files on disk…</div>
             </div>
           </article>
         </section>
 
-        <section class="access-layout" id="access" aria-labelledby="access-heading">
-          <article class="panel access-panel">
-            <div class="panel-top"><div><div class="eyebrow">Owner access <span class="access-tag">Deny by default</span></div><h2 id="access-heading">Agent owner numbers</h2></div><span class="section-index">Owner control</span></div>
-            <p class="panel-intro">Configure EMMA's owner phone numbers. When zero owner numbers are saved, WhatsApp access is locked. Once at least one owner is configured, EMMA chats freely in DMs and groups under owner control.</p>
-            <form id="allowlist-form" class="allowlist-form">
-              <label for="allow-numbers">One owner phone number per line, including country code</label>
-              <textarea id="allow-numbers" name="numbers" rows="4" maxlength="850" spellcheck="false" autocomplete="off" placeholder="15551234567&#10;+442071838750" aria-describedby="allow-help"></textarea>
-              <div class="form-footer"><span id="allow-help">8–15 digits per number · up to 50 owners</span><button class="button primary" type="submit">Save owners <span aria-hidden="true">→</span></button></div>
-              <p class="inline-status" id="allow-message" role="status">No owner numbers are configured.</p>
-            </form>
-            <div class="policy-note"><span class="policy-icon" aria-hidden="true">i</span><p><strong>Owners stay in charge from WhatsApp.</strong> EMMA decides naturally when to reply, stay quiet, tag people, or share files, while owners can instruct her directly in chat to mute, allow, or restrict any person or group.</p></div>
-          </article>
-          <aside class="panel policy-panel"><div class="eyebrow">Message policy</div><h3>Owner controlled</h3><ul class="policy-list"><li><p>With zero owners configured, EMMA ignores all WhatsApp messages.</p></li><li><p>Once owners are set, EMMA engages naturally in DMs and groups without rigid web filters.</p></li><li><p>She stays quiet when watching casual banter and chimes in when addressed or when helpful.</p></li><li><p>Memory separates personal (<code>actor</code>), shared group/DM (<code>chat</code>), and owner-only (<code>global</code>) context.</p></li><li><p>Browser task submission is not available.</p></li></ul></aside>
-        </section>
+        <!-- PAGE: AGENT OWNERS -->
+        <section class="page-view" id="page-access" data-page="access" aria-labelledby="access-page-heading" hidden>
+          <div class="page-head">
+            <div>
+              <div class="eyebrow">Access control</div>
+              <h1 id="access-page-heading">Agent owners</h1>
+              <p class="lede">Configure EMMA's owner phone numbers. Owners hold authority to instruct EMMA directly in WhatsApp.</p>
+            </div>
+          </div>
 
-        <section class="settings-layout" id="settings" aria-labelledby="settings-heading">
-          <article class="panel settings-panel"><div class="panel-top"><div><div class="eyebrow">Model provider</div><h2 id="settings-heading">Runtime settings</h2></div><span class="section-index">Provider settings</span></div><p class="panel-intro">Choose the model provider used to answer WhatsApp messages permitted by the owner access policy.</p>
-            <form id="settings-form" class="settings-form">
-              <label>Provider<select name="provider"><option value="openai">OpenAI</option><option value="anthropic">Anthropic</option><option value="custom">Custom OpenAI-compatible</option></select></label>
-              <label>Model ID<input name="model" maxlength="128" required placeholder="e.g. gpt-4o-mini" aria-describedby="model-help"><small id="model-help" class="field-help">Full value: <code id="model-value-preview">—</code></small></label>
-              <label class="wide"><span id="endpoint-label">API endpoint</span><span class="optional" id="endpoint-help">Optional · no credentials in URL</span><input name="endpoint" maxlength="512" type="url" placeholder="https://api.example.com/v1"></label>
-              <label>Request timeout <span class="optional">1,000–120,000 ms</span><input name="requestTimeoutMs" type="number" min="1000" max="120000" step="1000"></label>
-              <label>Retry limit <span class="optional">Transient errors only</span><input name="maxRetries" type="number" min="0" max="5" step="1"></label>
-              <div class="wide"><label class="check-label"><input name="voiceEnabled" type="checkbox"> Allow EMMA to choose voice notes</label><small class="field-help">Voice is optional per reply. Failed synthesis falls back to clean text.</small></div>
-              <label>TTS provider<select name="ttsProvider"><option value="openai-compatible">OpenAI-compatible speech</option><option value="nvidia-nim">NVIDIA Speech NIM (multipart)</option></select></label>
-              <label>TTS model<input name="ttsModel" maxlength="128" placeholder="tts-1"></label>
-              <label class="wide">TTS endpoint<input name="ttsEndpoint" maxlength="512" type="url" placeholder="https://api.openai.com/v1" aria-describedby="tts-endpoint-help"><small id="tts-endpoint-help" class="field-help">Use the OpenAI-compatible TTS service base URL, usually ending in /v1.</small></label>
-              <label>TTS voice<input name="ttsVoice" maxlength="128" placeholder="alloy or Magpie-Multilingual.EN-US.Aria"></label>
-              <label>Language<input name="ttsLanguage" maxlength="128" placeholder="en-US"></label>
-              <p class="field-help wide">NVIDIA TTS uses its multipart synthesis API and live voice catalog, not the chat-completions API. For NVIDIA-hosted Magpie, get the invocation URL and API key from the <a href="https://build.nvidia.com/nvidia/magpie-tts-multilingual/api" target="_blank" rel="noopener noreferrer">NVIDIA model API page</a>; paste the URL above and key into the TTS key box below. Emotional styles are used only when the running voice catalog advertises them. Voice audio is converted to Opus for WhatsApp.</p>
-              <div class="form-footer wide"><span id="settings-message" role="status"></span><button class="button primary" type="submit">Save settings <span aria-hidden="true">→</span></button></div>
-            </form>
-            <section class="tts-key-setup" aria-labelledby="tts-key-heading">
-              <div class="panel-top"><div><div class="eyebrow">Text-to-speech credentials</div><h3 id="tts-key-heading">TTS provider API key</h3></div><span id="tts-key-status" class="secret-status">Checking…</span></div>
-              <p class="field-help">For OpenAI-compatible speech, enter the API key for that TTS service. NVIDIA-hosted NIM requires the NVIDIA API key from its model API page; self-hosted NIM only needs a key if you enabled authentication. This is stored as <code>TTS_API_KEY</code>, used only for voice requests, and never shown again.</p>
-              <form id="tts-key-form" class="secret-form">
-                <label for="tts-api-key">API key<input id="tts-api-key" name="value" type="password" autocomplete="new-password" minlength="1" maxlength="4096" required placeholder="Paste your TTS provider key"></label>
-                <div class="secret-footer"><span id="tts-key-message" role="status">Key is stored locally with restricted permissions.</span><div class="key-actions"><button class="button secondary" type="submit">Save TTS key</button><button class="text-button warn" id="tts-key-remove" type="button" hidden>Remove key</button></div></div>
+          <div class="access-layout">
+            <article class="panel access-panel" aria-labelledby="access-heading">
+              <div class="panel-top">
+                <div>
+                  <div class="eyebrow">Owner access <span class="access-tag">Deny by default</span></div>
+                  <h2 id="access-heading">Agent owner numbers</h2>
+                </div>
+                <span class="section-index">Owner control</span>
+              </div>
+              <p class="panel-intro">When zero owner numbers are saved, WhatsApp access is locked. Once at least one owner is configured, EMMA chats naturally in DMs and groups under owner control.</p>
+              <form id="allowlist-form" class="allowlist-form">
+                <label for="allow-numbers">One owner phone number per line, including country code</label>
+                <textarea id="allow-numbers" name="numbers" rows="5" maxlength="850" spellcheck="false" autocomplete="off" placeholder="15551234567&#10;+442071838750" aria-describedby="allow-help"></textarea>
+                <div class="form-footer">
+                  <span id="allow-help">8–15 digits per number · up to 50 owners</span>
+                  <button class="button primary" type="submit">Save owners <span aria-hidden="true">→</span></button>
+                </div>
+                <p class="inline-status" id="allow-message" role="status">No owner numbers are configured.</p>
               </form>
-            </section>
-          </article>
-          <article class="panel secrets-panel"><div class="panel-top"><div><div class="eyebrow">Local environment</div><h2>Provider keys</h2></div><span class="lock-icon" aria-hidden="true">▣</span></div><p class="panel-intro">Only configured status is shown. Secret values are never returned to this page.</p><div id="secret-list" class="secret-list"></div><form id="secret-form" class="secret-form"><label>Set or replace a key<select name="name" id="secret-name"></select></label><label>Secret value<input name="value" type="password" autocomplete="new-password" minlength="1" maxlength="4096" required placeholder="Paste a provider key"></label><div class="secret-footer"><span id="secret-message" role="status">Saved to the local runtime directory.</span><button class="button secondary" type="submit">Save key</button></div></form><div class="security-footnote"><span>●</span> Not shown again after saving · file permissions 0600</div></article>
+              <div class="policy-note">
+                <span class="policy-icon" aria-hidden="true">i</span>
+                <p><strong>Owners stay in charge from WhatsApp.</strong> EMMA decides naturally when to reply, stay quiet, tag people, or share files, while owners can instruct her directly in chat to mute, allow, or restrict any person or group.</p>
+              </div>
+            </article>
+
+            <aside class="panel policy-panel">
+              <div class="eyebrow">Message policy</div>
+              <h3>Owner controlled</h3>
+              <ul class="policy-list">
+                <li><p>With zero owners configured, EMMA ignores all WhatsApp messages.</p></li>
+                <li><p>Once owners are set, EMMA engages naturally in DMs and groups without rigid web filters.</p></li>
+                <li><p>She stays quiet when watching casual banter and chimes in when addressed or when helpful.</p></li>
+                <li><p>Memory separates personal (<code>actor</code>), shared group/DM (<code>chat</code>), and owner-only (<code>global</code>) context.</p></li>
+                <li><p>Browser task submission is not available.</p></li>
+              </ul>
+            </aside>
+          </div>
         </section>
 
-        <section class="panel activity-panel" id="activity" aria-labelledby="activity-heading"><div class="panel-top"><div><div class="eyebrow">Local audit trail</div><h2 id="activity-heading">Recent activity</h2></div><button class="text-button" id="activity-refresh" type="button">Refresh</button></div><div class="event-head"><span>Event</span><span>Detail</span><span>Time</span></div><div id="event-list" class="event-list"><div class="empty-state">No events recorded yet</div></div><div class="activity-footer"><span>Redacted local diagnostics and access-list changes</span><span id="event-count">0 events</span></div></section>
-        <footer><span>EMMA <span class="muted">· WhatsApp first</span></span><span>Owners manage contacts and group access from WhatsApp.</span></footer>
+        <!-- PAGE: SETTINGS -->
+        <section class="page-view" id="page-settings" data-page="settings" aria-labelledby="settings-page-heading" hidden>
+          <div class="page-head">
+            <div>
+              <div class="eyebrow">Provider &amp; Speech</div>
+              <h1 id="settings-page-heading">Settings</h1>
+              <p class="lede">Configure the LLM chat runtime, NVIDIA NVCF or OpenAI-compatible text-to-speech synthesis, and local API keys.</p>
+            </div>
+          </div>
+
+          <div class="settings-layout">
+            <article class="panel settings-panel" aria-labelledby="settings-heading">
+              <div class="panel-top">
+                <div>
+                  <div class="eyebrow">Model &amp; Voice runtime</div>
+                  <h2 id="settings-heading">Runtime settings</h2>
+                </div>
+                <span class="section-index">Provider settings</span>
+              </div>
+              <p class="panel-intro">Choose the model provider used for WhatsApp replies and configure voice note synthesis.</p>
+
+              <form id="settings-form" class="settings-form">
+                <label>Provider
+                  <select name="provider">
+                    <option value="openai">OpenAI</option>
+                    <option value="anthropic">Anthropic</option>
+                    <option value="custom">Custom OpenAI-compatible</option>
+                  </select>
+                </label>
+                <label>Model ID
+                  <input name="model" maxlength="128" required placeholder="e.g. gpt-4o-mini" aria-describedby="model-help">
+                  <small id="model-help" class="field-help">Full value: <code id="model-value-preview">—</code></small>
+                </label>
+                <label class="wide">
+                  <span class="label-row"><span id="endpoint-label">API endpoint</span><span class="optional" id="endpoint-help">Optional · no credentials in URL</span></span>
+                  <input name="endpoint" maxlength="512" type="url" placeholder="https://api.example.com/v1">
+                </label>
+                <label><span class="label-row"><span>Request timeout</span><span class="optional">1,000–120,000 ms</span></span>
+                  <input name="requestTimeoutMs" type="number" min="1000" max="120000" step="1000">
+                </label>
+                <label><span class="label-row"><span>Retry limit</span><span class="optional">Transient errors only</span></span>
+                  <input name="maxRetries" type="number" min="0" max="5" step="1">
+                </label>
+
+                <div class="form-divider wide">
+                  <span>Text-to-Speech (Voice Notes)</span>
+                </div>
+
+                <div class="wide">
+                  <small class="field-help">EMMA always has the right to choose voice notes whenever she wants. Configure the speech provider below; failed or unconfigured synthesis falls back cleanly to text.</small>
+                </div>
+
+                <label><span class="label-row"><span>TTS provider</span></span>
+                  <select name="ttsProvider">
+                    <option value="openai-compatible">OpenAI-compatible speech</option>
+                    <option value="nvidia-nim">NVIDIA Speech NIM (/v1/audio/synthesize)</option>
+                  </select>
+                </label>
+
+                <label id="tts-model-wrap"><span class="label-row"><span>TTS model</span></span>
+                  <input name="ttsModel" maxlength="128" placeholder="tts-1">
+                </label>
+
+                <label id="tts-language-wrap"><span class="label-row"><span>Language</span><code>language</code></span>
+                  <input name="ttsLanguage" maxlength="128" required placeholder="en-US">
+                </label>
+
+                <label class="wide">
+                  <span class="label-row"><span id="tts-endpoint-label">TTS endpoint</span></span>
+                  <input name="ttsEndpoint" maxlength="512" type="url" placeholder="https://api.openai.com/v1" aria-describedby="tts-endpoint-help">
+                  <small id="tts-endpoint-help" class="field-help">Use the OpenAI-compatible TTS service base URL, usually ending in /v1.</small>
+                </label>
+
+                <label>
+                  <span class="label-row"><span id="tts-voice-label">TTS voice</span></span>
+                  <input name="ttsVoice" maxlength="128" placeholder="alloy">
+                  <small id="tts-voice-help" class="field-help">Voice name sent in synthesis requests.</small>
+                </label>
+
+                <label id="tts-encoding-wrap" hidden><span class="label-row"><span>Encoding</span><code>encoding</code></span>
+                  <select name="ttsEncoding">
+                    <option value="LINEAR_PCM">LINEAR_PCM</option>
+                    <option value="OGG_OPUS">OGG_OPUS</option>
+                    <option value="ALAW">ALAW</option>
+                    <option value="MULAW">MULAW</option>
+                  </select>
+                </label>
+
+                <label id="tts-samplerate-wrap" hidden><span class="label-row"><span>Sample rate (Hz)</span><code>sample_rate_hz</code></span>
+                  <input name="ttsSampleRateHz" type="number" min="8000" max="48000" step="100" placeholder="44100">
+                </label>
+
+                <div id="nvidia-tts-contract" class="contract-box wide" hidden>
+                  <div class="contract-head">NVIDIA NVCF Multipart Request Format</div>
+                  <pre id="nvidia-tts-preview" class="contract-code"></pre>
+                  <small class="field-help">Sends multipart/form-data directly to <code>/v1/audio/synthesize</code> with <code>Authorization: Bearer &lt;TTS_API_KEY&gt;</code>, <code>text</code>, <code>language</code>, <code>voice</code>, <code>encoding</code>, and <code>sample_rate_hz</code>, then transcodes to Opus for WhatsApp.</small>
+                </div>
+
+                <div class="form-footer wide">
+                  <span id="settings-message" role="status"></span>
+                  <button class="button primary" type="submit">Save settings <span aria-hidden="true">→</span></button>
+                </div>
+              </form>
+
+              <section class="tts-key-setup" aria-labelledby="tts-key-heading">
+                <div class="panel-top">
+                  <div>
+                    <div class="eyebrow">Text-to-speech credentials</div>
+                    <h3 id="tts-key-heading">TTS provider Bearer token</h3>
+                  </div>
+                  <span id="tts-key-status" class="secret-status">Checking…</span>
+                </div>
+                <p id="tts-key-help" class="field-help">Sent as <code>Authorization: Bearer &lt;key&gt;</code> to your configured TTS endpoint. Stored locally as <code>TTS_API_KEY</code> and never returned.</p>
+                <form id="tts-key-form" class="secret-form">
+                  <label for="tts-api-key">Bearer API key
+                    <input id="tts-api-key" name="value" type="password" autocomplete="new-password" minlength="1" maxlength="4096" required placeholder="Paste your TTS Bearer token">
+                  </label>
+                  <div class="secret-footer">
+                    <span id="tts-key-message" role="status">Key is stored locally with restricted permissions.</span>
+                    <div class="key-actions">
+                      <button class="button secondary" type="submit">Save TTS key</button>
+                      <button class="text-button warn" id="tts-key-remove" type="button" hidden>Remove key</button>
+                    </div>
+                  </div>
+                </form>
+              </section>
+            </article>
+
+            <article class="panel secrets-panel">
+              <div class="panel-top">
+                <div>
+                  <div class="eyebrow">Local environment</div>
+                  <h2>Provider keys</h2>
+                </div>
+                <span class="lock-icon" aria-hidden="true">▣</span>
+              </div>
+              <p class="panel-intro">Only configured status is shown. Secret values are never returned to this page.</p>
+              <div id="secret-list" class="secret-list"></div>
+              <form id="secret-form" class="secret-form">
+                <label>Set or replace a key<select name="name" id="secret-name"></select></label>
+                <label>Secret value<input name="value" type="password" autocomplete="new-password" minlength="1" maxlength="4096" required placeholder="Paste a provider key"></label>
+                <div class="secret-footer">
+                  <span id="secret-message" role="status">Saved to the local runtime directory.</span>
+                  <button class="button secondary" type="submit">Save key</button>
+                </div>
+              </form>
+              <div class="security-footnote"><span>●</span> Not shown again after saving · file permissions 0600</div>
+            </article>
+          </div>
+        </section>
+
+        <!-- PAGE: ACTIVITY -->
+        <section class="page-view" id="page-activity" data-page="activity" aria-labelledby="activity-page-heading" hidden>
+          <div class="page-head">
+            <div>
+              <div class="eyebrow">Local audit trail</div>
+              <h1 id="activity-page-heading">Activity &amp; diagnostics</h1>
+              <p class="lede">Redacted diagnostic notices and control-plane audit changes recorded locally.</p>
+            </div>
+            <button class="button secondary small" id="activity-refresh" type="button">↻ Refresh</button>
+          </div>
+
+          <article class="panel activity-panel" aria-labelledby="activity-heading">
+            <div class="panel-top activity-controls">
+              <div>
+                <div class="eyebrow">Event stream</div>
+                <h2 id="activity-heading">Recent events</h2>
+              </div>
+              <div class="activity-toolbar">
+                <input id="activity-search" class="activity-search" type="search" placeholder="Filter by code, model, detail…" aria-label="Filter activity events">
+                <div class="segmented" role="group" aria-label="Filter event type">
+                  <button type="button" class="seg-btn active" data-filter="all">All</button>
+                  <button type="button" class="seg-btn" data-filter="issues">Warnings &amp; Errors</button>
+                  <button type="button" class="seg-btn" data-filter="audit">Audit</button>
+                </div>
+              </div>
+            </div>
+            <div class="event-head"><span>Event</span><span>Detail</span><span>Time</span></div>
+            <div id="event-list" class="event-list"><div class="empty-state">No events recorded yet</div></div>
+            <div class="activity-footer">
+              <span>Redacted local diagnostics and access-list changes</span>
+              <span id="event-count" class="tabular">0 events</span>
+            </div>
+          </article>
+        </section>
+
+        <footer>
+          <span>EMMA <span class="muted">· WhatsApp first</span></span>
+          <span>Owners manage contacts and group access from WhatsApp.</span>
+        </footer>
       </div>
     </main>
   </div>
+
+  <dialog id="confirm-dialog" class="confirm-dialog" aria-labelledby="confirm-title" aria-describedby="confirm-body">
+    <form method="dialog" class="confirm-card">
+      <h2 id="confirm-title">Confirm action</h2>
+      <p id="confirm-body"></p>
+      <div class="confirm-actions">
+        <button type="button" id="confirm-cancel" class="button secondary small">Cancel</button>
+        <button type="button" id="confirm-accept" class="button danger small">Confirm</button>
+      </div>
+    </form>
+  </dialog>
+
   <div id="toast" class="toast" role="status" aria-live="polite"></div>
 </body>
 </html>

@@ -4,16 +4,19 @@ export const DEFAULT_SETTINGS = Object.freeze({
   endpoint: '',
   requestTimeoutMs: 30_000,
   maxRetries: 2,
-  voiceEnabled: false,
+  voiceEnabled: true,
   ttsProvider: 'openai-compatible',
   ttsModel: 'tts-1',
   ttsEndpoint: '',
   ttsVoice: 'alloy',
-  ttsLanguage: 'en-US'
+  ttsLanguage: 'en-US',
+  ttsEncoding: 'LINEAR_PCM',
+  ttsSampleRateHz: 44_100
 });
 
 const IMPLEMENTED_PROVIDERS = new Set(['openai', 'anthropic', 'custom']);
 const IMPLEMENTED_TTS_PROVIDERS = new Set(['openai-compatible', 'nvidia-nim']);
+const IMPLEMENTED_TTS_ENCODINGS = new Set(['LINEAR_PCM', 'OGG_OPUS', 'ALAW', 'MULAW']);
 
 export function validateSettings(input) {
   if (!input || typeof input !== 'object' || Array.isArray(input)) throw new TypeError('Settings must be a JSON object.');
@@ -30,10 +33,33 @@ export function validateSettings(input) {
   }
   if (typeof result.voiceEnabled !== 'boolean') throw new TypeError('voiceEnabled must be true or false.');
   if (!IMPLEMENTED_TTS_PROVIDERS.has(result.ttsProvider)) throw new TypeError('Choose OpenAI-compatible TTS or NVIDIA NIM TTS.');
-  for (const key of ['ttsModel', 'ttsVoice', 'ttsLanguage']) {
-    if (typeof result[key] !== 'string' || !result[key].trim() || result[key].length > 128 || /[\r\n\0]/.test(result[key])) throw new TypeError(`${key} must be a non-empty value up to 128 characters.`);
-    result[key] = result[key].trim();
+  if (typeof result.ttsLanguage !== 'string' || !result.ttsLanguage.trim() || result.ttsLanguage.length > 128 || /[\r\n\0]/.test(result.ttsLanguage)) {
+    throw new TypeError('ttsLanguage must be a non-empty value up to 128 characters.');
   }
+  result.ttsLanguage = result.ttsLanguage.trim();
+
+  if (typeof result.ttsModel !== 'string' || result.ttsModel.length > 128 || /[\r\n\0]/.test(result.ttsModel)) {
+    throw new TypeError('ttsModel must be at most 128 characters.');
+  }
+  result.ttsModel = result.ttsModel.trim() || 'tts-1';
+
+  if (typeof result.ttsVoice !== 'string' || result.ttsVoice.length > 128 || /[\r\n\0]/.test(result.ttsVoice)) {
+    throw new TypeError('ttsVoice must be at most 128 characters.');
+  }
+  result.ttsVoice = result.ttsVoice.trim();
+  if (result.ttsProvider !== 'nvidia-nim' && !result.ttsVoice) {
+    throw new TypeError('ttsVoice must be a non-empty value up to 128 characters.');
+  }
+
+  if (typeof result.ttsEncoding !== 'string' || !IMPLEMENTED_TTS_ENCODINGS.has(result.ttsEncoding.trim())) {
+    throw new TypeError('ttsEncoding must be LINEAR_PCM, OGG_OPUS, ALAW, or MULAW.');
+  }
+  result.ttsEncoding = result.ttsEncoding.trim();
+
+  if (!Number.isInteger(result.ttsSampleRateHz) || result.ttsSampleRateHz < 8_000 || result.ttsSampleRateHz > 48_000) {
+    throw new TypeError('TTS sample rate must be an integer between 8,000 and 48,000 Hz.');
+  }
+
   if (typeof result.ttsEndpoint !== 'string' || result.ttsEndpoint.length > 512) throw new TypeError('TTS endpoint must be at most 512 characters.');
   if (result.ttsEndpoint) {
     let url;

@@ -1,6 +1,38 @@
 const $ = selector => document.querySelector(selector);
-const state = { code: null, expiresAt: null, busy: false };
-const labels = { unpaired: 'Not paired', pairing: 'Pairing', paired: 'Connected', reconnecting: 'Reconnecting', logged_out: 'Logged out', failed: 'Needs attention' };
+const $$ = selector => Array.from(document.querySelectorAll(selector));
+
+const PAGES = {
+  overview: { title: 'Overview' },
+  gateway: { title: 'Gateway' },
+  sessions: { title: 'Sessions' },
+  access: { title: 'Agent owners' },
+  settings: { title: 'Settings' },
+  activity: { title: 'Activity' }
+};
+
+const labels = {
+  unpaired: 'Not paired',
+  pairing: 'Pairing',
+  paired: 'Connected',
+  reconnecting: 'Reconnecting',
+  logged_out: 'Logged out',
+  failed: 'Needs attention'
+};
+
+const state = {
+  route: 'overview',
+  code: null,
+  expiresAt: null,
+  busy: false,
+  activityRows: [],
+  activityFilter: 'all',
+  activityQuery: '',
+  pairing: null,
+  sessions: [],
+  settings: null,
+  ownerCount: 0,
+  ttsKeyConfigured: false
+};
 
 function say(message, error = false) {
   const toast = $('#toast');
@@ -9,6 +41,55 @@ function say(message, error = false) {
   toast.classList.add('show');
   clearTimeout(say.timer);
   say.timer = setTimeout(() => toast.classList.remove('show'), 3600);
+}
+
+function askConfirm({ title = 'Confirm action', message, confirmLabel = 'Confirm' }) {
+  const dialog = $('#confirm-dialog');
+  if (!dialog?.showModal) return Promise.resolve(true);
+  $('#confirm-title').textContent = title;
+  $('#confirm-body').textContent = message;
+  const acceptBtn = $('#confirm-accept');
+  const cancelBtn = $('#confirm-cancel');
+  acceptBtn.textContent = confirmLabel;
+  return new Promise(resolve => {
+    const finish = result => {
+      acceptBtn.removeEventListener('click', onAccept);
+      cancelBtn.removeEventListener('click', onCancel);
+      dialog.removeEventListener('cancel', onCancel);
+      if (dialog.open) dialog.close();
+      resolve(result);
+    };
+    const onAccept = () => finish(true);
+    const onCancel = () => finish(false);
+    acceptBtn.addEventListener('click', onAccept);
+    cancelBtn.addEventListener('click', onCancel);
+    dialog.addEventListener('cancel', onCancel);
+    dialog.showModal();
+  });
+}
+
+function routeFromHash(hash = location.hash) {
+  const raw = String(hash || '').replace(/^#/, '').trim().toLowerCase();
+  return Object.hasOwn(PAGES, raw) ? raw : 'overview';
+}
+
+function navigateTo(route, { updateHash = true } = {}) {
+  const target = Object.hasOwn(PAGES, route) ? route : 'overview';
+  state.route = target;
+  if (updateHash && location.hash !== `#${target}`) {
+    history.replaceState(null, '', `#${target}`);
+  }
+  for (const section of $$('.page-view')) {
+    section.hidden = section.dataset.page !== target;
+  }
+  for (const link of $$('.nav-item[data-route]')) {
+    const isActive = link.dataset.route === target;
+    link.classList.toggle('active', isActive);
+    if (isActive) link.setAttribute('aria-current', 'page');
+    else link.removeAttribute('aria-current');
+  }
+  $('#topbar-page').textContent = PAGES[target].title;
+  document.title = `EMMA — ${PAGES[target].title}`;
 }
 
 async function api(path, options = {}) {
@@ -24,10 +105,69 @@ async function api(path, options = {}) {
 
 function setBusy(busy) {
   state.busy = busy;
-  document.querySelectorAll('form button, .action-row button').forEach(button => { button.disabled = busy; });
+  document.querySelectorAll('form button, .action-row button, .session-card-actions button').forEach(button => { button.disabled = busy; });
+}
+
+function renderOverview() {
+  const pairing = state.pairing || {};
+  const current = pairing.state || 'unpaired';
+  const label = labels[current] || current;
+
+  const pairPill = $('#overview-pair-pill');
+  pairPill.textContent = label;
+  pairPill.className = `state-pill ${current}`;
+  $('#overview-adapter').textContent = pairing.adapter || 'baileys';
+  $('#overview-session-count').textContent = `${state.sessions.length} saved`;
+  $('#overview-session-hint').textContent = pairing.sessionHint || (current === 'paired' ? 'Live WhatsApp session connected' : 'No active WhatsApp link');
+
+  const owners = state.ownerCount || 0;
+  $('#overview-owner-count').textContent = `${owners} configured`;
+  $('#overview-access-tag').textContent = owners > 0 ? 'Active' : 'Locked';
+  $('#allow-sub').textContent = owners > 0 ? 'Owner-controlled WhatsApp rules' : 'Zero means no WhatsApp access';
+
+  const cfg = state.settings || {};
+  $('#overview-chat-provider').textContent = `${cfg.provider || 'openai'} · ${cfg.model || 'gpt-4o-mini'}`;
+  const isNvidia = cfg.ttsProvider === 'nvidia-nim';
+  const ttsReady = Boolean(cfg.ttsEndpoint && state.ttsKeyConfigured);
+  $('#overview-tts-provider').textContent = isNvidia ? 'nvidia-nim (/v1/audio/synthesize)' : (cfg.ttsProvider || 'openai-compatible');
+  $('#tts-status').textContent = isNvidia ? 'NVIDIA NIM' : 'OpenAI TTS';
+  $('#tts-sub').textContent = isNvidia
+    ? `${cfg.ttsEncoding || 'LINEAR_PCM'} · ${cfg.ttsSampleRateHz || 44100} Hz`
+    : (cfg.ttsModel || 'tts-1');
+  const ttsPill = $('#overview-tts-pill');
+  ttsPill.textContent = ttsReady ? 'Ready' : (cfg.ttsEndpoint ? 'Key needed' : 'Needs endpoint');
+  ttsPill.className = `state-pill ${ttsReady ? 'paired' : ''}`;
+  $('#overview-tts-key-state').textContent = state.ttsKeyConfigured ? 'Configured' : 'Not set';
+
+  const previewList = $('#overview-event-list');
+  previewList.replaceChildren();
+  const topEvents = state.activityRows.slice(0, 4);
+  $('#overview-event-count').textContent = `${state.activityRows.length} event${state.activityRows.length === 1 ? '' : 's'}`;
+  if (!topEvents.length) {
+    const empty = document.createElement('div');
+    empty.className = 'empty-state compact';
+    empty.textContent = 'No events recorded yet';
+    previewList.append(empty);
+    return;
+  }
+  for (const item of topEvents) {
+    const row = document.createElement('div');
+    row.className = 'mini-event-row';
+    const code = document.createElement('span');
+    code.className = 'mini-event-code';
+    const mark = document.createElement('i');
+    mark.className = `severity ${item.level === 'error' ? 'error' : item.level === 'warn' ? 'warn' : ''}`;
+    code.append(mark, document.createTextNode(item.code || item.action || 'Event'));
+    const time = document.createElement('time');
+    time.className = 'mini-event-time';
+    time.textContent = item.createdAt ? new Date(item.createdAt).toLocaleTimeString() : '—';
+    row.append(code, time);
+    previewList.append(row);
+  }
 }
 
 function updatePairing(pairing) {
+  state.pairing = pairing;
   const current = pairing.state || 'unpaired';
   const pill = $('#state-pill');
   pill.textContent = labels[current] || current;
@@ -47,7 +187,7 @@ function updatePairing(pairing) {
     : current === 'reconnecting' ? 'The gateway is reconnecting with saved credentials.'
     : current === 'logged_out' ? 'Start a new pairing when you are ready to link the device again.'
     : current === 'failed' ? `The last attempt failed (${pairing.lastErrorCode || 'unknown error'}). Review the activity log, then retry.`
-    : 'Link the live WhatsApp device. No messages receive replies until you configure owner numbers below.';
+    : 'Link the live WhatsApp device. No messages receive replies until you configure owner numbers on the Agent owners page.';
   $('#pair-beacon').className = `beacon ${current === 'paired' ? 'healthy' : ['failed', 'logged_out'].includes(current) ? 'error' : ''}`;
   $('#service-beacon').className = 'beacon healthy';
   $('#service-status').textContent = 'Service online';
@@ -65,6 +205,7 @@ function updatePairing(pairing) {
   $('#pair-expiry').textContent = state.expiresAt ? `Expires ${new Date(state.expiresAt).toLocaleTimeString()}` : '';
   $('#connection-diagram').classList.toggle('connected', current === 'paired');
   $('#host-label').textContent = location.hostname || '127.0.0.1';
+  renderOverview();
 }
 
 function setRemoteWarning(enabled) {
@@ -104,14 +245,16 @@ async function refreshSessions() {
   try {
     const data = await api('/api/whatsapp/sessions');
     const sessions = Array.isArray(data.sessions) ? data.sessions : [];
+    state.sessions = sessions;
     if (badge) badge.textContent = `${sessions.length} saved`;
     container.replaceChildren();
 
     if (!sessions.length) {
       const empty = document.createElement('div');
       empty.className = 'empty-state';
-      empty.textContent = 'No WhatsApp session credentials saved on disk. Click "Start pairing" above to connect your WhatsApp device.';
+      empty.textContent = 'No WhatsApp session credentials saved on disk. Open the Gateway page to start pairing.';
       container.append(empty);
+      renderOverview();
       return;
     }
 
@@ -200,9 +343,14 @@ async function refreshSessions() {
       deleteBtn.className = 'button danger small';
       deleteBtn.textContent = 'Delete session';
       deleteBtn.setAttribute('aria-label', `Delete session ${session.id}`);
-      deleteBtn.addEventListener('click', () => {
+      deleteBtn.addEventListener('click', async () => {
         const targetDesc = session.phoneNumber ? `${session.id} (${session.phoneNumber})` : session.id;
-        if (!window.confirm(`Permanently delete WhatsApp session "${targetDesc}"?\n\nThis will remove all authentication keys and unlink the device.`)) return;
+        const confirmed = await askConfirm({
+          title: 'Delete WhatsApp session',
+          message: `Permanently delete WhatsApp session "${targetDesc}"?\n\nThis removes all local authentication keys and unlinks the device.`,
+          confirmLabel: 'Delete session'
+        });
+        if (!confirmed) return;
         withAction(async () => {
           await api(`/api/whatsapp/sessions/${encodeURIComponent(session.id)}`, { method: 'DELETE' });
           await refreshSessions();
@@ -215,6 +363,7 @@ async function refreshSessions() {
       card.append(top, grid, actions);
       container.append(card);
     }
+    renderOverview();
   } catch (error) {
     container.innerHTML = `<div class="empty-state error">Could not load sessions: ${error.message}</div>`;
   }
@@ -223,14 +372,48 @@ async function refreshSessions() {
 async function refreshAllowlist() {
   try {
     const { numbers } = await api('/api/whatsapp/allowlist');
+    state.ownerCount = numbers.length;
     $('#allow-numbers').value = numbers.join('\n');
     $('#allow-count').textContent = String(numbers.length);
     $('#allow-message').textContent = numbers.length ? `${numbers.length} agent owner${numbers.length === 1 ? '' : 's'} configured` : 'No owners are configured. EMMA will answer nobody.';
+    renderOverview();
   } catch (error) { say(error.message, true); }
 }
 
 function linesFromValue(value) {
   return String(value || '').split(/\r?\n/).map(item => item.trim()).filter(Boolean);
+}
+
+function resolveNvidiaPreviewUrl(raw) {
+  const text = String(raw || '').trim() || 'https://Id.invocation.api.nvcf.nvidia.com/v1/audio/synthesize';
+  try {
+    const url = new URL(text);
+    if (url.pathname.endsWith('/v1/audio/synthesize')) return url.toString();
+    if (url.pathname.endsWith('/v1')) return `${url.origin}${url.pathname}/audio/synthesize`;
+    return `${url.toString().replace(/\/$/, '')}/v1/audio/synthesize`;
+  } catch {
+    return 'https://Id.invocation.api.nvcf.nvidia.com/v1/audio/synthesize';
+  }
+}
+
+function updateNvidiaContractPreview() {
+  const form = $('#settings-form');
+  if (!form || form.elements.ttsProvider.value !== 'nvidia-nim') return;
+  const endpoint = resolveNvidiaPreviewUrl(form.elements.ttsEndpoint.value);
+  const language = form.elements.ttsLanguage.value.trim() || 'en-US';
+  const voice = form.elements.ttsVoice.value.trim();
+  const encoding = form.elements.ttsEncoding.value || 'LINEAR_PCM';
+  const sampleRate = Number(form.elements.ttsSampleRateHz.value) || 44100;
+  $('#nvidia-tts-preview').textContent = [
+    `POST ${endpoint}`,
+    'Authorization: Bearer <TTS_API_KEY>',
+    'Content-Type: multipart/form-data',
+    `  text = "<spoken reply>"`,
+    `  language = "${language}"`,
+    `  voice = "${voice}"`,
+    `  encoding = "${encoding}"`,
+    `  sample_rate_hz = "${sampleRate}"`
+  ].join('\n');
 }
 
 function updateEndpointField() {
@@ -240,12 +423,36 @@ function updateEndpointField() {
   $('#endpoint-help').textContent = isCustom ? 'Required · base URLs ending in /v1 are completed automatically · key: CUSTOM_API_KEY' : 'Optional · no credentials in URL';
   form.elements.endpoint.required = isCustom;
   form.elements.endpoint.placeholder = isCustom ? 'https://integrate.api.nvidia.com/v1' : 'https://api.example.com/v1';
+
   const nvidiaTts = form.elements.ttsProvider.value === 'nvidia-nim';
-  form.elements.ttsEndpoint.placeholder = nvidiaTts ? 'https://YOUR-FUNCTION-ID.invocation.api.nvcf.nvidia.com' : 'https://api.openai.com/v1';
-  $('#tts-endpoint-help').textContent = nvidiaTts
-    ? 'For NVIDIA-hosted NIM, paste the invocation URL shown on the model API page and save its NVIDIA API key in the TTS key box below. A self-hosted NIM can use its reachable base URL.'
-    : 'Use the OpenAI-compatible TTS service base URL, usually ending in /v1.';
+  $('#tts-model-wrap').hidden = nvidiaTts;
   form.elements.ttsModel.disabled = nvidiaTts;
+  $('#tts-encoding-wrap').hidden = !nvidiaTts;
+  $('#tts-samplerate-wrap').hidden = !nvidiaTts;
+  $('#nvidia-tts-contract').hidden = !nvidiaTts;
+
+  $('#tts-endpoint-label').textContent = nvidiaTts ? 'NVIDIA NVCF Synthesis URL' : 'TTS endpoint';
+  form.elements.ttsEndpoint.placeholder = nvidiaTts
+    ? 'https://Id.invocation.api.nvcf.nvidia.com/v1/audio/synthesize'
+    : 'https://api.openai.com/v1';
+  $('#tts-endpoint-help').textContent = nvidiaTts
+    ? 'Direct NVIDIA NVCF endpoint (/v1/audio/synthesize or base host https://<Id>.invocation.api.nvcf.nvidia.com).'
+    : 'Use the OpenAI-compatible TTS service base URL, usually ending in /v1.';
+
+  $('#tts-voice-label').textContent = nvidiaTts ? 'Voice (voice)' : 'TTS voice';
+  form.elements.ttsVoice.placeholder = nvidiaTts ? 'Leave blank for default or enter voice ID' : 'alloy';
+  form.elements.ttsVoice.required = !nvidiaTts;
+  $('#tts-voice-help').textContent = nvidiaTts
+    ? 'Sent directly as multipart field -F "voice=..." (empty allowed if using service default).'
+    : 'Required voice identifier for OpenAI-compatible speech.';
+
+  $('#tts-key-help').innerHTML = nvidiaTts
+    ? 'Sent as <code>Authorization: Bearer &lt;TTS_API_KEY&gt;</code> on NVIDIA NVCF <code>POST /v1/audio/synthesize</code> requests.'
+    : 'Sent as <code>Authorization: Bearer &lt;TTS_API_KEY&gt;</code> to your OpenAI-compatible speech service.';
+
+  if (nvidiaTts && !form.elements.ttsEncoding.value) form.elements.ttsEncoding.value = 'LINEAR_PCM';
+  if (nvidiaTts && !form.elements.ttsSampleRateHz.value) form.elements.ttsSampleRateHz.value = '44100';
+  updateNvidiaContractPreview();
 }
 
 function updateModelPreview() {
@@ -256,13 +463,16 @@ function updateModelPreview() {
 async function refreshSettings() {
   try {
     const data = await api('/api/settings');
+    state.settings = data;
     const form = $('#settings-form');
-    for (const key of ['provider', 'model', 'endpoint', 'requestTimeoutMs', 'maxRetries', 'ttsProvider', 'ttsModel', 'ttsEndpoint', 'ttsVoice', 'ttsLanguage']) form.elements[key].value = data[key];
-    form.elements.voiceEnabled.checked = Boolean(data.voiceEnabled);
+    for (const key of ['provider', 'model', 'endpoint', 'requestTimeoutMs', 'maxRetries', 'ttsProvider', 'ttsModel', 'ttsEndpoint', 'ttsVoice', 'ttsLanguage', 'ttsEncoding', 'ttsSampleRateHz']) {
+      if (form.elements[key] && data[key] !== undefined) form.elements[key].value = data[key];
+    }
     updateEndpointField();
     updateModelPreview();
     $('#model-status').textContent = data.provider;
     $('#model-sub').textContent = data.model;
+    renderOverview();
   } catch (error) { say(error.message, true); }
 }
 
@@ -288,8 +498,13 @@ async function refreshSecrets() {
         remove.className = 'text-button warn';
         remove.textContent = 'Remove';
         remove.setAttribute('aria-label', `Remove ${entry.name}`);
-        remove.addEventListener('click', () => {
-          if (!window.confirm(`Remove ${entry.name} from EMMA's local environment? A value supplied by the launching shell may return after restart.`)) return;
+        remove.addEventListener('click', async () => {
+          const confirmed = await askConfirm({
+            title: `Remove ${entry.name}`,
+            message: `Remove ${entry.name} from EMMA's local environment? A value supplied by the launching shell may return after restart.`,
+            confirmLabel: 'Remove key'
+          });
+          if (!confirmed) return;
           withAction(async () => {
             await api(`/api/env/${encodeURIComponent(entry.name)}`, { method: 'DELETE' });
             await refreshSecrets();
@@ -305,6 +520,7 @@ async function refreshSecrets() {
       select.append(option);
     }
     const ttsKey = secrets.find(entry => entry.name === 'TTS_API_KEY');
+    state.ttsKeyConfigured = Boolean(ttsKey?.configured);
     const ttsKeyStatus = $('#tts-key-status');
     const ttsKeyRemove = $('#tts-key-remove');
     if (ttsKey) {
@@ -316,47 +532,65 @@ async function refreshSecrets() {
       ttsKeyStatus.classList.remove('set');
       ttsKeyRemove.hidden = true;
     }
+    renderOverview();
   } catch (error) { say(error.message, true); }
+}
+
+function renderActivityList() {
+  const list = $('#event-list');
+  const query = state.activityQuery.trim().toLowerCase();
+  const filter = state.activityFilter;
+  const filtered = state.activityRows.filter(item => {
+    if (filter === 'issues' && !['warn', 'error'].includes(item.level)) return false;
+    if (filter === 'audit' && item.kind !== 'audit') return false;
+    if (!query) return true;
+    const hay = `${item.code || ''} ${item.action || ''} ${item.summary || ''} ${JSON.stringify(item.details || {})}`.toLowerCase();
+    return hay.includes(query);
+  });
+
+  list.replaceChildren();
+  if (!filtered.length) {
+    const empty = document.createElement('div');
+    empty.className = 'empty-state';
+    empty.textContent = state.activityRows.length ? 'No matching events for this filter' : 'No activity recorded yet';
+    list.append(empty);
+  }
+  for (const item of filtered) {
+    const row = document.createElement('div');
+    row.className = 'event-row';
+    const code = document.createElement('span');
+    code.className = 'event-code';
+    const mark = document.createElement('i');
+    mark.className = `severity ${item.level === 'error' ? 'error' : item.level === 'warn' ? 'warn' : ''}`;
+    code.append(mark, document.createTextNode(item.code || item.action || 'Event'));
+    const summary = document.createElement('span');
+    summary.className = 'event-message';
+    const detailParts = [];
+    if (item.correlationId) detailParts.push(`Reference: ${String(item.correlationId).slice(0, 8)}`);
+    for (const key of ['status', 'endpoint', 'model', 'reason', 'networkError', 'providerDetail']) {
+      if (item.details?.[key]) detailParts.push(`${key}: ${item.details[key]}`);
+    }
+    summary.textContent = [item.summary || item.action || 'Activity recorded', ...detailParts].join(' · ');
+    summary.title = summary.textContent;
+    const time = document.createElement('time');
+    time.className = 'event-time';
+    time.dateTime = item.createdAt || '';
+    time.textContent = item.createdAt ? new Date(item.createdAt).toLocaleString() : '—';
+    row.append(code, summary, time);
+    list.append(row);
+  }
+  $('#event-count').textContent = `${filtered.length} of ${state.activityRows.length} event${state.activityRows.length === 1 ? '' : 's'}`;
 }
 
 async function refreshActivity() {
   try {
     const { events, audit } = await api('/api/diagnostics');
-    const rows = [...events.map(item => ({ ...item, kind: 'diagnostic' })), ...audit.map(item => ({ ...item, code: item.action, summary: `${item.action} · ${item.outcome}`, level: 'info', kind: 'audit' }))]
-      .sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt)).slice(0, 40);
-    const list = $('#event-list');
-    list.replaceChildren();
-    if (!rows.length) {
-      const empty = document.createElement('div');
-      empty.className = 'empty-state';
-      empty.textContent = 'No activity recorded yet';
-      list.append(empty);
-    }
-    for (const item of rows) {
-      const row = document.createElement('div');
-      row.className = 'event-row';
-      const code = document.createElement('span');
-      code.className = 'event-code';
-      const mark = document.createElement('i');
-      mark.className = `severity ${item.level === 'error' ? 'error' : item.level === 'warn' ? 'warn' : ''}`;
-      code.append(mark, document.createTextNode(item.code || item.action || 'Event'));
-      const summary = document.createElement('span');
-      summary.className = 'event-message';
-      const detailParts = [];
-      if (item.correlationId) detailParts.push(`Reference: ${String(item.correlationId).slice(0, 8)}`);
-      for (const key of ['status', 'endpoint', 'model', 'reason', 'networkError', 'providerDetail']) {
-        if (item.details?.[key]) detailParts.push(`${key}: ${item.details[key]}`);
-      }
-      summary.textContent = [item.summary || item.action || 'Activity recorded', ...detailParts].join(' · ');
-      summary.title = summary.textContent;
-      const time = document.createElement('time');
-      time.className = 'event-time';
-      time.dateTime = item.createdAt || '';
-      time.textContent = item.createdAt ? new Date(item.createdAt).toLocaleString() : '—';
-      row.append(code, summary, time);
-      list.append(row);
-    }
-    $('#event-count').textContent = `${rows.length} event${rows.length === 1 ? '' : 's'}`;
+    state.activityRows = [
+      ...events.map(item => ({ ...item, kind: 'diagnostic' })),
+      ...audit.map(item => ({ ...item, code: item.action, summary: `${item.action} · ${item.outcome}`, level: 'info', kind: 'audit' }))
+    ].sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt)).slice(0, 60);
+    renderActivityList();
+    renderOverview();
   } catch (error) { say(error.message, true); }
 }
 
@@ -369,6 +603,14 @@ async function withAction(action) {
   } catch (error) { say(error.message, true); }
   finally { setBusy(false); }
 }
+
+for (const link of $$('[data-route]')) {
+  link.addEventListener('click', event => {
+    event.preventDefault();
+    navigateTo(link.dataset.route);
+  });
+}
+window.addEventListener('hashchange', () => navigateTo(routeFromHash(), { updateHash: false }));
 
 $('#check-sessions-button')?.addEventListener('click', () => withAction(async () => {
   await api('/api/whatsapp/sessions/check', { method: 'POST', body: '{}' });
@@ -384,12 +626,19 @@ $('#pair-start').addEventListener('click', () => withAction(async () => {
   updatePairing(result);
   say('Pairing code created. Enter it in WhatsApp on your phone.');
 }));
+
 $('#pair-reconnect').addEventListener('click', () => withAction(async () => {
   await api('/api/pairing/reconnect', { method: 'POST', body: '{}' });
   say('Reconnect requested');
 }));
-$('#pair-reset').addEventListener('click', () => {
-  if (!window.confirm('Reset the session? This logs out and unlinks the WhatsApp device.')) return;
+
+$('#pair-reset').addEventListener('click', async () => {
+  const confirmed = await askConfirm({
+    title: 'Reset WhatsApp session',
+    message: 'Reset the session? This logs out and unlinks the WhatsApp device.',
+    confirmLabel: 'Reset session'
+  });
+  if (!confirmed) return;
   withAction(async () => {
     await api('/api/pairing', { method: 'DELETE', body: JSON.stringify({ confirm: 'RESET SESSION' }) });
     state.code = null;
@@ -397,30 +646,65 @@ $('#pair-reset').addEventListener('click', () => {
     say('Session reset');
   });
 });
+
 $('#allowlist-form').addEventListener('submit', event => {
   event.preventDefault();
   withAction(async () => {
     const numbers = linesFromValue($('#allow-numbers').value);
     const result = await api('/api/whatsapp/allowlist', { method: 'PUT', body: JSON.stringify({ numbers }) });
+    state.ownerCount = result.numbers.length;
     $('#allow-numbers').value = result.numbers.join('\n');
     $('#allow-count').textContent = String(result.numbers.length);
     $('#allow-message').textContent = result.numbers.length ? `${result.numbers.length} agent owner${result.numbers.length === 1 ? '' : 's'} configured` : 'No owners are configured. EMMA will answer nobody.';
+    renderOverview();
     say('Agent owners saved');
   });
 });
+
 $('#settings-form').addEventListener('submit', event => {
   event.preventDefault();
   withAction(async () => {
     const form = event.currentTarget;
-    const payload = { provider: form.elements.provider.value, model: form.elements.model.value.trim(), endpoint: form.elements.endpoint.value.trim(), requestTimeoutMs: Number(form.elements.requestTimeoutMs.value), maxRetries: Number(form.elements.maxRetries.value), voiceEnabled: form.elements.voiceEnabled.checked, ttsProvider: form.elements.ttsProvider.value, ttsModel: form.elements.ttsModel.value.trim() || 'tts-1', ttsEndpoint: form.elements.ttsEndpoint.value.trim(), ttsVoice: form.elements.ttsVoice.value.trim(), ttsLanguage: form.elements.ttsLanguage.value.trim() };
+    const payload = {
+      provider: form.elements.provider.value,
+      model: form.elements.model.value.trim(),
+      endpoint: form.elements.endpoint.value.trim(),
+      requestTimeoutMs: Number(form.elements.requestTimeoutMs.value),
+      maxRetries: Number(form.elements.maxRetries.value),
+      voiceEnabled: true,
+      ttsProvider: form.elements.ttsProvider.value,
+      ttsModel: form.elements.ttsModel.value.trim() || 'tts-1',
+      ttsEndpoint: form.elements.ttsEndpoint.value.trim(),
+      ttsVoice: form.elements.ttsVoice.value.trim(),
+      ttsLanguage: form.elements.ttsLanguage.value.trim() || 'en-US',
+      ttsEncoding: form.elements.ttsEncoding.value || 'LINEAR_PCM',
+      ttsSampleRateHz: Number(form.elements.ttsSampleRateHz.value) || 44100
+    };
     await api('/api/settings', { method: 'PUT', body: JSON.stringify(payload) });
     $('#settings-message').textContent = 'Saved locally';
     await refreshSettings();
     say('Settings saved');
   });
 });
-$('#settings-form').elements.provider.addEventListener('change', updateEndpointField);
-$('#settings-form').elements.model.addEventListener('input', updateModelPreview);
+
+const settingsForm = $('#settings-form');
+settingsForm.elements.provider.addEventListener('change', updateEndpointField);
+settingsForm.elements.ttsProvider.addEventListener('change', () => {
+  if (settingsForm.elements.ttsProvider.value === 'nvidia-nim') {
+    if (settingsForm.elements.ttsVoice.value.trim() === 'alloy') settingsForm.elements.ttsVoice.value = '';
+    if (!settingsForm.elements.ttsEncoding.value) settingsForm.elements.ttsEncoding.value = 'LINEAR_PCM';
+    if (!settingsForm.elements.ttsSampleRateHz.value) settingsForm.elements.ttsSampleRateHz.value = '44100';
+  } else if (!settingsForm.elements.ttsVoice.value.trim()) {
+    settingsForm.elements.ttsVoice.value = 'alloy';
+  }
+  updateEndpointField();
+});
+settingsForm.elements.model.addEventListener('input', updateModelPreview);
+for (const field of ['ttsEndpoint', 'ttsLanguage', 'ttsVoice', 'ttsEncoding', 'ttsSampleRateHz']) {
+  settingsForm.elements[field].addEventListener('input', updateNvidiaContractPreview);
+  settingsForm.elements[field].addEventListener('change', updateNvidiaContractPreview);
+}
+
 $('#secret-form').addEventListener('submit', event => {
   event.preventDefault();
   withAction(async () => {
@@ -432,6 +716,7 @@ $('#secret-form').addEventListener('submit', event => {
     say('Key stored locally');
   });
 });
+
 $('#tts-key-form').addEventListener('submit', event => {
   event.preventDefault();
   const form = event.currentTarget;
@@ -444,19 +729,40 @@ $('#tts-key-form').addEventListener('submit', event => {
     say('TTS provider key saved locally');
   });
 });
-$('#tts-key-remove').addEventListener('click', () => {
-  if (!window.confirm('Remove TTS_API_KEY from EMMA? Voice providers that require authentication will stop working.')) return;
+
+$('#tts-key-remove').addEventListener('click', async () => {
+  const confirmed = await askConfirm({
+    title: 'Remove TTS_API_KEY',
+    message: 'Remove TTS_API_KEY from EMMA? Voice providers that require Bearer authentication will fall back to text.',
+    confirmLabel: 'Remove TTS key'
+  });
+  if (!confirmed) return;
   withAction(async () => {
     await api('/api/env/TTS_API_KEY', { method: 'DELETE' });
     await refreshSecrets();
     say('TTS provider key removed');
   });
 });
+
+$('#activity-search')?.addEventListener('input', event => {
+  state.activityQuery = event.target.value;
+  renderActivityList();
+});
+
+for (const btn of $$('.seg-btn[data-filter]')) {
+  btn.addEventListener('click', () => {
+    state.activityFilter = btn.dataset.filter;
+    for (const b of $$('.seg-btn[data-filter]')) b.classList.toggle('active', b === btn);
+    renderActivityList();
+  });
+}
+
 $('#refresh-button').addEventListener('click', () => Promise.all([refreshStatus(), refreshSessions(), refreshAllowlist(), refreshSettings(), refreshSecrets(), refreshActivity()]));
 $('#activity-refresh').addEventListener('click', refreshActivity);
 $('#current-time').textContent = new Date().toLocaleDateString(undefined, { weekday: 'short', month: 'short', day: 'numeric' });
+
+navigateTo(routeFromHash(), { updateHash: !location.hash });
 await Promise.all([refreshStatus(), refreshSessions(), refreshAllowlist(), refreshSettings(), refreshSecrets(), refreshActivity()]);
 setInterval(refreshStatus, 8000);
 setInterval(refreshSessions, 15000);
 setInterval(refreshActivity, 8000);
-$('#settings-form').elements.ttsProvider.addEventListener('change', updateEndpointField);

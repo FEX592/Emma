@@ -5,22 +5,33 @@ import { validateProposal } from '../apps/agent/engine.mjs';
 import { guardOutboundText } from '../apps/agent/outbound-guard.mjs';
 import { DEFAULT_SETTINGS, validateSettings } from '../apps/server/lib/settings.mjs';
 
-function wavSilence() {
-  const samples = Buffer.alloc(22050 * 2);
+function rawPcmSilence(sampleRate = 44100) {
+  return Buffer.alloc(Math.floor(sampleRate * 0.25) * 2);
+}
+
+function wavSilence(sampleRate = 44100) {
+  const samples = rawPcmSilence(sampleRate);
   const header = Buffer.alloc(44);
   header.write('RIFF', 0); header.writeUInt32LE(36 + samples.length, 4); header.write('WAVE', 8);
   header.write('fmt ', 12); header.writeUInt32LE(16, 16); header.writeUInt16LE(1, 20); header.writeUInt16LE(1, 22);
-  header.writeUInt32LE(22050, 24); header.writeUInt32LE(44100, 28); header.writeUInt16LE(2, 32); header.writeUInt16LE(16, 34);
+  header.writeUInt32LE(sampleRate, 24); header.writeUInt32LE(sampleRate * 2, 28); header.writeUInt16LE(2, 32); header.writeUInt16LE(16, 34);
   header.write('data', 36); header.writeUInt32LE(samples.length, 40);
   return Buffer.concat([header, samples]);
 }
 
 const common = { ...DEFAULT_SETTINGS, voiceEnabled: true, ttsEndpoint: 'https://tts.example/v1', requestTimeoutMs: 5000 };
 
-test('TTS settings validate both adapters and reject endpoint credentials', () => {
-  assert.equal(validateSettings({ ...common, ttsProvider: 'nvidia-nim' }).ttsProvider, 'nvidia-nim');
+test('TTS settings validate NVIDIA NVCF multipart fields and reject endpoint credentials', () => {
+  const nv = validateSettings({ ...common, ttsProvider: 'nvidia-nim', ttsVoice: '' });
+  assert.equal(nv.ttsProvider, 'nvidia-nim');
+  assert.equal(nv.ttsVoice, '');
+  assert.equal(nv.ttsLanguage, 'en-US');
+  assert.equal(nv.ttsEncoding, 'LINEAR_PCM');
+  assert.equal(nv.ttsSampleRateHz, 44100);
   assert.throws(() => validateSettings({ ...common, ttsEndpoint: 'https://user:pass@tts.example/v1' }), /no credentials/);
   assert.throws(() => validateSettings({ ...common, ttsProvider: 'unsupported' }), /NVIDIA NIM TTS/);
+  assert.throws(() => validateSettings({ ...common, ttsEncoding: 'BAD_CODEC' }), /LINEAR_PCM/);
+  assert.throws(() => validateSettings({ ...common, ttsSampleRateHz: 100 }), /sample rate/i);
 });
 
 test('OpenAI-compatible speech adapter sends JSON and returns converted Opus voice audio', async () => {
@@ -41,40 +52,63 @@ test('OpenAI-compatible speech adapter sends JSON and returns converted Opus voi
   assert.equal(result.audio.subarray(0, 4).toString(), 'OggS');
 });
 
-test('NVIDIA NIM uses native multipart API and only requests an emotion voice exposed by list_voices', async () => {
+test('NVIDIA NIM posts directly to /v1/audio/synthesize matching exact NVCF multipart contract without list_voices', async () => {
   const calls = [];
   const provider = new TTSProvider({
-    settings: { ...common, ttsProvider: 'nvidia-nim', ttsEndpoint: 'https://example-function-id.invocation.api.nvcf.nvidia.com', ttsVoice: 'Magpie-Multilingual.EN-US.Aria', ttsLanguage: 'en-US' },
+    settings: {
+      ...common,
+      ttsProvider: 'nvidia-nim',
+      ttsEndpoint: 'https://Id.invocation.api.nvcf.nvidia.com/v1/audio/synthesize',
+      ttsVoice: '',
+      ttsLanguage: 'en-US',
+      ttsEncoding: 'LINEAR_PCM',
+      ttsSampleRateHz: 44100
+    },
     env: { TTS_API_KEY: 'nvidia-test-key' },
     fetchImpl: async (url, options) => {
       calls.push({ url: String(url), options });
-      if (String(url).endsWith('/v1/audio/list_voices')) return Response.json({ 'en-US': { voices: ['Magpie-Multilingual.EN-US.Aria', 'Magpie-Multilingual.EN-US.Aria.Happy'] } });
-      return new Response(wavSilence(), { status: 200 });
+      return new Response(wavSilence(44100), { status: 200 });
     }
   });
-  const result = await provider.synthesize({ text: '[happy]Glad to help.[/happy]', emotion: 'Happy' });
-  assert.equal(calls[0].url, 'https://example-function-id.invocation.api.nvcf.nvidia.com/v1/audio/list_voices');
+  const result = await provider.synthesize({ text: '[happy]this audio is generated from nvidias text to speech model[/happy]' });
+  assert.equal(calls.length, 1, 'must post directly to /v1/audio/synthesize without calling list_voices');
+  assert.equal(calls[0].url, 'https://id.invocation.api.nvcf.nvidia.com/v1/audio/synthesize');
+  assert.equal(calls[0].options.method, 'POST');
   assert.equal(calls[0].options.headers.authorization, 'Bearer nvidia-test-key');
-  assert.equal(calls[1].url, 'https://example-function-id.invocation.api.nvcf.nvidia.com/v1/audio/synthesize');
-  assert.equal(calls[1].options.headers.authorization, 'Bearer nvidia-test-key');
-  assert.equal(calls[1].options.body.get('voice'), 'Magpie-Multilingual.EN-US.Aria.Happy');
-  assert.equal(calls[1].options.body.get('text'), 'Glad to help.');
+  assert.equal(calls[0].options.body.get('text'), 'this audio is generated from nvidias text to speech model');
+  assert.equal(calls[0].options.body.get('language'), 'en-US');
+  assert.equal(calls[0].options.body.get('voice'), '');
+  assert.equal(calls[0].options.body.get('encoding'), 'LINEAR_PCM');
+  assert.equal(calls[0].options.body.get('sample_rate_hz'), '44100');
   assert.equal(result.audio.subarray(0, 4).toString(), 'OggS');
 });
 
-test('NVIDIA emotion falls back to neutral when the configured service does not advertise a style', async () => {
-  let posted;
+test('NVIDIA NIM completes host-only NVCF endpoint, preserves explicit voice, and converts headerless LINEAR_PCM audio', async () => {
+  const calls = [];
   const provider = new TTSProvider({
-    settings: { ...common, ttsProvider: 'nvidia-nim', ttsEndpoint: 'http://nim.example:9000', ttsVoice: 'Magpie-Multilingual.EN-US.Aria' },
-    env: {},
+    settings: {
+      ...common,
+      ttsProvider: 'nvidia-nim',
+      ttsEndpoint: 'https://example-id.invocation.api.nvcf.nvidia.com',
+      ttsVoice: 'Magpie-Multilingual.EN-US.Aria',
+      ttsLanguage: 'en-US',
+      ttsEncoding: 'LINEAR_PCM',
+      ttsSampleRateHz: 44100
+    },
+    env: { TTS_API_KEY: 'nvapi-secret' },
     fetchImpl: async (url, options) => {
-      if (String(url).endsWith('list_voices')) return Response.json({ 'en-US': { voices: ['Magpie-Multilingual.EN-US.Aria'] } });
-      posted = options.body;
-      return new Response(wavSilence(), { status: 200 });
+      calls.push({ url: String(url), options });
+      return new Response(rawPcmSilence(44100), { status: 200, headers: { 'content-type': 'application/octet-stream' } });
     }
   });
-  await provider.synthesize({ text: 'Hello.', emotion: 'Fearful' });
-  assert.equal(posted.get('voice'), 'Magpie-Multilingual.EN-US.Aria');
+  const result = await provider.synthesize({ text: 'Hello from raw PCM.', emotion: 'Happy' });
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].url, 'https://example-id.invocation.api.nvcf.nvidia.com/v1/audio/synthesize');
+  assert.equal(calls[0].options.body.get('voice'), 'Magpie-Multilingual.EN-US.Aria');
+  assert.equal(calls[0].options.body.get('encoding'), 'LINEAR_PCM');
+  assert.equal(calls[0].options.body.get('sample_rate_hz'), '44100');
+  assert.equal(result.mimetype, 'audio/ogg; codecs=opus');
+  assert.equal(result.audio.subarray(0, 4).toString(), 'OggS');
 });
 
 test('final proposal keeps speech-only text/emotion separate and outbound text strips speech markers', () => {

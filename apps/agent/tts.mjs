@@ -2,6 +2,7 @@ import { spawn } from 'node:child_process';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { guardOutboundText } from './outbound-guard.mjs';
 
 function endpointFor(settings) {
   const raw = String(settings.ttsEndpoint || '').trim();
@@ -12,6 +13,44 @@ function endpointFor(settings) {
   if (settings.ttsProvider === 'nvidia-nim' && url.pathname.endsWith('/v1')) return `${url.origin}${url.pathname}${suffix.slice(3)}`;
   if (settings.ttsProvider === 'openai-compatible' && url.pathname.endsWith('/v1')) return `${url.origin}${url.pathname}${suffix}`;
   return `${url.toString().replace(/\/$/, '')}${suffix}`;
+}
+
+function wrapRawPcmAsWav(pcm, sampleRateHz = 44_100, channels = 1, bitsPerSample = 16) {
+  const header = Buffer.alloc(44);
+  const byteRate = sampleRateHz * channels * (bitsPerSample / 8);
+  const blockAlign = channels * (bitsPerSample / 8);
+  header.write('RIFF', 0);
+  header.writeUInt32LE(36 + pcm.length, 4);
+  header.write('WAVE', 8);
+  header.write('fmt ', 12);
+  header.writeUInt32LE(16, 16);
+  header.writeUInt16LE(1, 20);
+  header.writeUInt16LE(channels, 22);
+  header.writeUInt32LE(sampleRateHz, 24);
+  header.writeUInt32LE(byteRate, 28);
+  header.writeUInt16LE(blockAlign, 32);
+  header.writeUInt16LE(bitsPerSample, 34);
+  header.write('data', 36);
+  header.writeUInt32LE(pcm.length, 40);
+  return Buffer.concat([header, pcm]);
+}
+
+function prepareAudioForConversion(audio, contentType = '', encoding = 'LINEAR_PCM', sampleRateHz = 44_100) {
+  if (audio.length >= 4 && audio.subarray(0, 4).toString('ascii') === 'RIFF') return { buffer: audio, extension: 'wav' };
+  if (audio.length >= 4 && audio.subarray(0, 4).toString('ascii') === 'OggS') return { buffer: audio, extension: 'ogg' };
+  if (audio.length >= 4 && audio.subarray(0, 4).toString('ascii') === 'fLaC') return { buffer: audio, extension: 'flac' };
+  if (audio.length >= 8 && audio.subarray(4, 8).toString('ascii') === 'ftyp') return { buffer: audio, extension: 'mp4' };
+
+  const mime = String(contentType || '').toLowerCase();
+  if (mime.includes('mp4') || mime.includes('m4a')) return { buffer: audio, extension: 'mp4' };
+  if (mime.includes('ogg') || mime.includes('opus')) return { buffer: audio, extension: 'ogg' };
+  if (mime.includes('mpeg') || mime.includes('mp3')) return { buffer: audio, extension: 'mp3' };
+  if (mime.includes('wav')) return { buffer: audio, extension: 'wav' };
+
+  if (encoding === 'LINEAR_PCM') {
+    return { buffer: wrapRawPcmAsWav(audio, sampleRateHz), extension: 'wav' };
+  }
+  return { buffer: audio, extension: 'wav' };
 }
 
 function runFfmpeg(input, output) {
@@ -44,7 +83,7 @@ export class TTSProvider {
     this.fetch = fetchImpl;
   }
 
-  async synthesize({ text, emotion = 'Neutral' } = {}) {
+  async synthesize({ text } = {}) {
     const guarded = guardOutboundText(String(text || ''));
     if (!guarded.ok) throw Object.assign(new Error('Speech text was empty or contained blocked internal content.'), { code: 'TTS_TEXT_INVALID' });
     const clean = guarded.text;
@@ -55,39 +94,38 @@ export class TTSProvider {
     timer.unref?.();
     try {
       let response;
-      let outputFormat = 'wav';
       const headers = {};
       if (this.env.TTS_API_KEY) headers.authorization = `Bearer ${this.env.TTS_API_KEY}`;
+      const url = endpointFor(settings);
+      const encoding = settings.ttsEncoding || 'LINEAR_PCM';
+      const sampleRateHz = Number(settings.ttsSampleRateHz) || 44_100;
       if (settings.ttsProvider === 'nvidia-nim') {
-        const voicesResponse = await this.fetch(new URL('/v1/audio/list_voices', new URL(settings.ttsEndpoint)), { headers, signal: controller.signal });
-        if (!voicesResponse.ok) throw Object.assign(new Error(`NVIDIA voice catalog request failed (HTTP ${voicesResponse.status}).`), { code: 'TTS_PROVIDER_FAILED' });
-        const catalog = await voicesResponse.json();
-        const available = Object.values(catalog || {}).flatMap(item => Array.isArray(item?.voices) ? item.voices : []);
-        const requestedVoice = settings.ttsVoice;
-        const emotionName = String(emotion || 'Neutral').replace(/[^A-Za-z]/g, '');
-        const styledVoice = emotionName && emotionName !== 'Neutral' ? `${requestedVoice}.${emotionName}` : requestedVoice;
-        const voice = available.includes(styledVoice) ? styledVoice : available.includes(requestedVoice) ? requestedVoice : null;
-        if (!voice) throw Object.assign(new Error('Configured voice is not listed by this NVIDIA TTS service.'), { code: 'TTS_VOICE_UNAVAILABLE' });
         const form = new FormData();
         form.set('text', clean.slice(0, 2000));
         form.set('language', settings.ttsLanguage || 'en-US');
-        form.set('voice', voice);
-        form.set('sample_rate_hz', '22050');
-        form.set('encoding', 'LINEAR_PCM');
-        response = await this.fetch(endpointFor(settings), { method: 'POST', headers, body: form, signal: controller.signal });
+        form.set('voice', typeof settings.ttsVoice === 'string' ? settings.ttsVoice : '');
+        form.set('encoding', encoding);
+        form.set('sample_rate_hz', String(sampleRateHz));
+        response = await this.fetch(url, { method: 'POST', headers, body: form, signal: controller.signal });
       } else {
-        const url = endpointFor(settings);
         headers['content-type'] = 'application/json';
         response = await this.fetch(url, {
-          method: 'POST', headers, signal: controller.signal,
+          method: 'POST',
+          headers,
+          signal: controller.signal,
           body: JSON.stringify({ model: settings.ttsModel, input: clean, voice: settings.ttsVoice, response_format: 'wav' })
         });
-        outputFormat = 'wav';
       }
       if (!response.ok) throw Object.assign(new Error(`TTS provider request failed (HTTP ${response.status}).`), { code: response.status === 401 || response.status === 403 ? 'TTS_AUTH_FAILED' : 'TTS_PROVIDER_FAILED' });
-      const audio = Buffer.from(await response.arrayBuffer());
-      if (!audio.length) throw Object.assign(new Error('TTS provider returned empty audio.'), { code: 'TTS_EMPTY_AUDIO' });
-      return { audio: await convertToVoiceNote(audio, outputFormat), mimetype: 'audio/ogg; codecs=opus', extension: 'ogg' };
+      const rawAudio = Buffer.from(await response.arrayBuffer());
+      if (!rawAudio.length) throw Object.assign(new Error('TTS provider returned empty audio.'), { code: 'TTS_EMPTY_AUDIO' });
+      const prepared = prepareAudioForConversion(
+        rawAudio,
+        response.headers?.get?.('content-type') || '',
+        encoding,
+        sampleRateHz
+      );
+      return { audio: await convertToVoiceNote(prepared.buffer, prepared.extension), mimetype: 'audio/ogg; codecs=opus', extension: 'ogg' };
     } catch (error) {
       if (error?.name === 'AbortError') throw Object.assign(new Error('TTS request timed out.'), { code: 'TTS_TIMEOUT' });
       throw error;
@@ -96,4 +134,3 @@ export class TTSProvider {
     }
   }
 }
-import { guardOutboundText } from './outbound-guard.mjs';
