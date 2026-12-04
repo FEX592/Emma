@@ -200,6 +200,9 @@ export async function createApp({ home, agentRoot = null, publicDir = resolve('p
     }
   };
   const chatQueues = new Map();
+  const MAX_CONCURRENT_INBOUND_PER_CHAT = 3;
+  const MAX_CONCURRENT_INBOUND_TOTAL = 8;
+  let activeInboundCount = 0;
   let shuttingDown = false;
   let closingPromise = null;
   const processInbound = async message => {
@@ -570,18 +573,48 @@ export async function createApp({ home, agentRoot = null, publicDir = resolve('p
       if (typingKeepalive) clearInterval(typingKeepalive);
     }
   };
+  const drainInboundQueues = () => {
+    let madeProgress = true;
+    while (activeInboundCount < MAX_CONCURRENT_INBOUND_TOTAL && madeProgress) {
+      madeProgress = false;
+      for (const queue of chatQueues.values()) {
+        if (activeInboundCount >= MAX_CONCURRENT_INBOUND_TOTAL) break;
+        if (queue.active >= MAX_CONCURRENT_INBOUND_PER_CHAT || queue.pending.length === 0) continue;
+        queue.pending.shift()();
+        madeProgress = true;
+      }
+    }
+  };
   const handleInbound = message => {
     if (shuttingDown) return Promise.resolve();
     const key = String(message?.chatId || 'default');
-    const prev = chatQueues.get(key) || Promise.resolve();
-    const next = prev.then(() => processInbound(message)).catch(error => {
-      if (!shuttingDown) {
-        store.diagnostic({ level: 'error', code: error?.code || 'WHATSAPP_INBOUND_FAILED', summary: 'Unexpected error handling inbound WhatsApp message.', correlationId: message?.messageId });
-      }
+    let queue = chatQueues.get(key);
+    if (!queue) {
+      queue = { active: 0, pending: [], promises: new Set() };
+      chatQueues.set(key, queue);
+    }
+    return new Promise(resolveInbound => {
+      const start = () => {
+        queue.active += 1;
+        activeInboundCount += 1;
+        let work;
+        work = Promise.resolve().then(() => processInbound(message)).catch(error => {
+          if (!shuttingDown) {
+            store.diagnostic({ level: 'error', code: error?.code || 'WHATSAPP_INBOUND_FAILED', summary: 'Unexpected error handling inbound WhatsApp message.', correlationId: message?.messageId });
+          }
+        }).finally(() => {
+          queue.active -= 1;
+          activeInboundCount -= 1;
+          queue.promises.delete(work);
+          if (queue.active === 0 && queue.pending.length === 0 && chatQueues.get(key) === queue) chatQueues.delete(key);
+          drainInboundQueues();
+          resolveInbound();
+        });
+        queue.promises.add(work);
+      };
+      queue.pending.push(start);
+      drainInboundQueues();
     });
-    chatQueues.set(key, next);
-    next.finally(() => { if (chatQueues.get(key) === next) chatQueues.delete(key); });
-    return next;
   };
   const onGatewayState = snapshot => {
     if (!snapshot?.state || !['unpaired', 'pairing', 'reconnecting', 'paired', 'logged_out', 'failed'].includes(snapshot.state)) return;
@@ -806,9 +839,13 @@ export async function createApp({ home, agentRoot = null, publicDir = resolve('p
       await scheduler.close();
       await agent.shutdown?.({ timeoutMs: Math.min(1500, Math.max(100, forceTimeoutMs)) });
       if (chatQueues.size > 0) {
+        for (const queue of chatQueues.values()) {
+          for (const start of queue.pending.splice(0)) start();
+        }
+        const inFlight = [...chatQueues.values()].flatMap(queue => [...queue.promises]);
         let queueTimer = null;
         await Promise.race([
-          Promise.allSettled([...chatQueues.values()]),
+          Promise.allSettled(inFlight),
           new Promise(resolveWait => {
             queueTimer = setTimeout(resolveWait, 400);
             queueTimer.unref?.();

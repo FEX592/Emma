@@ -280,7 +280,7 @@ failed
 
 Every task has an ID, actor, conversation ID, goal, timestamps, result or error code, and trace records. The runtime has no fixed model/tool turn ceiling and does not add a human approval gate: plan review remains informational and the agent continues autonomously. Genuine provider, operating-system, infrastructure, command-timeout, and bounded-output limits can still stop a task.
 
-Inbound messages and outbound deliveries are durable SQLite records. An inbound message is claimed atomically after access checks, so duplicate socket events or process restarts cannot create duplicate tasks. A failed outbound send is marked retryable and may be attempted again; successful, delivering, and exhausted records are not duplicated. The server emits at most one automatic progress update per inbound task, while model-driven tool execution and autonomous continuation remain enabled.
+Inbound messages and outbound deliveries are durable SQLite records. An inbound message is claimed atomically after access checks, so duplicate socket events or process restarts cannot create duplicate tasks. EMMA can work on up to three messages in the same chat at once (eight inbound tasks total), with a FIFO queue for additional messages; each task keeps its own reply/deduplication context. A failed outbound send is marked retryable and may be attempted again; successful, delivering, and exhausted records are not duplicated. The server emits at most one automatic progress update per inbound task, while model-driven tool execution and autonomous continuation remain enabled.
 
 ## Socket documentation
 

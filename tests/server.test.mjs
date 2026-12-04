@@ -649,6 +649,34 @@ test('inbound pipeline preserves WhatsApp quoted reply context, captioned media,
   assert.equal(adapter.sent.length, 2);
 });
 
+test('multiple messages from one chat can be processed concurrently without cross-replying', async t => {
+  const started = [];
+  const release = [];
+  let markBothStarted;
+  const bothStarted = new Promise(resolve => { markBothStarted = resolve; });
+  const agentProvider = {
+    complete: async messages => {
+      const n = started.length + 1;
+      started.push(messages[1].content);
+      if (started.length === 2) markBothStarted();
+      return new Promise(resolve => release.push(() => resolve({ type: 'final', text: `Response ${n}` })));
+    }
+  };
+  const { call, adapter } = await serve(t, { agentProvider });
+  const owner = '15551234567';
+  const chat = `${owner}@s.whatsapp.net`;
+  await call('/api/whatsapp/allowlist', { method: 'PUT', body: { numbers: [owner] } });
+
+  const first = adapter.receive({ senderJid: chat, chatId: chat, text: 'First request', messageId: 'concurrent-1' });
+  const second = adapter.receive({ senderJid: chat, chatId: chat, text: 'Second request', messageId: 'concurrent-2' });
+  await Promise.race([bothStarted, new Promise((_, reject) => setTimeout(() => reject(new Error('Second message did not start while the first task was waiting.')), 3000))]);
+  assert.equal(started.length, 2, 'the model should have both task requests in flight');
+  release.forEach(resolve => resolve());
+  await Promise.all([first, second]);
+  assert.equal(adapter.sent.length, 2);
+  assert.deepEqual(new Set(adapter.sent.map(message => message.text)), new Set(['Response 1', 'Response 2']));
+});
+
 test('app.close is idempotent and closes cleanly even with keep-alive HTTP requests', async t => {
   let shutdownCalls = 0;
   const home = await mkdtemp(join(tmpdir(), 'emma-close-'));
