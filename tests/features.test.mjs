@@ -746,11 +746,11 @@ test('reviewResponse allows the model to stay quiet after weighing an ack, tool 
   assert.equal(dupDecision.reason, 'already_sent');
 });
 
-test('server migrates legacy tagged_only DB setting to adaptive and relates multi-text replies using previous quote chaining', async t => {
+test('server preserves saved tagged_only mode across startup and relates tagged multi-text replies using quote chaining', async t => {
   const dir = await mkdtemp(join(tmpdir(), 'emma-legacy-multitext-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
 
-  // Pre-seed a legacy database with old groupReadMode: "tagged_only" and owner number.
+  // Pre-seed a database with the owner's explicit groupReadMode: "tagged_only".
   await mkdir(join(dir, 'data'), { recursive: true });
   const preStore = new Store(join(dir, 'data', 'emma.sqlite'));
   await preStore.open();
@@ -780,9 +780,11 @@ test('server migrates legacy tagged_only DB setting to adaptive and relates mult
   };
 
   let capturedTaskPrompt = '';
+  let screeningCalls = 0;
   const agentProvider = {
     complete: async (messages) => {
       if (messages[0]?.content?.includes('## Inbound WhatsApp message screening')) {
+        screeningCalls += 1;
         return { shouldReply: true, decision: 'engage', isTask: true, ack: 'Ugh fine FEX, on it right now~' };
       }
       capturedTaskPrompt = String(messages[1]?.content || '');
@@ -800,24 +802,37 @@ test('server migrates legacy tagged_only DB setting to adaptive and relates mult
   const app = await createApp({ home: dir, agentRoot: dir, adapter, agentProvider, host: '127.0.0.1', port: 0 });
   t.after(() => app.close());
 
-  // Legacy tagged_only must be upgraded to adaptive at startup.
-  const migratedAccess = app.store.getSetting('whatsapp.chatAccess');
-  assert.equal(migratedAccess.groupReadMode, 'adaptive');
-  assert.equal(app.store.getSetting('whatsapp.chatAccess.adaptiveDefaultApplied'), true);
-  assert.equal(app.store.listDiagnostics(10).some(d => d.code === 'LEGACY_READ_MODE_MIGRATED'), true);
+  // Startup must preserve the saved owner choice; it must not silently switch back to adaptive.
+  assert.equal(app.store.getSetting('whatsapp.chatAccess').groupReadMode, 'tagged_only');
+  assert.equal(app.store.getSetting('whatsapp.chatAccess.adaptiveDefaultApplied'), undefined);
+  assert.equal(app.store.listDiagnostics(10).some(d => d.code === 'LEGACY_READ_MODE_MIGRATED'), false);
 
-  // Even a non-tagged group banter message must now reach the model in adaptive mode (no ambient_tagged_only drop).
+  // An untagged group message stays unread and never reaches model triage.
+  const ambientMsg = {
+    messageId: 'AMBIENT-1',
+    senderJid: '15551234567@s.whatsapp.net',
+    chatId: '120363025246125486@g.us',
+    text: 'Try building a simple landing page'
+  };
+  Object.defineProperty(ambientMsg, 'meta', { value: { pushName: 'FEX' }, enumerable: false });
+  await adapter.receive(ambientMsg);
+  assert.equal(screeningCalls, 0);
+  assert.equal(sent.length, 0);
+
+  // A direct @EMMA tag passes through the persisted tagged-only filter as usual.
   const inboundMsg = {
     messageId: 'TRIGGER-99',
     senderJid: '15551234567@s.whatsapp.net',
     chatId: '120363025246125486@g.us',
-    text: 'Try building a simple landing page'
+    text: '@EMMA Try building a simple landing page'
   };
   Object.defineProperty(inboundMsg, 'meta', {
     value: { pushName: 'FEX' },
     enumerable: false
   });
   await adapter.receive(inboundMsg);
+  assert.equal(screeningCalls, 1);
+  assert.equal(app.store.getSetting('whatsapp.chatAccess').groupReadMode, 'tagged_only');
 
   // Model sees screening ack in sentToCurrentChat and sends connected follow-up quoting EMMA's prior message (fromMe: true).
   assert.match(capturedTaskPrompt, /Already sent by EMMA to this chat for THIS inbound message/);

@@ -609,16 +609,8 @@ export async function createApp({ home, agentRoot = null, publicDir = resolve('p
     store.diagnostic({ level: 'warn', code: 'UNSUPPORTED_PROVIDER_RESET', summary: 'Saved settings selected a provider that is no longer implemented. Runtime settings were reset to the OpenAI default; configure a supported provider to use the agent.' });
     store.audit({ action: 'settings.unsupported-provider-reset', details: { provider: 'unsupported', resetTo: settings.provider } });
   }
-  // Upgrade legacy saved groupReadMode="tagged_only" once to model-driven "adaptive" mode unless already migrated or explicitly changed.
-  const savedChatAccess = store.getSetting('whatsapp.chatAccess');
-  if (!store.getSetting('whatsapp.chatAccess.adaptiveDefaultApplied')) {
-    if (savedChatAccess && typeof savedChatAccess === 'object' && savedChatAccess.groupReadMode === 'tagged_only') {
-      const upgraded = validateChatAccess({ ...savedChatAccess, groupReadMode: 'adaptive' });
-      store.setSetting('whatsapp.chatAccess', upgraded);
-      store.diagnostic({ level: 'info', code: 'LEGACY_READ_MODE_MIGRATED', summary: 'Upgraded legacy tagged_only groupReadMode to model-driven adaptive mode so EMMA weighs every message herself.' });
-    }
-    store.setSetting('whatsapp.chatAccess.adaptiveDefaultApplied', true);
-  }
+  // Preserve saved chat policies exactly across restarts. Missing fields receive defaults via validateChatAccess;
+  // an explicit owner-selected tagged_only mode must never be silently upgraded to adaptive.
   // A crash or restart leaves tasks 'running' forever; close them honestly before accepting new work.
   const interruptedTasks = store.sweepStuckTasks();
   if (interruptedTasks) store.diagnostic({ level: 'warn', code: 'TASK_INTERRUPTED', summary: `${interruptedTasks} task(s) were interrupted by a restart and were marked failed.` });
@@ -655,9 +647,9 @@ export async function createApp({ home, agentRoot = null, publicDir = resolve('p
         return send(res, 200, { ...chatAccessPolicy(store), ownerCount: (store.getSetting('whatsapp.allowedNumbers') || []).length });
       }
       if (isApi && req.method === 'PUT' && url.pathname === '/api/whatsapp/access') {
-        const nextPolicy = validateChatAccess(await bodyJson(req));
+        const submittedPolicy = await bodyJson(req);
+        const nextPolicy = validateChatAccess({ ...chatAccessPolicy(store), ...submittedPolicy });
         store.setSetting('whatsapp.chatAccess', nextPolicy);
-        store.setSetting('whatsapp.chatAccess.adaptiveDefaultApplied', true);
         store.audit({ action: 'whatsapp.chatAccess.update', correlationId, details: { dmPolicy: nextPolicy.dmPolicy, groupPolicy: nextPolicy.groupPolicy, nonOwnerTools: nextPolicy.nonOwnerTools } });
         return send(res, 200, { ...nextPolicy, saved: true });
       }

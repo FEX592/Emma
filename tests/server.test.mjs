@@ -158,6 +158,9 @@ test('chat access API allows configuring DM, group, and non-owner tool policies 
   assert.equal(initial.groupPolicy, 'all');
   assert.equal(initial.nonOwnerTools, 'chat');
 
+  const taggedOnly = await call('/api/whatsapp/access', { method: 'PUT', body: { groupReadMode: 'tagged_only' } });
+  assert.equal(taggedOnly.status, 200);
+
   const updated = await call('/api/whatsapp/access', {
     method: 'PUT',
     body: {
@@ -173,6 +176,7 @@ test('chat access API allows configuring DM, group, and non-owner tool policies 
   assert.equal(updated.status, 200);
   const saved = await updated.json();
   assert.equal(saved.dmPolicy, 'allowlist');
+  assert.equal(saved.groupReadMode, 'tagged_only', "updating other access fields must not reset the owner's reply-only-when-tagged choice");
   assert.deepEqual(saved.directNumbers, ['15557654321']);
   assert.deepEqual(saved.groupJids, ['120363025246125486@g.us']);
 
@@ -741,5 +745,3 @@ test('server outbound firewall blocks leaked tool JSON or thinking tags before s
   assert.equal(second.adapter.sent.some(m => m.text.includes('"write_file"')), false);
   assert.equal(app.store.listDiagnostics().length >= 0, true);
 });
-
-

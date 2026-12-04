@@ -442,10 +442,14 @@ test('manage_chat_access tool is owner-only and persists chat access rules', asy
   const owner = { workspace: home, store, taskId: 'a2', actorId: 'whatsapp:15559999999', actorRole: 'owner' };
   await assert.rejects(executeTool('manage_chat_access', { action: 'mute_group', target: '120363025246125486@g.us' }, nonOwner), { code: 'ACCESS_DENIED' });
   await executeTool('manage_chat_access', { action: 'set_policy', dmPolicy: 'allowlist', nonOwnerTools: 'full' }, owner);
+  await executeTool('manage_chat_access', { action: 'set_policy', groupReadMode: 'tagged_only' }, owner);
+  await assert.rejects(executeTool('manage_chat_access', { action: 'set_policy', groupReadMode: 'adaptive' }, nonOwner), { code: 'ACCESS_DENIED' });
+  await assert.rejects(executeTool('whatsapp_operation', { operation: 'set_reading_priority', jid: '120363025246125486@g.us', priority: 'normal' }, nonOwner), { code: 'ACCESS_DENIED' });
   await executeTool('manage_chat_access', { action: 'allow_contact', target: '+15552223333' }, owner);
   await executeTool('manage_chat_access', { action: 'mute_group', target: '120363025246125486@g.us' }, owner);
   const policy = store.getSetting('whatsapp.chatAccess');
   assert.equal(policy.dmPolicy, 'allowlist');
+  assert.equal(policy.groupReadMode, 'tagged_only');
   assert.equal(policy.nonOwnerTools, 'full');
   assert.deepEqual(policy.directNumbers, ['15552223333']);
   assert.deepEqual(policy.blockedGroupJids, ['120363025246125486@g.us']);

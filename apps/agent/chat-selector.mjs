@@ -214,7 +214,7 @@ export class ChatSelector {
           ? 'muted_chat'
           : (readMode === 'random' ? 'ambient_random' : 'ambient_adaptive');
 
-    // Only legacy 'random' or 'tagged_only' modes skip without calling the model; 'adaptive' & 'continuous' send every authorized message to the model.
+    // Explicit 'random' and 'tagged_only' modes skip ambient messages; 'adaptive' and 'continuous' send every authorized message to the model.
     if (priority === 'ambient_random' || (isGroup && !isTagged && readMode === 'tagged_only')) {
       const sample = this.shouldSampleAmbientGroup(chatId, {
         isMediaOnly,
