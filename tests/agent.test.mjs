@@ -67,6 +67,34 @@ test('agent retries one malformed or empty model response with a schema correcti
   assert.equal(store.listTaskTraces(created.id).some(trace => trace.event === 'proposal.repair'), true);
 });
 
+test('agent receives observed voice delivery failures on the next turn in that chat only', async t => {
+  const { home, store } = await setup(); t.after(async () => { store.close(); await rm(home, { recursive: true, force: true }); });
+  const prompts = [];
+  const provider = { async complete(messages) { prompts.push(messages[0].content); return { type: 'final', text: 'I will reply in text for now.' }; } };
+  const agent = new AgentRuntime({
+    store,
+    settings: { ...settings, voiceEnabled: true, ttsProvider: 'nvidia-nim', ttsEndpoint: 'https://example-function-id.invocation.api.nvcf.nvidia.com' },
+    workspace: join(home, 'workspace'),
+    provider
+  });
+  const conversationId = '15551234567@s.whatsapp.net';
+  agent.recordVoiceDeliveryFailure(conversationId, 'TTS_AUTH_FAILED');
+  const runAndWait = async (goal, chat = conversationId) => {
+    const task = await agent.createTask({ goal, conversationId: chat, actorId: `whatsapp:${chat.split('@')[0]}`, actorRole: 'owner' });
+    for (let i = 0; i < 100 && !['completed', 'failed'].includes(store.getTask(task.id).status); i += 1) await new Promise(resolve => setTimeout(resolve, 10));
+    assert.equal(store.getTask(task.id).status, 'completed');
+  };
+  await runAndWait('Reply to my greeting.');
+  assert.match(prompts[0], /Observed voice delivery result for this chat/);
+  assert.match(prompts[0], /TTS_AUTH_FAILED/);
+  assert.match(prompts[0], /text fallback/);
+  await runAndWait('Answer a separate chat.', '15557654321@s.whatsapp.net');
+  assert.doesNotMatch(prompts[1], /Observed voice delivery result for this chat/);
+  agent.clearVoiceDeliveryFeedback(conversationId);
+  await runAndWait('Answer another greeting.');
+  assert.doesNotMatch(prompts[2], /Observed voice delivery result for this chat/);
+});
+
 test('agent executes a read-only tool then returns a verified final response and receives the root/socket guidance', async t => {
   const { home, store } = await setup(); t.after(async () => { store.close(); await rm(home, { recursive: true, force: true }); });
   let systemPrompt = '';

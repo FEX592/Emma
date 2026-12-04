@@ -236,8 +236,9 @@ export async function createApp({ home, agentRoot = null, publicDir = resolve('p
       return { ok: true, messageId: sent?.messageId || null };
     } catch (error) {
       store.finishOutbound?.({ dedupeKey, status: 'retryable', error: error?.message || 'TTS failed' });
-      appLogger.warn('TTS', 'Voice note could not be delivered; clean text fallback will be used', { code: error.code || 'TTS_FAILED' });
-      return { ok: false, fallbackText: true };
+      const failureCode = /^TTS_[A-Z_]{1,64}$/.test(String(error.code || '')) ? error.code : 'VOICE_DELIVERY_FAILED';
+      appLogger.warn('TTS', 'Voice note could not be delivered; clean text fallback will be used', { code: failureCode });
+      return { ok: false, fallbackText: true, failureCode };
     } finally {
       if (filePath) await rm(filePath, { force: true }).catch(() => {});
     }
@@ -594,7 +595,10 @@ export async function createApp({ home, agentRoot = null, publicDir = resolve('p
             });
             voiceSent = Boolean(voiceRes?.ok);
             voiceFallback = Boolean(voiceRes?.fallbackText);
-            if (voiceSent) recordSentMessage(current.result, voiceRes.messageId || null);
+            if (voiceSent) {
+              agent.clearVoiceDeliveryFeedback?.(message.chatId);
+              recordSentMessage(current.result, voiceRes.messageId || null);
+            } else if (voiceFallback) agent.recordVoiceDeliveryFailure?.(message.chatId, voiceRes.failureCode);
             else if (!voiceFallback && !voiceRes?.duplicate) deliveryFailed = true;
           }
           if (!voiceSent && (replyOpts.delivery !== 'voice' || voiceFallback)) {
@@ -844,8 +848,10 @@ export async function createApp({ home, agentRoot = null, publicDir = resolve('p
       if (isApi && req.method === 'GET' && url.pathname === '/api/settings') return send(res, 200, settings);
       if (isApi && req.method === 'PUT' && url.pathname === '/api/settings') {
         const next = validateSettings(await bodyJson(req));
+        const ttsSettingsChanged = ['voiceEnabled', 'ttsProvider', 'ttsModel', 'ttsEndpoint', 'ttsVoice', 'ttsLanguage'].some(key => settings[key] !== next[key]);
         settings = next;
         agent.settings = settings; agent.provider.settings = settings;
+        if (ttsSettingsChanged) agent.clearVoiceDeliveryFeedback?.();
         store.setSetting('runtime', next);
         store.setSetting('runtimeUpdatedAt', new Date().toISOString());
         store.audit({ action: 'settings.update', correlationId, details: { provider: next.provider, model: next.model, endpointConfigured: Boolean(next.endpoint) } });
@@ -857,6 +863,7 @@ export async function createApp({ home, agentRoot = null, publicDir = resolve('p
         if (!SECRET_KEYS.includes(name)) return send(res, 400, { error: { code: 'ENV_KEY_NOT_ALLOWED', summary: 'This variable is not editable from the dashboard.' } });
         const body = await bodyJson(req);
         await setSecret(envFile, name, body.value);
+        if (name === 'TTS_API_KEY') agent.clearVoiceDeliveryFeedback?.();
         store.audit({ action: 'environment.secret.set', correlationId, details: { name, value: '[REDACTED]' } });
         return send(res, 200, { name, configured: true, saved: true, value: '[REDACTED]' });
       }
@@ -864,6 +871,7 @@ export async function createApp({ home, agentRoot = null, publicDir = resolve('p
         const name = decodeURIComponent(url.pathname.slice('/api/env/'.length));
         if (!SECRET_KEYS.includes(name)) return send(res, 400, { error: { code: 'ENV_KEY_NOT_ALLOWED', summary: 'This variable is not editable from the dashboard.' } });
         await unsetSecret(envFile, name);
+        if (name === 'TTS_API_KEY') agent.clearVoiceDeliveryFeedback?.();
         store.audit({ action: 'environment.secret.remove', correlationId, details: { name, value: '[REDACTED]' } });
         return send(res, 200, { name, configured: false, removed: true });
       }

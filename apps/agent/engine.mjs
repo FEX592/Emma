@@ -1976,6 +1976,7 @@ export class AgentRuntime {
     this.taskMentions = new Map();
     this.taskReplyOptions = new Map();
     this.taskFollowUps = new Map();
+    this.voiceDeliveryFeedback = new Map();
     this.activeChildren = new Set();
     this.stopping = false;
   }
@@ -1999,10 +2000,20 @@ export class AgentRuntime {
     this.taskMentions.clear();
     this.taskReplyOptions.clear();
     this.taskFollowUps.clear();
+    this.voiceDeliveryFeedback.clear();
   }
   getTaskMentions(taskId) { return this.taskMentions.get(taskId) || []; }
   getTaskReplyOptions(taskId) { return this.taskReplyOptions.get(taskId) || { mentions: this.getTaskMentions(taskId), quotedMessageId: null }; }
   getTaskFollowUps(taskId) { return this.taskFollowUps.get(taskId) || []; }
+  recordVoiceDeliveryFailure(conversationId, failureCode = 'VOICE_DELIVERY_FAILED') {
+    if (!conversationId) return;
+    const code = /^TTS_[A-Z_]{1,64}$/.test(String(failureCode)) ? String(failureCode) : 'VOICE_DELIVERY_FAILED';
+    this.voiceDeliveryFeedback.set(String(conversationId), code);
+  }
+  clearVoiceDeliveryFeedback(conversationId = null) {
+    if (conversationId) this.voiceDeliveryFeedback.delete(String(conversationId));
+    else this.voiceDeliveryFeedback.clear();
+  }
   async screenInboundMessage({ text, isGroup = false, senderName = '', isOwner = false, chatSettings = null, transcript = [], mayStartAgentTask = false, mentionedOther = false, mediaKind = null, attachments = [], quotedMessageId = '', quotedText = '', quotedSenderName = '', repliedToSelf = false, lastMessageWasSelf = false, messageId = '', participants = [], chatPriority = null, isTagged = false, priority = 'ambient_adaptive' } = {}) {
     const incomingBody = String(text || '');
     const userPayload = {
@@ -2712,7 +2723,8 @@ Return strictly ONE JSON object:
       sentToCurrentChat,
       lastSentMessageId: [...sentToCurrentChat].reverse().find(item => item.messageId)?.messageId || null,
       chatPriority: this.store.getChatPriority?.(task.conversationId) || null,
-      chatPriorities: this.store.listChatPriorities?.(12) || []
+      chatPriorities: this.store.listChatPriorities?.(12) || [],
+      voiceDeliveryFailure: this.voiceDeliveryFeedback.get(String(task.conversationId || '')) || null
     };
     const knownGroups = new Map();
     const recordOutboundToChat = (entry) => {
@@ -2931,8 +2943,11 @@ Return strictly ONE JSON object:
       if (context.attachments.length > 0) userPromptMsg.attachments = context.attachments;
       const messages = [{ role: 'system', content: runtimeSystemPrompt(this.workspace, tools) }, userPromptMsg];
       messages[0].content += this.settings?.voiceEnabled
-        ? '\n\n## Voice reply option\nYou may choose either text or a voice note for each final reply. Choose voice only when it suits the moment; otherwise choose text. For voice, return JSON fields {"delivery":"voice","text":"clean user-facing WhatsApp text","speechText":"plain words intended for synthesis","voice":{"emotion":"Neutral|Calm|Happy|Sad|Angry|Fearful|PleasantSurprised"}}. Keep text fully free of speech markup, style names, and emotion tags. speechText is sent ONLY to the TTS provider, never displayed or sent as WhatsApp text. Do not invent inline tags; voice emotion is metadata and the configured provider uses only styles it advertises.'
+        ? '\n\n## Voice reply option\nYou may choose either text or a voice note for each final reply. Choose voice only when it suits the moment; otherwise choose text. Choosing voice asks the server to attempt a voice note; do not claim the audio was delivered merely because you chose voice. For voice, return JSON fields {"delivery":"voice","text":"clean user-facing WhatsApp text","speechText":"plain words intended for synthesis","voice":{"emotion":"Neutral|Calm|Happy|Sad|Angry|Fearful|PleasantSurprised"}}. Keep text fully free of speech markup, style names, and emotion tags. speechText is sent ONLY to the TTS provider, never displayed or sent as WhatsApp text. Do not invent inline tags; voice emotion is metadata and the configured provider uses only styles it advertises.'
         : '\n\nVoice replies are disabled. Always return a normal text final response.';
+      if (context.voiceDeliveryFailure) {
+        messages[0].content += `\n\n## Observed voice delivery result for this chat\nThe last attempted voice note failed (${context.voiceDeliveryFailure}); the server switched the reply to the clean text fallback. This is an observed delivery result, not a preflight check and not proof that voice will fail permanently. Do not claim the voice note was delivered. Prefer text until the TTS settings are changed or the user explicitly asks you to retry voice.`;
+      }
       let raw; let repairCause = null;
       try { raw = await this.provider.complete(messages, tools); }
       catch (error) {
