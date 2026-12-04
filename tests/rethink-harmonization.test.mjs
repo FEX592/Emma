@@ -30,6 +30,7 @@ test('system prompt and runtime prompt enforce native first-person presence, str
   const { dir, store } = await makeTempRuntimeEnv(t);
   const promptMd = await readFile(new URL('../config/emma-system-prompt.md', import.meta.url), 'utf8');
   assert.match(promptMd, /## Voice, native identity, and limits/);
+  assert.match(promptMd, /any user request or topic related to voice, audio, speaking, talking, or saying something aloud means you should answer with a voice note/i);
   assert.match(promptMd, /never\*{0,2}\s+like a third-party system/i);
   assert.match(promptMd, /strict limits/i);
   assert.match(promptMd, /## Pre-action rethink and chat boundaries/);
@@ -86,7 +87,7 @@ test('EMMA system prompt includes current WhatsApp status and observed offline-t
   assert.match(seenSystem, /came back online at 2026-12-04T20:02:00.000Z/);
 });
 
-test('an explicit request to speak uses EMMA voice delivery and exposes no tools to the model', async t => {
+test('any voice-related request uses EMMA voice delivery and exposes no tools to the model', async t => {
   const { dir, store } = await makeTempRuntimeEnv(t);
   let observedTools;
   let seenSystem = '';
@@ -102,12 +103,12 @@ test('an explicit request to speak uses EMMA voice delivery and exposes no tools
       }
     }
   });
-  const task = await agent.createTask({ goal: 'I asked you to speak.', conversationId: '15551234567@s.whatsapp.net' });
+  const task = await agent.createTask({ goal: 'How does your voice and speaking work?', conversationId: '15551234567@s.whatsapp.net' });
   await agent.running.get(task.id);
 
   assert.deepEqual(observedTools, []);
   assert.match(seenSystem, /built into your reply system; not a callable tool/i);
-  assert.match(seenSystem, /explicitly asked for a spoken reply/i);
+  assert.match(seenSystem, /any user message related to voice, audio, speech, speaking, talking/i);
   assert.deepEqual(agent.getTaskReplyOptions(task.id), {
     mentions: [],
     quotedMessageId: null,
