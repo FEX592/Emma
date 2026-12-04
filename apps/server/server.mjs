@@ -142,7 +142,6 @@ export async function createApp({ home, agentRoot = null, publicDir = resolve('p
     if (policy.blockedGroupJids.includes(groupJid)) return { allowed: false, reason: 'group_blocked' };
     if (policy.groupPolicy === 'disabled') return { allowed: false, reason: 'groups_disabled' };
     if (policy.groupPolicy === 'allowlist' && !policy.groupJids.includes(groupJid)) return { allowed: false, reason: 'group_not_allowed' };
-    if (store.getChatPriority?.(chatId)?.priority === 'muted') return { allowed: false, reason: 'chat_muted' };
     return { allowed: true, reason: 'group_allowed' };
   };
   const sendSafeReply = async (chatId, text, correlationId, optionsOrMentions = []) => {
