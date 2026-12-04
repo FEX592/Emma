@@ -661,29 +661,48 @@ $('#allowlist-form').addEventListener('submit', event => {
   });
 });
 
+function collectSettingsPayload(form = $('#settings-form')) {
+  return {
+    provider: form.elements.provider.value,
+    model: form.elements.model.value.trim(),
+    endpoint: form.elements.endpoint.value.trim(),
+    requestTimeoutMs: Number(form.elements.requestTimeoutMs.value),
+    maxRetries: Number(form.elements.maxRetries.value),
+    voiceEnabled: true,
+    ttsProvider: form.elements.ttsProvider.value,
+    ttsModel: form.elements.ttsModel.value.trim() || 'tts-1',
+    ttsEndpoint: form.elements.ttsEndpoint.value.trim(),
+    ttsVoice: form.elements.ttsVoice.value.trim(),
+    ttsLanguage: form.elements.ttsLanguage.value.trim() || 'en-US',
+    ttsEncoding: form.elements.ttsEncoding.value || 'LINEAR_PCM',
+    ttsSampleRateHz: Number(form.elements.ttsSampleRateHz.value) || 44100
+  };
+}
+
 $('#settings-form').addEventListener('submit', event => {
   event.preventDefault();
   withAction(async () => {
-    const form = event.currentTarget;
-    const payload = {
-      provider: form.elements.provider.value,
-      model: form.elements.model.value.trim(),
-      endpoint: form.elements.endpoint.value.trim(),
-      requestTimeoutMs: Number(form.elements.requestTimeoutMs.value),
-      maxRetries: Number(form.elements.maxRetries.value),
-      voiceEnabled: true,
-      ttsProvider: form.elements.ttsProvider.value,
-      ttsModel: form.elements.ttsModel.value.trim() || 'tts-1',
-      ttsEndpoint: form.elements.ttsEndpoint.value.trim(),
-      ttsVoice: form.elements.ttsVoice.value.trim(),
-      ttsLanguage: form.elements.ttsLanguage.value.trim() || 'en-US',
-      ttsEncoding: form.elements.ttsEncoding.value || 'LINEAR_PCM',
-      ttsSampleRateHz: Number(form.elements.ttsSampleRateHz.value) || 44100
-    };
+    const payload = collectSettingsPayload(event.currentTarget);
     await api('/api/settings', { method: 'PUT', body: JSON.stringify(payload) });
     $('#settings-message').textContent = 'Saved locally';
     await refreshSettings();
     say('Settings saved');
+  });
+});
+
+$('#test-tts-btn').addEventListener('click', () => {
+  withAction(async () => {
+    const status = $('#settings-message');
+    status.textContent = 'Testing TTS…';
+    try {
+      const payload = collectSettingsPayload();
+      const res = await api('/api/settings/tts-test', { method: 'POST', body: JSON.stringify(payload) });
+      status.textContent = `TTS OK · ${res.bytes} B (${res.latencyMs} ms)`;
+      say('TTS test succeeded');
+    } catch (error) {
+      status.textContent = error.message;
+      throw error;
+    }
   });
 });
 
@@ -701,7 +720,18 @@ settingsForm.elements.ttsProvider.addEventListener('change', () => {
 });
 settingsForm.elements.model.addEventListener('input', updateModelPreview);
 for (const field of ['ttsEndpoint', 'ttsLanguage', 'ttsVoice', 'ttsEncoding', 'ttsSampleRateHz']) {
-  settingsForm.elements[field].addEventListener('input', updateNvidiaContractPreview);
+  settingsForm.elements[field].addEventListener('input', () => {
+    if (field === 'ttsEndpoint') {
+      const val = settingsForm.elements.ttsEndpoint.value.trim().toLowerCase();
+      if ((val.includes('.nvcf.nvidia.com') || val.includes('/v1/audio/synthesize')) && settingsForm.elements.ttsProvider.value !== 'nvidia-nim') {
+        settingsForm.elements.ttsProvider.value = 'nvidia-nim';
+        if (settingsForm.elements.ttsVoice.value.trim() === 'alloy') settingsForm.elements.ttsVoice.value = '';
+        updateEndpointField();
+        return;
+      }
+    }
+    updateNvidiaContractPreview();
+  });
   settingsForm.elements[field].addEventListener('change', updateNvidiaContractPreview);
 }
 

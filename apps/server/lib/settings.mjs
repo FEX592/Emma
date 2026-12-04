@@ -47,6 +47,9 @@ export function validateSettings(input) {
     throw new TypeError('ttsVoice must be at most 128 characters.');
   }
   result.ttsVoice = result.ttsVoice.trim();
+  if (result.ttsProvider === 'nvidia-nim' && (input.ttsVoice === undefined || result.ttsVoice === 'alloy')) {
+    result.ttsVoice = '';
+  }
   if (result.ttsProvider !== 'nvidia-nim' && !result.ttsVoice) {
     throw new TypeError('ttsVoice must be a non-empty value up to 128 characters.');
   }

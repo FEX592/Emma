@@ -122,3 +122,50 @@ test('final proposal keeps speech-only text/emotion separate and outbound text s
   assert.equal(guarded.text, 'Hello there.');
   assert.doesNotMatch(guarded.text, /happy|emotion|sad/i);
 });
+
+test('NVIDIA NIM clears OpenAI alloy default, auto-detects NVCF URLs, polls 202 Accepted, and surfaces HTTP/network error details', async () => {
+  const defaulted = validateSettings({ ...DEFAULT_SETTINGS, ttsProvider: 'nvidia-nim', ttsEndpoint: 'https://abc.invocation.api.nvcf.nvidia.com/v1/audio/synthesize' });
+  assert.equal(defaulted.ttsVoice, '');
+
+  // 1. Even if ttsProvider was left as openai-compatible, an NVCF /v1/audio/synthesize URL uses multipart NVCF format without 'alloy' voice bleed.
+  const autoCalls = [];
+  const autoProvider = new TTSProvider({
+    settings: { ...DEFAULT_SETTINGS, ttsProvider: 'openai-compatible', ttsEndpoint: 'https://abc.invocation.api.nvcf.nvidia.com/v1/audio/synthesize', ttsVoice: 'alloy' },
+    env: { TTS_API_KEY: 'nvapi-auto' },
+    fetchImpl: async (url, options) => {
+      autoCalls.push({ url: String(url), options });
+      if (autoCalls.length === 1) {
+        return new Response(JSON.stringify({ status: 'IN_PROGRESS' }), { status: 202, headers: { 'nvcf-reqid': 'req-123' } });
+      }
+      return new Response(wavSilence(44100), { status: 200 });
+    }
+  });
+  const ok = await autoProvider.synthesize({ text: 'Testing auto NVCF.' });
+  assert.equal(autoCalls.length, 2);
+  assert.equal(autoCalls[0].url, 'https://abc.invocation.api.nvcf.nvidia.com/v1/audio/synthesize');
+  assert.equal(autoCalls[0].options.body.get('voice'), '');
+  assert.equal(autoCalls[1].url, 'https://api.nvcf.nvidia.com/v2/nvcf/pexec/status/req-123');
+  assert.equal(ok.provider, 'nvidia-nim');
+
+  // 2. Non-2xx response preserves HTTP status, provider detail, and endpoint while redacting secrets.
+  const failingProvider = new TTSProvider({
+    settings: { ...DEFAULT_SETTINGS, ttsProvider: 'nvidia-nim', ttsEndpoint: 'https://abc.invocation.api.nvcf.nvidia.com/v1/audio/synthesize' },
+    env: { TTS_API_KEY: 'nvapi-secret-xyz' },
+    fetchImpl: async () => new Response(JSON.stringify({ detail: 'Unsupported sample_rate_hz 99999' }), { status: 422 })
+  });
+  await assert.rejects(
+    () => failingProvider.synthesize({ text: 'Hello' }),
+    err => err.code === 'TTS_PROVIDER_FAILED' && err.status === 422 && /Unsupported sample_rate_hz 99999/.test(err.message) && err.endpoint === 'https://abc.invocation.api.nvcf.nvidia.com/v1/audio/synthesize'
+  );
+
+  // 3. Network failure rejects with TTS_PROVIDER_FAILED and cause detail.
+  const offlineProvider = new TTSProvider({
+    settings: { ...DEFAULT_SETTINGS, ttsProvider: 'nvidia-nim', ttsEndpoint: 'https://abc.invocation.api.nvcf.nvidia.com/v1/audio/synthesize' },
+    fetchImpl: async () => { throw new TypeError('fetch failed', { cause: new Error('ENOTFOUND') }); }
+  });
+  await assert.rejects(
+    () => offlineProvider.synthesize({ text: 'Hello' }),
+    err => err.code === 'TTS_PROVIDER_FAILED' && /ENOTFOUND/.test(err.message)
+  );
+});
+

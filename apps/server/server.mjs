@@ -237,7 +237,28 @@ export async function createApp({ home, agentRoot = null, publicDir = resolve('p
     } catch (error) {
       store.finishOutbound?.({ dedupeKey, status: 'retryable', error: error?.message || 'TTS failed' });
       const failureCode = /^TTS_[A-Z_]{1,64}$/.test(String(error.code || '')) ? error.code : 'VOICE_DELIVERY_FAILED';
-      appLogger.warn('TTS', 'Voice note could not be delivered; clean text fallback will be used', { code: failureCode });
+      const detail = limitText(error?.detail || error?.message || 'TTS failed', 280);
+      const provider = error?.provider || agent.settings?.ttsProvider;
+      const endpoint = error?.endpoint;
+      appLogger.warn('TTS', 'Voice note could not be delivered; clean text fallback will be used', {
+        code: failureCode,
+        ...(error?.status ? { status: error.status } : {}),
+        ...(provider ? { provider } : {}),
+        ...(endpoint ? { endpoint } : {}),
+        detail
+      });
+      store.diagnostic({
+        level: 'warn',
+        code: failureCode,
+        summary: limitText(error?.message || 'Voice note synthesis failed; text fallback was used.', 280),
+        correlationId,
+        details: {
+          ...(error?.status ? { status: error.status } : {}),
+          ...(provider ? { provider } : {}),
+          ...(endpoint ? { endpoint } : {}),
+          detail
+        }
+      });
       return { ok: false, fallbackText: true, failureCode };
     } finally {
       if (filePath) await rm(filePath, { force: true }).catch(() => {});
@@ -858,6 +879,33 @@ export async function createApp({ home, agentRoot = null, publicDir = resolve('p
         store.setSetting('runtimeUpdatedAt', new Date().toISOString());
         store.audit({ action: 'settings.update', correlationId, details: { provider: next.provider, model: next.model, endpointConfigured: Boolean(next.endpoint) } });
         return send(res, 200, { ...settings, saved: true });
+      }
+      if (isApi && req.method === 'POST' && url.pathname === '/api/settings/tts-test') {
+        const body = await bodyJson(req).catch(() => ({}));
+        const testSettings = validateSettings({ ...settings, ...(body && typeof body === 'object' && !Array.isArray(body) ? body : {}) });
+        const startedAt = Date.now();
+        try {
+          const generated = await new TTSProvider({ settings: testSettings }).synthesize({ text: 'Voice check from EMMA.' });
+          return send(res, 200, {
+            ok: true,
+            provider: generated.provider || testSettings.ttsProvider,
+            endpoint: generated.endpoint || undefined,
+            mimetype: generated.mimetype,
+            bytes: generated.audio.length,
+            latencyMs: Date.now() - startedAt
+          });
+        } catch (err) {
+          const code = /^TTS_[A-Z_]{1,64}$/.test(String(err?.code || '')) ? err.code : 'TTS_PROVIDER_FAILED';
+          const status = code === 'TTS_ENDPOINT_NOT_CONFIGURED' || code === 'TTS_TEXT_INVALID' ? 400 : (code === 'TTS_AUTH_FAILED' ? 401 : 502);
+          return send(res, status, {
+            error: {
+              code,
+              summary: limitText(err?.message || 'TTS test failed.', 280),
+              ...(err?.status ? { upstreamStatus: err.status } : {}),
+              ...(err?.endpoint ? { endpoint: err.endpoint } : {})
+            }
+          });
+        }
       }
       if (isApi && req.method === 'GET' && url.pathname === '/api/env') return send(res, 200, { secrets: secretStatuses(), notice: 'Values are never returned by this API.' });
       if (isApi && req.method === 'PUT' && url.pathname.startsWith('/api/env/')) {
