@@ -365,9 +365,10 @@ export async function createApp({ home, agentRoot = null, publicDir = resolve('p
     const quietAction = Boolean(selection.actionIntent?.quietAction);
     const allowOwnerPolicyChange = Boolean(auth.isOwner && selection.actionIntent?.reason === 'owner_chat_policy_instruction');
 
-    if (!quietAction && !allowOwnerPolicyChange && !currentGroupReplyAllowed(message.chatId).allowed) {
-      appLogger.route('Withheld task because group policy changed before typing started', { chat: message.chatId });
-      store.diagnostic({ level: 'warn', code: 'WHATSAPP_REPLY_WITHHELD', summary: 'The task was stopped because the current owner group policy no longer allows this destination.', correlationId: message?.messageId });
+    const taskDestination = currentGroupReplyAllowed(message.chatId);
+    if (!quietAction && !allowOwnerPolicyChange && !taskDestination.allowed) {
+      appLogger.route('Withheld task because current group policy denied the destination before typing started', { chat: message.chatId, reason: taskDestination.reason });
+      store.diagnostic({ level: 'warn', code: 'WHATSAPP_REPLY_WITHHELD', summary: `The task was stopped because the current owner group policy denied this destination (${taskDestination.reason}).`, correlationId: message?.messageId, details: { reason: taskDestination.reason, chat: message.chatId } });
       return;
     }
     if (!quietAction) {
