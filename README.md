@@ -28,6 +28,8 @@ The current build includes:
 - SQLite persistence for settings, tasks, messages, traces, diagnostics, and audit events.
 - Direct filesystem and shell access throughout the environment visible to EMMA's Linux/proot process; production configures the agent root as `/`.
 - Tools for filesystem and shell execution within the process-visible filesystem. There is no bubblewrap layer or fixed agent-step ceiling; tool access is scoped by actor role and owner-configured chat setting. Shell commands have a 120-second default timeout, a 10-minute maximum, and bounded captured output so runaway commands cannot hold the agent forever.
+- A Python 3 execution tool using the same process permissions, timeouts, and output bounds as shell execution.
+- Durable owner-managed one-time reminders and recurring five-field cron tasks with IANA time zones; SQLite persistence survives restarts. Scheduled work runs as an owner task through the normal agent loop and uses current chat settings, actor-scoped memory, tools, task traces, and reply delivery.
 - Iterative model/tool turns, with automatic continuation after plan proposals.
 - Optional concise WhatsApp progress updates for meaningful milestones.
 - Dynamically preloaded `skills/` and `sockets/` references on each model call; the two directories remain separate.
@@ -228,6 +230,8 @@ Available agent tools:
 - `run_command`: invoke shell commands directly in EMMA's configured Linux environment.
 - Persistent memory tools for saving, searching, and deleting actor-scoped memories; only the current actor and global standing rules are automatically retrieved. Shared-chat memories/episodes require an explicit query. Owner-only `manage_memory_links` links a person’s memories to one chat; retrieval requires the exact linked label plus a specific query and never returns a bulk memory list.
 - `whatsapp_operation`: discover public methods from the installed connected socket and invoke them through the gateway; convenience actions include text/media sending and common group/contact operations.
+- `manage_scheduled_task` (owner-only): create, list, pause, resume, or cancel reminders and recurring agent tasks. Use an explicit ISO-8601 time for one-off work, or five-field cron plus an IANA timezone for recurrence; scheduled execution follows the normal agent policy, memory, task, and delivery path. Interrupted occurrences are not replayed automatically to prevent duplicates.
+- `run_python`: execute Python 3 code in the EMMA process environment for calculations, data processing, and scripts.
 
 Agent tasks share the same process-visible filesystem and environment. Production configures `/` as the root. Commands run directly through `/bin/sh -c`, inherit the process environment, use a 120-second default timeout (up to 10 minutes), and capture at most 128 KiB per output stream; the agent loop has no fixed step ceiling. The actual boundary is the enclosing Linux/proot/container and process OS privileges: this does not grant Android-host root or escape the enclosing environment. An owner can explicitly grant non-owners `full` tools; those tasks can exercise these capabilities, so that setting is intentionally high-risk. The default non-owner setting is `chat`.
 

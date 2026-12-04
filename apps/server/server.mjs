@@ -13,6 +13,7 @@ import { SECRET_KEYS, secretStatuses, setSecret, unsetSecret } from './lib/env.m
 import { AgentRuntime } from '../agent/engine.mjs';
 import { guardOutboundText } from '../agent/outbound-guard.mjs';
 import { ChatSelector, evaluateChatAccess, isGroupJid, phoneNumberFromJid } from '../agent/chat-selector.mjs';
+import { ScheduledTaskService } from './lib/scheduler.mjs';
 
 const TYPES = { '.html':'text/html; charset=utf-8','.css':'text/css; charset=utf-8','.js':'text/javascript; charset=utf-8','.json':'application/json; charset=utf-8','.svg':'image/svg+xml' };
 const MAX_BODY = 16 * 1024;
@@ -615,6 +616,14 @@ export async function createApp({ home, agentRoot = null, publicDir = resolve('p
   const interruptedTasks = store.sweepStuckTasks();
   if (interruptedTasks) store.diagnostic({ level: 'warn', code: 'TASK_INTERRUPTED', summary: `${interruptedTasks} task(s) were interrupted by a restart and were marked failed.` });
   agent = new AgentRuntime({ store, settings, workspace: actualAgentRoot, provider: agentProvider, gateway: selectedAdapter, reviewResponses: !agentProvider, logger: appLogger });
+  const scheduler = new ScheduledTaskService({
+    store,
+    agent,
+    sendReply: (chatId, text, options) => sendSafeReply(chatId, text, options?.taskId || options?.dedupeKey, options),
+    logger: appLogger
+  });
+  agent.scheduler = scheduler;
+  await scheduler.start();
   const server = httpCreateServer(async (req, res) => {
     const correlationId = randomUUID();
     try {
@@ -792,6 +801,7 @@ export async function createApp({ home, agentRoot = null, publicDir = resolve('p
       });
 
       await closeServer;
+      await scheduler.close();
       await agent.shutdown?.({ timeoutMs: Math.min(1500, Math.max(100, forceTimeoutMs)) });
       if (chatQueues.size > 0) {
         let queueTimer = null;
@@ -810,5 +820,5 @@ export async function createApp({ home, agentRoot = null, publicDir = resolve('p
     return closingPromise;
   };
 
-  return { server, store, pairing, agent, chatSelector: selector, host, port, remote, agentRoot: actualAgentRoot, close };
+  return { server, store, pairing, agent, scheduler, chatSelector: selector, host, port, remote, agentRoot: actualAgentRoot, close };
 }

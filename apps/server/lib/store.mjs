@@ -153,6 +153,22 @@ export class Store {
         created_at TEXT NOT NULL,
         PRIMARY KEY(owner_actor_id, person_actor_id, conversation_id)
       );
+      CREATE TABLE IF NOT EXISTS scheduled_tasks (
+        id TEXT PRIMARY KEY,
+        owner_actor_id TEXT NOT NULL,
+        conversation_id TEXT NOT NULL,
+        goal TEXT NOT NULL,
+        cron_expression TEXT,
+        timezone TEXT NOT NULL DEFAULT 'UTC',
+        next_run_at TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'active',
+        last_run_at TEXT,
+        last_task_id TEXT,
+        last_error TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS scheduled_tasks_due ON scheduled_tasks(status, next_run_at);
       CREATE INDEX IF NOT EXISTS memory_person_links_owner_chat ON memory_person_links(owner_actor_id, conversation_id);
       CREATE INDEX IF NOT EXISTS agent_episodes_actor_completed ON agent_episodes(actor_id, completed_at DESC);
       CREATE INDEX IF NOT EXISTS conversation_messages_conv_created ON conversation_messages(conversation_id, created_at DESC);
@@ -264,6 +280,55 @@ export class Store {
 
   listTasks(limit = 50) {
     return this.db.prepare(`SELECT id,conversation_id AS conversationId,actor_id AS actorId,actor_role AS actorRole,goal,status,result,result_type AS resultType,error_code AS errorCode,created_at AS createdAt,updated_at AS updatedAt FROM tasks ORDER BY updated_at DESC LIMIT ?`).all(Math.max(1, Math.min(100, limit)));
+  }
+
+  createScheduledTask({ ownerActorId, conversationId, goal, cronExpression = null, timezone = 'UTC', nextRunAt }) {
+    const id = crypto.randomUUID(); const now = new Date().toISOString();
+    this.db.prepare(`INSERT INTO scheduled_tasks(id,owner_actor_id,conversation_id,goal,cron_expression,timezone,next_run_at,status,created_at,updated_at)
+      VALUES(?,?,?,?,?,?,?,'active',?,?)`).run(id, ownerActorId, conversationId, goal, cronExpression, timezone, nextRunAt, now, now);
+    this.audit({ action: 'agent.schedule.create', correlationId: id, details: { ownerActorId, conversationId, goalLength: goal.length, recurring: Boolean(cronExpression) } });
+    return this.getScheduledTask(id, ownerActorId);
+  }
+
+  getScheduledTask(id, ownerActorId) {
+    const row = this.db.prepare(`SELECT id,owner_actor_id AS ownerActorId,conversation_id AS conversationId,goal,cron_expression AS cronExpression,timezone,next_run_at AS nextRunAt,status,last_run_at AS lastRunAt,last_task_id AS lastTaskId,last_error AS lastError,created_at AS createdAt,updated_at AS updatedAt FROM scheduled_tasks WHERE id=? AND owner_actor_id=?`).get(id, ownerActorId);
+    return row || null;
+  }
+
+  listScheduledTasks(ownerActorId, limit = 50) {
+    return this.db.prepare(`SELECT id,owner_actor_id AS ownerActorId,conversation_id AS conversationId,goal,cron_expression AS cronExpression,timezone,next_run_at AS nextRunAt,status,last_run_at AS lastRunAt,last_task_id AS lastTaskId,last_error AS lastError,created_at AS createdAt,updated_at AS updatedAt FROM scheduled_tasks WHERE owner_actor_id=? ORDER BY next_run_at LIMIT ?`).all(ownerActorId, Math.max(1, Math.min(100, limit)));
+  }
+
+  updateScheduledTask(id, ownerActorId, patch = {}) {
+    const map = { status: 'status', nextRunAt: 'next_run_at', lastRunAt: 'last_run_at', lastTaskId: 'last_task_id', lastError: 'last_error' };
+    const fields = []; const values = [];
+    for (const [key, column] of Object.entries(map)) if (Object.hasOwn(patch, key)) { fields.push(`${column}=?`); values.push(patch[key]); }
+    if (!fields.length) return this.getScheduledTask(id, ownerActorId);
+    fields.push('updated_at=?'); values.push(new Date().toISOString(), id, ownerActorId);
+    this.db.prepare(`UPDATE scheduled_tasks SET ${fields.join(',')} WHERE id=? AND owner_actor_id=?`).run(...values);
+    return this.getScheduledTask(id, ownerActorId);
+  }
+
+  claimDueScheduledTasks(now = new Date().toISOString(), limit = 10) {
+    const due = this.db.prepare(`SELECT id,owner_actor_id AS ownerActorId,conversation_id AS conversationId,goal,cron_expression AS cronExpression,timezone,next_run_at AS nextRunAt FROM scheduled_tasks WHERE status='active' AND next_run_at<=? ORDER BY next_run_at LIMIT ?`).all(now, Math.max(1, Math.min(50, limit)));
+    const claim = this.db.prepare(`UPDATE scheduled_tasks SET status='running',updated_at=? WHERE id=? AND status='active' AND next_run_at<=?`);
+    return due.filter(row => claim.run(now, row.id, now).changes === 1);
+  }
+
+  listRunningScheduledTasks() {
+    return this.db.prepare(`SELECT id,owner_actor_id AS ownerActorId,cron_expression AS cronExpression,timezone,next_run_at AS nextRunAt FROM scheduled_tasks WHERE status='running'`).all();
+  }
+
+  recoverScheduledTask(id, ownerActorId, { status, nextRunAt = null, error = 'EMMA restarted during the previous scheduled run; the occurrence was skipped to avoid duplicate actions.' }) {
+    this.db.prepare(`UPDATE scheduled_tasks SET status=?,next_run_at=COALESCE(?,next_run_at),last_error=?,updated_at=? WHERE id=? AND owner_actor_id=? AND status='running'`)
+      .run(status, nextRunAt, error, new Date().toISOString(), id, ownerActorId);
+    return this.getScheduledTask(id, ownerActorId);
+  }
+
+  finishScheduledTask(id, ownerActorId, { status, nextRunAt = null, taskId = null, error = null, ranAt = new Date().toISOString() }) {
+    this.db.prepare(`UPDATE scheduled_tasks SET status=?,next_run_at=COALESCE(?,next_run_at),last_run_at=?,last_task_id=?,last_error=?,updated_at=? WHERE id=? AND owner_actor_id=? AND status='running'`)
+      .run(status, nextRunAt, ranAt, taskId, error ? String(error).slice(0, 500) : null, new Date().toISOString(), id, ownerActorId);
+    return this.getScheduledTask(id, ownerActorId);
   }
 
   updateTask(id, patch) {

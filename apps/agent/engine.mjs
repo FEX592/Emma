@@ -94,7 +94,8 @@ const FILE_TOOL_DEFINITIONS = [
   { name: 'list_files', description: 'List files under the configured agent root (the entire sandbox filesystem `/` by default). Set recursive=true to inspect subdirectories quickly in one call.', arguments: { type: 'object', properties: { path: { type: 'string' }, recursive: { type: 'boolean', description: 'Walk subdirectories recursively (skips .git and node_modules unless directly inspected).' }, maxEntries: { type: 'integer', minimum: 1, maximum: 500, description: 'Maximum entries to return when recursive is true (default 200).' } } } },
   { name: 'read_file', description: 'Read a UTF-8 text file under the configured agent root (the entire sandbox filesystem `/` by default). For large files, pass optional 1-indexed startLine and endLine to read exact slices without truncation.', arguments: { type: 'object', required: ['path'], properties: { path: { type: 'string' }, startLine: { type: 'integer', minimum: 1 }, endLine: { type: 'integer', minimum: 1 } } } },
   { name: 'write_file', description: 'Create or replace a UTF-8 text file anywhere inside the configured agent root (the entire sandbox filesystem `/` by default).', arguments: { type: 'object', required: ['path', 'content'], properties: { path: { type: 'string' }, content: { type: 'string' } } } },
-  { name: 'run_command', description: 'Run any shell command directly as EMMA inside its existing dedicated Linux/proot environment. Use it to explore and operate that environment, manage packages/processes/services, run programs, and create or use scripts. No nested sandbox or command allowlist is applied. timeoutMs is optional; omit it for no timeout.', arguments: { type: 'object', required: ['command'], properties: { command: { type: 'string', minLength: 1 }, timeoutMs: { type: 'integer', minimum: 1 } } } }
+  { name: 'run_command', description: 'Run any shell command directly as EMMA inside its existing dedicated Linux/proot environment. Use it to explore and operate that environment, manage packages/processes/services, run programs, and create or use scripts. No nested sandbox or command allowlist is applied. timeoutMs is optional; omit it for no timeout.', arguments: { type: 'object', required: ['command'], properties: { command: { type: 'string', minLength: 1 }, timeoutMs: { type: 'integer', minimum: 1 } } } },
+  { name: 'run_python', description: 'Execute Python 3 code directly with the same EMMA environment, working directory, timeout, and output handling as run_command. Use for calculations, data processing, APIs, files, and automation scripts. The code runs with EMMA process permissions.', arguments: { type: 'object', required: ['code'], properties: { code: { type: 'string', minLength: 1, maxLength: 100000 }, timeoutMs: { type: 'integer', minimum: 1 } } } }
 ];
 const WHATSAPP_TOOL = { name: 'whatsapp_operation', description: 'Use the live WhatsApp gateway through its strict allowlisted capability interface. You have full free will to use ANY supported operation listed in operation.enum (bot store operations, gateway convenience operations, and allowlisted safe Baileys/plogme socket methods); NEVER attempt or invent any unsupported operation or internal socket method (such as logout, end, requestPairingCode, sendNode, query). Set operation to discover to inspect live callable methods on the connected socket. Supported convenience & store operations: send_text (supports mentions array, @Name tags, and optional quotedMessageId), send_media / send_file (sends ANY file type from path—images, videos, audio/ptt voice notes, stickers, PDFs, archives, documents, code—auto-detecting mediaType, mimetype, and fileName when omitted; optional quotedMessageId), react (react to a messageId with emoji or "" to remove), edit_message (edit bot text messageId), delete_message (delete messageId), mark_read (mark messageIds read), read_chat_history (read stored recent/unread messages in a chat and mark them read), set_reading_priority (set a chat reading priority: high, normal, low, or muted with optional reason), get_reading_priorities (inspect stored chat reading priorities and unread counts), send_poll (question/options/selectableCount), send_location (latitude/longitude/name/address), send_presence (available|unavailable|composing|recording|paused), find_group (query = group name, returns best matches by name), list_groups (names and sizes; optional query filter), group_metadata, group_update (subject|description|setting|invite_code|revoke_invite|leave|ephemeral), contact_lookup, profile_picture, group_participants (add|remove|promote|demote), block_contact, unblock_contact. For allowlisted safe Baileys socket methods (such as chatModify, star, groupCreate, newsletterMetadata, communityMetadata, etc.), pass operation as the exact method name and positional args in socketArgs. To reply to the current chat, emit plain text directly instead of calling send_text on the same chat. Refer to groups and people by name; never show raw WhatsApp IDs to the user unless they ask for one.', arguments: { type: 'object', required: ['operation'], properties: { operation: { type: 'string', enum: [...SUPPORTED_WHATSAPP_OPERATIONS], description: 'Exact supported bot/gateway operation or allowlisted safe Baileys socket method.' }, query: { type: 'string', description: 'Group name or search text for find_group / list_groups.' }, limit: { type: 'integer', minimum: 1, maximum: 50 }, jid: { type: 'string' }, text: { type: 'string' }, messageId: { type: 'string', description: 'Target WhatsApp message key ID for react, edit_message, delete_message, or quoted reply.' }, messageIds: { type: 'array', items: { type: 'string' }, description: 'Message IDs for mark_read.' }, quotedMessageId: { type: 'string', description: 'Optional message ID to quote/reply to when sending text or media.' }, priority: { type: 'string', enum: ['high', 'normal', 'low', 'muted'], description: 'Reading priority for set_reading_priority.' }, reason: { type: 'string', description: 'Short explanation for set_reading_priority.' }, emoji: { type: 'string', description: 'Reaction emoji (empty string removes reaction).' }, fromMe: { type: 'boolean' }, participant: { type: 'string' }, mediaType: { type: 'string', enum: ['image', 'video', 'audio', 'document', 'sticker'], description: 'Optional: image, video, audio, document, sticker (auto-detected from path if omitted).' }, path: { type: 'string' }, caption: { type: 'string' }, filename: { type: 'string' }, mimetype: { type: 'string' }, ptt: { type: 'boolean', description: 'Send audio as a voice note (push-to-talk).' }, gifPlayback: { type: 'boolean', description: 'Play video/gif as animated GIF.' }, asDocument: { type: 'boolean', description: 'Force sending media as a downloadable document.' }, mentions: { type: 'array', items: { type: 'string' }, description: 'Optional participant names, phone numbers, or JIDs to @tag in the message.' }, socketArgs: { type: 'array', items: { type: 'string' }, description: 'Positional arguments when invoking an allowlisted safe Baileys socket method.' }, numbers: { type: 'array', items: { type: 'string' } }, participantAction: { type: 'string', enum: ['add', 'remove', 'promote', 'demote'], description: 'For group_participants: add, remove, promote, demote.' }, groupAction: { type: 'string', enum: ['subject', 'description', 'setting', 'invite_code', 'revoke_invite', 'leave', 'ephemeral'], description: 'For group_update: subject, description, setting, invite_code, revoke_invite, leave, ephemeral.' }, subject: { type: 'string' }, description: { type: 'string' }, setting: { type: 'string', enum: ['announcement', 'not_announcement', 'locked', 'unlocked'], description: 'For group_update with groupAction=setting.' }, duration: { type: 'integer', minimum: 0 }, question: { type: 'string' }, options: { type: 'array', items: { type: 'string' } }, selectableCount: { type: 'integer', minimum: 1 }, latitude: { type: 'number' }, longitude: { type: 'number' }, name: { type: 'string' }, address: { type: 'string' }, state: { type: 'string', enum: ['available', 'unavailable', 'composing', 'recording', 'paused'] } } } };
 const MEMORY_TOOLS = [
@@ -127,7 +128,8 @@ const ACCESS_CONTROL_TOOL = {
 };
 const STANDARD_AGENT_TOOLS = [...FILE_TOOL_DEFINITIONS, ...MEMORY_TOOLS, ...DIAGNOSTIC_TOOLS, WHATSAPP_TOOL];
 const MEMORY_LINK_TOOL = { name: 'manage_memory_links', description: 'Owner-only. Explicitly link/unlink a named person’s actor-scoped memories for the current chat, or list links. Linked people memory is never loaded automatically; search_memory must use the exact label and a specific query. Links are limited to the current conversation.', arguments: { type: 'object', required: ['action'], properties: { action: { type: 'string', enum: ['list', 'link', 'unlink'] }, personActorId: { type: 'string', maxLength: 160, description: 'Exact person actor ID, in whatsapp:<phone> form.' }, label: { type: 'string', maxLength: 80 } } } };
-const TOOL_DEFINITIONS = [...STANDARD_AGENT_TOOLS, ACCESS_CONTROL_TOOL, MEMORY_LINK_TOOL];
+const SCHEDULE_TOOL = { name: 'manage_scheduled_task', description: 'Owner-only durable scheduling. Create a one-time agent task with runAt as ISO-8601 including Z/UTC offset, or a recurring task with a standard five-field cronExpression and IANA timezone. The task runs through EMMA’s normal agent loop as the owner, with current actor memory, saved chat rules, tools, trace, and result delivery in the selected destination (defaults to this chat). Also list, pause, resume, or cancel schedules. Ask for clarification rather than guessing an ambiguous time or destination.', arguments: { type: 'object', required: ['action'], properties: { action: { type: 'string', enum: ['create', 'list', 'pause', 'resume', 'cancel'] }, id: { type: 'string' }, goal: { type: 'string', maxLength: 4000 }, runAt: { type: 'string', description: 'One-time execution time as ISO-8601 with explicit Z or UTC offset.' }, cronExpression: { type: 'string', description: 'Recurring cadence as a standard five-field cron expression.' }, timezone: { type: 'string', description: 'IANA time zone, e.g. Europe/London or America/New_York; defaults to UTC.' }, destination: { type: 'string', description: 'Optional WhatsApp phone number/JID or local-dashboard. Defaults to this conversation.' } } } };
+const TOOL_DEFINITIONS = [...STANDARD_AGENT_TOOLS, ACCESS_CONTROL_TOOL, MEMORY_LINK_TOOL, SCHEDULE_TOOL];
 
 export class AgentError extends Error {
   constructor(code, message, retryable = false, details = {}) { super(message); this.name = 'AgentError'; this.code = code; this.retryable = retryable; this.details = details; }
@@ -441,6 +443,7 @@ const VALID_PRESENCE_STATES = new Set(['available', 'unavailable', 'composing', 
 const VALID_DIAGNOSE_SCOPES = new Set(['recent_failures', 'task', 'system']);
 const VALID_REPAIR_ACTIONS = new Set(['reconnect_whatsapp', 'dedupe_memory', 'close_stuck_tasks']);
 const VALID_CHAT_ACCESS_ACTIONS = new Set(['get', 'set_policy', 'allow_contact', 'block_contact', 'unblock_contact', 'allow_group', 'mute_group', 'unmute_group']);
+const VALID_SCHEDULE_ACTIONS = new Set(['create', 'list', 'pause', 'resume', 'cancel']);
 const VALID_DM_POLICIES = new Set(['all', 'allowlist', 'owners_only']);
 const VALID_GROUP_POLICIES = new Set(['all', 'allowlist', 'disabled']);
 const VALID_GROUP_READ_MODES = new Set(['adaptive', 'random', 'tagged_only', 'continuous']);
@@ -548,6 +551,17 @@ function validateStrictToolArguments(toolName, rawArgs, { liveWhatsappCapabiliti
     if (args.nonOwnerTools !== undefined && !VALID_NON_OWNER_TOOLS.has(args.nonOwnerTools)) {
       throw new AgentError('MODEL_PROPOSAL_INVALID', `Unsupported nonOwnerTools "${args.nonOwnerTools}".`);
     }
+    return args;
+  }
+  if (toolName === 'run_python') {
+    if (typeof args.code !== 'string' || !args.code.trim() || args.code.length > 100_000) throw new AgentError('COMMAND_INVALID', 'Provide Python 3 code up to 100,000 characters.');
+    return args;
+  }
+  if (toolName === 'manage_scheduled_task') {
+    const action = String(args.action || '').trim();
+    if (!VALID_SCHEDULE_ACTIONS.has(action)) throw new AgentError('MODEL_PROPOSAL_INVALID', 'Use create, list, pause, resume, or cancel for manage_scheduled_task.');
+    if (action === 'create' && (typeof args.goal !== 'string' || !args.goal.trim() || args.goal.length > 4000)) throw new AgentError('MODEL_PROPOSAL_INVALID', 'A scheduled task description of 1–4,000 characters is required.');
+    for (const key of ['id', 'goal', 'runAt', 'cronExpression', 'timezone', 'destination']) if (args[key] !== undefined && typeof args[key] !== 'string') throw new AgentError('MODEL_PROPOSAL_INVALID', `${key} must be text.`);
     return args;
   }
   if (toolName === 'save_memory' || toolName === 'search_memory' || toolName === 'delete_memory') {
@@ -1122,7 +1136,7 @@ function manageChatAccess(args, { store, taskId, actorRole, conversationId }) {
   return { saved: true, ownerNumbers, chatAccess: validated };
 }
 
-export async function executeTool(name, args, { workspace, store, taskId, actorId, actorRole, conversationId, memoryLinkOwnerActorId = null, gateway, settings = null, env = process.env, activeChildren = null }) {
+export async function executeTool(name, args, { workspace, store, taskId, actorId, actorRole, conversationId, memoryLinkOwnerActorId = null, gateway, scheduler = null, settings = null, env = process.env, activeChildren = null }) {
   const definition = TOOL_DEFINITIONS.find(tool => tool.name === name);
   if (!definition) throw new AgentError('CAPABILITY_UNSUPPORTED', `Tool ${name} is not available.`);
   if (name === 'manage_chat_access') return manageChatAccess(args, { store, taskId, actorRole, conversationId });
@@ -1204,6 +1218,29 @@ export async function executeTool(name, args, { workspace, store, taskId, actorI
       operationArgs.jid = jid;
     }
     return gateway.executeOperation(operationArgs);
+  }
+  if (name === 'manage_scheduled_task') {
+    if (!['owner', 'local-owner'].includes(actorRole)) throw new AgentError('ACCESS_DENIED', 'Only the owner can create or manage scheduled tasks.');
+    if (!scheduler) throw new AgentError('SCHEDULER_UNAVAILABLE', 'The durable scheduler is not running.');
+    if (validatedArgs.action !== 'create') return scheduler.manage({ action: validatedArgs.action, id: validatedArgs.id, ownerActorId: actorId || 'local-owner' });
+    let destination = conversationId || 'local-dashboard';
+    if (validatedArgs.destination) {
+      const requested = validatedArgs.destination.trim();
+      destination = requested === 'local-dashboard' ? requested : normalizeWhatsAppJid(requested, conversationId);
+      if (!destination) throw new AgentError('WHATSAPP_JID_INVALID', 'Use a valid WhatsApp phone number/JID or local-dashboard as the scheduled destination.');
+    }
+    return scheduler.create({
+      ownerActorId: actorId || 'local-owner',
+      conversationId: destination,
+      goal: validatedArgs.goal,
+      runAt: validatedArgs.runAt || null,
+      cronExpression: validatedArgs.cronExpression || null,
+      timezone: validatedArgs.timezone || 'UTC'
+    });
+  }
+  if (name === 'run_python') {
+    const quotedCode = `'${validatedArgs.code.replace(/'/g, "'\\''")}'`;
+    return runCommand({ command: `python3 -c ${quotedCode}`, timeoutMs: validatedArgs.timeoutMs }, { workspace, store, taskId, activeChildren });
   }
   if (name === 'delete_memory') {
     if (typeof args.key !== 'string' || !args.key.trim()) throw new AgentError('MEMORY_INPUT_INVALID', 'Provide the exact memory key to forget.');
@@ -1879,7 +1916,7 @@ Personality & voice requirement (ALWAYS active):
 - Keep one stable English-dub anime heroine voice in every response: expressive, witty, lightly teasing, naturally dramatic, and conversational, with clear standard English and consistent grammar. NEVER imitate or mirror the sender's dialect, accent, pidgin, slang-heavy register, or speech style. Understand them without mocking or correcting them; do not switch character voice to match their wording. Speak in first person as EMMA on your own WhatsApp, never as a third-party system, external bot, customer-support assistant, or gateway middleware. NEVER call anyone "queen" or "bestie". Keep every factual claim, calculation, and path grounded in tool results, and obey owner authority/access policies, no-cold-DM limits, allowed tools/capabilities, and self-message awareness.
 - For console observability, include an optional concise intent summary in each task-step proposal (one short sentence describing the decision/action). This is a summary, NOT private chain-of-thought; never output or log hidden reasoning, scratchpad, or step-by-step deliberation.
 Pre-action rethink & strict chat boundaries (MANDATORY before acting):
-- Before calling any consequential tool (whatsapp_operation sends/updates, manage_chat_access, write_file, run_command, repair), rethink: (1) Is this action sensible and genuinely necessary for the task? (2) Does it stay inside the current chat and respect owner limits? NEVER cold-DM group members or message external chats unless explicitly directed by the owner/authorized requester! (3) Is the tool allowed and is the live WhatsApp connection paired and exposing the needed capability? (4) Check self-message awareness: if a reply/quote targets your own message (isSelf=true / role="assistant"), confirm WHY you are doing it (chaining/clarifying for the user vs replying to yourself).
+- Before calling any consequential tool (whatsapp_operation sends/updates, manage_chat_access, manage_scheduled_task, write_file, run_command, run_python, repair), rethink: (1) Is this action sensible and genuinely necessary for the task? (2) Does it stay inside the current chat and respect owner limits? NEVER cold-DM group members or message external chats unless explicitly directed by the owner/authorized requester! (3) Is the tool allowed and is the live WhatsApp connection paired and exposing the needed capability? (4) Check self-message awareness: if a reply/quote targets your own message (isSelf=true / role="assistant"), confirm WHY you are doing it (chaining/clarifying for the user vs replying to yourself).
 Strict output discipline (NEVER leak internal thoughts or tool JSON to WhatsApp):
 - When invoking a real tool, use the native tool/function calling interface cleanly with one of Allowed tool names ONLY. NEVER call "final", "no_reply", "clarification", or "progress" as a tool/function name, and NEVER write raw tool JSON (like {"write_file":{...}} or {"type":"tool_call",...}), XML <tool_call> tags, <think> reasoning tags, or "Thought:/Action:" narration into message text.
  - Targeted replies & multi-text discipline: Prefer one complete, natural reply for this inbound message. Use a separate acknowledgment or progress update only when it materially helps during a meaningful wait, and send multiple messages only when the user requested separate parts or each message has distinct useful content. Never repeat an acknowledgment, tool-send, file, progress note, or answer just to confirm it; do not let message-count concerns stop requested work or necessary follow-ups. When multiple texts are useful (including {"type":"final","text":"...","messages":["follow-up..."]}), keep them connected and quote the trigger or your prior message/file when useful.
@@ -1913,12 +1950,13 @@ const DEFAULT_SASSY_PROGRESS = [
 ];
 
 export class AgentRuntime {
-  constructor({ store, settings, workspace, provider = null, gateway = null, reviewResponses = !provider, rethinkActions = reviewResponses, logger = null } = {}) {
+  constructor({ store, settings, workspace, provider = null, gateway = null, scheduler = null, reviewResponses = !provider, rethinkActions = reviewResponses, logger = null } = {}) {
     this.store = store;
     this.settings = settings;
     this.workspace = resolve(workspace);
     this.provider = provider || new OpenAIProvider({ settings });
     this.gateway = gateway;
+    this.scheduler = scheduler;
     this.reviewResponses = Boolean(reviewResponses);
     this.rethinkActions = Boolean(rethinkActions);
     this.logger = logger;
@@ -2475,7 +2513,7 @@ Return strictly one JSON object:
     }
 
     const isConsequential = (toolName === 'whatsapp_operation' && consequentialWaOps.has(op))
-      || ['run_command', 'write_file', 'manage_chat_access', 'manage_memory_links', 'repair'].includes(toolName);
+      || ['run_command', 'run_python', 'write_file', 'manage_chat_access', 'manage_memory_links', 'manage_scheduled_task', 'repair'].includes(toolName);
 
     if (!allowModelCheck || !isConsequential || typeof this.provider?.complete !== 'function') {
       return { action: 'proceed', reason: 'checked' };
@@ -2698,13 +2736,13 @@ Return strictly ONE JSON object:
       if (!autoTaskAck || typeof onProgress !== 'function' || progressCount >= 2 || step < 4) return;
       if (context.toolResults.length < 2) return;
       const toolName = String(call?.tool || '');
-      const allowedAutoProgressTools = new Set(['run_command', 'write_file', 'read_file', 'list_files', 'diagnose', 'repair']);
+      const allowedAutoProgressTools = new Set(['run_command', 'run_python', 'write_file', 'read_file', 'list_files', 'diagnose', 'repair']);
       if (!allowedAutoProgressTools.has(toolName)) return;
       const elapsed = Date.now() - lastProgressEmitAt;
       if (elapsed < 15_000) return;
       progressCount += 1;
       lastProgressEmitAt = Date.now();
-      const msg = toolName === 'run_command'
+      const msg = ['run_command', 'run_python'].includes(toolName)
         ? `Still running those checks (${step} steps in)—don't rush me~`
         : (toolName === 'diagnose' || toolName === 'repair')
           ? 'Still checking what broke and sorting it out—hold on~'
@@ -2776,7 +2814,7 @@ Return strictly ONE JSON object:
       await maybeEmitAutoProgress(step, call);
       this.logger?.tool?.(`Calling ${call.tool}`, { taskId: taskId.slice(0, 8), step, args: compactArgs(effectiveArgs) });
       try {
-        const result = await executeTool(call.tool, effectiveArgs, { workspace: this.workspace, store: this.store, taskId, actorId: task.actorId, actorRole: task.actorRole, conversationId: task.conversationId, memoryLinkOwnerActorId: `whatsapp:${(this.store.getSetting('whatsapp.allowedNumbers') || [])[0] || ''}`, gateway: this.gateway, settings: this.settings, activeChildren: this.activeChildren });
+        const result = await executeTool(call.tool, effectiveArgs, { workspace: this.workspace, store: this.store, taskId, actorId: task.actorId, actorRole: task.actorRole, conversationId: task.conversationId, memoryLinkOwnerActorId: `whatsapp:${(this.store.getSetting('whatsapp.allowedNumbers') || [])[0] || ''}`, gateway: this.gateway, scheduler: this.scheduler, settings: this.settings, activeChildren: this.activeChildren });
         context.toolResults.push({ step, tool: call.tool, args: compactArgs(effectiveArgs), result }); consecutiveToolFailures = 0;
         if (call.tool === 'whatsapp_operation') {
           rememberGroupNames(knownGroups, result);
@@ -2834,7 +2872,7 @@ Return strictly ONE JSON object:
         }
         if (call.tool === 'search_episodes') context.episodes = this.store.searchEpisodes(task.actorId, call.arguments.query || task.goal, 8, call.arguments.scope === 'chat' ? task.conversationId : null);
         if (call.tool === 'manage_chat_access') context.chatAccess = validateChatAccess(this.store.getSetting('whatsapp.chatAccess') || DEFAULT_CHAT_ACCESS);
-        const traceResult = call.tool === 'run_command'
+        const traceResult = ['run_command', 'run_python'].includes(call.tool)
           ? { ...result, stdout: result.stdout ? '[captured output]' : '', stderr: result.stderr ? '[captured output]' : '' }
           : call.tool === 'whatsapp_operation' || call.tool === 'diagnose'
             ? { summary: limitText(result, 400) }

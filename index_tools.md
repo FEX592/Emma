@@ -13,8 +13,8 @@ This file is the authoritative inventory of EMMA's supported tools and WhatsApp/
 
 | Actor Role | Policy (`nonOwnerTools`) | Available Tools |
 |---|---|---|
-| `owner` / `local-owner` | any | All 12 tools (`STANDARD_AGENT_TOOLS` + `manage_chat_access`) |
-| `participant` / non-owner | `full` | 11 tools (`STANDARD_AGENT_TOOLS`, excluding `manage_chat_access`) |
+| `owner` / `local-owner` | any | All 15 tools (`STANDARD_AGENT_TOOLS` + owner-only management tools) |
+| `participant` / non-owner | `full` | 12 tools (`STANDARD_AGENT_TOOLS`, excluding owner-only management tools) |
 | `participant` / non-owner | `chat` (default) | 4 memory tools (`save_memory`, `search_memory`, `delete_memory`, `search_episodes`) |
 
 ---
@@ -30,13 +30,16 @@ This file is the authoritative inventory of EMMA's supported tools and WhatsApp/
   - Arguments: `{ path: string (required), content: string (required) }`
 - **`run_command`** — Run any shell command directly as EMMA inside its Linux/proot environment (no nested sandbox or command allowlist).
   - Arguments: `{ command: string (required), timeoutMs?: integer (>=1) }`
+- **`run_python`** — Execute Python 3 code in the same process-visible environment, working directory, timeout, and output bounds as `run_command`.
+  - Arguments: `{ code: string (required; max 100,000 characters), timeoutMs?: integer (>=1) }`
+  - Python runs with EMMA's process permissions and is available only to owners and non-owners explicitly granted `full` tools.
 
 ### 2. Durable Memory & Episodic History
 - **`save_memory`** — Persist a durable, non-secret fact, preference, rule, person, project, or lesson across restarts.
   - Arguments: `{ key: string (required), content: string (required), scope?: "actor"|"chat"|"global", kind?: "preference"|"rule"|"fact"|"person"|"project"|"lesson", importance?: integer (1–5), pinned?: boolean }`
   - Notes: `scope: "global"` is owner-only. Never store secrets or credentials.
-- **`search_memory`** — Retrieve saved memories across accessible scopes.
-  - Arguments: `{ query?: string, kind?: "preference"|"rule"|"fact"|"person"|"project"|"lesson", scope?: "actor"|"chat"|"global" }`
+- **`search_memory`** — Retrieve only current-actor/global memories by default; use `scope="chat"` for explicitly queried shared-chat context or `about` with an exact owner-linked person label and a specific query for narrow person-memory lookup.
+  - Arguments: `{ query?: string, kind?: "preference"|"rule"|"fact"|"person"|"project"|"lesson", scope?: "actor"|"chat"|"global", about?: exact linked-person label }`
 - **`delete_memory`** — Forget a saved memory by exact key and scope (`actor` default; `global` owner-only).
   - Arguments: `{ key: string (required), scope?: "actor"|"chat"|"global" }`
 - **`search_episodes`** — Search durable episodic records of prior completed and failed tasks.
@@ -51,8 +54,14 @@ This file is the authoritative inventory of EMMA's supported tools and WhatsApp/
 ### 4. Access Control *(Owner-Only)*
 - **`manage_chat_access`** — Inspect or update DM/group access policies, group reading mode, contact allow/block rules, and group allow/mute rules.
   - Arguments: `{ action: "get"|"set_policy"|"allow_contact"|"block_contact"|"unblock_contact"|"allow_group"|"mute_group"|"unmute_group" (required), dmPolicy?: "all"|"allowlist"|"owners_only", groupPolicy?: "all"|"allowlist"|"disabled", groupReadMode?: "adaptive"|"random"|"tagged_only"|"continuous", nonOwnerTools?: "chat"|"full", phoneNumber?: string, groupJid?: string }`
+- **`manage_memory_links`** — Link/unlink/list another person's memories in the current chat; only the owner can create or remove links.
+  - Arguments: `{ action: "list"|"link"|"unlink" (required), personActorId?: "whatsapp:<phone>", label?: exact person label }`
 
-### 5. Live WhatsApp Gateway (`whatsapp_operation`)
+### 5. Durable Scheduling *(Owner-Only)*
+- **`manage_scheduled_task`** — Create, list, pause, resume, or cancel persistent schedules. One-time runs require an ISO-8601 `runAt` with explicit `Z`/UTC offset; recurring tasks use standard five-field cron and an IANA timezone. Schedules default to the current chat and can explicitly target a WhatsApp number/JID or `local-dashboard`. Due jobs use the normal EMMA agent loop as their owner, including actor-scoped memory, current chat policy, tools, task traces, and normal reply delivery. Restart recovery avoids replaying an interrupted occurrence to prevent duplicate actions.
+  - Arguments: `{ action: "create"|"list"|"pause"|"resume"|"cancel" (required), id?: string, goal?: string (max 4,000 chars), runAt?: ISO-8601 string, cronExpression?: five-field cron string, timezone?: IANA zone, destination?: current chat|WhatsApp number/JID|"local-dashboard" }`
+
+### 6. Live WhatsApp Gateway (`whatsapp_operation`)
 - **`whatsapp_operation`** — Dispatched through EMMA's strict capability guard (`apps/agent/engine.mjs` + `apps/gateway/baileys.mjs`).
   - Core arguments: `{ operation: string (required — must be in the verified allowlists below), jid?: string, query?: string, limit?: integer (1–50), text?: string, mediaType?: "image"|"video"|"audio"|"document"|"sticker", path?: string, caption?: string, filename?: string, mimetype?: string, ptt?: boolean, gifPlayback?: boolean, asDocument?: boolean, mentions?: string[], messageId?: string, messageIds?: string[], quotedMessageId?: string, priority?: "high"|"normal"|"low"|"muted", reason?: string, emoji?: string, fromMe?: boolean, participant?: string, groupAction?: "subject"|"description"|"setting"|"invite_code"|"revoke_invite"|"leave"|"ephemeral", subject?: string, description?: string, setting?: "announcement"|"not_announcement"|"locked"|"unlocked", duration?: integer (>=0), question?: string, options?: string[], selectableCount?: integer (>=1), latitude?: number, longitude?: number, name?: string, address?: string, state?: "available"|"unavailable"|"composing"|"recording"|"paused", numbers?: string[], participantAction?: "add"|"remove"|"promote"|"demote", socketArgs?: string[] }`
 

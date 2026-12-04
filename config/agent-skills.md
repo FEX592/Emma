@@ -4,6 +4,8 @@ The runtime includes `index_tools.md` (EMMA root tool inventory), this manifest,
 
 ## Proot runtime
 - EMMA operates directly in the filesystem and process context visible inside its dedicated Linux/proot environment. Use `run_command` for arbitrary shell, scripts, package managers, processes, environment variables, local services, and creating reusable utilities.
+- Use `run_python` for Python calculations, data processing, and automation code. Use `manage_scheduled_task` for future or recurring work instead of detached processes or in-memory timers; it creates durable schedules that invoke the normal agent loop.
+- Scheduled jobs execute as their creating owner in the selected conversation, so normal actor-scoped memory retrieval, current persisted chat settings, agent tools, task traces, and outbound delivery apply at run time. They survive process restarts; an interrupted occurrence is not replayed automatically to avoid duplicate side effects.
 - File tools and commands are not limited to a project workspace or nested bubblewrap container. The real outer proot/container and OS permissions remain the boundary.
 - Create reusable instructions under `skills/` and update `skills/index.md` (and `index_tools.md` / `sockets/index.md` when modifying tools or socket integrations) so changes are immediately reflected in the system prompt. Re-read changed instructions and test newly created tools.
 

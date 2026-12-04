@@ -6,12 +6,38 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Store } from '../apps/server/lib/store.mjs';
 import { AgentRuntime, AgentError, OpenAIProvider, validateProposal, toolsFor, executeTool, normalizeWhatsAppJid } from '../apps/agent/engine.mjs';
+import { ScheduledTaskService } from '../apps/server/lib/scheduler.mjs';
 
 async function setup() {
   const home = await mkdtemp(join(tmpdir(), 'emma-agent-'));
   const store = await new Store(join(home, 'data', 'emma.sqlite')).open();
   return { home, store };
 }
+
+test('Python runs with EMMA tool execution and schedule management is owner-scoped', async t => {
+  const { home, store } = await setup(); t.after(async () => { store.close(); await rm(home, { recursive: true, force: true }); });
+  const python = await executeTool('run_python', { code: "print('python works')" }, { workspace: home, store, taskId: 'python-test', actorId: 'owner', actorRole: 'owner' });
+  assert.equal(python.exitCode, 0);
+  assert.match(python.stdout, /python works/);
+
+  const scheduler = new ScheduledTaskService({ store, agent: {} });
+  const context = { workspace: home, store, scheduler, actorId: 'whatsapp:15551112222', actorRole: 'owner', conversationId: '15551112222@s.whatsapp.net' };
+  const args = { action: 'create', goal: 'Send me a reminder to review the plan.', runAt: new Date(Date.now() + 60_000).toISOString() };
+  await assert.rejects(executeTool('manage_scheduled_task', args, { ...context, actorId: 'whatsapp:15553334444', actorRole: 'participant' }), { code: 'ACCESS_DENIED' });
+  const created = await executeTool('manage_scheduled_task', args, context);
+  assert.equal(created.ownerActorId, context.actorId);
+  assert.equal(created.conversationId, context.conversationId);
+  assert.equal(created.status, 'active');
+  const listed = await executeTool('manage_scheduled_task', { action: 'list' }, context);
+  assert.deepEqual(listed.schedules.map(row => row.id), [created.id]);
+  await executeTool('manage_scheduled_task', { action: 'pause', id: created.id }, context);
+  assert.equal(store.getScheduledTask(created.id, context.actorId).status, 'paused');
+  await executeTool('manage_scheduled_task', { action: 'resume', id: created.id }, context);
+  assert.equal(store.getScheduledTask(created.id, context.actorId).status, 'active');
+  await executeTool('manage_scheduled_task', { action: 'cancel', id: created.id }, context);
+  assert.equal(store.getScheduledTask(created.id, context.actorId).status, 'cancelled');
+  await assert.rejects(executeTool('manage_scheduled_task', { action: 'list' }, { ...context, actorId: 'whatsapp:15553334444', actorRole: 'participant' }), { code: 'ACCESS_DENIED' });
+});
 
 const settings = { provider: 'custom', model: 'test-model', endpoint: 'http://127.0.0.1:1', requestTimeoutMs: 1000, maxRetries: 0 };
 
@@ -365,9 +391,13 @@ test('owners receive full runtime tools including chat and memory-link managemen
   assert.deepEqual(toolsFor('unknown-user').map(tool => tool.name), ['save_memory', 'search_memory', 'delete_memory', 'search_episodes']);
   assert.equal(toolsFor('unknown-user', { nonOwnerTools: 'full' }).some(tool => tool.name === 'write_file'), true);
   assert.equal(toolsFor('unknown-user', { nonOwnerTools: 'full' }).some(tool => tool.name === 'manage_chat_access'), false);
+  assert.equal(toolsFor('owner').some(tool => tool.name === 'run_python'), true);
+  assert.equal(toolsFor('unknown-user', { nonOwnerTools: 'full' }).some(tool => tool.name === 'run_python'), true);
   assert.equal(toolsFor('owner').some(tool => tool.name === 'manage_chat_access'), true);
   assert.equal(toolsFor('owner').some(tool => tool.name === 'manage_memory_links'), true);
   assert.equal(toolsFor('unknown-user').some(tool => tool.name === 'manage_memory_links'), false);
+  assert.equal(toolsFor('owner').some(tool => tool.name === 'manage_scheduled_task'), true);
+  assert.equal(toolsFor('unknown-user', { nonOwnerTools: 'full' }).some(tool => tool.name === 'manage_scheduled_task'), false);
 
   let offered; let prompt; let systemPrompt; let calls = 0;
   const provider = { async complete(messages, tools) {
@@ -380,7 +410,7 @@ test('owners receive full runtime tools including chat and memory-link managemen
   const created = await agent.createTask({ goal: 'Create notes.txt', actorId, actorRole: 'owner' });
   for (let i = 0; i < 20 && store.getTask(created.id).status !== 'completed'; i += 1) await new Promise(resolve => setTimeout(resolve, 10));
   assert.equal(store.getTask(created.id).status, 'completed');
-  assert.deepEqual(offered.sort(), ['delete_memory', 'diagnose', 'list_files', 'manage_chat_access', 'manage_memory_links', 'read_file', 'repair', 'run_command', 'save_memory', 'search_episodes', 'search_memory', 'whatsapp_operation', 'write_file']);
+  assert.deepEqual(offered.sort(), ['delete_memory', 'diagnose', 'list_files', 'manage_chat_access', 'manage_memory_links', 'manage_scheduled_task', 'read_file', 'repair', 'run_command', 'run_python', 'save_memory', 'search_episodes', 'search_memory', 'whatsapp_operation', 'write_file']);
   assert.match(prompt, /Use tools iteratively/);
   assert.match(prompt, /Authoritative saved chat settings for this task/);
   assert.match(systemPrompt, new RegExp(join(home, 'workspace').replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
@@ -876,8 +906,8 @@ test('AgentRuntime scopes active callable tools in prompts by actor role and kee
   for (let i = 0; i < 30 && !['completed', 'failed'].includes(store.getTask(guestTask.id).status); i += 1) await new Promise(resolve => setTimeout(resolve, 10));
 
   assert.equal(seen.length, 2);
-  assert.match(seen[0].system, /## Active callable tools for this task \(13\)/);
-  assert.match(seen[0].user, /Allowed tool names ONLY \(13\):/);
+  assert.match(seen[0].system, /## Active callable tools for this task \(15\)/);
+  assert.match(seen[0].user, /Allowed tool names ONLY \(15\):/);
   const whatsappTool = seen[0].tools.find(tool => tool.name === 'whatsapp_operation');
   assert.equal(whatsappTool.arguments.properties.socketArgs.items.type, 'string');
 
