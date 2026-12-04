@@ -152,7 +152,7 @@ export async function createApp({ home, agentRoot = null, publicDir = resolve('p
         ? { mentions: optionsOrMentions, quotedMessageId: null }
         : (optionsOrMentions && typeof optionsOrMentions === 'object' ? optionsOrMentions : {});
       const destination = currentGroupReplyAllowed(chatId);
-      if (!destination.allowed && !opts.allowOwnerPolicyChange) {
+      if (!destination.allowed && !opts.allowOwnerPolicyChange && !opts.allowAcceptedInbound) {
         appLogger.route('Withheld outbound group reply after policy changed', { chat: chatId, reason: destination.reason });
         store.diagnostic({ level: 'warn', code: 'WHATSAPP_REPLY_WITHHELD', summary: 'The outbound group reply was withheld because the current owner group policy no longer allows this destination.', correlationId, details: { reason: destination.reason } });
         return { ok: false, messageId: null, text: '', quotedMessageId: null, withheld: true };
@@ -364,9 +364,14 @@ export async function createApp({ home, agentRoot = null, publicDir = resolve('p
 
     const quietAction = Boolean(selection.actionIntent?.quietAction);
     const allowOwnerPolicyChange = Boolean(auth.isOwner && selection.actionIntent?.reason === 'owner_chat_policy_instruction');
+    // The inbound selector has already admitted this message under the
+    // authoritative policy snapshot. Keep a lease for this task's replies in
+    // the same chat so a later settings write cannot strand an accepted task
+    // between triage and delivery. Scheduled/external sends do not receive it.
+    const allowAcceptedInbound = Boolean(selection.allowed && selection.auth?.allowed);
 
     const taskDestination = currentGroupReplyAllowed(message.chatId);
-    if (!quietAction && !allowOwnerPolicyChange && !taskDestination.allowed) {
+    if (!quietAction && !allowOwnerPolicyChange && !allowAcceptedInbound && !taskDestination.allowed) {
       appLogger.route('Withheld task because current group policy denied the destination before typing started', { chat: message.chatId, reason: taskDestination.reason });
       store.diagnostic({ level: 'warn', code: 'WHATSAPP_REPLY_WITHHELD', summary: `The task was stopped because the current owner group policy denied this destination (${taskDestination.reason}).`, correlationId: message?.messageId, details: { reason: taskDestination.reason, chat: message.chatId } });
       return;
@@ -378,7 +383,7 @@ export async function createApp({ home, agentRoot = null, publicDir = resolve('p
 
     const typingKeepalive = !quietAction && typeof selectedAdapter.sendTyping === 'function'
       ? setInterval(() => {
-          if (shuttingDown || activeRepliesByChat.has(message.chatId) || !currentGroupReplyAllowed(message.chatId).allowed) return;
+          if (shuttingDown || activeRepliesByChat.has(message.chatId)) return;
           Promise.resolve(selectedAdapter.sendTyping(message.chatId, 'composing')).catch(() => {});
         }, 9_000)
       : null;
@@ -417,7 +422,8 @@ export async function createApp({ home, agentRoot = null, publicDir = resolve('p
           dedupeKey: `${message.chatId}:${message.messageId}:screening-ack`,
           inboundMessageId: message.messageId,
           kind: 'ack',
-          allowOwnerPolicyChange
+          allowOwnerPolicyChange,
+          allowAcceptedInbound
         });
         if (ackRes?.ok) {
           recordSentMessage(ackRes.text || screeningAck, ackRes.messageId || null);
@@ -474,7 +480,8 @@ export async function createApp({ home, agentRoot = null, publicDir = resolve('p
             inboundMessageId: message.messageId,
             taskId,
             kind: 'ack',
-            allowOwnerPolicyChange
+            allowOwnerPolicyChange,
+            allowAcceptedInbound
           });
           if (ackRes?.ok) recordSentMessage(ackRes.text || ackText, ackRes.messageId || null);
           return ackRes;
@@ -493,7 +500,8 @@ export async function createApp({ home, agentRoot = null, publicDir = resolve('p
             inboundMessageId: message.messageId,
             taskId,
             kind: 'progress',
-            allowOwnerPolicyChange
+            allowOwnerPolicyChange,
+            allowAcceptedInbound
           });
           if (progressRes?.ok) recordSentMessage(progressRes.text || formatted, progressRes.messageId || null);
           return progressRes;
@@ -551,7 +559,8 @@ export async function createApp({ home, agentRoot = null, publicDir = resolve('p
             inboundMessageId: message.messageId,
             taskId: task.id,
             kind: 'final',
-            allowOwnerPolicyChange
+            allowOwnerPolicyChange,
+            allowAcceptedInbound
           });
           if (primaryRes?.ok) {
             recordSentMessage(current.result, primaryRes.messageId || null);
@@ -569,7 +578,8 @@ export async function createApp({ home, agentRoot = null, publicDir = resolve('p
             inboundMessageId: message.messageId,
             taskId: task.id,
             kind: 'followup',
-            allowOwnerPolicyChange
+            allowOwnerPolicyChange,
+            allowAcceptedInbound
           });
           if (extraRes?.ok) {
             recordSentMessage(extra.text, extraRes.messageId || null);
@@ -593,7 +603,8 @@ export async function createApp({ home, agentRoot = null, publicDir = resolve('p
           inboundMessageId: message.messageId,
           taskId: task.id,
           kind: 'failure',
-          allowOwnerPolicyChange
+          allowOwnerPolicyChange,
+          allowAcceptedInbound
         });
         store.updateInboundMessage?.({ conversationId: message.chatId, messageId: message.messageId, status: failureRes?.ok ? 'completed' : 'retryable', taskId: task.id, error: failureRes?.ok ? null : 'Failure reply was not delivered.' });
       }
