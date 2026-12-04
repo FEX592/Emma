@@ -105,7 +105,7 @@ const MEMORY_TOOLS = [
 ];
 const DIAGNOSTIC_TOOLS = [
   { name: 'diagnose', description: 'Inspect EMMA itself. scope=recent_failures lists the latest failed tasks with their real cause; scope=task with ref (the 8-character Reference from an error message) shows that task\'s failure and trace; scope=system reports WhatsApp connection state, model provider configuration (never key values), database integrity, memory statistics and stuck tasks. Use this to answer “why did that fail?” instead of asking the user.', arguments: { type: 'object', required: ['scope'], properties: { scope: { type: 'string', enum: ['recent_failures', 'task', 'system'] }, ref: { type: 'string' }, limit: { type: 'integer', minimum: 1, maximum: 20 } } } },
-  { name: 'repair', description: 'Run a safe self-repair. action=reconnect_whatsapp restarts a disconnected WhatsApp session; action=dedupe_memory merges duplicate memories; action=close_stuck_tasks marks tasks that were interrupted by a crash as failed. Code fixes go through write_file/run_command: diagnose, change, run `pnpm test`, then verify.', arguments: { type: 'object', required: ['action'], properties: { action: { type: 'string', enum: ['reconnect_whatsapp', 'dedupe_memory', 'close_stuck_tasks'] } } } }
+  { name: 'repair', description: 'Run a safe self-repair. action=reconnect_whatsapp restarts a disconnected WhatsApp session; action=dedupe_memory merges duplicate memories; action=close_stuck_tasks marks tasks that were interrupted by a crash as failed. Code fixes go through write_file/run_command: diagnose, change, run `npm test`, then verify.', arguments: { type: 'object', required: ['action'], properties: { action: { type: 'string', enum: ['reconnect_whatsapp', 'dedupe_memory', 'close_stuck_tasks'] } } } }
 ];
 const ACCESS_CONTROL_TOOL = {
   name: 'manage_chat_access',
@@ -1666,11 +1666,24 @@ function promptForTask(task, context, tools) {
       ? { kind: 'sent', text: item }
       : { kind: item.kind || 'sent', text: item.text, ...(item.messageId ? { messageId: item.messageId } : {}) }
   ));
+  const screeningInfo = context.screeningContext
+    ? {
+        decision: context.screeningContext.decision || 'engage',
+        needsAction: Boolean(context.screeningContext.needsAction),
+        quietAction: Boolean(context.screeningContext.quietAction),
+        ...(context.screeningContext.suggestedAction ? { suggestedAction: context.screeningContext.suggestedAction } : {}),
+        ...(context.screeningContext.reason ? { reason: context.screeningContext.reason } : {})
+      }
+    : null;
+  const quietActionNote = screeningInfo?.quietAction
+    ? '\n- QUIET AUTONOMOUS ACTION MODE (quietAction=true): Chat triage escalated this because an actual necessary action may be needed without spamming chat. Verify with pre-action rethink first; if no public message is needed after completing the work, return {"type":"no_reply"}.'
+    : '';
   return `Task goal: ${task.goal}
 Current date/time: ${now.toISOString()} (${timeZone})
 Actor: ${task.actorId} (${task.actorRole})
 Chat: ${task.conversationId}
 Trigger message ID (can be used as quotedMessageId): ${context.triggerMessageId || 'none'}
+Chatting/triage context: ${JSON.stringify(screeningInfo || { decision: 'direct', needsAction: false, quietAction: false })}${quietActionNote}
 Already sent by EMMA to this chat for THIS inbound message (keep any further reply or follow-up text naturally connected and related to these — never repeat yourself or contradict what you already sent): ${JSON.stringify(sentSummary)}
 Chat reading priority: ${JSON.stringify(context.chatPriority || { priority: 'normal', unreadCount: 0 })}
 Known chat priorities across WhatsApp: ${JSON.stringify(context.chatPriorities || [])}
@@ -1685,11 +1698,13 @@ Relevant episodes from prior tasks (actor and shared chat): ${JSON.stringify(con
 Observed context and prior tool results: ${JSON.stringify(observed)}
 Personality & voice requirement (ALWAYS active):
 - Sound 100% naturally like a hyper-sassy, savage, sharp-tongued teenage proot hacker anime girl in EVERY single response, update, clarification, refusal, or error — high-sass, expressive, playfully dramatic, teasing, witty, and effortlessly superior. NEVER call anyone "queen" or "bestie". Never slip into stiff corporate robot language, while keeping every factual claim, calculation, and path strictly grounded in tool results.
+Pre-action rethink & strict chat boundaries (MANDATORY before acting):
+- Before calling any consequential tool (whatsapp_operation sends/updates, manage_chat_access, write_file, run_command, repair), rethink: (1) Is this action sensible and genuinely necessary for the task? (2) Does it stay inside the current chat? NEVER cold-DM group members or message external chats unless explicitly directed by the owner/authorized requester! (3) Is the tool allowed and is the live WhatsApp gateway/socket paired and exposing the needed capability?
 Strict output discipline (NEVER leak internal thoughts or tool JSON to WhatsApp):
 - When invoking a real tool, use the native tool/function calling interface cleanly with one of Allowed tool names ONLY. NEVER call "final", "no_reply", "clarification", or "progress" as a tool/function name, and NEVER write raw tool JSON (like {"write_file":{...}} or {"type":"tool_call",...}), XML <tool_call> tags, <think> reasoning tags, or "Thought:/Action:" narration into message text.
 - Targeted replies & multi-text continuity: When answering a specific person in a chat/group, tag them with @Name / "mentions":["Name"] and/or include "quotedMessageId":"<messageId>" (from Trigger message ID, or "previous" to quote-reply to your own just-sent message/file so multiple texts relate cleanly) in {"type":"final","text":"...","mentions":["Name"],"quotedMessageId":"..."} or in whatsapp_operation(send_text/send_media). If sending more than one text for the same message (such as an ack/progress/file followed by a reply, or multiple follow-up bubbles via {"type":"final","text":"...","messages":["follow-up..."]}), make sure each text naturally connects to and relates to the earlier one.
 - When finished, reply directly as plain assistant message text (or {"type":"final","text":"...","mentions":["Name"],"quotedMessageId":"..."} as JSON message text, never a tool call) — never promise to check/run something later when a tool can run right now. Do NOT also call whatsapp_operation(send_text) to the current chat, and NEVER output meta-narration like "... has been sent successfully".
-- To stay quiet and watch (casual banter/reactions, @other mentions, or after already sending your full answer to this chat via whatsapp_operation), return {"type":"no_reply"} as message text.
+- To stay quiet and watch (casual banter/reactions, @other mentions, quiet autonomous action requiring no chat reply, or after already sending your full answer to this chat via whatsapp_operation), return {"type":"no_reply"} as message text.
 - Emit {"type":"progress","text":"..."} as message text for genuine concise user-facing milestones during multi-step tasks (keeping your sassy teenage anime girl voice; never internal reasoning or tool JSON).
 ${toolGuidance}
 - Refer to index_tools.md, skills/index.md, and sockets/index.md in the system prompt for tool arguments, workflows, and socket details. Never echo raw WhatsApp IDs or numeric @digits handles in replies.`;
@@ -1718,13 +1733,14 @@ const DEFAULT_SASSY_PROGRESS = [
 ];
 
 export class AgentRuntime {
-  constructor({ store, settings, workspace, provider = null, gateway = null, reviewResponses = !provider, logger = null } = {}) {
+  constructor({ store, settings, workspace, provider = null, gateway = null, reviewResponses = !provider, rethinkActions = reviewResponses, logger = null } = {}) {
     this.store = store;
     this.settings = settings;
     this.workspace = resolve(workspace);
     this.provider = provider || new OpenAIProvider({ settings });
     this.gateway = gateway;
     this.reviewResponses = Boolean(reviewResponses);
+    this.rethinkActions = Boolean(rethinkActions);
     this.logger = logger;
     this.running = new Map();
     this.taskMentions = new Map();
@@ -1798,10 +1814,12 @@ Choose whichever natural action fits best:
 1. "engage" ({"shouldReply":true,"decision":"engage",...}): Reply or perform the requested work.
    - REQUIRED whenever someone asks EMMA to do, create, build, write, check, search, fix, or send something, asks EMMA a direct question, replies to EMMA's message with a request (priority="tagged_group", isTagged=true), or DMs EMMA with anything actionable or conversational.
    - Set "isTask": true and provide a short punchy sassy "ack" whenever tools/files/commands/multi-step work are needed so you respond immediately instead of going silent while working.
-2. "delay" ({"shouldReply":true,"decision":"delay","delayMs":3000,"reason":"..."}): Wait briefly (500-15000ms) before replying/acting when someone seems mid-thought or pausing feels more natural, then proceed.
-3. "watch" / "defer" ({"shouldReply":false,"decision":"watch","reason":"..."}): Quietly read and watch without interrupting when people in a group are talking amongst themselves, @other banter, or chiming in adds nothing. NEVER pick "watch"/"defer" for a message asking you to build/do/check/send something or directly addressing you with a question!
-4. "note_memory" ({"shouldReply":false,"decision":"note_memory","memoryNote":{"key":"topic.detail","content":"...","scope":"chat","kind":"fact","importance":3},"reason":"..."}): Silently remember a durable fact/preference from ambient chat without interrupting.
-5. "ignore" ({"shouldReply":false,"decision":"ignore","reason":"..."}): Empty filler ("ok", "👍", "lol") where no reply helps.
+2. "act" ({"shouldReply":false,"decision":"act","needsAction":true,"quietAction":true,"suggestedAction":"...","reason":"..."} OR {"shouldReply":true,"decision":"act","needsAction":true,"quietAction":false,"ack":"...","suggestedAction":"..."}): Escalate seamlessly to the agent loop when YOU decide an actual necessary action of your own is needed right now (e.g. updating memory/priorities, inspecting files/system diagnostics, repairing state, or executing a verified needed task), even if nobody issued a formal command. Set "quietAction": true if no public chat reply is needed unless the action yields something worth telling the chat.
+3. "delay" ({"shouldReply":true,"decision":"delay","delayMs":3000,"reason":"..."}): Wait briefly (500-15000ms) before replying/acting when someone seems mid-thought or pausing feels more natural, then proceed.
+4. "watch" / "defer" ({"shouldReply":false,"decision":"watch","reason":"..."}): Quietly read and watch without interrupting when people in a group are talking amongst themselves, @other banter, or chiming in adds nothing. NEVER pick "watch"/"defer" for a message asking you to build/do/check/send something or directly addressing you with a question!
+5. "note_memory" ({"shouldReply":false,"decision":"note_memory","memoryNote":{"key":"topic.detail","content":"...","scope":"chat","kind":"fact","importance":3},"reason":"..."}): Silently remember a durable fact/preference from ambient chat without interrupting.
+6. "ignore" ({"shouldReply":false,"decision":"ignore","reason":"..."}): Empty filler ("ok", "👍", "lol") where no reply helps.
+- CHAT BOUNDARY RULE: NEVER plan or start unsolicited DMs to group members or external chats on a whim. Stay inside the current chat unless the owner or an authorized requester explicitly directed an external message and it makes genuine sense.
 - Optional "reactionEmoji": "😂" (natural WhatsApp emoji reaction on the message, even when watching quietly).
 - Optional "readingPriority": {"priority":"high|normal|low|muted","reason":"..."} to tune future attention for this chat.
 
@@ -1809,6 +1827,7 @@ FINAL OUTPUT OVERRIDE FOR THIS TRIAGE CALL ONLY:
 Do NOT call tools, do NOT emit {"type":"tool_call"}, {"type":"no_reply"}, or {"type":"final"}, and do NOT wrap in <think> tags or markdown fences.
 Return STRICTLY ONE JSON object in this triage shape:
 {"shouldReply":true,"decision":"engage","isTask":false,"ack":"...","reply":"..."}
+or {"shouldReply":false,"decision":"act","needsAction":true,"quietAction":true,"suggestedAction":"...","reason":"..."}
 or {"shouldReply":true,"decision":"delay","delayMs":3000,"isTask":false,"ack":"...","reason":"..."}
 or {"shouldReply":false,"decision":"watch|ignore|note_memory","reason":"...","reactionEmoji":"optional","memoryNote":{...}}`;
 
@@ -1818,6 +1837,7 @@ or {"shouldReply":false,"decision":"watch|ignore|note_memory","reason":"...","re
         ? obj.decision.trim().toLowerCase()
         : (typeof obj.action === 'string' ? obj.action.trim().toLowerCase() : undefined);
       const reason = typeof obj.reason === 'string' ? obj.reason.trim().slice(0, 240) : undefined;
+      const suggestedAction = typeof obj.suggestedAction === 'string' ? obj.suggestedAction.trim().slice(0, 300) : undefined;
       const readingPriority = obj.readingPriority && typeof obj.readingPriority === 'object' && typeof obj.readingPriority.priority === 'string'
         ? { priority: obj.readingPriority.priority.trim().toLowerCase(), reason: typeof obj.readingPriority.reason === 'string' ? obj.readingPriority.reason.trim().slice(0, 200) : '' }
         : undefined;
@@ -1835,7 +1855,27 @@ or {"shouldReply":false,"decision":"watch|ignore|note_memory","reason":"...","re
         return {
           shouldReply: true,
           decision: 'engage',
+          needsAction: true,
           isTask: true,
+          ...(cleanAck?.ok ? { ack: cleanAck.text } : {}),
+          ...(readingPriority ? { readingPriority } : {}),
+          ...(memoryNote ? { memoryNote } : {}),
+          ...(reactionEmoji ? { reactionEmoji } : {})
+        };
+      }
+
+      // Autonomous action escalation: EMMA decides from chat context that a necessary action is required.
+      if (decision === 'act' || obj.needsAction === true || obj.actionNeeded === true) {
+        const quietAction = obj.quietAction === true || (obj.shouldReply === false && obj.quietAction !== false);
+        return {
+          shouldReply: obj.shouldReply === true || !quietAction,
+          decision: 'act',
+          needsAction: true,
+          quietAction,
+          isTask: true,
+          reply: cleanReply.ok ? cleanReply.text : '',
+          ...(suggestedAction ? { suggestedAction } : {}),
+          ...(reason ? { reason } : {}),
           ...(cleanAck?.ok ? { ack: cleanAck.text } : {}),
           ...(readingPriority ? { readingPriority } : {}),
           ...(memoryNote ? { memoryNote } : {}),
@@ -1886,7 +1926,7 @@ or {"shouldReply":false,"decision":"watch|ignore|note_memory","reason":"...","re
 
       if (
         obj.shouldReply === true
-        || ['engage', 'reply', 'respond', 'act'].includes(decision)
+        || ['engage', 'reply', 'respond'].includes(decision)
         || obj.isTask === true
         || Boolean(cleanAck?.ok)
         || (cleanReply.ok && Boolean(cleanReply.text))
@@ -1995,6 +2035,8 @@ Return strictly one JSON object:
           isDirectMessage: !isGroup,
           isTagged: Boolean(context.isTagged),
           ackSent: Boolean(context.ackSent),
+          screeningContext: context.screeningContext || null,
+          rethinkHistory: (context.rethinkHistory || []).slice(-6),
           triggerMessageId: context.triggerMessageId || undefined,
           lastSentMessageId: context.lastSentMessageId || undefined,
           participants: participantNames,
@@ -2007,7 +2049,7 @@ Return strictly one JSON object:
       }
     ];
     const hasAlreadyDeliveredContent = sentRecords.some(item => ['send_text', 'send_media', 'send_file'].includes(item.kind));
-    const mustNotWatchSilence = !isGroup || context.toolResults.length > 0 || Boolean(context.ackSent) || Boolean(context.isTagged);
+    const mustNotWatchSilence = (!isGroup || context.toolResults.length > 0 || Boolean(context.ackSent) || Boolean(context.isTagged)) && !context.screeningContext?.quietAction;
     try {
       const raw = await this.provider.complete(reviewMessages, []);
       const parsed = raw && typeof raw === 'object' ? raw : tryParseJsonObject(String(raw || ''));
@@ -2045,6 +2087,173 @@ Return strictly one JSON object:
       return { action: 'send', text: draftGuard.text, mentions: proposal.mentions || [], quotedMessageId: proposal.quotedMessageId || null };
     }
   }
+  async rethinkAction({ task, context, call, effectiveArgs = call?.arguments || {}, tools = [], liveCaps = null, allowModelCheck = this.rethinkActions } = {}) {
+    const toolName = String(call?.tool || '').trim();
+    const allowedNames = new Set((tools || []).map(t => t.name));
+    if (!toolName || !allowedNames.has(toolName)) {
+      return {
+        action: 'rethink',
+        deterministic: true,
+        code: 'CAPABILITY_UNSUPPORTED',
+        reason: 'tool_not_allowed',
+        feedback: `Pre-action rethink blocked "${toolName}": it is not in your active allowed tools (${[...allowedNames].join(', ') || 'none'}). Choose an allowed tool or answer without it.`
+      };
+    }
+
+    const op = toolName === 'whatsapp_operation' ? String(effectiveArgs?.operation || '').trim() : '';
+    const outboundMsgOps = new Set(['send_text', 'send_media', 'send_file', 'send_poll', 'send_location', 'sendMessage', 'relayMessage']);
+    const consequentialWaOps = new Set([
+      ...outboundMsgOps,
+      'react', 'edit_message', 'delete_message',
+      'group_participants', 'group_update', 'block_contact', 'unblock_contact',
+      'groupCreate', 'groupSettingUpdate', 'groupParticipantsUpdate',
+      'groupUpdateSubject', 'groupUpdateDescription', 'groupLeave',
+      'updateBlockStatus', 'chatModify'
+    ]);
+
+    let targetJid = null;
+    if (toolName === 'whatsapp_operation') {
+      const isGatewayOp = GATEWAY_CONVENIENCE_OPERATIONS.has(op) || SAFE_BAILEYS_SOCKET_METHODS.has(op);
+      if (isGatewayOp && op !== 'discover') {
+        if (typeof this.gateway?.executeOperation !== 'function') {
+          return {
+            action: 'rethink',
+            deterministic: true,
+            code: 'GATEWAY_UNAVAILABLE',
+            reason: 'gateway_missing',
+            feedback: `Pre-action rethink: WhatsApp gateway is unavailable for "${op}". Do not attempt live WhatsApp sends/socket actions right now; explain or diagnose first.`
+          };
+        }
+        if (typeof this.gateway?.state === 'function') {
+          const gwState = this.gateway.state();
+          if (gwState?.state && gwState.state !== 'paired') {
+            return {
+              action: 'rethink',
+              deterministic: true,
+              code: 'WHATSAPP_NOT_PAIRED',
+              reason: `gateway_state_${gwState.state}`,
+              feedback: `Pre-action rethink: Live WhatsApp socket is not connected (state="${gwState.state}"). Stop calling "${op}"; run diagnose(scope="system") or repair(action="reconnect_whatsapp") or report the disconnected state.`
+            };
+          }
+        }
+        if (SAFE_BAILEYS_SOCKET_METHODS.has(op) && liveCaps && !liveCaps.has(op)) {
+          return {
+            action: 'rethink',
+            deterministic: true,
+            code: 'CAPABILITY_UNSUPPORTED',
+            reason: 'socket_method_unavailable',
+            feedback: `Pre-action rethink: Socket method "${op}" is not exposed on the live Baileys socket right now. Call whatsapp_operation(operation="discover") to check live capabilities.`
+          };
+        }
+      }
+
+      if (outboundMsgOps.has(op)) {
+        const rawTarget = (op === 'sendMessage' || op === 'relayMessage') && Array.isArray(effectiveArgs?.socketArgs)
+          ? effectiveArgs.socketArgs[0]
+          : effectiveArgs?.jid;
+        targetJid = normalizeWhatsAppJid(rawTarget, task.conversationId);
+        if (targetJid) {
+          const sourceChat = String(task.conversationId || '');
+          const isGroupOrigin = /@g\.us$/i.test(sourceChat);
+          const isCrossChat = Boolean(sourceChat && sourceChat !== 'local-dashboard' && targetJid !== sourceChat);
+          const isDmTarget = /@(s\.whatsapp\.net|lid)$/i.test(targetJid);
+          if (isCrossChat && isDmTarget) {
+            const actorDigits = String(task.actorId || '').replace(/^whatsapp:/i, '').split('@')[0];
+            const targetDigits = targetJid.split('@')[0].split(':')[0];
+            const isSelfDm = Boolean(actorDigits && targetDigits && actorDigits === targetDigits);
+            const goalText = String(task.goal || '');
+            const suggestedText = String(context?.screeningContext?.suggestedAction || '');
+            const combinedIntent = `${goalText}\n${suggestedText}`;
+            const explicitCrossChatRequest = /\b(?:dm|direct\s*message|pm|inbox|private(?:ly)?|send\s+(?:it\s+)?to|message|text|notify|forward|reach\s+out|contact)\b/i.test(combinedIntent);
+            if (isGroupOrigin && task.actorRole !== 'owner' && task.actorRole !== 'local-owner' && !isSelfDm) {
+              return {
+                action: 'rethink',
+                deterministic: true,
+                code: 'ACTION_RETHINK_BLOCKED',
+                reason: 'unauthorized_group_member_dm',
+                feedback: `Pre-action rethink BLOCKED cross-chat DM (${op} -> ${targetJid}): non-owners inside a group cannot direct EMMA to DM other members or external contacts. Stay in the group conversation.`
+              };
+            }
+            if ((isGroupOrigin || isCrossChat) && !explicitCrossChatRequest) {
+              return {
+                action: 'rethink',
+                deterministic: true,
+                code: 'ACTION_RETHINK_BLOCKED',
+                reason: 'unsolicited_cross_chat_dm',
+                feedback: `Pre-action rethink BLOCKED unsolicited cross-chat DM (${op} -> ${targetJid}) triggered from ${sourceChat || 'task'}. NEVER DM group members or external contacts on your own unless explicitly asked by the owner/authorized requester. Stay in the active chat or answer directly without DMing third parties.`
+              };
+            }
+          }
+        }
+      }
+    }
+
+    const isConsequential = (toolName === 'whatsapp_operation' && consequentialWaOps.has(op))
+      || ['run_command', 'write_file', 'manage_chat_access', 'repair'].includes(toolName);
+
+    if (!allowModelCheck || !isConsequential || typeof this.provider?.complete !== 'function') {
+      return { action: 'proceed', reason: 'checked' };
+    }
+
+    const gwStateVal = typeof this.gateway?.state === 'function'
+      ? (this.gateway.state()?.state || 'unknown')
+      : (typeof this.gateway?.executeOperation === 'function' ? 'assumed_ready' : 'unavailable');
+    const rethinkMessages = [
+      {
+        role: 'system',
+        content: `${runtimeSystemPrompt(this.workspace)}
+
+## Pre-action rethink check
+Before EMMA carries out this consequential tool action, pause and verify carefully:
+1. SENSIBILITY & NECESSITY: Is this action genuinely necessary, safe, and sensible for the user's goal and current conversation context? Stop impulsive or unwanted side-effects.
+2. CHAT & DM BOUNDARIES: Stay in the current chat! NEVER cold-DM group members or message external chats on a whim unless explicitly asked by the owner/authorized requester and strictly verified.
+3. TOOL & SOCKET AVAILABILITY: Confirm the tool is allowed, arguments/JIDs are verified (no guessed targets), and the WhatsApp gateway/socket is paired and exposes the requested capability.
+Return strictly ONE JSON object:
+- {"action":"proceed"}
+- {"action":"rethink","reason":"short reason","feedback":"specific guidance telling EMMA what to adjust, verify, or avoid instead"}`
+      },
+      {
+        role: 'user',
+        content: JSON.stringify({
+          goal: task.goal,
+          actorId: task.actorId,
+          actorRole: task.actorRole,
+          conversationId: task.conversationId,
+          screeningContext: context?.screeningContext || null,
+          proposedAction: {
+            tool: toolName,
+            arguments: compactArgs(effectiveArgs),
+            targetJid: targetJid || undefined,
+            isCrossChat: Boolean(targetJid && task.conversationId && targetJid !== task.conversationId)
+          },
+          availability: {
+            allowedTools: [...allowedNames],
+            gatewayAttached: typeof this.gateway?.executeOperation === 'function',
+            gatewayState: gwStateVal,
+            liveWhatsappCapabilities: liveCaps ? [...liveCaps].slice(0, 60) : null
+          },
+          recentTranscript: (context?.transcript || []).slice(-6),
+          priorToolResults: (context?.toolResults || []).slice(-5).map(entry => ({ step: entry.step, tool: entry.tool, args: entry.args, result: compactResult(entry.result) }))
+        })
+      }
+    ];
+
+    try {
+      const raw = await this.provider.complete(rethinkMessages, []);
+      const parsed = raw && typeof raw === 'object' ? raw : tryParseJsonObject(String(raw || ''));
+      const decision = typeof parsed?.action === 'string' ? parsed.action.trim().toLowerCase() : '';
+      if (['rethink', 'block', 'abort', 'deny', 'reject'].includes(decision) || parsed?.allow === false || parsed?.proceed === false) {
+        const reason = String(parsed?.reason || 'model_rethink').slice(0, 120);
+        const feedback = typeof parsed?.feedback === 'string' && parsed.feedback.trim()
+          ? `Pre-action rethink (${reason}): ${parsed.feedback.trim().slice(0, 600)}`
+          : `Pre-action rethink stopped ${toolName}${op ? ` (${op})` : ''}: verify whether this action is actually sensible, stays within chat boundaries, and has verified tools/sockets available.`;
+        return { action: 'rethink', deterministic: false, code: 'ACTION_RETHINK_BLOCKED', reason, feedback };
+      }
+      return { action: 'proceed', reason: 'model_verified' };
+    } catch {
+      return { action: 'proceed', reason: 'rethink_fallback_proceed' };
+    }
+  }
   async explainFailure(fallback, errorCode = '') {
     if (!this.provider?.complete || String(errorCode).startsWith('PROVIDER_') || ['MODEL_RESPONSE_INVALID', 'PROVIDER_RESPONSE_INVALID', 'MODEL_PROPOSAL_INVALID'].includes(errorCode)) return fallback;
     const messages = [
@@ -2079,7 +2288,7 @@ Return strictly one JSON object:
     } catch {}
     return fallback;
   }
-  async createTask({ goal, actorId = 'local-owner', actorRole = 'owner', conversationId = 'local-dashboard', initialMessage = null, onAck = null, onProgress = null, participants = null, attachments = [], triggerMessageId = null, autoTaskAck = false, initialSent = [], isTagged = false } = {}) {
+  async createTask({ goal, actorId = 'local-owner', actorRole = 'owner', conversationId = 'local-dashboard', initialMessage = null, onAck = null, onProgress = null, onOutboundAction = null, participants = null, attachments = [], triggerMessageId = null, autoTaskAck = false, initialSent = [], isTagged = false, screeningContext = null } = {}) {
     if (typeof goal !== 'string' || goal.trim().length < 2) throw new AgentError('TASK_INVALID', 'Goal must contain at least two characters.');
     await mkdir(this.workspace, { recursive: true, mode: 0o700 });
     const task = this.store.createTask({ goal: goal.trim(), actorId, actorRole, conversationId });
@@ -2090,12 +2299,12 @@ Return strictly one JSON object:
       actor: `${actorId} (${actorRole})`,
       attachments: Array.isArray(attachments) && attachments.length ? attachments.length : undefined
     }, goal.trim());
-    this.run(task.id, { onAck, onProgress, participants, attachments, triggerMessageId, autoTaskAck, initialSent, isTagged }).catch(() => {});
+    this.run(task.id, { onAck, onProgress, onOutboundAction, participants, attachments, triggerMessageId, autoTaskAck, initialSent, isTagged, screeningContext }).catch(() => {});
     return task;
   }
-  async run(taskId, { onAck = null, onProgress = null, participants = null, attachments = [], triggerMessageId = null, autoTaskAck = false, initialSent = [], isTagged = false } = {}) {
+  async run(taskId, { onAck = null, onProgress = null, onOutboundAction = null, participants = null, attachments = [], triggerMessageId = null, autoTaskAck = false, initialSent = [], isTagged = false, screeningContext = null } = {}) {
     if (this.running.has(taskId)) return this.running.get(taskId);
-    const promise = this._run(taskId, { onAck, onProgress, participants, attachments, triggerMessageId, autoTaskAck, initialSent, isTagged })
+    const promise = this._run(taskId, { onAck, onProgress, onOutboundAction, participants, attachments, triggerMessageId, autoTaskAck, initialSent, isTagged, screeningContext })
       .catch(error => {
         // Anything unexpected (database, programming error) must still end the task, otherwise the chat waits forever.
         const current = this.store.getTask(taskId);
@@ -2109,7 +2318,7 @@ Return strictly one JSON object:
       .finally(() => this.running.delete(taskId));
     this.running.set(taskId, promise); return promise;
   }
-  async _run(taskId, { onAck = null, onProgress = null, participants = null, attachments = [], triggerMessageId = null, autoTaskAck = false, initialSent = [], isTagged = false } = {}) {
+  async _run(taskId, { onAck = null, onProgress = null, onOutboundAction = null, participants = null, attachments = [], triggerMessageId = null, autoTaskAck = false, initialSent = [], isTagged = false, screeningContext = null } = {}) {
     const task = this.store.getTask(taskId); if (!task) throw new AgentError('TASK_NOT_FOUND', 'Task not found.');
     const chatAccess = validateChatAccess(this.store.getSetting('whatsapp.chatAccess') || DEFAULT_CHAT_ACCESS);
     const tools = toolsFor(task.actorRole, { nonOwnerTools: chatAccess.nonOwnerTools });
@@ -2134,7 +2343,7 @@ Return strictly one JSON object:
         }))
       : [];
     const context = {
-      messages: this.store.listTaskMessages(taskId), toolResults: [],
+      messages: this.store.listTaskMessages(taskId), toolResults: [], rethinkHistory: [],
       memories: this.store.memoryContext({ actorId: task.actorId, conversationId: task.conversationId, goal: task.goal }),
       transcript: this.store.listConversationMessages(task.conversationId, { limit: 20, maxChars: 6000 }),
       episodes: this.store.searchEpisodes(task.actorId, task.goal, 8, task.conversationId),
@@ -2143,6 +2352,7 @@ Return strictly one JSON object:
       attachments: Array.isArray(attachments) ? attachments : [],
       triggerMessageId: triggerMessageId || null,
       isTagged: Boolean(isTagged),
+      screeningContext: screeningContext || null,
       ackSent: sentToCurrentChat.some(item => item.kind === 'ack'),
       sentToCurrentChat,
       lastSentMessageId: [...sentToCurrentChat].reverse().find(item => item.messageId)?.messageId || null,
@@ -2214,7 +2424,7 @@ Return strictly one JSON object:
         }
       } catch {}
     };
-    let consecutiveToolFailures = 0; let unsupportedCapabilityCount = 0; let lastSignature = ''; let repeated = 0; let reviewRounds = 0; let deferredPromiseNudges = 0; let leakNudges = 0;
+    let consecutiveToolFailures = 0; let deterministicRethinkBlocks = 0; let actionRethinkRounds = 0; let unsupportedCapabilityCount = 0; let lastSignature = ''; let repeated = 0; let reviewRounds = 0; let deferredPromiseNudges = 0; let leakNudges = 0;
     const liveWhatsappCaps = () => {
       if (typeof this.gateway?.capabilities === 'function' && this.gateway?.state?.()?.state === 'paired') {
         const caps = this.gateway.capabilities();
@@ -2227,8 +2437,6 @@ Return strictly one JSON object:
       repeated = signature === lastSignature ? repeated + 1 : 1; lastSignature = signature;
       if (repeated >= MAX_REPEATED_ACTIONS) throw fail(new AgentError('AGENT_LOOP_STUCK', `The same ${call.tool} call was repeated ${repeated} times without progress.`));
       if (repeated === 3) context.messages.push({ role: 'system', content: 'You have made the identical tool call three times. Change the approach, use diagnose, or report the blocker in a final answer.' });
-      await emitTaskAckIfNeeded();
-      await maybeEmitAutoProgress(step, call);
       const effectiveArgs = call.tool === 'whatsapp_operation' ? { ...call.arguments } : call.arguments;
       if (call.tool === 'whatsapp_operation' && typeof effectiveArgs.quotedMessageId === 'string') {
         const qAlias = effectiveArgs.quotedMessageId.trim().toLowerCase();
@@ -2238,15 +2446,51 @@ Return strictly one JSON object:
           effectiveArgs.quotedMessageId = context.triggerMessageId;
         }
       }
+      const rethink = await this.rethinkAction({
+        task,
+        context,
+        call,
+        effectiveArgs,
+        tools,
+        liveCaps: liveWhatsappCaps(),
+        allowModelCheck: this.rethinkActions && actionRethinkRounds < 3
+      });
+      if (rethink.action !== 'proceed') {
+        if (rethink.deterministic) deterministicRethinkBlocks += 1;
+        else actionRethinkRounds += 1;
+        context.rethinkHistory.push({ step, tool: call.tool, reason: rethink.reason, feedback: rethink.feedback });
+        this.logger?.warn?.('AGENT', `Pre-action rethink blocked ${call.tool}`, { taskId: taskId.slice(0, 8), step, code: rethink.code, reason: rethink.reason });
+        this.store.addTaskTrace({ taskId, stepId, event: 'tool.rethink_blocked', details: { tool: call.tool, code: rethink.code || 'ACTION_RETHINK_BLOCKED', reason: rethink.reason, deterministic: Boolean(rethink.deterministic) } });
+        if (rethink.deterministic && deterministicRethinkBlocks >= MAX_CONSECUTIVE_TOOL_FAILURES) {
+          throw fail(new AgentError(rethink.code || 'ACTION_RETHINK_BLOCKED', rethink.feedback));
+        }
+        context.messages.push({ role: 'system', content: rethink.feedback });
+        context.toolResults.push({
+          step,
+          tool: call.tool,
+          args: compactArgs(effectiveArgs),
+          result: { ok: false, blockedByRethink: true, code: rethink.code || 'ACTION_RETHINK_BLOCKED', reason: rethink.reason, message: rethink.feedback }
+        });
+        return { executed: false, rethought: true };
+      }
+      deterministicRethinkBlocks = 0;
+      await emitTaskAckIfNeeded();
+      await maybeEmitAutoProgress(step, call);
       this.logger?.tool?.(`Calling ${call.tool}`, { taskId: taskId.slice(0, 8), step, args: compactArgs(effectiveArgs) });
       try {
         const result = await executeTool(call.tool, effectiveArgs, { workspace: this.workspace, store: this.store, taskId, actorId: task.actorId, actorRole: task.actorRole, conversationId: task.conversationId, gateway: this.gateway, settings: this.settings, activeChildren: this.activeChildren });
         context.toolResults.push({ step, tool: call.tool, args: compactArgs(effectiveArgs), result }); consecutiveToolFailures = 0;
         if (call.tool === 'whatsapp_operation') {
           rememberGroupNames(knownGroups, result);
-          if (['send_text', 'send_media', 'send_file'].includes(effectiveArgs?.operation)) {
-            const targetJid = normalizeWhatsAppJid(effectiveArgs?.jid, task.conversationId);
-            if (targetJid && targetJid === task.conversationId) {
+          if (['send_text', 'send_media', 'send_file', 'send_poll', 'send_location', 'sendMessage', 'relayMessage'].includes(effectiveArgs?.operation)) {
+            const rawTarget = ['sendMessage', 'relayMessage'].includes(effectiveArgs?.operation) && Array.isArray(effectiveArgs?.socketArgs)
+              ? effectiveArgs.socketArgs[0]
+              : effectiveArgs?.jid;
+            const targetJid = normalizeWhatsAppJid(rawTarget, task.conversationId);
+            if (targetJid) {
+              try { onOutboundAction?.(targetJid); } catch {}
+            }
+            if (targetJid && targetJid === task.conversationId && ['send_text', 'send_media', 'send_file'].includes(effectiveArgs?.operation)) {
               const sentLabel = String(effectiveArgs?.text || effectiveArgs?.caption || `[${effectiveArgs.operation}${effectiveArgs.path ? `: ${effectiveArgs.path.split('/').pop()}` : ''}]`);
               recordOutboundToChat({
                 kind: effectiveArgs.operation,
@@ -2292,6 +2536,7 @@ Return strictly one JSON object:
             ? { summary: limitText(result, 400) }
             : { ...result, content: result?.content ? '[REDACTED]' : undefined };
         this.store.addTaskTrace({ taskId, stepId, event: 'tool.result', details: { tool: call.tool, result: traceResult } });
+        return { executed: true, rethought: false };
       } catch (rawError) {
         const error = normalizeError(rawError);
         consecutiveToolFailures += 1;
@@ -2300,6 +2545,7 @@ Return strictly one JSON object:
         this.store.addTaskTrace({ taskId, stepId, event: 'tool.error', details: { tool: call.tool, code: error.code, message: error.message, recoverable: !giveUp } });
         if (giveUp) throw fail(Object.assign(error, { message: `${error.message} (last of ${consecutiveToolFailures} consecutive ${call.tool} failures)` }));
         context.toolResults.push({ step, tool: call.tool, args: compactArgs(call.arguments), result: { ok: false, error: error.code, message: error.message, retryable: error.retryable, hint: 'Fix the arguments or try a different approach; use diagnose scope=system if the cause is unclear.' } });
+        return { executed: false, rethought: false };
       }
     };
     for (let step = 1; ; step += 1) {
@@ -2500,7 +2746,8 @@ Return strictly one JSON object:
       }
       if (proposal.type === 'tool_calls') {
         for (const call of proposal.calls) {
-          await executeToolCall(call, step, stepId);
+          const outcome = await executeToolCall(call, step, stepId);
+          if (outcome?.rethought) break;
         }
         continue;
       }

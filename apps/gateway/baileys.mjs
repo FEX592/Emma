@@ -11,12 +11,34 @@ import {
   STORE_WHATSAPP_OPERATIONS,
   guardOutboundText
 } from '../agent/outbound-guard.mjs';
+import { typingDelayMs, WhatsAppAntiBanRegulator } from './anti-ban.mjs';
 
 dns.setDefaultResultOrder?.('ipv4first');
 net.setDefaultAutoSelectFamilyAttemptTimeout?.(5000);
 
 const TERMINAL_CODES = new Set([DisconnectReason.loggedOut, DisconnectReason.connectionReplaced, DisconnectReason.forbidden, DisconnectReason.multideviceMismatch]);
 const NETWORK_ERROR_CODES = new Set(['ETIMEDOUT', 'ENETUNREACH', 'ECONNREFUSED', 'EHOSTUNREACH', 'EAI_AGAIN', 'ENOTFOUND', 'ECONNRESET']);
+const GROUP_METADATA_CACHE_TTL_MS = 5 * 60_000;
+const READ_ONLY_SAFE_SOCKET_METHODS = new Set([
+  'onWhatsApp',
+  'profilePictureUrl',
+  'groupMetadata',
+  'groupFetchAllParticipating',
+  'groupInviteCode',
+  'groupGetInviteInfo',
+  'groupRequestParticipantsList',
+  'fetchBlocklist',
+  'fetchPrivacySettings',
+  'fetchStatus',
+  'getBusinessProfile',
+  'newsletterMetadata',
+  'newsletterSubscribers',
+  'newsletterAdminCount',
+  'newsletterFetchMessages',
+  'newsletterFetchUpdates',
+  'communityMetadata',
+  'communityFetchAllParticipating'
+]);
 
 function extractErrorCode(err) {
   if (!err || typeof err !== 'object') return null;
@@ -216,7 +238,7 @@ function inferMediaDescriptor(filePath, requestedType, asDocument = false) {
   const fileName = basename(String(filePath || '')) || 'file';
   return { mediaType, mimetype, fileName, isGif: ext === '.gif' };
 }
-export function typingDelayMs(text) { return Math.min(5000, Math.max(600, [...String(text || '')].length * 18)); }
+export { typingDelayMs };
 
 function sanitizeSocketResult(value, seen = new WeakSet()) {
   if (value === null || value === undefined || ['string','number','boolean'].includes(typeof value)) return value;
@@ -230,8 +252,11 @@ function sanitizeSocketResult(value, seen = new WeakSet()) {
 }
 
 export class BaileysAdapter {
-  constructor({ home, onMessage = null, onState = null, logger = undefined, appLogger = null, socketFactory = makeWASocket, authStateLoader = useMultiFileAuthState, mediaDownloader = undefined } = {}) {
-    this.kind = 'baileys'; this.liveIntegration = true; this.home = resolve(home); this.authDir = resolve(this.home, 'auth', 'baileys'); this.mediaDir = resolve(this.home, 'media', 'inbound'); this.onMessage = onMessage; this.onState = onState; this.appLogger = appLogger; this.logger = createSafeLogger(logger || appLogger?.asBaileysLogger?.()); this.socketFactory = socketFactory; this.authStateLoader = authStateLoader; this.customMediaDownloader = typeof mediaDownloader === 'function' ? mediaDownloader : null; this.mediaDownloader = this.customMediaDownloader || downloadMediaMessage; this.sock = null; this.authState = null; this.saveCreds = null; this.status = 'unpaired'; this.lastErrorCode = null; this.pendingPairing = null; this.connecting = null; this.reconnectTimer = null; this.reconnectAttempt = 0; this.pairingRetries = 0; this.preferIPv4 = process.env.EMMA_WA_FORCE_IPV4 === '1' || process.env.EMMA_WA_FORCE_IPV4 === 'true'; this.lidToPhone = new Map(); this.phoneToLid = new Map(); this.jidNames = new Map(); this.groupParticipants = new Map(); this.recentMessages = new Map(); this.connectionWaiters = new Set(); this.stopped = false;
+  constructor({ home, onMessage = null, onState = null, logger = undefined, appLogger = null, socketFactory = makeWASocket, authStateLoader = useMultiFileAuthState, mediaDownloader = undefined, antiBan = undefined } = {}) {
+    this.kind = 'baileys'; this.liveIntegration = true; this.home = resolve(home); this.authDir = resolve(this.home, 'auth', 'baileys'); this.mediaDir = resolve(this.home, 'media', 'inbound'); this.onMessage = onMessage; this.onState = onState; this.appLogger = appLogger; this.logger = createSafeLogger(logger || appLogger?.asBaileysLogger?.()); this.socketFactory = socketFactory; this.authStateLoader = authStateLoader; this.customMediaDownloader = typeof mediaDownloader === 'function' ? mediaDownloader : null; this.mediaDownloader = this.customMediaDownloader || downloadMediaMessage; this.sock = null; this.authState = null; this.saveCreds = null; this.status = 'unpaired'; this.lastErrorCode = null; this.pendingPairing = null; this.connecting = null; this.reconnectTimer = null; this.reconnectAttempt = 0; this.pairingRetries = 0; this.preferIPv4 = process.env.EMMA_WA_FORCE_IPV4 === '1' || process.env.EMMA_WA_FORCE_IPV4 === 'true'; this.lidToPhone = new Map(); this.phoneToLid = new Map(); this.jidNames = new Map(); this.groupParticipants = new Map(); this.groupMetadataCache = new Map(); this.recentMessages = new Map(); this.readMessageIds = new Set(); this.connectionWaiters = new Set(); this.stopped = false;
+    this.antiBan = antiBan instanceof WhatsAppAntiBanRegulator
+      ? antiBan
+      : new WhatsAppAntiBanRegulator({ logger: appLogger, ...(antiBan && typeof antiBan === 'object' ? antiBan : {}) });
   }
 
   rememberMessageKey(key, message = null, resolvedJid = null) {
@@ -251,6 +276,14 @@ export class BaileysAdapter {
       if (oldest === undefined) break;
       this.recentMessages.delete(oldest);
     }
+  }
+
+  getStoredMessageContent(key) {
+    if (!key?.id) return undefined;
+    const found = (key.remoteJid && this.recentMessages.get(`${key.remoteJid}:${key.id}`))
+      || this.recentMessages.get(`id:${key.id}`);
+    if (!found?.message) return undefined;
+    return found.message.message || found.message;
   }
 
   resolveMessageRecord({ jid, messageId, fromMe = false, participant = undefined }) {
@@ -339,6 +372,20 @@ export class BaileysAdapter {
   rememberGroupMetadata(group) {
     const groupId = group?.id;
     if (typeof groupId !== 'string' || !groupId.endsWith('@g.us')) return;
+    const prevMeta = this.groupMetadataCache.get(groupId)?.metadata || {};
+    const mergedMeta = {
+      ...prevMeta,
+      ...group,
+      ...(Array.isArray(group?.participants) ? { participants: group.participants } : (Array.isArray(prevMeta.participants) ? { participants: prevMeta.participants } : {}))
+    };
+    if (this.groupMetadataCache.has(groupId)) this.groupMetadataCache.delete(groupId);
+    this.groupMetadataCache.set(groupId, { metadata: mergedMeta, cachedAt: Date.now() });
+    while (this.groupMetadataCache.size > 500) {
+      const oldest = this.groupMetadataCache.keys().next().value;
+      if (oldest === undefined) break;
+      this.groupMetadataCache.delete(oldest);
+    }
+
     const map = this.groupParticipants.get(groupId) || new Map();
     for (const participant of group?.participants || []) {
       const id = participant?.id;
@@ -354,6 +401,48 @@ export class BaileysAdapter {
       map.set(id, { id, lid, pn, name: name || '', admin: participant?.admin || null, user: jidUser(id) });
     }
     this.groupParticipants.set(groupId, map);
+  }
+
+  getCachedGroupMetadata(jid) {
+    if (typeof jid !== 'string' || !jid.endsWith('@g.us')) return undefined;
+    const entry = this.groupMetadataCache.get(jid);
+    if (!entry) return undefined;
+    if (Date.now() - entry.cachedAt > GROUP_METADATA_CACHE_TTL_MS) {
+      this.groupMetadataCache.delete(jid);
+      return undefined;
+    }
+    return entry.metadata;
+  }
+
+  applyGroupParticipantsUpdate({ id, participants = [], action = '' } = {}) {
+    if (typeof id !== 'string' || !id.endsWith('@g.us') || !Array.isArray(participants) || !participants.length) return;
+    const act = String(action || '').toLowerCase();
+    const map = this.groupParticipants.get(id) || new Map();
+    const cached = this.groupMetadataCache.get(id);
+    const cachedParticipants = Array.isArray(cached?.metadata?.participants) ? [...cached.metadata.participants] : [];
+    for (const rawParticipant of participants) {
+      const pId = typeof rawParticipant === 'string' ? rawParticipant : rawParticipant?.id;
+      if (!pId) continue;
+      if (act === 'remove' || act === 'leave') {
+        map.delete(pId);
+        const idx = cachedParticipants.findIndex(item => item?.id === pId);
+        if (idx >= 0) cachedParticipants.splice(idx, 1);
+      } else if (act === 'add' || act === 'promote' || act === 'demote') {
+        const admin = act === 'promote' ? 'admin' : (act === 'demote' ? null : (map.get(pId)?.admin || null));
+        const prev = map.get(pId) || { id: pId, lid: pId.endsWith('@lid') ? pId : this.phoneToLid.get(pId) || null, pn: pId.endsWith('@s.whatsapp.net') ? pId : this.lidToPhone.get(pId) || null, name: this.lookupName(pId) || '', user: jidUser(pId) };
+        map.set(pId, { ...prev, admin });
+        const idx = cachedParticipants.findIndex(item => item?.id === pId);
+        if (idx >= 0) cachedParticipants[idx] = { ...cachedParticipants[idx], admin };
+        else cachedParticipants.push({ id: pId, admin });
+      }
+    }
+    this.groupParticipants.set(id, map);
+    if (cached) {
+      this.groupMetadataCache.set(id, {
+        metadata: { ...cached.metadata, participants: cachedParticipants, size: cachedParticipants.length },
+        cachedAt: Date.now()
+      });
+    }
   }
 
   async fetchGroupParticipants(jid) {
@@ -524,6 +613,8 @@ export class BaileysAdapter {
         syncFullHistory: false,
         printQRInTerminal: false,
         connectTimeoutMs: 30_000,
+        cachedGroupMetadata: async jid => this.getCachedGroupMetadata(jid),
+        getMessage: async key => this.getStoredMessageContent(key),
         ...(this.logger ? { logger: this.logger } : {})
       };
       if (this.preferIPv4 && this.socketFactory === makeWASocket) {
@@ -560,6 +651,7 @@ export class BaileysAdapter {
       sock.ev.on('contacts.update', contacts => { if (sock === this.sock) this.rememberContacts(contacts); });
       sock.ev.on('groups.upsert', groups => { if (sock === this.sock && Array.isArray(groups)) groups.forEach(group => this.rememberGroupMetadata(group)); });
       sock.ev.on('groups.update', groups => { if (sock === this.sock && Array.isArray(groups)) groups.forEach(group => this.rememberGroupMetadata(group)); });
+      sock.ev.on('group-participants.update', event => { if (sock === this.sock) this.applyGroupParticipantsUpdate(event); });
       sock.ev.on('connection.update', update => { if (sock === this.sock) this.handleConnection(update); });
       sock.ev.on('messages.upsert', event => { if (sock === this.sock) this.handleMessages(event); });
       this.status = this.pendingPairing ? 'pairing' : 'reconnecting';
@@ -659,10 +751,17 @@ export class BaileysAdapter {
 
   scheduleReconnect(overrideDelayMs = undefined) {
     clearTimeout(this.reconnectTimer);
-    const delayMs = typeof overrideDelayMs === 'number'
-      ? Math.max(0, overrideDelayMs)
-      : Math.min(15_000, 1000 * (2 ** Math.min(4, this.reconnectAttempt)));
-    if (typeof overrideDelayMs !== 'number') this.reconnectAttempt += 1;
+    let delayMs;
+    if (typeof overrideDelayMs === 'number') {
+      delayMs = Math.max(0, overrideDelayMs);
+    } else {
+      const rateLimitedReconnect = /429|463|503/.test(String(this.lastErrorCode || ''));
+      const baseMs = Math.min(20_000, 1000 * (2 ** Math.min(4, this.reconnectAttempt)));
+      const floorMs = rateLimitedReconnect ? Math.max(5_000, baseMs) : baseMs;
+      const jitterMs = Math.round(Math.random() * Math.min(1500, Math.round(floorMs * 0.3)));
+      delayMs = floorMs + jitterMs;
+      this.reconnectAttempt += 1;
+    }
     this.reconnectTimer = setTimeout(() => { this.reconnectTimer = null; this.connect().catch(() => {}); }, delayMs);
     this.reconnectTimer.unref?.();
   }
@@ -753,6 +852,7 @@ export class BaileysAdapter {
         this.groupParticipants.set(jid, groupMap);
       }
       if ((!text && !mediaKind) || !jid || message?.key?.fromMe) continue;
+      this.antiBan.recordInbound(jid);
       const contextInfo = extractContextInfo(unwrapped);
       const mentionedJids = Array.isArray(contextInfo?.mentionedJid) ? contextInfo.mentionedJid : [];
       const isSelfMention = item => {
@@ -886,7 +986,13 @@ export class BaileysAdapter {
     return { sessionHint: 'WhatsApp session reconnected.' };
   }
   async sendTyping(jid, state) { if (!this.sock || this.status !== 'paired') throw Object.assign(new Error('Baileys session is not connected.'), { code: 'SESSION_NOT_PAIRED' }); if (!['composing', 'paused'].includes(state)) throw Object.assign(new Error('Unsupported typing state.'), { code: 'PRESENCE_STATE_INVALID' }); await this.sock.sendPresenceUpdate(state, jid); }
-  async sendText(jid, text, { mentions = [], quotedMessageId = null, fromMe = false, participant = undefined } = {}) {
+  antiBanStatus() {
+    return {
+      ...this.antiBan.status(),
+      cachedGroupMetadataCount: this.groupMetadataCache.size
+    };
+  }
+  async sendText(jid, text, { mentions = [], quotedMessageId = null, fromMe = false, participant = undefined, typing = true } = {}) {
     if (!this.sock || this.status !== 'paired') throw Object.assign(new Error('Baileys session is not connected.'), { code: 'SESSION_NOT_PAIRED' });
     const guarded = guardOutboundText(String(text || ''));
     if (!guarded.ok) {
@@ -902,9 +1008,18 @@ export class BaileysAdapter {
       const quotedRecord = this.resolveMessageRecord({ jid, messageId: quotedMessageId, fromMe, participant });
       options.quoted = quotedRecord.message ? quotedRecord.message : { key: quotedRecord.key };
     }
-    const result = Object.keys(options).length
-      ? await this.sock.sendMessage(jid, content, options)
-      : await this.sock.sendMessage(jid, content);
+    const result = await this.antiBan.schedule(
+      {
+        chatId: jid,
+        kind: 'message',
+        text: resolved.wireText,
+        typing: typing !== false,
+        sendPresence: (state, targetJid) => this.sendTyping(targetJid, state)
+      },
+      async () => (Object.keys(options).length
+        ? this.sock.sendMessage(jid, content, options)
+        : this.sock.sendMessage(jid, content))
+    );
     if (result?.key?.id) this.rememberMessageKey(result.key, result, jid);
     this.appLogger?.waOut?.('Sent WhatsApp text', {
       chat: jid,
@@ -938,8 +1053,13 @@ export class BaileysAdapter {
     try { groups = await this.sock.groupFetchAllParticipating(); }
     catch (error) {
       if (!/rate-overlimit|too many/i.test(String(error?.message))) throw error;
-      await new Promise(resolve => setTimeout(resolve, 1500));
-      groups = await this.sock.groupFetchAllParticipating();
+      await new Promise(resolve => setTimeout(resolve, 1500 + Math.round(Math.random() * 500)));
+      try {
+        groups = await this.sock.groupFetchAllParticipating();
+      } catch (retryError) {
+        this.antiBan.recordSocketError(retryError);
+        throw retryError;
+      }
     }
     for (const group of Object.values(groups || {})) this.rememberGroupMetadata(group);
     const list = Object.values(groups || {}).map(group => ({ id: group.id, subject: group.subject || '', size: group.participants?.length || 0 }));
@@ -992,9 +1112,12 @@ export class BaileysAdapter {
         const quotedRecord = this.resolveMessageRecord({ jid, messageId: quotedMessageId, fromMe, participant });
         sendOptions.quoted = quotedRecord.message ? quotedRecord.message : { key: quotedRecord.key };
       }
-      const sent = Object.keys(sendOptions).length
-        ? await this.sock.sendMessage(jid, content, sendOptions)
-        : await this.sock.sendMessage(jid, content);
+      const sent = await this.antiBan.schedule(
+        { chatId: jid, kind: 'message', text: content.caption || '', typing: false },
+        async () => (Object.keys(sendOptions).length
+          ? this.sock.sendMessage(jid, content, sendOptions)
+          : this.sock.sendMessage(jid, content))
+      );
       if (sent?.key?.id) this.rememberMessageKey(sent.key, sent, jid);
       this.appLogger?.waOut?.('Sent WhatsApp media/file', {
         chat: jid,
@@ -1009,7 +1132,10 @@ export class BaileysAdapter {
       requireJid();
       const record = this.resolveMessageRecord({ jid, messageId, fromMe, participant });
       const reactionText = String(emoji ?? '');
-      const sent = await this.sock.sendMessage(jid, { react: { text: reactionText, key: record.key } });
+      const sent = await this.antiBan.schedule(
+        { chatId: jid, kind: 'control' },
+        async () => this.sock.sendMessage(jid, { react: { text: reactionText, key: record.key } })
+      );
       return { messageId: sent?.key?.id || null, targetMessageId: record.key.id, emoji: reactionText, accepted: true };
     }
     if (op === 'edit_message') {
@@ -1025,22 +1151,50 @@ export class BaileysAdapter {
         edit: record.key,
         ...(resolved.mentions.length ? { mentions: resolved.mentions } : {})
       };
-      const sent = await this.sock.sendMessage(jid, editContent);
+      const sent = await this.antiBan.schedule(
+        { chatId: jid, kind: 'control' },
+        async () => this.sock.sendMessage(jid, editContent)
+      );
       if (sent?.key?.id) this.rememberMessageKey(sent.key, sent, jid);
       return { messageId: sent?.key?.id || record.key.id, editedMessageId: record.key.id, accepted: true };
     }
     if (op === 'delete_message') {
       requireJid();
       const record = this.resolveMessageRecord({ jid, messageId, fromMe, participant });
-      const sent = await this.sock.sendMessage(jid, { delete: record.key });
+      const sent = await this.antiBan.schedule(
+        { chatId: jid, kind: 'control' },
+        async () => this.sock.sendMessage(jid, { delete: record.key })
+      );
       return { messageId: sent?.key?.id || record.key.id, deletedMessageId: record.key.id, accepted: true };
     }
     if (op === 'mark_read') {
       requireJid();
       const ids = Array.isArray(messageIds) && messageIds.length ? messageIds : (messageId ? [messageId] : []);
       if (!ids.length) throw Object.assign(new Error('Provide messageId or messageIds to mark as read.'), { code: 'WHATSAPP_MESSAGE_ID_REQUIRED' });
-      const keys = ids.map(id => this.resolveMessageRecord({ jid, messageId: String(id), fromMe: false, participant }).key);
-      await this.sock.readMessages(keys);
+      const unseenIds = [];
+      for (const rawId of ids) {
+        const idStr = String(rawId);
+        const dedupeKey = `${jid}:${idStr}`;
+        if (!this.readMessageIds.has(dedupeKey)) {
+          unseenIds.push(idStr);
+        }
+      }
+      if (!unseenIds.length) {
+        return { jid, count: 0, messageIds: [], skippedDuplicates: true, accepted: true };
+      }
+      const keys = unseenIds.map(id => this.resolveMessageRecord({ jid, messageId: id, fromMe: false, participant }).key);
+      await this.antiBan.schedule(
+        { chatId: jid, kind: 'control' },
+        async () => this.sock.readMessages(keys)
+      );
+      for (const k of keys) {
+        const dedupeKey = `${jid}:${k.id}`;
+        this.readMessageIds.add(dedupeKey);
+        if (this.readMessageIds.size > 2000) {
+          const oldest = this.readMessageIds.values().next().value;
+          if (oldest !== undefined) this.readMessageIds.delete(oldest);
+        }
+      }
       return { jid, count: keys.length, messageIds: keys.map(k => k.id), accepted: true };
     }
     if (op === 'send_poll') {
@@ -1059,7 +1213,10 @@ export class BaileysAdapter {
       const count = Number.isInteger(selectableCount) && selectableCount >= 1
         ? Math.min(selectableCount, pollValues.length)
         : 1;
-      const sent = await this.sock.sendMessage(jid, { poll: { name: guardedTitle.text, values: pollValues, selectableCount: count } });
+      const sent = await this.antiBan.schedule(
+        { chatId: jid, kind: 'message', typing: false },
+        async () => this.sock.sendMessage(jid, { poll: { name: guardedTitle.text, values: pollValues, selectableCount: count } })
+      );
       if (sent?.key?.id) this.rememberMessageKey(sent.key, sent, jid);
       return { messageId: sent?.key?.id || null, accepted: true };
     }
@@ -1073,7 +1230,10 @@ export class BaileysAdapter {
       const location = { degreesLatitude: lat, degreesLongitude: lng };
       if (typeof name === 'string' && name.trim()) location.name = name.trim();
       if (typeof address === 'string' && address.trim()) location.address = address.trim();
-      const sent = await this.sock.sendMessage(jid, { location });
+      const sent = await this.antiBan.schedule(
+        { chatId: jid, kind: 'message', typing: false },
+        async () => this.sock.sendMessage(jid, { location })
+      );
       if (sent?.key?.id) this.rememberMessageKey(sent.key, sent, jid);
       return { messageId: sent?.key?.id || null, accepted: true };
     }
@@ -1087,8 +1247,10 @@ export class BaileysAdapter {
       return { jid: targetJid || null, state: presenceState, accepted: true };
     }
     if (op === 'group_metadata') {
-      const meta = await this.sock.groupMetadata(requireJid());
-      if (meta) this.rememberGroupMetadata(meta);
+      const targetGroupJid = requireJid();
+      const cached = this.getCachedGroupMetadata(targetGroupJid);
+      const meta = cached || await this.sock.groupMetadata(targetGroupJid);
+      if (meta && !cached) this.rememberGroupMetadata(meta);
       const participants = (meta?.participants || []).map(p => ({
         id: p.id,
         name: p.notify || p.name || this.lookupName(p.id) || null,
@@ -1125,39 +1287,42 @@ export class BaileysAdapter {
       requireJid();
       if (!Array.isArray(numbers) || !numbers.length) throw Object.assign(new Error('Provide participant phone numbers.'), { code: 'WHATSAPP_CONTACTS_REQUIRED' });
       if (!['add', 'remove', 'promote', 'demote'].includes(participantAction)) throw Object.assign(new Error('Unsupported participant action.'), { code: 'WHATSAPP_GROUP_ACTION_INVALID' });
-      return this.sock.groupParticipantsUpdate(jid, numbers.map(value => String(value).replace(/\D/g, '')), participantAction);
+      return this.antiBan.schedule(
+        { chatId: jid, kind: 'control' },
+        async () => this.sock.groupParticipantsUpdate(jid, numbers.map(value => String(value).replace(/\D/g, '')), participantAction)
+      );
     }
     if (op === 'group_update') {
       requireJid();
       const act = String(groupAction || '').trim().toLowerCase();
       if (act === 'subject') {
-        await this.sock.groupUpdateSubject(jid, String(subject ?? text ?? ''));
+        await this.antiBan.schedule({ chatId: jid, kind: 'control' }, async () => this.sock.groupUpdateSubject(jid, String(subject ?? text ?? '')));
         return { jid, action: 'subject', accepted: true };
       }
       if (act === 'description') {
-        await this.sock.groupUpdateDescription(jid, String(description ?? text ?? ''));
+        await this.antiBan.schedule({ chatId: jid, kind: 'control' }, async () => this.sock.groupUpdateDescription(jid, String(description ?? text ?? '')));
         return { jid, action: 'description', accepted: true };
       }
       if (act === 'setting') {
         if (!['announcement', 'not_announcement', 'locked', 'unlocked'].includes(setting)) {
           throw Object.assign(new Error('Unsupported group setting.'), { code: 'WHATSAPP_GROUP_ACTION_INVALID' });
         }
-        await this.sock.groupSettingUpdate(jid, setting);
+        await this.antiBan.schedule({ chatId: jid, kind: 'control' }, async () => this.sock.groupSettingUpdate(jid, setting));
         return { jid, action: 'setting', setting, accepted: true };
       }
       if (act === 'invite_code') {
         return { jid, action: 'invite_code', code: await this.sock.groupInviteCode(jid) };
       }
       if (act === 'revoke_invite') {
-        return { jid, action: 'revoke_invite', code: await this.sock.groupRevokeInvite(jid) };
+        return { jid, action: 'revoke_invite', code: await this.antiBan.schedule({ chatId: jid, kind: 'control' }, async () => this.sock.groupRevokeInvite(jid)) };
       }
       if (act === 'leave') {
-        await this.sock.groupLeave(jid);
+        await this.antiBan.schedule({ chatId: jid, kind: 'control' }, async () => this.sock.groupLeave(jid));
         return { jid, action: 'leave', accepted: true };
       }
       if (act === 'ephemeral') {
         const seconds = Number.isFinite(Number(duration)) ? Number(duration) : 0;
-        await this.sock.groupToggleEphemeral(jid, seconds);
+        await this.antiBan.schedule({ chatId: jid, kind: 'control' }, async () => this.sock.groupToggleEphemeral(jid, seconds));
         return { jid, action: 'ephemeral', duration: seconds, accepted: true };
       }
       throw Object.assign(new Error('Unsupported group_update action.'), { code: 'WHATSAPP_GROUP_ACTION_INVALID' });
@@ -1165,7 +1330,7 @@ export class BaileysAdapter {
     if (op === 'block_contact' || op === 'unblock_contact') {
       requireJid();
       const action = op === 'block_contact' ? 'block' : 'unblock';
-      await this.sock.updateBlockStatus(jid, action);
+      await this.antiBan.schedule({ chatId: jid, kind: 'control' }, async () => this.sock.updateBlockStatus(jid, action));
       return { jid, status: action === 'block' ? 'blocked' : 'unblocked', accepted: true };
     }
     if (op && SAFE_BAILEYS_SOCKET_METHODS.has(op) && typeof this.sock[op] === 'function') {
@@ -1189,15 +1354,45 @@ export class BaileysAdapter {
           }
         }
       }
-      const result = await this.sock[op](...parsedArgs);
+      let result;
+      if (READ_ONLY_SAFE_SOCKET_METHODS.has(op)) {
+        result = await this.sock[op](...parsedArgs);
+      } else {
+        const targetJid = typeof parsedArgs[0] === 'string' && parsedArgs[0].includes('@') ? parsedArgs[0] : '_global';
+        const msgObj = op === 'sendMessage' && parsedArgs[1] && typeof parsedArgs[1] === 'object' ? parsedArgs[1] : null;
+        const isMutationControl = Boolean(msgObj && (msgObj.react || msgObj.edit || msgObj.delete));
+        const isTextReply = Boolean(
+          op === 'sendMessage'
+          && targetJid !== '_global'
+          && msgObj
+          && typeof msgObj.text === 'string'
+          && msgObj.text.trim().length > 0
+          && !isMutationControl
+          && !msgObj.poll
+        );
+        const kind = (op === 'sendMessage' || op === 'relayMessage') && !isMutationControl ? 'message' : 'control';
+        result = await this.antiBan.schedule(
+          {
+            chatId: targetJid,
+            kind,
+            text: isTextReply ? msgObj.text : (typeof msgObj?.caption === 'string' ? msgObj.caption : ''),
+            typing: isTextReply,
+            sendPresence: isTextReply ? (presenceState, chat) => this.sendTyping(chat, presenceState) : null
+          },
+          async () => this.sock[op](...parsedArgs)
+        );
+      }
       if (result?.key?.id) this.rememberMessageKey(result.key, result, typeof parsedArgs[0] === 'string' ? parsedArgs[0] : undefined);
       return sanitizeSocketResult(result);
     }
     throw Object.assign(new Error(`Unsupported WhatsApp operation: ${op}`), { code: 'WHATSAPP_OPERATION_UNSUPPORTED' });
   }
-  async sendTextWithTyping(jid, text, options = {}) { try { await this.sendTyping(jid, 'composing'); } catch {} await new Promise(resolve => setTimeout(resolve, typingDelayMs(text))); try { await this.sendTyping(jid, 'paused'); } catch {} return this.sendText(jid, text, options); }
+  async sendTextWithTyping(jid, text, options = {}) {
+    return this.sendText(jid, text, { ...options, typing: true });
+  }
   async shutdown() {
     this.stopped = true;
+    this.antiBan.shutdown();
     clearTimeout(this.reconnectTimer);
     this.reconnectTimer = null;
     if (!this.authState?.creds?.registered) this.pendingPairing = null;
@@ -1212,6 +1407,7 @@ export class BaileysAdapter {
   }
   async disconnect() {
     this.stopped = true;
+    this.antiBan.reset();
     clearTimeout(this.reconnectTimer);
     this.reconnectTimer = null;
     this.settleConnectionWaiters(Object.assign(new Error('WhatsApp session was reset.'), { code: 'LOGGED_OUT' }));
@@ -1233,7 +1429,9 @@ export class BaileysAdapter {
     this.phoneToLid.clear();
     this.jidNames.clear();
     this.groupParticipants.clear();
+    this.groupMetadataCache.clear();
     this.recentMessages.clear();
+    this.readMessageIds.clear();
     this.status = 'logged_out';
   }
 
@@ -1328,6 +1526,7 @@ export class BaileysAdapter {
 
     if (isActive) {
       this.stopped = true;
+      this.antiBan.reset();
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
       this.settleConnectionWaiters(Object.assign(new Error('WhatsApp session was deleted.'), { code: 'SESSION_DELETED' }));
@@ -1348,7 +1547,9 @@ export class BaileysAdapter {
       this.phoneToLid.clear();
       this.jidNames.clear();
       this.groupParticipants.clear();
+      this.groupMetadataCache.clear();
       this.recentMessages.clear();
+      this.readMessageIds.clear();
       this.status = 'unpaired';
       this.lastErrorCode = null;
       this.emitState();

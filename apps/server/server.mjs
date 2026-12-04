@@ -4,6 +4,7 @@ import { extname, resolve, sep } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { PairingCoordinator } from '../gateway/pairing.mjs';
 import { BaileysAdapter } from '../gateway/baileys.mjs';
+import { runWithNaturalTyping } from '../gateway/anti-ban.mjs';
 import { Store } from './lib/store.mjs';
 import { createLogger } from './lib/logger.mjs';
 import { redact, safeError, newSessionSecret, cookieValue, constantTimeEqual } from './lib/security.mjs';
@@ -122,7 +123,7 @@ function getRequestOrigin(req) {
   return `${proto}://${host}`;
 }
 
-export async function createApp({ home, agentRoot = null, publicDir = resolve('public'), host = '127.0.0.1', port = 3000, allowRemote = false, adapter, agentProvider = null, store: providedStore, chatSelector = null, logger = null, autoTaskAck = undefined } = {}) {
+export async function createApp({ home, agentRoot = null, publicDir = resolve('public'), host = '127.0.0.1', port = 3000, allowRemote = false, adapter, agentProvider = null, store: providedStore, chatSelector = null, logger = null, autoTaskAck = undefined, typingOptions = undefined } = {}) {
   const remote = !['127.0.0.1', '::1', 'localhost'].includes(host);
   if (remote && !allowRemote) throw new Error('Non-loopback bind refused. Set EMMA_ALLOW_REMOTE=1 only behind trusted authentication and TLS.');
   const actualHome = home || process.env.EMMA_HOME || resolve(process.env.HOME || '.', '.emma');
@@ -131,7 +132,10 @@ export async function createApp({ home, agentRoot = null, publicDir = resolve('p
   const store = providedStore || await new Store(resolve(actualHome, 'data', 'emma.sqlite')).open();
   const selector = chatSelector || new ChatSelector({ appLogger, store });
   let agent;
+  const activeRepliesByChat = new Map();
   const sendSafeReply = async (chatId, text, correlationId, optionsOrMentions = []) => {
+    const activeCount = activeRepliesByChat.get(chatId) || 0;
+    activeRepliesByChat.set(chatId, activeCount + 1);
     try {
       const guarded = guardOutboundText(String(text || ''));
       if (!guarded.ok) {
@@ -156,16 +160,28 @@ export async function createApp({ home, agentRoot = null, publicDir = resolve('p
         sendRes = hasSendOpts
           ? await selectedAdapter.sendTextWithTyping(chatId, cleanText, sendOpts)
           : await selectedAdapter.sendTextWithTyping(chatId, cleanText);
-      } else if (hasSendOpts) {
-        sendRes = await selectedAdapter.sendText(chatId, cleanText, sendOpts);
       } else {
-        sendRes = await selectedAdapter.sendText(chatId, cleanText);
+        if (typeof selectedAdapter.sendTyping === 'function') {
+          await runWithNaturalTyping({
+            jid: chatId,
+            text: cleanText,
+            sendPresence: (state, targetJid) => selectedAdapter.sendTyping(targetJid, state),
+            typingOptions
+          });
+        }
+        sendRes = hasSendOpts
+          ? await selectedAdapter.sendText(chatId, cleanText, sendOpts)
+          : await selectedAdapter.sendText(chatId, cleanText);
       }
       return { ok: true, messageId: sendRes?.messageId || null, text: cleanText, quotedMessageId };
     } catch (error) {
       appLogger.error('WA_OUT', 'WhatsApp could not send reply', { code: error.code || 'WHATSAPP_REPLY_FAILED', chat: chatId, error: error?.message });
       store.diagnostic({ level: 'error', code: error.code || 'WHATSAPP_REPLY_FAILED', summary: 'The agent result was ready, but WhatsApp could not send the reply.', correlationId });
       return { ok: false, messageId: null, text: '', quotedMessageId: null };
+    } finally {
+      const remaining = (activeRepliesByChat.get(chatId) || 1) - 1;
+      if (remaining <= 0) activeRepliesByChat.delete(chatId);
+      else activeRepliesByChat.set(chatId, remaining);
     }
   };
   const chatQueues = new Map();
@@ -259,156 +275,179 @@ export async function createApp({ home, agentRoot = null, publicDir = resolve('p
     }
     if (!selection?.engage) return;
 
-    try { await selectedAdapter.sendTyping?.(message.chatId, 'composing'); }
-    catch { store.diagnostic({ level: 'warn', code: 'WHATSAPP_TYPING_FAILED', summary: 'The agent could not start the WhatsApp typing indicator.', correlationId: message.messageId }); }
+    const quietAction = Boolean(selection.actionIntent?.quietAction);
 
-    const initialSent = [];
-    let sentCountForMessage = 0;
-    let lastBotMessageId = null;
-    const recordSentMessage = (content, messageId = null) => {
-      sentCountForMessage += 1;
-      if (messageId) lastBotMessageId = messageId;
-      try {
-        store.addConversationMessage({
-          conversationId: message.chatId,
-          senderId: 'emma',
-          senderName: 'EMMA',
-          senderRole: 'assistant',
-          role: 'assistant',
-          content,
-          messageId
-        });
-      } catch {}
-    };
-
-    const screeningAck = typeof selection.screening?.ack === 'string' && selection.screening.ack.trim()
-      ? selection.screening.ack.trim()
-      : '';
-    if (screeningAck) {
-      const ackRes = await sendSafeReply(message.chatId, screeningAck, message.messageId, {
-        quotedMessageId: message.messageId || null
-      });
-      if (ackRes?.ok) {
-        recordSentMessage(ackRes.text || screeningAck, ackRes.messageId || null);
-        initialSent.push({
-          kind: 'ack',
-          text: ackRes.text || screeningAck,
-          ...(ackRes.messageId ? { messageId: ackRes.messageId } : {}),
-          ...(ackRes.quotedMessageId ? { quotedMessageId: ackRes.quotedMessageId } : {})
-        });
-      }
+    if (!quietAction) {
+      try { await selectedAdapter.sendTyping?.(message.chatId, 'composing'); }
+      catch { store.diagnostic({ level: 'warn', code: 'WHATSAPP_TYPING_FAILED', summary: 'The agent could not start the WhatsApp typing indicator.', correlationId: message.messageId }); }
     }
-    const shouldAutoAck = screeningAck
-      ? false
-      : (typeof autoTaskAck === 'boolean' ? autoTaskAck : (!agentProvider || Boolean(selection.screening?.isTask)));
 
-    let progressCount = 0;
-    let lastProgressAt = 0;
-    const bodyText = transcriptContent;
-    const taskGoal = isGroup ? `[${senderName}${auth.isOwner ? ' · owner' : ''}]: ${bodyText}` : bodyText;
-    const task = await agent.createTask({
-      goal: taskGoal,
-      actorId,
-      actorRole: auth.role,
-      conversationId: message.chatId,
-      participants,
-      attachments: message?.meta?.attachments || [],
-      triggerMessageId: message?.messageId || null,
-      autoTaskAck: shouldAutoAck,
-      initialSent,
-      isTagged: Boolean(selection.isTagged),
-      initialMessage: { role: 'user', content: taskGoal },
-      onAck: async (ackText, taskId) => {
-        const ackRes = await sendSafeReply(message.chatId, ackText, taskId, {
+    const typingKeepalive = !quietAction && typeof selectedAdapter.sendTyping === 'function'
+      ? setInterval(() => {
+          if (shuttingDown || activeRepliesByChat.has(message.chatId)) return;
+          Promise.resolve(selectedAdapter.sendTyping(message.chatId, 'composing')).catch(() => {});
+        }, 9_000)
+      : null;
+    typingKeepalive?.unref?.();
+
+    try {
+      const initialSent = [];
+      let sentCountForMessage = 0;
+      let lastBotMessageId = null;
+      const recordSentMessage = (content, messageId = null) => {
+        sentCountForMessage += 1;
+        if (messageId) lastBotMessageId = messageId;
+        try {
+          store.addConversationMessage({
+            conversationId: message.chatId,
+            senderId: 'emma',
+            senderName: 'EMMA',
+            senderRole: 'assistant',
+            role: 'assistant',
+            content,
+            messageId
+          });
+        } catch {}
+      };
+
+      const screeningAck = typeof selection.screening?.ack === 'string' && selection.screening.ack.trim()
+        ? selection.screening.ack.trim()
+        : '';
+      if (screeningAck && !quietAction) {
+        const ackRes = await sendSafeReply(message.chatId, screeningAck, message.messageId, {
           quotedMessageId: message.messageId || null
         });
-        if (ackRes?.ok) recordSentMessage(ackRes.text || ackText, ackRes.messageId || null);
-        return ackRes;
-      },
-      onProgress: async (text, taskId) => {
-        const now = Date.now();
-        if (progressCount >= 3 || now - lastProgressAt < 8_000) return null;
-        progressCount += 1;
-        lastProgressAt = now;
-        const formatted = /^Update:/i.test(text) ? text : `Update: ${text}`;
-        const progressQuote = lastBotMessageId || message.messageId || null;
-        const progressRes = await sendSafeReply(message.chatId, formatted, taskId, {
-          quotedMessageId: progressQuote,
-          fromMe: Boolean(lastBotMessageId && progressQuote === lastBotMessageId)
-        });
-        if (progressRes?.ok) recordSentMessage(progressRes.text || formatted, progressRes.messageId || null);
-        return progressRes;
+        if (ackRes?.ok) {
+          recordSentMessage(ackRes.text || screeningAck, ackRes.messageId || null);
+          initialSent.push({
+            kind: 'ack',
+            text: ackRes.text || screeningAck,
+            ...(ackRes.messageId ? { messageId: ackRes.messageId } : {}),
+            ...(ackRes.quotedMessageId ? { quotedMessageId: ackRes.quotedMessageId } : {})
+          });
+        }
       }
-    });
-    const runPromise = agent.running.get(task.id);
-    if (runPromise) await runPromise.catch(() => {});
-    const current = store.getTask(task.id);
-    if (current?.status === 'completed') {
-      if (current.resultType === 'no_reply' || !String(current.result || '').trim()) {
-        try { await selectedAdapter.sendTyping?.(message.chatId, 'paused'); } catch {}
-        return;
-      }
-      const replyOpts = agent.getTaskReplyOptions?.(task.id) || { mentions: agent.getTaskMentions?.(task.id) || [], quotedMessageId: null };
-      const followUps = agent.getTaskFollowUps?.(task.id) || [];
-      const resolveQuoteTarget = (rawQuoted, isFollowUp = false) => {
-        if (rawQuoted) {
-          const lower = String(rawQuoted).trim().toLowerCase();
-          if (['current', 'latest', 'self', 'trigger'].includes(lower)) return { quotedMessageId: message.messageId || null, fromMe: false };
-          if (['previous', 'last_sent', 'self_last'].includes(lower)) {
-            const target = lastBotMessageId || message.messageId || null;
-            return { quotedMessageId: target, fromMe: Boolean(lastBotMessageId && target === lastBotMessageId) };
+      const shouldAutoAck = (screeningAck || quietAction)
+        ? false
+        : (typeof autoTaskAck === 'boolean' ? autoTaskAck : (!agentProvider || Boolean(selection.screening?.isTask)));
+
+      let progressCount = 0;
+      let lastProgressAt = 0;
+      const bodyText = transcriptContent;
+      const taskGoal = isGroup ? `[${senderName}${auth.isOwner ? ' · owner' : ''}]: ${bodyText}` : bodyText;
+      const task = await agent.createTask({
+        goal: taskGoal,
+        actorId,
+        actorRole: auth.role,
+        conversationId: message.chatId,
+        participants,
+        attachments: message?.meta?.attachments || [],
+        triggerMessageId: message?.messageId || null,
+        autoTaskAck: shouldAutoAck,
+        initialSent,
+        isTagged: Boolean(selection.isTagged),
+        screeningContext: selection.actionIntent || null,
+        onOutboundAction: targetJid => {
+          if (targetJid) selector.noteReplySent(targetJid);
+        },
+        initialMessage: { role: 'user', content: taskGoal },
+        onAck: async (ackText, taskId) => {
+          const ackRes = await sendSafeReply(message.chatId, ackText, taskId, {
+            quotedMessageId: message.messageId || null
+          });
+          if (ackRes?.ok) recordSentMessage(ackRes.text || ackText, ackRes.messageId || null);
+          return ackRes;
+        },
+        onProgress: async (text, taskId) => {
+          const now = Date.now();
+          if (progressCount >= 3 || now - lastProgressAt < 8_000) return null;
+          progressCount += 1;
+          lastProgressAt = now;
+          const formatted = /^Update:/i.test(text) ? text : `Update: ${text}`;
+          const progressQuote = lastBotMessageId || message.messageId || null;
+          const progressRes = await sendSafeReply(message.chatId, formatted, taskId, {
+            quotedMessageId: progressQuote,
+            fromMe: Boolean(lastBotMessageId && progressQuote === lastBotMessageId)
+          });
+          if (progressRes?.ok) recordSentMessage(progressRes.text || formatted, progressRes.messageId || null);
+          return progressRes;
+        }
+      });
+      const runPromise = agent.running.get(task.id);
+      if (runPromise) await runPromise.catch(() => {});
+      const current = store.getTask(task.id);
+      if (current?.status === 'completed') {
+        if (current.resultType === 'no_reply' || !String(current.result || '').trim()) {
+          if (!quietAction) {
+            try { await selectedAdapter.sendTyping?.(message.chatId, 'paused'); } catch {}
           }
-          return { quotedMessageId: rawQuoted, fromMe: Boolean(lastBotMessageId && rawQuoted === lastBotMessageId) };
+          selector.noteProcessedMessage(message.messageId);
+          return;
         }
-        // When EMMA sends more than one text for the same inbound message, relate the follow-up to the thread cleanly.
-        if (isFollowUp && lastBotMessageId) {
-          return { quotedMessageId: lastBotMessageId, fromMe: true };
-        }
-        if (!agentProvider) {
-          if (sentCountForMessage > 0 && lastBotMessageId) {
+        const replyOpts = agent.getTaskReplyOptions?.(task.id) || { mentions: agent.getTaskMentions?.(task.id) || [], quotedMessageId: null };
+        const followUps = agent.getTaskFollowUps?.(task.id) || [];
+        const resolveQuoteTarget = (rawQuoted, isFollowUp = false) => {
+          if (rawQuoted) {
+            const lower = String(rawQuoted).trim().toLowerCase();
+            if (['current', 'latest', 'self', 'trigger'].includes(lower)) return { quotedMessageId: message.messageId || null, fromMe: false };
+            if (['previous', 'last_sent', 'self_last'].includes(lower)) {
+              const target = lastBotMessageId || message.messageId || null;
+              return { quotedMessageId: target, fromMe: Boolean(lastBotMessageId && target === lastBotMessageId) };
+            }
+            return { quotedMessageId: rawQuoted, fromMe: Boolean(lastBotMessageId && rawQuoted === lastBotMessageId) };
+          }
+          // When EMMA sends more than one text for the same inbound message, relate the follow-up to the thread cleanly.
+          if (isFollowUp && lastBotMessageId) {
             return { quotedMessageId: lastBotMessageId, fromMe: true };
           }
-          if (isGroup && message.messageId) {
-            return { quotedMessageId: message.messageId, fromMe: false };
+          if (!agentProvider) {
+            if (sentCountForMessage > 0 && lastBotMessageId) {
+              return { quotedMessageId: lastBotMessageId, fromMe: true };
+            }
+            if (isGroup && message.messageId) {
+              return { quotedMessageId: message.messageId, fromMe: false };
+            }
+          }
+          return { quotedMessageId: null, fromMe: false };
+        };
+        const primaryQuote = resolveQuoteTarget(replyOpts.quotedMessageId, false);
+        const primaryRes = await sendSafeReply(message.chatId, current.result, task.id, {
+          mentions: replyOpts.mentions || [],
+          quotedMessageId: primaryQuote.quotedMessageId,
+          fromMe: primaryQuote.fromMe
+        });
+        if (primaryRes?.ok) {
+          recordSentMessage(current.result, primaryRes.messageId || null);
+        } else {
+          recordSentMessage(current.result, null);
+        }
+        for (const extra of followUps) {
+          const extraQuote = resolveQuoteTarget(extra.quotedMessageId, true);
+          const extraRes = await sendSafeReply(message.chatId, extra.text, task.id, {
+            mentions: extra.mentions || replyOpts.mentions || [],
+            quotedMessageId: extraQuote.quotedMessageId,
+            fromMe: extraQuote.fromMe
+          });
+          if (extraRes?.ok) {
+            recordSentMessage(extra.text, extraRes.messageId || null);
           }
         }
-        return { quotedMessageId: null, fromMe: false };
-      };
-      const primaryQuote = resolveQuoteTarget(replyOpts.quotedMessageId, false);
-      const primaryRes = await sendSafeReply(message.chatId, current.result, task.id, {
-        mentions: replyOpts.mentions || [],
-        quotedMessageId: primaryQuote.quotedMessageId,
-        fromMe: primaryQuote.fromMe
-      });
-      if (primaryRes?.ok) {
-        recordSentMessage(current.result, primaryRes.messageId || null);
-      } else {
-        recordSentMessage(current.result, null);
+        selector.noteReplySent(message.chatId);
+        selector.noteProcessedMessage(message.messageId);
+        return;
       }
-      for (const extra of followUps) {
-        const extraQuote = resolveQuoteTarget(extra.quotedMessageId, true);
-        const extraRes = await sendSafeReply(message.chatId, extra.text, task.id, {
-          mentions: extra.mentions || replyOpts.mentions || [],
-          quotedMessageId: extraQuote.quotedMessageId,
-          fromMe: extraQuote.fromMe
+      if (current?.status === 'failed') {
+        const failure = store.getTaskFailure(task.id);
+        appLogger.error('TASK', 'WhatsApp agent task failed before reply', { taskId: task.id.slice(0, 8), code: current.errorCode, error: failure?.message });
+        store.diagnostic({ level: 'error', code: current.errorCode || 'WHATSAPP_AGENT_FAILED', summary: `Agent task failed before a WhatsApp reply could be sent${failure?.message ? `: ${failure.message}` : '.'}`, correlationId: task.id, details: failure?.details || {} });
+        const fallbackReply = agentFailureReply(current.errorCode, task.id, failure?.details, failure?.message);
+        const reply = await agent.explainFailure(fallbackReply, current.errorCode);
+        await sendSafeReply(message.chatId, reply, task.id, {
+          quotedMessageId: message.messageId || null
         });
-        if (extraRes?.ok) {
-          recordSentMessage(extra.text, extraRes.messageId || null);
-        }
       }
-      selector.noteReplySent(message.chatId);
-      selector.noteProcessedMessage(message.messageId);
-      return;
-    }
-    if (current?.status === 'failed') {
-      const failure = store.getTaskFailure(task.id);
-      appLogger.error('TASK', 'WhatsApp agent task failed before reply', { taskId: task.id.slice(0, 8), code: current.errorCode, error: failure?.message });
-      store.diagnostic({ level: 'error', code: current.errorCode || 'WHATSAPP_AGENT_FAILED', summary: `Agent task failed before a WhatsApp reply could be sent${failure?.message ? `: ${failure.message}` : '.'}`, correlationId: task.id, details: failure?.details || {} });
-      const fallbackReply = agentFailureReply(current.errorCode, task.id, failure?.details, failure?.message);
-      const reply = await agent.explainFailure(fallbackReply, current.errorCode);
-      await sendSafeReply(message.chatId, reply, task.id, {
-        quotedMessageId: message.messageId || null
-      });
+    } finally {
+      if (typingKeepalive) clearInterval(typingKeepalive);
     }
   };
   const handleInbound = message => {

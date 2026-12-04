@@ -24,7 +24,7 @@ Use when a task failed, a tool returned an error, WhatsApp seems disconnected, o
 1. Reproduce with the smallest command that shows the error.
 2. Read the relevant file under `apps/` and its test under `tests/`.
 3. Make the smallest change; add or update a test that fails before the fix.
-4. Run `pnpm test` (or `npm test`). Only keep the change if the suite passes.
+4. Run `npm test`. Only keep the change if the suite passes.
 5. Re-run the original failing action and confirm with real output.
 6. Save a `lesson` memory describing the cause and fix in one or two sentences.
 

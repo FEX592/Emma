@@ -271,7 +271,13 @@ export class ChatSelector {
       } catch {}
     }
 
-    if (!screening?.shouldReply) {
+    const wantsAutonomousAction = Boolean(
+      screening?.needsAction
+      || screening?.decision === 'act'
+    );
+    const shouldEngage = Boolean(screening?.shouldReply || wantsAutonomousAction);
+
+    if (!shouldEngage) {
       const decisionLabel = screening?.invalid
         ? 'invalid_parse'
         : (screening?.decision || (screening?.memoryNote ? 'note_memory' : 'watch'));
@@ -293,6 +299,17 @@ export class ChatSelector {
       };
     }
 
+    const quietAction = Boolean(
+      wantsAutonomousAction && (screening?.quietAction === true || screening?.shouldReply === false)
+    );
+    const actionIntent = {
+      decision: screening?.decision || (wantsAutonomousAction ? 'act' : 'engage'),
+      needsAction: Boolean(screening?.isTask || wantsAutonomousAction),
+      quietAction,
+      suggestedAction: typeof screening?.suggestedAction === 'string' ? screening.suggestedAction : '',
+      reason: typeof screening?.reason === 'string' ? screening.reason : ''
+    };
+
     let delayed = false;
     if (screening?.decision === 'delay' && Number(screening?.delayMs) > 0) {
       const waitMs = Math.max(200, Math.min(15_000, Math.round(Number(screening.delayMs))));
@@ -306,7 +323,7 @@ export class ChatSelector {
       delayed = true;
     }
 
-    if (store?.setChatPriority && chatId) {
+    if (!quietAction && store?.setChatPriority && chatId) {
       store.setChatPriority(chatId, { markRead: true });
     }
 
@@ -315,7 +332,9 @@ export class ChatSelector {
       sender: senderName || senderNumber,
       priority,
       delayed: delayed || undefined,
-      isTask: Boolean(screening?.isTask),
+      isTask: Boolean(screening?.isTask || wantsAutonomousAction),
+      autonomousAction: wantsAutonomousAction || undefined,
+      quietAction: quietAction || undefined,
       hasAck: Boolean(screening?.ack)
     });
 
@@ -328,7 +347,10 @@ export class ChatSelector {
       delayed,
       auth,
       screening,
-      reason: priority === 'ambient_random' ? 'model_selected_random' : 'model_selected_priority'
+      actionIntent,
+      reason: wantsAutonomousAction
+        ? 'model_autonomous_action'
+        : (priority === 'ambient_random' ? 'model_selected_random' : 'model_selected_priority')
     };
   }
 }

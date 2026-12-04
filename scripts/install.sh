@@ -15,15 +15,7 @@ if (( node_major < 22 || (node_major == 22 && node_minor < 13) )); then
   exit 1
 fi
 
-if command -v pnpm >/dev/null 2>&1; then
-  if [[ -f pnpm-lock.yaml ]]; then
-    pnpm install --frozen-lockfile
-  else
-    pnpm install
-  fi
-else
-  npm install
-fi
+npm install
 home="${EMMA_HOME:-$HOME/.emma}"
 mkdir -p "$home/data" "$home/auth" "$home/logs"
 chmod 700 "$home" "$home/data" "$home/auth" "$home/logs" 2>/dev/null || true
