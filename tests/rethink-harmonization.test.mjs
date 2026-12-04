@@ -778,6 +778,7 @@ test('EMMA has unconditional right to choose voice whenever she wants across cha
   const promptMd = await readFile(new URL('../config/emma-system-prompt.md', import.meta.url), 'utf8');
   assert.match(promptMd, /always have the full right to use your voice whenever you want/i);
   assert.match(promptMd, /feel completely free to reply with a voice note anytime you feel like it/i);
+  assert.match(promptMd, /actively lean toward speaking out loud/i);
   assert.doesNotMatch(promptMd, /when voice replies are enabled|if voice is disabled/i);
 
   // 1. Even with baseSettings (no voiceEnabled flag, or even voiceEnabled: false), triage & runtime give full voice freedom.
@@ -812,6 +813,7 @@ test('EMMA has unconditional right to choose voice whenever she wants across cha
   });
   assert.equal(screenDecision.shouldReply, true);
   assert.match(triageSystemPrompt, /always have the right to deliver your final reply as a voice note anytime you feel like it/i);
+  assert.match(triageSystemPrompt, /Treat voice as your real speaking voice rather than an idle option/i);
 
   const casualTask = await triageAgent.createTask({
     goal: 'Hey EMMA how was your evening?',
@@ -819,6 +821,7 @@ test('EMMA has unconditional right to choose voice whenever she wants across cha
   });
   await triageAgent.running.get(casualTask.id);
   assert.match(casualSystemPrompt, /unconditional right to choose either text or a voice note whenever you want/i);
+  assert.match(casualSystemPrompt, /do NOT treat your voice as an idle background feature/i);
   assert.doesNotMatch(casualSystemPrompt, /Voice replies are disabled/i);
   assert.deepEqual(triageAgent.getTaskReplyOptions(casualTask.id), {
     mentions: [],

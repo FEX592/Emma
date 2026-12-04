@@ -31,6 +31,7 @@ const TAG_STYLES = {
   TOOL: { label: 'TOOL   ', color: 'brightYellow' },
   MEM: { label: 'MEMORY ', color: 'cyan' },
   MEDIA: { label: 'MEDIA  ', color: 'yellow' },
+  TTS: { label: 'TTS    ', color: 'brightMagenta' },
   GATEWAY: { label: 'GATEWAY', color: 'green' },
   MODEL: { label: 'MODEL  ', color: 'magenta' },
   SIGNAL: { label: 'SIGNAL ', color: 'gray' },
@@ -144,6 +145,7 @@ export function createLogger({ level, stream = process.stdout, colors } = {}) {
     tool: (title, fields, body) => emit('info', 'TOOL', title, fields, body),
     memory: (title, fields, body) => emit('info', 'MEM', title, fields, body),
     media: (title, fields, body) => emit('info', 'MEDIA', title, fields, body),
+    tts: (title, fields, body) => emit('info', 'TTS', title, fields, body),
     gateway: (title, fields, body) => emit('info', 'GATEWAY', title, fields, body),
     model: (title, fields, body) => emit('debug', 'MODEL', title, fields, body),
     // Pino-compatible child adapter for Baileys/plogme so library logs are pretty, redacted, and noise-filtered.

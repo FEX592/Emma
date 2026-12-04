@@ -5,12 +5,21 @@ import { join } from 'node:path';
 import { guardOutboundText } from './outbound-guard.mjs';
 import { redact } from '../server/lib/security.mjs';
 
+const VOICE_CATALOG_CACHE = new Map();
+const MAX_SPEECH_CHARS = 2000;
+const NVCF_STATUS_BASE = 'https://api.nvcf.nvidia.com/v2/nvcf/pexec/status';
+
 export function resolveEffectiveTtsProvider(settings = {}) {
   const raw = String(settings?.ttsEndpoint || '').trim();
   if (raw) {
     try {
       const url = new URL(raw);
-      if (url.pathname.endsWith('/v1/audio/synthesize') || url.hostname.toLowerCase().endsWith('.nvcf.nvidia.com')) {
+      const path = url.pathname.toLowerCase();
+      if (
+        path.endsWith('/v1/audio/synthesize')
+        || path.endsWith('/v1/audio/synthesize_online')
+        || url.hostname.toLowerCase().endsWith('.nvcf.nvidia.com')
+      ) {
         return 'nvidia-nim';
       }
     } catch {}
@@ -28,12 +37,12 @@ function safeEndpointForLog(rawUrl) {
 }
 
 function normalizeBearerToken(raw) {
-  const value = String(raw || '').trim();
+  const value = String(raw || '').trim().replace(/^(['"])(.*)\1$/, '$2').trim();
   if (!value) return '';
   return value.replace(/^Bearer\s+/i, '').trim();
 }
 
-function sanitizeSpeechForSynthesis(text) {
+export function sanitizeSpeechForSynthesis(text) {
   const base = String(text || '').trim();
   if (!base) return '';
   const cleaned = base
@@ -42,7 +51,7 @@ function sanitizeSpeechForSynthesis(text) {
     .replace(/[*_`~]+/g, '')
     .replace(/\s+/g, ' ')
     .trim();
-  return cleaned || base;
+  return (cleaned || base).slice(0, MAX_SPEECH_CHARS);
 }
 
 function extractProviderErrorDetail(rawText) {
@@ -62,8 +71,8 @@ function extractProviderErrorDetail(rawText) {
   return redact(String(extracted)).replace(/[\r\n]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 280);
 }
 
-function endpointFor(settings, effectiveProvider = resolveEffectiveTtsProvider(settings)) {
-  const raw = String(settings.ttsEndpoint || '').trim();
+export function buildSynthesizeUrl(settings, effectiveProvider = resolveEffectiveTtsProvider(settings)) {
+  const raw = String(settings?.ttsEndpoint || '').trim();
   if (!raw) throw Object.assign(new Error('TTS endpoint is not configured.'), { code: 'TTS_ENDPOINT_NOT_CONFIGURED' });
   const url = new URL(raw);
   const suffix = effectiveProvider === 'nvidia-nim' ? '/v1/audio/synthesize' : '/audio/speech';
@@ -73,34 +82,53 @@ function endpointFor(settings, effectiveProvider = resolveEffectiveTtsProvider(s
   return `${url.toString().replace(/\/$/, '')}${suffix}`;
 }
 
-function listVoicesEndpointFor(synthesizeUrl) {
+export function buildListVoicesUrl(synthesizeUrl) {
   const url = new URL(synthesizeUrl);
-  url.pathname = url.pathname.replace(/\/v1\/audio\/synthesize$/, '/v1/audio/list_voices');
+  if (url.pathname.endsWith('/v1/audio/synthesize_online')) {
+    url.pathname = url.pathname.replace(/\/v1\/audio\/synthesize_online$/, '/v1/audio/list_voices');
+  } else if (url.pathname.endsWith('/v1/audio/synthesize')) {
+    url.pathname = url.pathname.replace(/\/v1\/audio\/synthesize$/, '/v1/audio/list_voices');
+  } else {
+    url.pathname = `${url.pathname.replace(/\/$/, '')}/v1/audio/list_voices`;
+  }
   return url.toString();
 }
 
-function pickVoiceFromCatalog(catalog, language = 'en-US') {
-  if (!catalog || typeof catalog !== 'object') return '';
+function collectVoicesFromCatalog(catalog, language = 'en-US') {
+  if (!catalog || typeof catalog !== 'object') return [];
   const langNorm = String(language || 'en-US').trim().toLowerCase();
   const langShort = langNorm.split('-')[0];
-  const collect = value => {
-    if (Array.isArray(value)) return value.filter(v => typeof v === 'string' && v.trim());
-    if (value && typeof value === 'object') {
-      const candidates = [];
-      for (const [k, v] of Object.entries(value)) {
-        if (k.toLowerCase() === langNorm || k.toLowerCase().startsWith(`${langShort}-`)) {
-          if (Array.isArray(v)) candidates.unshift(...v.filter(x => typeof x === 'string' && x.trim()));
-          else if (v && typeof v === 'object' && Array.isArray(v.voices)) candidates.unshift(...v.voices.filter(x => typeof x === 'string' && x.trim()));
-        } else {
-          candidates.push(...collect(v));
-        }
-      }
-      return candidates;
+  const prioritized = [];
+  const rest = [];
+  const walk = node => {
+    if (Array.isArray(node)) {
+      for (const item of node) if (typeof item === 'string' && item.trim()) rest.push(item.trim());
+      return;
     }
-    return [];
+    if (!node || typeof node !== 'object') return;
+    for (const [k, v] of Object.entries(node)) {
+      const kl = k.toLowerCase();
+      if (kl === langNorm || kl.startsWith(`${langShort}-`)) {
+        if (Array.isArray(v)) prioritized.push(...v.filter(x => typeof x === 'string' && x.trim()).map(x => x.trim()));
+        else if (v && typeof v === 'object' && Array.isArray(v.voices)) prioritized.push(...v.voices.filter(x => typeof x === 'string' && x.trim()).map(x => x.trim()));
+        else walk(v);
+      } else {
+        walk(v);
+      }
+    }
   };
-  const candidates = collect(catalog.voices || catalog);
-  return candidates.find(v => v.toLowerCase().includes(langNorm)) || candidates.find(v => v.toLowerCase().includes(langShort)) || candidates[0] || '';
+  walk(catalog.voices || catalog);
+  return [...new Set([...prioritized, ...rest])];
+}
+
+function pickVoiceFromCatalog(catalog, language = 'en-US') {
+  const voices = collectVoicesFromCatalog(catalog, language);
+  const langNorm = String(language || 'en-US').trim().toLowerCase();
+  const langShort = langNorm.split('-')[0];
+  return voices.find(v => v.toLowerCase().includes(langNorm))
+    || voices.find(v => v.toLowerCase().includes(langShort))
+    || voices[0]
+    || '';
 }
 
 function wrapRawPcmAsWav(pcm, sampleRateHz = 44_100, channels = 1, bitsPerSample = 16) {
@@ -165,131 +193,197 @@ export async function convertToVoiceNote(audio, extension = 'wav') {
 }
 
 export class TTSProvider {
-  constructor({ settings, env = process.env, fetchImpl = globalThis.fetch } = {}) {
+  constructor({ settings, env = process.env, fetchImpl = globalThis.fetch, logger = null } = {}) {
     this.settings = settings;
     this.env = env;
     this.fetch = fetchImpl;
+    this.logger = logger;
   }
 
-  async synthesize({ text } = {}) {
+  _authHeaders(effectiveProvider) {
+    const apiKey = normalizeBearerToken(this.env.TTS_API_KEY)
+      || (effectiveProvider === 'nvidia-nim' ? normalizeBearerToken(this.env.NVIDIA_API_KEY) : '');
+    return apiKey ? { authorization: `Bearer ${apiKey}` } : {};
+  }
+
+  async listVoices({ signal } = {}) {
+    const settings = this.settings || {};
+    const effectiveProvider = resolveEffectiveTtsProvider(settings);
+    if (effectiveProvider !== 'nvidia-nim') return [];
+    const synthesizeUrl = buildSynthesizeUrl(settings, effectiveProvider);
+    const listUrl = buildListVoicesUrl(synthesizeUrl);
+    const cached = VOICE_CATALOG_CACHE.get(listUrl);
+    if (cached && cached.expiresAt > Date.now()) return cached.voices;
+    const response = await this.fetch(listUrl, {
+      method: 'GET',
+      headers: this._authHeaders(effectiveProvider),
+      signal
+    });
+    if (!response?.ok) return [];
+    const catalog = await response.json().catch(() => null);
+    const voices = collectVoicesFromCatalog(catalog, settings.ttsLanguage || 'en-US');
+    if (voices.length) {
+      VOICE_CATALOG_CACHE.set(listUrl, { voices, raw: catalog, expiresAt: Date.now() + 5 * 60_000 });
+    }
+    return voices;
+  }
+
+  async synthesize({ text, emotion = 'Neutral' } = {}) {
     const guarded = guardOutboundText(String(text || ''));
     if (!guarded.ok) throw Object.assign(new Error('Speech text was empty or contained blocked internal content.'), { code: 'TTS_TEXT_INVALID' });
     const clean = sanitizeSpeechForSynthesis(guarded.text);
     const settings = this.settings;
     if (!settings?.ttsEndpoint) throw Object.assign(new Error('TTS endpoint is not configured.'), { code: 'TTS_ENDPOINT_NOT_CONFIGURED' });
+
     const effectiveProvider = resolveEffectiveTtsProvider(settings);
-    const url = endpointFor(settings, effectiveProvider);
+    const url = buildSynthesizeUrl(settings, effectiveProvider);
     const endpoint = safeEndpointForLog(url);
+    const encoding = settings.ttsEncoding || 'LINEAR_PCM';
+    const sampleRateHz = Number(settings.ttsSampleRateHz) || 44_100;
+    const language = settings.ttsLanguage || 'en-US';
+    const rawVoice = typeof settings.ttsVoice === 'string' ? settings.ttsVoice.trim() : '';
+    const baseVoice = effectiveProvider === 'nvidia-nim' && rawVoice === 'alloy' ? '' : rawVoice;
+    const authHeaders = this._authHeaders(effectiveProvider);
+    const startedAt = Date.now();
+
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), settings.requestTimeoutMs || 30_000);
     timer.unref?.();
-    try {
-      const apiKey = normalizeBearerToken(this.env.TTS_API_KEY)
-        || (effectiveProvider === 'nvidia-nim' ? normalizeBearerToken(this.env.NVIDIA_API_KEY) : '');
-      const authHeaders = apiKey ? { authorization: `Bearer ${apiKey}` } : {};
-      const encoding = settings.ttsEncoding || 'LINEAR_PCM';
-      const sampleRateHz = Number(settings.ttsSampleRateHz) || 44_100;
-      const rawVoice = typeof settings.ttsVoice === 'string' ? settings.ttsVoice.trim() : '';
-      const nvidiaVoice = rawVoice === 'alloy' ? '' : rawVoice;
 
-      const sendRequest = async voiceOverride => {
-        try {
-          if (effectiveProvider === 'nvidia-nim') {
-            const form = new FormData();
-            form.set('text', clean.slice(0, 2000));
-            form.set('language', settings.ttsLanguage || 'en-US');
-            form.set('voice', voiceOverride);
-            form.set('encoding', encoding);
-            form.set('sample_rate_hz', String(sampleRateHz));
-            return await this.fetch(url, { method: 'POST', headers: { ...authHeaders }, body: form, signal: controller.signal });
-          }
-          return await this.fetch(url, {
-            method: 'POST',
-            headers: { ...authHeaders, 'content-type': 'application/json' },
-            signal: controller.signal,
-            body: JSON.stringify({ model: settings.ttsModel, input: clean, voice: rawVoice || 'alloy', response_format: 'wav' })
-          });
-        } catch (err) {
-          if (err?.name === 'AbortError') throw err;
-          const detail = redact(String(err?.cause?.message || err?.message || 'Network request failed')).slice(0, 240);
-          throw Object.assign(new Error(`TTS request failed: ${detail}`), {
-            code: 'TTS_PROVIDER_FAILED',
-            detail,
-            endpoint,
-            provider: effectiveProvider
-          });
+    const buildError = async (resp, fallbackDetail = '') => {
+      const rawErr = fallbackDetail ? '' : await resp.text?.().catch(() => '');
+      const detail = fallbackDetail || extractProviderErrorDetail(rawErr);
+      const code = resp.status === 401 || resp.status === 403 ? 'TTS_AUTH_FAILED' : 'TTS_PROVIDER_FAILED';
+      return Object.assign(
+        new Error(`TTS provider request failed (HTTP ${resp.status})${detail ? `: ${detail}` : '.'}`),
+        { code, status: resp.status, detail: detail || `HTTP ${resp.status}`, endpoint, provider: effectiveProvider }
+      );
+    };
+
+    const postSynthesize = async voiceValue => {
+      this.logger?.info?.('TTS', 'Sending TTS synthesis request', {
+        provider: effectiveProvider,
+        endpoint,
+        language,
+        voice: effectiveProvider === 'nvidia-nim' ? (voiceValue || '(service default)') : (rawVoice || 'alloy'),
+        encoding: effectiveProvider === 'nvidia-nim' ? encoding : 'wav',
+        sampleRateHz: effectiveProvider === 'nvidia-nim' ? sampleRateHz : undefined,
+        emotion: emotion || 'Neutral',
+        chars: clean.length
+      });
+      try {
+        if (effectiveProvider === 'nvidia-nim') {
+          // Matches NVIDIA Speech NIM /v1/audio/synthesize multipart/form-data contract.
+          const form = new FormData();
+          form.set('text', clean);
+          form.set('language', language);
+          form.set('voice', voiceValue);
+          form.set('encoding', encoding);
+          form.set('sample_rate_hz', String(sampleRateHz));
+          return await this.fetch(url, { method: 'POST', headers: { ...authHeaders }, body: form, signal: controller.signal });
         }
-      };
+        return await this.fetch(url, {
+          method: 'POST',
+          headers: { ...authHeaders, 'content-type': 'application/json' },
+          signal: controller.signal,
+          body: JSON.stringify({ model: settings.ttsModel, input: clean, voice: rawVoice || 'alloy', response_format: 'wav' })
+        });
+      } catch (err) {
+        if (err?.name === 'AbortError') throw err;
+        const detail = redact(String(err?.cause?.message || err?.message || 'Network request failed')).slice(0, 240);
+        throw Object.assign(new Error(`TTS request failed: ${detail}`), {
+          code: 'TTS_PROVIDER_FAILED',
+          detail,
+          endpoint,
+          provider: effectiveProvider
+        });
+      }
+    };
 
-      let response = await sendRequest(nvidiaVoice);
+    try {
+      let activeVoice = baseVoice;
+      let response = await postSynthesize(activeVoice);
 
-      // Some NVIDIA NIM deployments (e.g. Magpie Multilingual) reject empty voice=""; recover via /v1/audio/list_voices once.
-      if (effectiveProvider === 'nvidia-nim' && !nvidiaVoice && (response.status === 400 || response.status === 422)) {
+      // NVIDIA Magpie Multilingual NIMs may require a concrete voice from /v1/audio/list_voices when voice="" returns 400/422.
+      if (effectiveProvider === 'nvidia-nim' && !activeVoice && (response.status === 400 || response.status === 422)) {
         const firstErrText = await response.text?.().catch(() => '');
         const firstDetail = extractProviderErrorDetail(firstErrText);
-        let fallbackVoice = '';
+        this.logger?.warn?.('TTS', 'NVIDIA TTS rejected empty voice; resolving voice from /v1/audio/list_voices', {
+          status: response.status,
+          endpoint,
+          detail: firstDetail
+        });
+        let discoveredVoice = '';
         try {
-          const listRes = await this.fetch(listVoicesEndpointFor(url), { method: 'GET', headers: { ...authHeaders }, signal: controller.signal });
+          const listRes = await this.fetch(buildListVoicesUrl(url), { method: 'GET', headers: { ...authHeaders }, signal: controller.signal });
           if (listRes?.ok) {
             const catalog = await listRes.json().catch(() => null);
-            fallbackVoice = pickVoiceFromCatalog(catalog, settings.ttsLanguage || 'en-US');
+            discoveredVoice = pickVoiceFromCatalog(catalog, language);
           }
         } catch {}
-        if (!fallbackVoice && /voice/i.test(firstDetail)) {
-          fallbackVoice = 'Magpie-Multilingual.EN-US.Aria';
+        if (!discoveredVoice && /voice/i.test(firstDetail)) {
+          discoveredVoice = 'Magpie-Multilingual.EN-US.Aria';
         }
-        if (fallbackVoice) {
-          const retryResponse = await sendRequest(fallbackVoice);
-          if (retryResponse.ok || retryResponse.status === 202) {
-            response = retryResponse;
-          } else {
-            const retryErrText = await retryResponse.text?.().catch(() => '');
-            const retryDetail = extractProviderErrorDetail(retryErrText) || firstDetail;
-            const code = retryResponse.status === 401 || retryResponse.status === 403 ? 'TTS_AUTH_FAILED' : 'TTS_PROVIDER_FAILED';
-            throw Object.assign(
-              new Error(`TTS provider request failed (HTTP ${retryResponse.status})${retryDetail ? `: ${retryDetail}` : '.'}`),
-              { code, status: retryResponse.status, detail: retryDetail || `HTTP ${retryResponse.status}`, endpoint, provider: effectiveProvider }
-            );
+        if (discoveredVoice) {
+          activeVoice = discoveredVoice;
+          response = await postSynthesize(activeVoice);
+          if (!response.ok && response.status !== 202) {
+            throw await buildError(response);
           }
         } else {
-          throw Object.assign(
-            new Error(`TTS provider request failed (HTTP ${response.status})${firstDetail ? `: ${firstDetail}` : '.'}`),
-            { code: 'TTS_PROVIDER_FAILED', status: response.status, detail: firstDetail || `HTTP ${response.status}`, endpoint, provider: effectiveProvider }
-          );
+          throw await buildError(response, firstDetail || `HTTP ${response.status}`);
         }
       }
 
-      // NVIDIA NVCF may respond 202 Accepted when cold-starting; poll status URL briefly.
+      // NVIDIA Cloud Functions (NVCF) returns 202 Accepted with nvcf-reqid / location when cold-starting.
       let pollCount = 0;
-      while (response.status === 202 && pollCount < 8) {
+      while (response.status === 202 && pollCount < 10) {
         pollCount += 1;
         const reqId = response.headers?.get?.('nvcf-reqid') || response.headers?.get?.('NVCF-REQID');
-        const location = response.headers?.get?.('location') || (reqId ? `https://api.nvcf.nvidia.com/v2/nvcf/pexec/status/${encodeURIComponent(reqId)}` : '');
-        if (!location) break;
+        const pollUrl = response.headers?.get?.('location') || (reqId ? `${NVCF_STATUS_BASE}/${encodeURIComponent(reqId)}` : '');
+        if (!pollUrl) break;
+        this.logger?.info?.('TTS', 'Polling NVIDIA NVCF synthesis status', { pollCount, endpoint });
         await new Promise(resolve => setTimeout(resolve, 600));
-        response = await this.fetch(location, { method: 'GET', headers: { ...authHeaders }, signal: controller.signal });
+        response = await this.fetch(pollUrl, { method: 'GET', headers: { ...authHeaders }, signal: controller.signal });
       }
 
       if (!response.ok) {
-        const rawErr = await response.text?.().catch(() => '');
-        const detail = extractProviderErrorDetail(rawErr);
-        const code = response.status === 401 || response.status === 403 ? 'TTS_AUTH_FAILED' : 'TTS_PROVIDER_FAILED';
-        throw Object.assign(
-          new Error(`TTS provider request failed (HTTP ${response.status})${detail ? `: ${detail}` : '.'}`),
-          { code, status: response.status, detail: detail || `HTTP ${response.status}`, endpoint, provider: effectiveProvider }
-        );
+        throw await buildError(response);
       }
+
       const rawAudio = Buffer.from(await response.arrayBuffer());
-      if (!rawAudio.length) throw Object.assign(new Error('TTS provider returned empty audio.'), { code: 'TTS_EMPTY_AUDIO', endpoint, provider: effectiveProvider });
-      const prepared = prepareAudioForConversion(
-        rawAudio,
-        response.headers?.get?.('content-type') || '',
-        encoding,
-        sampleRateHz
-      );
-      return { audio: await convertToVoiceNote(prepared.buffer, prepared.extension), mimetype: 'audio/ogg; codecs=opus', extension: 'ogg', endpoint, provider: effectiveProvider };
+      if (!rawAudio.length) {
+        throw Object.assign(new Error('TTS provider returned empty audio.'), { code: 'TTS_EMPTY_AUDIO', endpoint, provider: effectiveProvider });
+      }
+
+      const contentType = response.headers?.get?.('content-type') || '';
+      const prepared = prepareAudioForConversion(rawAudio, contentType, encoding, sampleRateHz);
+      const opusAudio = await convertToVoiceNote(prepared.buffer, prepared.extension);
+      const latencyMs = Date.now() - startedAt;
+
+      this.logger?.info?.('TTS', 'Synthesized WhatsApp voice note audio', {
+        provider: effectiveProvider,
+        voice: activeVoice || rawVoice || undefined,
+        sourceFormat: prepared.extension,
+        rawBytes: rawAudio.length,
+        opusBytes: opusAudio.length,
+        latencyMs
+      });
+
+      return {
+        audio: opusAudio,
+        mimetype: 'audio/ogg; codecs=opus',
+        extension: 'ogg',
+        endpoint,
+        provider: effectiveProvider,
+        voice: activeVoice || rawVoice || undefined,
+        rawBytes: rawAudio.length,
+        latencyMs
+      };
     } catch (error) {
-      if (error?.name === 'AbortError') throw Object.assign(new Error('TTS request timed out.'), { code: 'TTS_TIMEOUT', endpoint, provider: effectiveProvider });
+      if (error?.name === 'AbortError') {
+        throw Object.assign(new Error('TTS request timed out.'), { code: 'TTS_TIMEOUT', endpoint, provider: effectiveProvider });
+      }
       throw error;
     } finally {
       clearTimeout(timer);

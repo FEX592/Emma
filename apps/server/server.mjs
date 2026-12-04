@@ -222,7 +222,7 @@ export async function createApp({ home, agentRoot = null, publicDir = resolve('p
     let filePath = null;
     const dedupeKey = options.dedupeKey || null;
     try {
-      const generated = await new TTSProvider({ settings: agent.settings }).synthesize({ text: speechText, emotion });
+      const generated = await new TTSProvider({ settings: agent.settings, logger: appLogger }).synthesize({ text: speechText, emotion });
       const directory = join(actualHome, 'media', 'outbound');
       await mkdir(directory, { recursive: true, mode: 0o700 });
       filePath = join(directory, `voice-${randomUUID()}.ogg`);
@@ -233,6 +233,14 @@ export async function createApp({ home, agentRoot = null, publicDir = resolve('p
       }
       const sent = await selectedAdapter.executeOperation({ operation: 'send_media', jid: chatId, mediaType: 'audio', path: filePath, ptt: true, mimetype: generated.mimetype, quotedMessageId: options.quotedMessageId || undefined, fromMe: Boolean(options.fromMe) });
       store.finishOutbound?.({ dedupeKey, status: 'sent', sentMessageId: sent?.messageId || null });
+      appLogger.waOut('Sent WhatsApp voice note', {
+        chat: chatId,
+        messageId: sent?.messageId || undefined,
+        bytes: generated.audio.length,
+        latencyMs: generated.latencyMs,
+        voice: generated.voice || undefined,
+        emotion: emotion || 'Neutral'
+      });
       return { ok: true, messageId: sent?.messageId || null };
     } catch (error) {
       store.finishOutbound?.({ dedupeKey, status: 'retryable', error: error?.message || 'TTS failed' });
@@ -885,7 +893,7 @@ export async function createApp({ home, agentRoot = null, publicDir = resolve('p
         const testSettings = validateSettings({ ...settings, ...(body && typeof body === 'object' && !Array.isArray(body) ? body : {}) });
         const startedAt = Date.now();
         try {
-          const generated = await new TTSProvider({ settings: testSettings }).synthesize({ text: 'Voice check from EMMA.' });
+          const generated = await new TTSProvider({ settings: testSettings, logger: appLogger }).synthesize({ text: 'Voice check from EMMA.' });
           return send(res, 200, {
             ok: true,
             provider: generated.provider || testSettings.ttsProvider,
@@ -896,6 +904,13 @@ export async function createApp({ home, agentRoot = null, publicDir = resolve('p
           });
         } catch (err) {
           const code = /^TTS_[A-Z_]{1,64}$/.test(String(err?.code || '')) ? err.code : 'TTS_PROVIDER_FAILED';
+          appLogger.warn('TTS', 'Settings TTS test failed', {
+            code,
+            ...(err?.status ? { status: err.status } : {}),
+            ...(err?.provider ? { provider: err.provider } : {}),
+            ...(err?.endpoint ? { endpoint: err.endpoint } : {}),
+            detail: limitText(err?.detail || err?.message || 'TTS test failed.', 280)
+          });
           const status = code === 'TTS_ENDPOINT_NOT_CONFIGURED' || code === 'TTS_TEXT_INVALID' ? 400 : (code === 'TTS_AUTH_FAILED' ? 401 : 502);
           return send(res, status, {
             error: {

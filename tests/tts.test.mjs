@@ -192,4 +192,53 @@ test('NVIDIA NIM clears OpenAI alloy default, auto-detects NVCF URLs, polls 202 
   assert.equal(recoveryCalls[2].voice, 'Magpie-Multilingual.EN-US.Aria');
 });
 
+test('TTSProvider emits structured TTS console logs and parses NVIDIA list_voices catalogs', async () => {
+  const { formatPrettyLog } = await import('../apps/server/lib/logger.mjs');
+  const prettyLine = formatPrettyLog({
+    tag: 'TTS',
+    title: 'Synthesized WhatsApp voice note audio',
+    fields: { provider: 'nvidia-nim', voice: 'Magpie-Multilingual.EN-US.Aria' },
+    color: false
+  });
+  assert.match(prettyLine, /\[TTS\s+\] Synthesized WhatsApp voice note audio/);
 
+  const events = [];
+  const fakeLogger = {
+    info: (tag, title, fields) => events.push({ level: 'info', tag, title, fields }),
+    warn: (tag, title, fields) => events.push({ level: 'warn', tag, title, fields })
+  };
+
+  let fetchCalls = 0;
+  const provider = new TTSProvider({
+    settings: {
+      ...common,
+      ttsProvider: 'nvidia-nim',
+      ttsEndpoint: 'https://tts-log-test.invocation.api.nvcf.nvidia.com/v1/audio/synthesize',
+      ttsVoice: ''
+    },
+    env: { NVIDIA_API_KEY: 'nvapi-logger-test' },
+    logger: fakeLogger,
+    fetchImpl: async url => {
+      fetchCalls += 1;
+      if (String(url).endsWith('/v1/audio/list_voices')) {
+        return new Response(JSON.stringify({ 'es-ES': { voices: ['Magpie-Multilingual.ES-ES.Daria'] }, 'en-US': { voices: ['Magpie-Multilingual.EN-US.Aria'] } }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' }
+        });
+      }
+      return new Response(wavSilence(44100), { status: 200 });
+    }
+  });
+
+  const voices = await provider.listVoices();
+  assert.equal(voices[0], 'Magpie-Multilingual.EN-US.Aria');
+  assert.equal(voices.includes('Magpie-Multilingual.ES-ES.Daria'), true);
+  // Cached second call should not hit fetch again.
+  const cachedVoices = await provider.listVoices();
+  assert.deepEqual(cachedVoices, voices);
+  assert.equal(fetchCalls, 1);
+
+  await provider.synthesize({ text: 'Testing console TTS logs.', emotion: 'Happy' });
+  assert.equal(events.some(e => e.tag === 'TTS' && e.title === 'Sending TTS synthesis request' && e.fields.provider === 'nvidia-nim'), true);
+  assert.equal(events.some(e => e.tag === 'TTS' && e.title === 'Synthesized WhatsApp voice note audio' && e.fields.sourceFormat === 'wav'), true);
+});
