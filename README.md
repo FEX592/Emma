@@ -80,12 +80,10 @@ source "$HOME/.nvm/nvm.sh"
 nvm install 22.13.0
 nvm alias default 22.13.0
 nvm use 22.13.0
-npm install --global --force pnpm@11.25.0
-node --version
 pnpm --version
 ```
 
-Installing pnpm directly with npm avoids Corepack signature/key mismatches. The final commands must report Node.js `v22.13.0` or newer and pnpm `11.25.0`. If `nvm` or `pnpm` is not found after opening a new terminal, run `source "$HOME/.nvm/nvm.sh"` once or start a new shell. On Fedora, Arch, Alpine, or another distribution, install the equivalent `git`, `curl`, certificate, and compiler packages with that distribution's package manager, then use the same `nvm` and npm commands.
+Installing pnpm directly avoids Corepack signature/key mismatches. The final commands must report Node.js `v22.13.0` or newer and pnpm `11.25.0`. If `pnpm` is not found after opening a new terminal, run `source "$HOME/.bashrc"` once or start a new shell.
 
 ### Install prerequisites on WSL 2
 
@@ -105,7 +103,7 @@ source "$HOME/.nvm/nvm.sh"
 nvm install 22.13.0
 nvm alias default 22.13.0
 nvm use 22.13.0
-npm install --global --force pnpm@11.25.0
+curl -fsSL https://get.pnpm.io/install.sh | sh -
 git --version
 node --version
 pnpm --version
@@ -135,7 +133,7 @@ source "$HOME/.nvm/nvm.sh"
 nvm install 22.13.0
 nvm alias default 22.13.0
 nvm use 22.13.0
-npm install --global --force pnpm@11.25.0
+curl -fsSL https://get.pnpm.io/install.sh | sh -
 git --version
 node --version
 pnpm --version
@@ -156,7 +154,7 @@ Open the dashboard at [http://127.0.0.1:3000](http://127.0.0.1:3000). Keep the t
 Manual setup:
 
 ```sh
-npm install --global --force pnpm@11.25.0
+pnpm install
 ./scripts/install.sh
 pnpm start
 ```
