@@ -184,6 +184,7 @@ export async function createApp({ home, agentRoot = null, publicDir = resolve('p
       else activeRepliesByChat.set(chatId, remaining);
     }
   };
+  const claimedInboundMessageKeys = new Set();
   const chatQueues = new Map();
   let shuttingDown = false;
   let closingPromise = null;
@@ -213,6 +214,25 @@ export async function createApp({ home, agentRoot = null, publicDir = resolve('p
         messageId: message?.messageId || undefined
       });
       return;
+    }
+
+    if (message?.messageId) {
+      const claimKey = `${message.chatId}:${message.messageId}`;
+      const alreadyClaimed = claimedInboundMessageKeys.has(claimKey) || Boolean(selector.isProcessedMessage?.(message.messageId));
+      const alreadyStored = Boolean(store.getConversationMessageById?.(message.chatId, message.messageId));
+      if (alreadyClaimed || alreadyStored) {
+        appLogger.route('Ignored duplicate inbound message', {
+          chat: message.chatId,
+          sender: senderNumber || message.senderJid,
+          messageId: message.messageId
+        });
+        return;
+      }
+      claimedInboundMessageKeys.add(claimKey);
+      if (claimedInboundMessageKeys.size > 5000) {
+        const oldest = claimedInboundMessageKeys.values().next().value;
+        if (oldest !== undefined) claimedInboundMessageKeys.delete(oldest);
+      }
     }
 
     if (!isReplyDestination({ senderNumber, chatId: message.chatId })) return;
@@ -337,10 +357,12 @@ export async function createApp({ home, agentRoot = null, publicDir = resolve('p
 
     try {
       const initialSent = [];
+      const sentTextsForInbound = [];
       let sentCountForMessage = 0;
       let lastBotMessageId = null;
       const recordSentMessage = (content, messageId = null) => {
         sentCountForMessage += 1;
+        if (typeof content === 'string' && content.trim()) sentTextsForInbound.push(content.trim());
         if (messageId) lastBotMessageId = messageId;
         try {
           store.addConversationMessage({
@@ -355,7 +377,8 @@ export async function createApp({ home, agentRoot = null, publicDir = resolve('p
         } catch {}
       };
 
-      const screeningAck = typeof selection.screening?.ack === 'string' && selection.screening.ack.trim()
+      const isRealTask = Boolean(selection.screening?.isTask || selection.actionIntent?.needsAction);
+      const screeningAck = isRealTask && typeof selection.screening?.ack === 'string' && selection.screening.ack.trim()
         ? selection.screening.ack.trim()
         : '';
       if (screeningAck && !quietAction) {
@@ -397,8 +420,17 @@ export async function createApp({ home, agentRoot = null, publicDir = resolve('p
               ...(repliedToSelf ? { inboundQuotedSelf: true, quotedSelfText: String(effectiveQuotedText).slice(0, 300) } : {})
             }
           : (repliedToSelf ? { inboundQuotedSelf: true, quotedSelfText: String(effectiveQuotedText).slice(0, 300) } : null),
-        onOutboundAction: targetJid => {
+        onOutboundAction: (targetJid, actionResult) => {
           if (targetJid) selector.noteReplySent(targetJid);
+          if (targetJid === message.chatId) {
+            if (typeof actionResult?.text === 'string' && actionResult.text.trim()) {
+              sentTextsForInbound.push(actionResult.text.trim());
+            }
+            if (actionResult?.messageId) {
+              lastBotMessageId = actionResult.messageId;
+              sentCountForMessage += 1;
+            }
+          }
         },
         initialMessage: { role: 'user', content: taskGoal },
         onAck: async (ackText, taskId) => {
@@ -461,15 +493,21 @@ export async function createApp({ home, agentRoot = null, publicDir = resolve('p
           return { quotedMessageId: null, fromMe: false };
         };
         const primaryQuote = resolveQuoteTarget(replyOpts.quotedMessageId, false);
-        const primaryRes = await sendSafeReply(message.chatId, current.result, task.id, {
-          mentions: replyOpts.mentions || [],
-          quotedMessageId: primaryQuote.quotedMessageId,
-          fromMe: primaryQuote.fromMe
-        });
-        if (primaryRes?.ok) {
-          recordSentMessage(current.result, primaryRes.messageId || null);
-        } else {
-          recordSentMessage(current.result, null);
+        const alreadySentFinalNorm = sentTextsForInbound
+          .map(text => String(text || '').trim().toLowerCase().replace(/\s+/g, ' '))
+          .filter(Boolean);
+        const currentNorm = String(current.result || '').trim().toLowerCase().replace(/\s+/g, ' ');
+        if (currentNorm && !alreadySentFinalNorm.includes(currentNorm)) {
+          const primaryRes = await sendSafeReply(message.chatId, current.result, task.id, {
+            mentions: replyOpts.mentions || [],
+            quotedMessageId: primaryQuote.quotedMessageId,
+            fromMe: primaryQuote.fromMe
+          });
+          if (primaryRes?.ok) {
+            recordSentMessage(current.result, primaryRes.messageId || null);
+          } else {
+            recordSentMessage(current.result, null);
+          }
         }
         for (const extra of followUps) {
           const extraQuote = resolveQuoteTarget(extra.quotedMessageId, true);

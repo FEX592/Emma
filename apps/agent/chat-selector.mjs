@@ -87,10 +87,16 @@ export class ChatSelector {
 
   noteProcessedMessage(messageId) {
     if (!messageId) return;
-    this.processedMessageIds.set(messageId, this.now());
-    const cutoff = this.now() - 120_000;
+    const nowMs = this.now();
+    this.processedMessageIds.set(messageId, nowMs);
+    const cutoff = nowMs - 30 * 60_000;
     for (const [id, ts] of this.processedMessageIds.entries()) {
       if (ts < cutoff) this.processedMessageIds.delete(id);
+    }
+    while (this.processedMessageIds.size > 5000) {
+      const oldest = this.processedMessageIds.keys().next().value;
+      if (oldest === undefined) break;
+      this.processedMessageIds.delete(oldest);
     }
   }
 
@@ -98,10 +104,17 @@ export class ChatSelector {
     if (!messageId) return false;
     const ts = this.processedMessageIds.get(messageId);
     if (!ts) return false;
-    if (this.now() - ts > 120_000) {
+    if (this.now() - ts > 30 * 60_000) {
       this.processedMessageIds.delete(messageId);
       return false;
     }
+    return true;
+  }
+
+  tryClaimMessage(messageId) {
+    if (!messageId) return true;
+    if (this.isProcessedMessage(messageId)) return false;
+    this.noteProcessedMessage(messageId);
     return true;
   }
 

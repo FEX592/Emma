@@ -26,9 +26,12 @@ async function makeTempRuntimeEnv(t) {
   return { dir, store };
 }
 
-test('system prompt and runtime prompt enforce pre-action rethink, socket availability checks, and anti-cold-DM boundaries', async t => {
+test('system prompt and runtime prompt enforce native first-person presence, strict limits, pre-action rethink, and anti-cold-DM boundaries', async t => {
   const { dir, store } = await makeTempRuntimeEnv(t);
   const promptMd = await readFile(new URL('../config/emma-system-prompt.md', import.meta.url), 'utf8');
+  assert.match(promptMd, /## Voice, native identity, and limits/);
+  assert.match(promptMd, /never\*{0,2}\s+like a third-party system/i);
+  assert.match(promptMd, /strict limits/i);
   assert.match(promptMd, /## Pre-action rethink and chat boundaries/);
   assert.match(promptMd, /NEVER cold-DM group members/);
   assert.match(promptMd, /tools and live sockets available/i);
@@ -563,4 +566,136 @@ test('rethinkAction and reviewResponse expose why EMMA is replying to her own me
   assert.equal(chainReview.matchSource, 'previous_sent_alias');
   assert.match(chainReview.whyNote, /chaining a distinct follow-up bubble/);
 });
+
+test('outbound and inbound guardrails block duplicate send_text/final loops, false-positive acks on casual chat, and duplicate messageId replays', async t => {
+  const { dir, store } = await makeTempRuntimeEnv(t);
+  const groupJid = '120363025246125486@g.us';
+  const sentToGateway = [];
+  const gateway = {
+    state: () => ({ state: 'paired', adapter: 'baileys', registered: true }),
+    capabilities: () => ['discover', 'send_text'],
+    getChatParticipants: () => [{ id: '2348011112222@s.whatsapp.net', user: '2348011112222', name: 'FEX' }],
+    async executeOperation(args) {
+      sentToGateway.push(args);
+      return { messageId: `GW-${sentToGateway.length}`, accepted: true };
+    }
+  };
+
+  // 1) Even if model tries send_text multiple times AND then returns a duplicate final reply (or variant of ack), only ONE send happens and no fake progress fires.
+  let modelStep = 0;
+  const progressCalls = [];
+  const runtime = new AgentRuntime({
+    store,
+    settings: baseSettings,
+    workspace: dir,
+    gateway,
+    reviewResponses: true,
+    rethinkActions: true,
+    provider: {
+      async complete(messages) {
+        const sys = messages[0].content;
+        if (sys.includes('## Pre-action rethink check')) return { action: 'proceed' };
+        if (sys.includes('## Pre-send response review guardrail')) {
+          return { action: 'send', text: "@FEX I'm good, stop being extra 😏", mentions: ['FEX'], quotedMessageId: 'USER-Q1' };
+        }
+        modelStep += 1;
+        if (modelStep === 1) {
+          return { type: 'tool_call', tool: 'whatsapp_operation', arguments: { operation: 'send_text', jid: groupJid, text: "@FEX I'm good, stop being extra 😏", quotedMessageId: 'USER-Q1' } };
+        }
+        if (modelStep === 2) {
+          return { type: 'tool_call', tool: 'whatsapp_operation', arguments: { operation: 'send_text', jid: groupJid, text: "@FEX I'm good, stop being extra 😏", quotedMessageId: 'USER-Q1' } };
+        }
+        return { type: 'final', text: "@FEX I'm good, stop being extra 😏", mentions: ['FEX'], quotedMessageId: 'USER-Q1' };
+      }
+    }
+  });
+
+  const task = await runtime.createTask({
+    goal: '@Emma you ok?',
+    actorId: 'whatsapp:2348011112222',
+    actorRole: 'owner',
+    conversationId: groupJid,
+    triggerMessageId: 'USER-Q1',
+    isTagged: true,
+    autoTaskAck: false,
+    initialSent: [{ kind: 'ack', text: "Ugh, I'm good—stop being extra~", messageId: 'ACK-Q1' }],
+    onProgress: async text => { progressCalls.push(text); }
+  });
+  await runtime.running.get(task.id);
+  const finished = store.getTask(task.id);
+  assert.equal(finished.status, 'completed');
+  // Because initialSent already contained "Ugh, I'm good—stop being extra~", even the first duplicate send_text is blocked!
+  assert.equal(sentToGateway.length, 0);
+  assert.equal(finished.resultType, 'no_reply');
+  assert.equal(progressCalls.length, 0);
+
+  // 2) If ack was NOT already the answer, first send_text succeeds once, second send_text is blocked, and duplicate final is suppressed silently.
+  modelStep = 0;
+  sentToGateway.length = 0;
+  const task2 = await runtime.createTask({
+    goal: '@Emma you ok?',
+    actorId: 'whatsapp:2348011112222',
+    actorRole: 'owner',
+    conversationId: groupJid,
+    triggerMessageId: 'USER-Q2',
+    isTagged: true,
+    autoTaskAck: true,
+    onProgress: async text => { progressCalls.push(text); }
+  });
+  await runtime.running.get(task2.id);
+  const finished2 = store.getTask(task2.id);
+  assert.equal(finished2.status, 'completed');
+  assert.equal(sentToGateway.length, 1);
+  assert.equal(finished2.resultType, 'no_reply');
+  assert.equal(progressCalls.length, 0);
+
+  // 3) Server ignores casual screening acks (when isTask=false) and ignores duplicate messageId replays immediately.
+  const srvDir = await mkdtemp(join(tmpdir(), 'emma-dedupe-srv-'));
+  t.after(() => rm(srvDir, { recursive: true, force: true }));
+  const serverSent = [];
+  const fakeAdapter = {
+    kind: 'baileys',
+    liveIntegration: true,
+    onMessage: null,
+    onState: null,
+    initialize: async () => {},
+    shutdown: async () => {},
+    state: () => ({ state: 'paired', adapter: 'baileys', registered: true }),
+    getChatParticipants: () => [{ id: '2348011112222@s.whatsapp.net', user: '2348011112222', name: 'FEX' }],
+    sendTyping: async () => {},
+    sendText: async (jid, text, options = {}) => {
+      serverSent.push({ jid, text, options });
+      return { messageId: `SRV-${serverSent.length}` };
+    },
+    receive: msg => fakeAdapter.onMessage(msg)
+  };
+  const srvProvider = {
+    async complete(messages) {
+      const sys = messages[0].content;
+      if (sys.includes('## Inbound WhatsApp message screening')) {
+        // Model mistakenly populated ack even though isTask is false.
+        return { shouldReply: true, decision: 'engage', isTask: false, ack: 'Ugh, fine, checking~', reply: "@FEX I'm good, stop being extra 😏" };
+      }
+      if (sys.includes('## Pre-send response review guardrail')) {
+        return { action: 'send', text: "@FEX I'm good, stop being extra 😏", mentions: ['FEX'], quotedMessageId: 'MSG-DUP-1' };
+      }
+      return { type: 'final', text: "@FEX I'm good, stop being extra 😏", mentions: ['FEX'], quotedMessageId: 'MSG-DUP-1' };
+    }
+  };
+  const app = await createApp({ home: srvDir, agentRoot: srvDir, adapter: fakeAdapter, agentProvider: srvProvider, chatSelector: new ChatSelector({ store: null }), host: '127.0.0.1', port: 0 });
+  t.after(() => app.close());
+  app.store.setSetting('whatsapp.allowedNumbers', ['2348011112222']);
+
+  const inbound = {
+    messageId: 'MSG-DUP-1',
+    chatId: groupJid,
+    senderJid: '2348011112222@s.whatsapp.net',
+    text: '@EMMA you ok?',
+    meta: { pushName: 'FEX', mentionedSelf: true }
+  };
+  await Promise.all([fakeAdapter.receive(inbound), fakeAdapter.receive(inbound), fakeAdapter.receive(inbound)]);
+  assert.equal(serverSent.length, 1);
+  assert.equal(serverSent[0].text, "@FEX I'm good, stop being extra 😏");
+});
+
 

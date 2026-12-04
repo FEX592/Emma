@@ -15,7 +15,16 @@ if (( node_major < 22 || (node_major == 22 && node_minor < 13) )); then
   exit 1
 fi
 
-npm install
+if ! command -v pnpm >/dev/null 2>&1; then
+  if command -v npm >/dev/null 2>&1; then
+    npm install --global --force pnpm@11.25.0
+  else
+    echo "pnpm 11.25.0 is required. Install pnpm (npm install --global --force pnpm@11.25.0), then rerun this command." >&2
+    exit 1
+  fi
+fi
+
+pnpm install
 home="${EMMA_HOME:-$HOME/.emma}"
 mkdir -p "$home/data" "$home/auth" "$home/logs"
 chmod 700 "$home" "$home/data" "$home/auth" "$home/logs" 2>/dev/null || true
