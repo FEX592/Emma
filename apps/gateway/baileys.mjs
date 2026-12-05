@@ -431,8 +431,7 @@ export class BaileysAdapter {
       const rawPn = typeof contact?.phoneNumber === 'string' ? contact.phoneNumber : (typeof contact?.pn === 'string' ? contact.pn : (typeof contact?.id === 'string' && /@(s\.whatsapp\.net|c\.us)$/i.test(contact.id) ? contact.id : null));
       const pn = rawPn ? (canonicalPhoneJid(rawPn) || (rawPn.includes('@') ? rawPn : `${rawPn}@s.whatsapp.net`)) : null;
       if (lid && pn) {
-        this.lidToPhone.set(lid, pn);
-        this.phoneToLid.set(pn, lid);
+        this.rememberLidPhoneMapping(lid, pn);
       }
       const displayName = contact?.notify || contact?.name || contact?.verifiedName || contact?.pushName || '';
       if (lid && displayName) this.recordContactName(lid, displayName);
@@ -450,13 +449,24 @@ export class BaileysAdapter {
     return true;
   }
 
-  async resolvePhoneJid(jid) {
+  async resolvePhoneJid(jid, { groupJid = null } = {}) {
     if (typeof jid !== 'string' || !jid) return jid;
     const phoneJid = canonicalPhoneJid(jid);
     if (phoneJid) return phoneJid;
     if (!jid.endsWith('@lid')) return jid;
-    const cached = canonicalPhoneJid(this.lidToPhone.get(jid));
+    let cached = canonicalPhoneJid(this.lidToPhone.get(jid));
     if (cached) return cached;
+
+    // Group metadata can carry the trusted PN↔LID pair even when an inbound
+    // message key omits participantAlt/participantPn and the signal cache is cold.
+    if (typeof groupJid === 'string' && groupJid.endsWith('@g.us') && this.sock?.groupMetadata) {
+      try {
+        const metadata = this.getCachedGroupMetadata(groupJid) || await this.sock.groupMetadata(groupJid);
+        if (metadata) this.rememberGroupMetadata(metadata);
+      } catch {}
+      cached = canonicalPhoneJid(this.lidToPhone.get(jid));
+      if (cached) return cached;
+    }
 
     try {
       const userId = await this.sock?.findUserId?.(jid);
@@ -491,10 +501,10 @@ export class BaileysAdapter {
       const id = participant?.id;
       if (typeof id !== 'string' || !id.includes('@')) continue;
       const lid = typeof participant?.lid === 'string' && participant.lid.endsWith('@lid') ? participant.lid : (id.endsWith('@lid') ? id : this.phoneToLid.get(id) || null);
-      const pn = typeof participant?.phoneNumber === 'string' ? canonicalPhoneJid(participant.phoneNumber) : (id.endsWith('@s.whatsapp.net') ? canonicalPhoneJid(id) : this.lidToPhone.get(id) || null);
+      const rawPn = participant?.phoneNumber || participant?.pn || (id.endsWith('@s.whatsapp.net') || id.endsWith('@c.us') ? id : null);
+      const pn = canonicalPhoneJid(rawPn) || this.lidToPhone.get(id) || null;
       if (lid && pn) {
-        this.lidToPhone.set(lid, pn);
-        this.phoneToLid.set(pn, lid);
+        this.rememberLidPhoneMapping(lid, pn);
       }
       const name = participant?.notify || participant?.name || this.lookupName(id) || this.lookupName(lid || '') || this.lookupName(pn || '');
       if (name) this.recordContactName(id, name);
@@ -938,7 +948,9 @@ export class BaileysAdapter {
         this.rememberMessageKey(message.key, message, jid || undefined);
       }
       const rawSender = alternateParticipantJid || rawParticipant || alternateJid || jid;
-      const senderJid = rawSender?.endsWith('@lid') ? await this.resolvePhoneJid(rawSender) : (canonicalPhoneJid(rawSender) || rawSender);
+      const senderJid = rawSender?.endsWith('@lid')
+        ? await this.resolvePhoneJid(rawSender, { groupJid: jid?.endsWith('@g.us') ? jid : null })
+        : (canonicalPhoneJid(rawSender) || rawSender);
       const pushName = typeof message?.pushName === 'string' ? message.pushName.trim() : '';
       if (pushName) {
         this.recordContactName(senderJid, pushName);

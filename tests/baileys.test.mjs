@@ -95,6 +95,27 @@ test('live adapter resolves a group LID through participantAlt so the configured
   assert.equal(access.isOwner, true);
 });
 
+test('live adapter resolves inbound group LID from group metadata when participant alternates are absent', async t => {
+  const received = [];
+  const fixture = await setup({ onMessage: message => received.push(message) });
+  t.after(() => rm(fixture.home, { recursive: true, force: true }));
+  await fixture.adapter.connect();
+  const groupJid = '120363025246125486@g.us';
+  fixture.socket.groupMetadata = async jid => ({
+    id: jid,
+    participants: [{ id: '15551234567@s.whatsapp.net', lid: '987654321@lid', pn: '15551234567@s.whatsapp.net' }]
+  });
+  fixture.socket.findUserId = async lid => ({ lid, phoneNumber: undefined });
+
+  await fixture.adapter.handleMessages({ type: 'notify', messages: [{
+    key: { remoteJid: groupJid, participant: '987654321@lid', id: 'lid-from-metadata' },
+    message: { conversation: 'Owner request' }
+  }] });
+
+  assert.equal(received[0].senderJid, '15551234567@s.whatsapp.net');
+  assert.equal(fixture.adapter.lidToPhone.get('987654321@lid'), '15551234567@s.whatsapp.net');
+});
+
 test('live adapter falls back to Plogme findUserId for unresolved direct-chat and group-sender LIDs', async t => {
   const received = [];
   const fixture = await setup({ onMessage: message => received.push(message) });
