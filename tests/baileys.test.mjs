@@ -95,6 +95,49 @@ test('live adapter resolves a group LID through participantAlt so the configured
   assert.equal(access.isOwner, true);
 });
 
+test('live adapter falls back to Plogme findUserId for unresolved direct-chat and group-sender LIDs', async t => {
+  const received = [];
+  const fixture = await setup({ onMessage: message => received.push(message) });
+  t.after(() => rm(fixture.home, { recursive: true, force: true }));
+  await fixture.adapter.connect();
+  const mappings = new Map([
+    ['987654321@lid', '15551234567@s.whatsapp.net'],
+    ['123456789@lid', '15557654321@s.whatsapp.net']
+  ]);
+  const lookups = [];
+  fixture.socket.findUserId = async lid => {
+    lookups.push(lid);
+    return { lid, phoneNumber: mappings.get(lid) };
+  };
+
+  await fixture.adapter.handleMessages({ type: 'notify', messages: [
+    { key: { remoteJid: '987654321@lid', id: 'lid-dm' }, message: { conversation: 'Hi' } },
+    { key: { remoteJid: '120363025246125486@g.us', participant: '123456789@lid', id: 'lid-group' }, message: { conversation: 'Hello group' } }
+  ] });
+
+  assert.equal(received[0].chatId, '15551234567@s.whatsapp.net');
+  assert.equal(received[0].senderJid, '15551234567@s.whatsapp.net');
+  assert.equal(received[1].chatId, '120363025246125486@g.us');
+  assert.equal(received[1].senderJid, '15557654321@s.whatsapp.net');
+  assert.deepEqual(lookups, ['987654321@lid', '123456789@lid']);
+  assert.equal(fixture.adapter.lidToPhone.get('123456789@lid'), '15557654321@s.whatsapp.net');
+});
+
+test('live adapter leaves unknown LIDs unresolved rather than inventing a phone number', async t => {
+  const received = [];
+  const fixture = await setup({ onMessage: message => received.push(message) });
+  t.after(() => rm(fixture.home, { recursive: true, force: true }));
+  await fixture.adapter.connect();
+  fixture.socket.findUserId = async lid => ({ lid, phoneNumber: undefined });
+
+  await fixture.adapter.handleMessages({ type: 'notify', messages: [
+    { key: { remoteJid: '987654321@lid', id: 'unknown-lid' }, message: { conversation: 'Hi' } }
+  ] });
+
+  assert.equal(received[0].chatId, '987654321@lid');
+  assert.equal(received[0].senderJid, '987654321@lid');
+});
+
 test('live adapter sends only through validated text dispatch', async t => {
   const fixture = await setup(); t.after(() => rm(fixture.home, { recursive: true, force: true }));
   await fixture.adapter.initialize();

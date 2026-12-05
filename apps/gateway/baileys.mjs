@@ -441,6 +441,34 @@ export class BaileysAdapter {
     }
   }
 
+  rememberLidPhoneMapping(lid, phoneJid) {
+    if (typeof lid !== 'string' || !lid.endsWith('@lid')) return false;
+    const phone = canonicalPhoneJid(phoneJid);
+    if (!phone) return false;
+    this.lidToPhone.set(lid, phone);
+    this.phoneToLid.set(phone, lid);
+    return true;
+  }
+
+  async resolvePhoneJid(jid) {
+    if (typeof jid !== 'string' || !jid) return jid;
+    const phoneJid = canonicalPhoneJid(jid);
+    if (phoneJid) return phoneJid;
+    if (!jid.endsWith('@lid')) return jid;
+    const cached = canonicalPhoneJid(this.lidToPhone.get(jid));
+    if (cached) return cached;
+
+    try {
+      const userId = await this.sock?.findUserId?.(jid);
+      const resolvedPhone = canonicalPhoneJid(userId?.phoneNumber);
+      if (resolvedPhone) {
+        this.rememberLidPhoneMapping(jid, resolvedPhone);
+        return resolvedPhone;
+      }
+    } catch {}
+    return jid;
+  }
+
   rememberGroupMetadata(group) {
     const groupId = group?.id;
     if (typeof groupId !== 'string' || !groupId.endsWith('@g.us')) return;
@@ -901,20 +929,16 @@ export class BaileysAdapter {
       const alternateJid = message?.key?.remoteJidAlt;
       const rawParticipant = message?.key?.participant || null;
       const alternateParticipantJid = message?.key?.participantAlt || message?.key?.participantPn || null;
-      if (rawJid?.endsWith('@lid') && alternateJid) {
-        this.lidToPhone.set(rawJid, alternateJid);
-        this.phoneToLid.set(alternateJid, rawJid);
-      }
-      if (rawParticipant?.endsWith('@lid') && alternateParticipantJid) {
-        this.lidToPhone.set(rawParticipant, alternateParticipantJid);
-        this.phoneToLid.set(alternateParticipantJid, rawParticipant);
-      }
-      const jid = rawJid?.endsWith('@lid') ? (alternateJid || this.lidToPhone.get(rawJid) || rawJid) : rawJid;
+      if (rawJid?.endsWith('@lid')) this.rememberLidPhoneMapping(rawJid, alternateJid);
+      if (rawParticipant?.endsWith('@lid')) this.rememberLidPhoneMapping(rawParticipant, alternateParticipantJid);
+      const jid = rawJid?.endsWith('@lid')
+        ? (canonicalPhoneJid(alternateJid) || await this.resolvePhoneJid(rawJid))
+        : rawJid;
       if (message?.key?.id) {
         this.rememberMessageKey(message.key, message, jid || undefined);
       }
       const rawSender = alternateParticipantJid || rawParticipant || alternateJid || jid;
-      const senderJid = rawSender?.endsWith('@lid') ? (this.lidToPhone.get(rawSender) || rawSender) : rawSender;
+      const senderJid = rawSender?.endsWith('@lid') ? await this.resolvePhoneJid(rawSender) : (canonicalPhoneJid(rawSender) || rawSender);
       const pushName = typeof message?.pushName === 'string' ? message.pushName.trim() : '';
       if (pushName) {
         this.recordContactName(senderJid, pushName);
