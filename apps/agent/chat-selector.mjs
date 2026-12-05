@@ -15,7 +15,7 @@ export function isGroupJid(jid) {
 export function isAccessPolicyRequest(text) {
   const value = String(text || '');
   return /\b(?:private|allow|enable|add|remove|block|disable|grant|revoke|restrict|authorize|authorized|permission|permitted|access|manage|let|talk|text|chat|reply|respond|join|mute|unmute|turn\s+on|switch\s+to|set\s+up)\b/i.test(value)
-    && /\b(?:group|groups|gc|number|contact|people|person|chat|chats|dm|dms|privacy|private|tools|everyone)\b/i.test(value);
+    && /\b(?:group|groups|gc|number|contact|people|person|dm|dms|privacy|private|tools|everyone)\b/i.test(value);
 }
 
 export function isOwnerChatPolicyInstruction(text) {

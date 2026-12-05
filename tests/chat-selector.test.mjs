@@ -177,6 +177,9 @@ test('muted chats skip screening, but clear owner chat-policy instructions still
   assert.equal(isOwnerChatPolicyInstruction('Block Sarah from messaging me.'), true);
   assert.equal(isOwnerChatPolicyInstruction('I do not like group chats.'), false);
   assert.equal(isOwnerChatPolicyInstruction('We were talking about the group earlier.'), false);
+  assert.equal(isAccessPolicyRequest('Just chat and have fun'), false);
+  assert.equal(isDirectGroupTag({ text: 'Just chat and have fun', isOwner: true }), false);
+  assert.equal(isAccessPolicyRequest('I gave you permission to text in this GC.'), true);
   const ownerMessage = await selector.select({
     message: { chatId: group, senderJid: `${ownerNumbers[0]}@s.whatsapp.net`, text: instruction },
     transcriptContent: instruction, senderNumber: ownerNumbers[0], senderName: 'Owner',
