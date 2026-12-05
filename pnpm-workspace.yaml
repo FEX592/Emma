@@ -2,5 +2,5 @@ allowBuilds:
   plogme: true
   protobufjs: true
 patchedDependencies:
-  plogme@2.2.17: patches/plogme@2.2.17.patch
+  plogme@2.2.20: patches/plogme@2.2.20.patch
 pmOnFail: ignore

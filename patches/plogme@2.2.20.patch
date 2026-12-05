@@ -1,5 +1,5 @@
 diff --git a/lib/Utils/validate-connection.js b/lib/Utils/validate-connection.js
-index f236375d36bbb824690473991cc9ac00bcf6e0570aab195e169e5a910e0a0704..fd88a787c849fd2bbed7c7fd5076628160967e1fac1e1dae1a62b03bc1c60085 100644
+index 4889231519cc415e5c6e95f8a66f794f54fd7e64e776782fcc8ef37b9cbeb6f8..936ab0d52adfdbdc77af2024266dff6e1c77caead7dee95094123f57d653662b 100644
 --- a/lib/Utils/validate-connection.js
 +++ b/lib/Utils/validate-connection.js
 @@ -27,7 +27,7 @@ const getUserAgent = (config) => {

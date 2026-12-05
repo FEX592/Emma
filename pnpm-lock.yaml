@@ -5,7 +5,7 @@ settings:
   excludeLinksFromLockfile: false
 
 patchedDependencies:
-  plogme@2.2.17: c57db7c47f502ac38c1a776c5d408f178bad7bc7a8ff7500b02046279aff2edc
+  plogme@2.2.20: cfbe4f90c537ae19291bfa22efc1830d4d694aa45b4bb40d0d26c0df16a65a4b
 
 importers:
 
@@ -15,8 +15,8 @@ importers:
         specifier: ^5.10.7
         version: 5.10.7
       plogme:
-        specifier: 2.2.17
-        version: 2.2.17(patch_hash=c57db7c47f502ac38c1a776c5d408f178bad7bc7a8ff7500b02046279aff2edc)(sharp@0.35.6(@types/node@26.6.11))
+        specifier: 2.2.20
+        version: 2.2.20(patch_hash=cfbe4f90c537ae19291bfa22efc1830d4d694aa45b4bb40d0d26c0df16a65a4b)(sharp@0.35.6(@types/node@26.6.11))
 
 packages:
 
@@ -366,8 +366,8 @@ packages:
     resolution: {integrity: sha512-8OEwKp5juEvb/MjpIc4hjqfgCNysrS94RIOMXYvpYCdm/jglrKEiAYmiumbmGhCvs+IcInsphYDFwqrjr7398w==}
     hasBin: true
 
-  plogme@2.2.17:
-    resolution: {integrity: sha512-d9bCb59agUmA5pi+5cUjEn0YyNGmPpGjFIfE8GhebJ3rnMaReQ697eTPPxiBe4GHBdgJfF2T7Am1ouFYPegnDA==}
+  plogme@2.2.20:
+    resolution: {integrity: sha512-JD0VbrRIyQ0iIdLaLBZbsQteU2fipGhDjRsC9Tq6uw55CJ+UuVbJ7EcwNLD0EVjRuJnkkwJOGYF9d0VQzo/ubQ==}
     engines: {node: '>=20.0.0'}
     peerDependencies:
       '@napi-rs/image': ~1.12.0
@@ -776,7 +776,7 @@ snapshots:
       sonic-boom: 4.2.1
       thread-stream: 3.2.0
 
-  plogme@2.2.17(patch_hash=c57db7c47f502ac38c1a776c5d408f178bad7bc7a8ff7500b02046279aff2edc)(sharp@0.35.6(@types/node@26.6.11)):
+  plogme@2.2.20(patch_hash=cfbe4f90c537ae19291bfa22efc1830d4d694aa45b4bb40d0d26c0df16a65a4b)(sharp@0.35.6(@types/node@26.6.11)):
     dependencies:
       '@adiwajshing/keyed-db': 0.2.4
       '@cacheable/node-cache': 1.7.6
