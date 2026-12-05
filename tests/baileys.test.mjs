@@ -106,6 +106,14 @@ test('phone resolver maps participant @tags and only unambiguous group names', a
   assert.equal(fixture.adapter.getChatParticipants(groupJid).find(p => p.name === 'Bob').phoneNumber, '15557654321');
 });
 
+test('contact display names remain available through linked PN and LID identifiers', async t => {
+  const fixture = await setup(); t.after(() => rm(fixture.home, { recursive: true, force: true }));
+  await fixture.adapter.connect();
+  fixture.adapter.rememberContacts([{ id: '15551234567@s.whatsapp.net', lid: '987654321@lid', notify: 'Kaito' }]);
+  assert.equal(fixture.adapter.getContactName('987654321@lid'), 'Kaito');
+  assert.equal(fixture.adapter.getContactName('15551234567@s.whatsapp.net'), 'Kaito');
+});
+
 test('live adapter resolves a group LID through participantAlt so the configured owner stays owner', async t => {
   const received = []; const fixture = await setup({ onMessage: message => received.push(message) }); t.after(() => rm(fixture.home, { recursive: true, force: true }));
   await fixture.adapter.initialize();

@@ -258,6 +258,26 @@ test('DMs check worth-replying directly, ambient group chatter is sampled random
   assert.equal(app.store.listConversationMessages(modernGroup).length, 4);
 });
 
+test('inbound screening uses a cached contact name when WhatsApp omits pushName', async t => {
+  let screenedPayload;
+  const agentProvider = {
+    screenInbound: async messages => {
+      screenedPayload = JSON.parse(messages[1].content);
+      return { shouldReply: false };
+    },
+    complete: async () => ({ type: 'final', text: 'Not expected.' })
+  };
+  const { call, adapter } = await serve(t, { agentProvider });
+  const number = '15551234567';
+  const lid = '987654321@lid';
+  const chatId = `${number}@s.whatsapp.net`;
+  await call('/api/whatsapp/allowlist', { method: 'PUT', body: { numbers: [number] } });
+  adapter.resolvePhoneNumber = async () => number;
+  adapter.getContactName = jid => jid === lid ? 'Kaito' : '';
+  await adapter.receive({ senderJid: lid, chatId, text: 'Hi EMMA' });
+  assert.equal(screenedPayload.senderName, 'Kaito');
+});
+
 test('owner access policies gate DMs, blocked numbers, muted groups, and non-owner tools', async t => {
   const owner = '15551234567', approved = '442071838750', stranger = '15559990000', group = '120363433178942289@g.us';
   const offeredByActor = [];

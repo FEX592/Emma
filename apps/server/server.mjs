@@ -331,7 +331,9 @@ export async function createApp({ home, agentRoot = null, publicDir = resolve('p
     };
 
     const actorId = `whatsapp:${senderNumber || message.senderJid}`;
-    const senderName = message?.meta?.pushName || (senderNumber ? `+${senderNumber}` : String(message.senderJid));
+    const senderName = message?.meta?.pushName
+      || selectedAdapter.getContactName?.(message?.senderJid, { chatId: message?.chatId })
+      || (senderNumber ? `+${senderNumber}` : String(message.senderJid));
     const isGroup = isGroupJid(message.chatId);
     const mediaLabel = message?.meta?.mediaKind
       ? `[${message.meta.mediaKind}${message?.meta?.fileName ? `: ${message.meta.fileName}` : ''}]`

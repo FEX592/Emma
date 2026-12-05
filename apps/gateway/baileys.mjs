@@ -426,6 +426,10 @@ export class BaileysAdapter {
       || '';
   }
 
+  getContactName(jid) {
+    return this.lookupName(jid);
+  }
+
   rememberContacts(contacts = []) {
     for (const contact of contacts || []) {
       const lid = typeof contact?.lid === 'string' && contact.lid.endsWith('@lid') ? contact.lid : (typeof contact?.id === 'string' && contact.id.endsWith('@lid') ? contact.id : null);
