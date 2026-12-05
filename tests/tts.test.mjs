@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { TTSProvider } from '../apps/agent/tts.mjs';
+import { TTSProvider, sanitizeSpeechForSynthesis } from '../apps/agent/tts.mjs';
 import { validateProposal } from '../apps/agent/engine.mjs';
 import { guardOutboundText } from '../apps/agent/outbound-guard.mjs';
 import { DEFAULT_SETTINGS, validateSettings } from '../apps/server/lib/settings.mjs';
@@ -18,6 +18,13 @@ function wavSilence(sampleRate = 44100) {
   header.write('data', 36); header.writeUInt32LE(samples.length, 40);
   return Buffer.concat([header, samples]);
 }
+
+test('TTS removes stage directions and reaction tags from spoken text', () => {
+  assert.equal(
+    sanitizeSpeechForSynthesis('*snorts, waving a hand* Fair. Same bones. [laughs]'),
+    'Fair. Same bones.'
+  );
+});
 
 const common = { ...DEFAULT_SETTINGS, voiceEnabled: true, ttsEndpoint: 'https://tts.example/v1', requestTimeoutMs: 5000 };
 

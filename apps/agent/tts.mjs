@@ -46,6 +46,8 @@ export function sanitizeSpeechForSynthesis(text) {
   const base = String(text || '').trim();
   if (!base) return '';
   const cleaned = base
+    .replace(/(?:^|\s)\*[^*\r\n]{1,240}\*(?=\s|$)/g, ' ')
+    .replace(/(?:^|\s)[[(](?:laughs?|snorts?|scoffs?|sighs?|chuckles?|giggles?|winks?|waves?|shrugs?|whispers?|gasps?|cries?)[\])](?=\s|$)/gi, ' ')
     .replace(/[\uFE0F\u200D]/g, '')
     .replace(/\p{Extended_Pictographic}/gu, '')
     .replace(/[*_`~]+/g, '')
