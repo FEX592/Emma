@@ -2,7 +2,7 @@
 
 ## Current project state
 
-`plogme@2.2.17` is installed and pinned in this repository. The live adapter is required at runtime through `apps/gateway/baileys.mjs`; mocks are restricted to tests.
+`plogme@2.2.20` is installed and pinned in this repository. The live adapter is required at runtime through `apps/gateway/baileys.mjs`; mocks are restricted to tests.
 
 ## Reference snapshot
 
@@ -19,4 +19,4 @@ When admitting a version, record:
 - OSV/pnpm audit result;
 - adapter capability allowlist and review date.
 
-Sources: <https://www.npmjs.com/package/plogme>, <https://registry.npmjs.org/plogme/-/plogme-2.2.17.tgz>, <https://baileys.wiki/installation>.
+Sources: <https://www.npmjs.com/package/plogme>, <https://registry.npmjs.org/plogme/-/plogme-2.2.20.tgz>, <https://baileys.wiki/installation>.

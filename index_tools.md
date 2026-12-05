@@ -1,6 +1,6 @@
 # EMMA Tool Index (`index_tools.md`)
 
-This file is the authoritative inventory of EMMA's supported tools and WhatsApp/Baileys (`plogme@2.2.17`) operations. The runtime preloads `index_tools.md` into every model system prompt and enforces these exact allowlists in code (`apps/agent/outbound-guard.mjs`, `apps/agent/engine.mjs`, `apps/gateway/baileys.mjs`).
+This file is the authoritative inventory of EMMA's supported tools and WhatsApp/Baileys (`plogme@2.2.20`) operations. The runtime preloads `index_tools.md` into every model system prompt and enforces these exact allowlists in code (`apps/agent/outbound-guard.mjs`, `apps/agent/engine.mjs`, `apps/gateway/baileys.mjs`).
 
 ## Free Will Within Strict Supported Boundaries
 
@@ -92,7 +92,7 @@ This file is the authoritative inventory of EMMA's supported tools and WhatsApp/
   - `profile_picture` — Fetch profile picture URL for `jid`.
   - `block_contact` / `unblock_contact` — Block or unblock a contact JID.
 
-#### Verified Allowlisted Safe Baileys (`plogme@2.2.17`) Socket Methods
+#### Verified Allowlisted Safe Baileys (`plogme@2.2.20`) Socket Methods
 Use `operation: "<exactMethodName>"` with positional `socketArgs` (objects/arrays can be passed as JSON strings):
 - **Messaging & presence**: `sendMessage`, `readMessages`, `sendPresenceUpdate`, `presenceSubscribe`, `chatModify`, `star`, `fetchMessageHistory`, `updateMediaMessage`, `relayMessage`
 - **Profile, contacts & privacy**: `onWhatsApp`, `profilePictureUrl`, `updateProfilePicture`, `removeProfilePicture`, `updateProfileName`, `updateProfileStatus`, `fetchStatus`, `fetchBlocklist`, `updateBlockStatus`, `fetchPrivacySettings`, `fetchDisappearingDuration`

@@ -13,21 +13,37 @@ class Events {
   async emit(name, payload) { for (const fn of this.handlers.get(name) || []) await fn(payload); }
 }
 
-async function setup({ registered = false, onMessage = null } = {}) {
+async function setup({ registered = false, onMessage = null, browser = undefined, mediaDownloader = undefined } = {}) {
   const home = await mkdtemp(join(tmpdir(), 'emma-baileys-'));
   const events = new Events(); let socket; let saved = 0;
   const adapter = new BaileysAdapter({
     home,
     onMessage,
+    browser,
+    mediaDownloader,
     authStateLoader: async () => ({ state: { creds: { registered }, keys: {} }, saveCreds: async () => { saved += 1; } }),
-    socketFactory: () => {
+    socketFactory: config => {
       socket = { ev: events, presence: [], sent: [], requestPairingCode: async () => '1234-5678', sendPresenceUpdate: async (state, jid) => { socket.presence.push({ state, jid }); }, sendMessage: async (jid, content) => { socket.sent.push({ jid, content }); return { key: { id: 'outbound-1', remoteJid: jid }, content }; }, groupMetadata: async jid => ({ id: jid, subject: 'Test group' }), groupFetchAllParticipating: async () => ({ 'group@g.us': { id: 'group@g.us', subject: 'Test group', participants: [{ id: '123@s.whatsapp.net', admin: 'admin' }] } }), onWhatsApp: async (...numbers) => numbers.map(jid => ({ jid, exists: true })), profilePictureUrl: async jid => `https://example.test/${jid}.jpg`, groupParticipantsUpdate: async (jid, participants, action) => ({ jid, participants, action }), logout: async () => {}, end() { this.ended = true; } };
+      socket.config = config;
       queueMicrotask(() => events.emit('connection.update', { qr: 'redacted-qr' }));
       return socket;
     }
   });
   return { adapter, home, events, get socket() { return socket; }, get saved() { return saved; } };
 }
+
+test('live adapter uses plogme Android companion browser by default and keeps an Ubuntu override', async t => {
+  const android = await setup();
+  const ubuntu = await setup({ browser: ['Ubuntu', 'Chrome', '22.04.4'] });
+  t.after(() => Promise.all([
+    rm(android.home, { recursive: true, force: true }),
+    rm(ubuntu.home, { recursive: true, force: true })
+  ]));
+  await android.adapter.connect();
+  await ubuntu.adapter.connect();
+  assert.deepEqual(android.socket.config.browser, ['13', 'Android', '']);
+  assert.deepEqual(ubuntu.socket.config.browser, ['Ubuntu', 'Chrome', '22.04.4']);
+});
 
 test('live adapter requests pairing code without exposing raw QR state', async t => {
   const fixture = await setup(); t.after(() => rm(fixture.home, { recursive: true, force: true }));
@@ -78,6 +94,36 @@ test('live adapter unwraps ephemeral messages and uses phone JIDs when WhatsApp 
     message: { ephemeralMessage: { message: { extendedTextMessage: { text: 'hello through a wrapper' } } } }
   }] });
   assert.deepEqual(received, [{ messageId: 'in-lid', chatId: '15551234567@s.whatsapp.net', senderJid: '15551234567@s.whatsapp.net', text: 'hello through a wrapper', timestamp: received[0].timestamp, rawType: 'notify' }]);
+});
+
+test('live adapter unwraps delivered view-once media and retains the inbound file without auto-deleting it', async t => {
+  const received = [];
+  const fixture = await setup({
+    onMessage: message => received.push(message),
+    mediaDownloader: async () => Buffer.from('view-once-image')
+  });
+  t.after(() => rm(fixture.home, { recursive: true, force: true }));
+  await fixture.adapter.initialize();
+  await fixture.adapter.handleMessages({ type: 'notify', messages: [{
+    key: { remoteJid: '15551234567@s.whatsapp.net', id: 'view-once-image', isViewOnce: true },
+    message: { viewOnceMessageV2: { message: { imageMessage: { mimetype: 'image/jpeg', mediaKey: 'present', fileLength: 16 } } } }
+  }] });
+  assert.equal(received[0].meta.isViewOnce, true);
+  assert.equal(received[0].meta.mediaKind, 'image');
+  assert.equal(received[0].meta.attachments[0].isViewOnce, true);
+  assert.equal(received[0].meta.attachments[0].downloaded, true);
+  assert.equal(received[0].meta.attachments[0].path.startsWith(fixture.home), true);
+});
+
+test('live adapter reports unavailable view-once stubs instead of silently dropping them', async t => {
+  const received = [];
+  const fixture = await setup({ onMessage: message => received.push(message) });
+  t.after(() => rm(fixture.home, { recursive: true, force: true }));
+  await fixture.adapter.handleMessages({ type: 'notify', messages: [{
+    key: { remoteJid: '15551234567@s.whatsapp.net', id: 'view-once-stub', isViewOnce: true }
+  }] });
+  assert.match(received[0].text, /view-once message arrived/i);
+  assert.equal(received[0].meta.isViewOnce, true);
 });
 
 test('phone resolver extracts phone JIDs and mapped LIDs but never treats opaque LID digits as a phone', async t => {

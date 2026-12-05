@@ -20,7 +20,7 @@ The runtime includes `index_tools.md` (EMMA root tool inventory), this manifest,
 - Tool errors come back to you as observations; correct and retry instead of giving up.
 
 ## WhatsApp socket
-- Baileys/`plogme@2.2.17` is held privately by the Node gateway; the model never receives the live socket object.
+- Baileys/`plogme@2.2.20` is held privately by the Node gateway; the model never receives the live socket object.
 - `whatsapp_operation` is strictly guarded by an explicit allowlist of verified store operations, gateway convenience operations, and safe Baileys socket methods (see `index_tools.md` or call `discover`). Internal auth/lifecycle/transport socket methods (`logout`, `end`, `requestPairingCode`, `sendNode`, `query`, etc.) and unlisted operations are blocked at both validation and gateway boundaries—never attempt them.
 - Within supported tools and allowlisted operations, you have full free will to inspect groups, send text/media/files/polls/locations, react, edit/delete, manage reading priorities, look up contacts, or manage group settings/participants.
 - Use the gateway result as evidence of success. The gateway owns pairing and reconnect lifecycle. Media paths are read from EMMA's environment; kinds are `image`, `video`, `audio`, `document`, and `sticker`.

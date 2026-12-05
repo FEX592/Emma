@@ -112,7 +112,7 @@ export const GATEWAY_CONVENIENCE_OPERATIONS = new Set([
   'unblock_contact'
 ]);
 
-// Curated allowlist of safe, verified plogme@2.2.17 / Baileys socket methods for user-level chat,
+// Curated allowlist of safe, verified plogme@2.2.20 / Baileys socket methods for user-level chat,
 // group, community, newsletter, and privacy actions. Internal transport/auth/lifecycle/payment/stub
 // methods (logout, end, requestPairingCode, sendNode, query, uploadPreKeys, resyncAppState, etc.)
 // are strictly excluded.

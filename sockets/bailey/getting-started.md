@@ -2,7 +2,7 @@
 
 ## Official baseline
 
-The supplied EMMA material selects the registry package `plogme@2.2.17`, which is a Baileys fork with an ESM `makeWASocket` import and Node.js 20 or later requirement. Read the exact installed types and README before using fork-specific features.
+The supplied EMMA material selects the registry package `plogme@2.2.20`, which is a Baileys fork with an ESM `makeWASocket` import and Node.js 20 or later requirement. Read the exact installed types and README before using fork-specific features.
 
 ## EMMA admission procedure
 

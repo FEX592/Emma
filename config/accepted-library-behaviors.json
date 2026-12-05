@@ -3,11 +3,11 @@
   "admitted_packages": [
     {
       "name": "plogme",
-      "version": "2.2.17",
-      "integrity": "sha512-d9bCb59agUmA5pi+5cUjEn0YyNGmPpGjFIfE8GhebJ3rnMaReQ697eTPPxiBe4GHBdgJfF2T7Am1ouFYPegnDA==",
+      "version": "2.2.20",
+      "integrity": "sha512-JD0VbrRIyQ0iIdLaLBZbsQteU2fipGhDjRsC9Tq6uw55CJ+UuVbJ7EcwNLD0EVjRuJnkkwJOGYF9d0VQzo/ubQ==",
       "source": "https://www.npmjs.com/package/plogme",
       "adapter": "apps/gateway/baileys.mjs",
-      "accepted_exports": ["makeWASocket", "useMultiFileAuthState", "DisconnectReason"],
+      "accepted_exports": ["makeWASocket", "useMultiFileAuthState", "DisconnectReason", "Browsers", "downloadMediaMessage"],
       "accepted_events": ["creds.update", "connection.update", "messages.upsert"],
       "accepted_operations": ["requestPairingCode", "sendMessage"],
       "excluded_helpers": ["fetchLatestBaileysVersion", "fetchLatestWaWebVersion"],

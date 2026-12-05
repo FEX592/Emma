@@ -4,7 +4,7 @@ import https from 'node:https';
 import { mkdir, chmod, rm, readFile, writeFile, stat, readdir } from 'node:fs/promises';
 import { basename, extname, resolve, join } from 'node:path';
 import { randomUUID } from 'node:crypto';
-import makeWASocket, { DisconnectReason, useMultiFileAuthState, downloadMediaMessage, fetchLatestBaileysVersion } from 'plogme';
+import makeWASocket, { Browsers, DisconnectReason, useMultiFileAuthState, downloadMediaMessage, fetchLatestBaileysVersion } from 'plogme';
 import {
   GATEWAY_CONVENIENCE_OPERATIONS,
   SAFE_BAILEYS_SOCKET_METHODS,
@@ -159,6 +159,18 @@ function unwrapMessage(message) {
   }
   return content;
 }
+function isViewOnceMessage(message, unwrapped = null) {
+  const content = message?.message;
+  return Boolean(
+    message?.key?.isViewOnce
+    || content?.viewOnceMessage
+    || content?.viewOnceMessageV2
+    || content?.viewOnceMessageV2Extension
+    || unwrapped?.imageMessage?.viewOnce
+    || unwrapped?.videoMessage?.viewOnce
+    || unwrapped?.audioMessage?.viewOnce
+  );
+}
 function extractContextInfo(content) {
   return content?.extendedTextMessage?.contextInfo
     || content?.imageMessage?.contextInfo
@@ -288,8 +300,8 @@ function sanitizeSocketResult(value, seen = new WeakSet()) {
 }
 
 export class BaileysAdapter {
-  constructor({ home, onMessage = null, onState = null, logger = undefined, appLogger = null, socketFactory = makeWASocket, authStateLoader = useMultiFileAuthState, mediaDownloader = undefined, versionFetcher = fetchLatestBaileysVersion, antiBan = undefined } = {}) {
-    this.kind = 'baileys'; this.liveIntegration = true; this.home = resolve(home); this.authDir = resolve(this.home, 'auth', 'baileys'); this.mediaDir = resolve(this.home, 'media', 'inbound'); this.onMessage = onMessage; this.onState = onState; this.appLogger = appLogger; this.logger = createSafeLogger(logger || appLogger?.asBaileysLogger?.()); this.socketFactory = socketFactory; this.versionFetcher = versionFetcher; this.waVersion = null; this.authStateLoader = authStateLoader; this.customMediaDownloader = typeof mediaDownloader === 'function' ? mediaDownloader : null; this.mediaDownloader = this.customMediaDownloader || downloadMediaMessage; this.sock = null; this.authState = null; this.saveCreds = null; this.pendingCredSaves = new Set(); this.status = 'unpaired'; this.lastErrorCode = null; this.pendingPairing = null; this.connecting = null; this.reconnectTimer = null; this.reconnectAttempt = 0; this.pairingRetries = 0; this.preferIPv4 = process.env.EMMA_WA_FORCE_IPV4 === '1' || process.env.EMMA_WA_FORCE_IPV4 === 'true'; this.lidToPhone = new Map(); this.phoneToLid = new Map(); this.jidNames = new Map(); this.groupParticipants = new Map(); this.groupMetadataCache = new Map(); this.recentMessages = new Map(); this.sentMessageIds = new Set(); this.readMessageIds = new Set(); this.connectionWaiters = new Set(); this.stopped = false;
+  constructor({ home, onMessage = null, onState = null, logger = undefined, appLogger = null, socketFactory = makeWASocket, authStateLoader = useMultiFileAuthState, mediaDownloader = undefined, versionFetcher = fetchLatestBaileysVersion, antiBan = undefined, browser = undefined } = {}) {
+    this.kind = 'baileys'; this.liveIntegration = true; this.home = resolve(home); this.authDir = resolve(this.home, 'auth', 'baileys'); this.mediaDir = resolve(this.home, 'media', 'inbound'); this.onMessage = onMessage; this.onState = onState; this.appLogger = appLogger; this.logger = createSafeLogger(logger || appLogger?.asBaileysLogger?.()); this.socketFactory = socketFactory; this.versionFetcher = versionFetcher; this.waVersion = null; this.browser = browser || (String(process.env.EMMA_WA_BROWSER || 'android').trim().toLowerCase() === 'ubuntu' ? Browsers.ubuntu('Chrome') : Browsers.android('13')); this.authStateLoader = authStateLoader; this.customMediaDownloader = typeof mediaDownloader === 'function' ? mediaDownloader : null; this.mediaDownloader = this.customMediaDownloader || downloadMediaMessage; this.sock = null; this.authState = null; this.saveCreds = null; this.pendingCredSaves = new Set(); this.status = 'unpaired'; this.lastErrorCode = null; this.pendingPairing = null; this.connecting = null; this.reconnectTimer = null; this.reconnectAttempt = 0; this.pairingRetries = 0; this.preferIPv4 = process.env.EMMA_WA_FORCE_IPV4 === '1' || process.env.EMMA_WA_FORCE_IPV4 === 'true'; this.lidToPhone = new Map(); this.phoneToLid = new Map(); this.jidNames = new Map(); this.groupParticipants = new Map(); this.groupMetadataCache = new Map(); this.recentMessages = new Map(); this.sentMessageIds = new Set(); this.readMessageIds = new Set(); this.connectionWaiters = new Set(); this.stopped = false;
     this.antiBan = antiBan instanceof WhatsAppAntiBanRegulator
       ? antiBan
       : new WhatsAppAntiBanRegulator({ logger: appLogger, ...(antiBan && typeof antiBan === 'object' ? antiBan : {}) });
@@ -844,6 +856,7 @@ export class BaileysAdapter {
         markOnlineOnConnect: false,
         syncFullHistory: false,
         printQRInTerminal: false,
+        browser: this.browser,
         connectTimeoutMs: 30_000,
         cachedGroupMetadata: async jid => this.getCachedGroupMetadata(jid),
         getMessage: async key => this.getStoredMessageContent(key),
@@ -1001,7 +1014,7 @@ export class BaileysAdapter {
     this.reconnectTimer.unref?.();
   }
 
-  async extractInboundAttachment(rawMessage, unwrapped, mediaKind) {
+  async extractInboundAttachment(rawMessage, unwrapped, mediaKind, { isViewOnce = false } = {}) {
     if (!mediaKind || !unwrapped) return null;
     const mediaObj = unwrapped[`${mediaKind}Message`];
     if (!mediaObj || typeof mediaObj !== 'object') return null;
@@ -1011,18 +1024,18 @@ export class BaileysAdapter {
     const declaredBytes = Number(mediaObj.fileLength || 0);
     const hasDownloadKeys = Boolean(mediaObj.mediaKey || mediaObj.directPath || this.customMediaDownloader);
     if (!hasDownloadKeys || !this.mediaDownloader) {
-      return { kind: mediaKind, mimetype, fileName: safeFileName, bytes: declaredBytes || 0, downloaded: false };
+      return { kind: mediaKind, mimetype, fileName: safeFileName, bytes: declaredBytes || 0, downloaded: false, isViewOnce };
     }
     if (declaredBytes > MAX_MEDIA_DOWNLOAD_BYTES) {
       this.appLogger?.warn?.('MEDIA', 'Skipping oversized inbound WhatsApp attachment', { kind: mediaKind, fileName: safeFileName, bytes: declaredBytes });
-      return { kind: mediaKind, mimetype, fileName: safeFileName, bytes: declaredBytes, downloaded: false, error: 'ATTACHMENT_TOO_LARGE' };
+      return { kind: mediaKind, mimetype, fileName: safeFileName, bytes: declaredBytes, downloaded: false, error: 'ATTACHMENT_TOO_LARGE', isViewOnce };
     }
     try {
       const ctx = this.sock ? { logger: this.logger, reuploadRequest: this.sock.updateMediaMessage?.bind(this.sock) } : undefined;
       const buf = await this.mediaDownloader(rawMessage, 'buffer', {}, ctx);
-      if (!Buffer.isBuffer(buf) || buf.byteLength === 0) return { kind: mediaKind, mimetype, fileName: safeFileName, bytes: 0, downloaded: false };
+      if (!Buffer.isBuffer(buf) || buf.byteLength === 0) return { kind: mediaKind, mimetype, fileName: safeFileName, bytes: 0, downloaded: false, isViewOnce };
       if (buf.byteLength > MAX_MEDIA_DOWNLOAD_BYTES) {
-        return { kind: mediaKind, mimetype, fileName: safeFileName, bytes: buf.byteLength, downloaded: false, error: 'ATTACHMENT_TOO_LARGE' };
+        return { kind: mediaKind, mimetype, fileName: safeFileName, bytes: buf.byteLength, downloaded: false, error: 'ATTACHMENT_TOO_LARGE', isViewOnce };
       }
       await mkdir(this.mediaDir, { recursive: true, mode: 0o700 });
       const savedName = `${Date.now()}-${randomUUID().slice(0, 8)}-${safeFileName}`;
@@ -1034,7 +1047,8 @@ export class BaileysAdapter {
         fileName: safeFileName,
         bytes: buf.byteLength,
         path: savedPath,
-        downloaded: true
+        downloaded: true,
+        isViewOnce
       };
       if (isTextLikeAttachment(mimetype, safeFileName)) {
         attachment.textPreview = buf.toString('utf8').slice(0, MAX_TEXT_PREVIEW_CHARS);
@@ -1045,7 +1059,7 @@ export class BaileysAdapter {
       return attachment;
     } catch (error) {
       this.appLogger?.warn?.('MEDIA', 'Failed to download inbound WhatsApp attachment', { kind: mediaKind, fileName: safeFileName, error: error?.message || 'download failed' });
-      return { kind: mediaKind, mimetype, fileName: safeFileName, bytes: declaredBytes || 0, downloaded: false, error: error?.message || 'DOWNLOAD_FAILED' };
+      return { kind: mediaKind, mimetype, fileName: safeFileName, bytes: declaredBytes || 0, downloaded: false, error: error?.message || 'DOWNLOAD_FAILED', isViewOnce };
     }
   }
 
@@ -1056,6 +1070,7 @@ export class BaileysAdapter {
     const botLid = jidUser(this.sock?.user?.lid || this.authState?.creds?.me?.lid || '');
     for (const message of messages || []) {
       const unwrapped = unwrapMessage(message);
+      const isViewOnce = isViewOnceMessage(message, unwrapped);
       const mediaKind = extractMediaKind(unwrapped);
       let text = messageText(message);
       const key = message?.key || {};
@@ -1112,6 +1127,9 @@ export class BaileysAdapter {
         || (participantUser && ((botUser && participantUser === botUser) || (botLid && participantUser === botLid)))
         || (message?.key?.id && this.isSelfMessageId(message.key.id))
       );
+      if (!text && !mediaKind && isViewOnce && message?.key?.isViewOnce) {
+        text = 'A view-once message arrived, but WhatsApp did not provide its content to this linked device. Ask the sender to resend it normally or pair EMMA as an Android companion.';
+      }
       if ((!text && !mediaKind) || !jid || isSelfSender) continue;
       this.antiBan.recordInbound(jid);
       const contextInfo = extractContextInfo(unwrapped);
@@ -1181,7 +1199,7 @@ export class BaileysAdapter {
       }
       const fileName = unwrapped?.documentMessage?.fileName || '';
       const downloadedAttachment = ['image', 'sticker', 'video', 'audio', 'document'].includes(mediaKind)
-        ? await this.extractInboundAttachment(message, unwrapped, mediaKind)
+        ? await this.extractInboundAttachment(message, unwrapped, mediaKind, { isViewOnce })
         : null;
       const attachments = downloadedAttachment ? [downloadedAttachment] : [];
       const payload = { messageId: message.key.id || randomUUID(), chatId: jid, senderJid, text, timestamp: message.messageTimestamp || Math.floor(Date.now() / 1000), rawType: type };
@@ -1198,6 +1216,7 @@ export class BaileysAdapter {
           mentionedContacts,
           repliedToSelf,
           mediaKind,
+          isViewOnce,
           fileName: fileName || downloadedAttachment?.fileName || '',
           attachments,
           isMediaOnly: Boolean(!text && mediaKind),

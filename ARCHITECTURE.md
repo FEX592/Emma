@@ -4,7 +4,7 @@
 
 `apps/server` serves the local dashboard, persists task and memory data in SQLite, and screens new inbound WhatsApp text with the configured model. Persisted owner-defined DM/group access, blocked-contact/group lists, and mute settings gate screening; failed, invalid, or unauthorized screening creates no task. The effective owner policy is included in screening and task prompts, but model instructions are not a substitute for the runtime access gates. Non-owner tool access follows the owner-configured `chat` or `full` setting, with `chat` as the default. The dashboard does not expose task submission, inspection, or approval endpoints.
 
-`apps/gateway/baileys.mjs` owns the live `plogme@2.2.17` socket and auth files, pairing and connection lifecycle, inbound normalization, and outbound operations. The raw socket object remains in the gateway. The agent can ask it to enumerate callable public socket methods and invoke a method with JSON arguments, or use convenience operations for text/media, group, and contact tasks. The installed package and live connection determine what works. The generic interface can also invoke consequential methods exposed by the connected socket.
+`apps/gateway/baileys.mjs` owns the live `plogme@2.2.20` socket and auth files, pairing and connection lifecycle, inbound normalization, and outbound operations. The raw socket object remains in the gateway. The agent can ask it to enumerate callable public socket methods and invoke a method with JSON arguments, or use convenience operations for text/media, group, and contact tasks. The installed package and live connection determine what works. The generic interface can also invoke consequential methods exposed by the connected socket.
 
 `apps/agent/engine.mjs` loads the operating prompt plus Markdown references in `skills/` and `sockets/` for model calls. These directories remain separate: skills are reusable task instructions; sockets document integrations and gateway capabilities. It provides filesystem tools, Python and shell execution, memory operations, owner-only schedule management, task traces, and an iterative model/tool loop without a fixed step ceiling. Completed tasks are recorded as actor-scoped episodes. Memory and episode search use relevance ranking. `apps/server/lib/scheduler.mjs` claims persisted one-time and cron schedules from SQLite and executes each due job through `AgentRuntime.createTask`; scheduled jobs therefore use the current actor memory scope, owner policy snapshot, standard tools, traces, and message delivery. A running occurrence interrupted by process restart is not replayed.
 
@@ -26,7 +26,7 @@ SQLite stores settings, tasks, traces, durable actor-scoped memories, and comple
 
 ## Pairing and testing
 
-The pairing coordinator serializes connection lifecycle changes. The admitted `plogme@2.2.17` package and review are recorded in `config/accepted-library-behaviors.json` and `docs/live-pairing-review.md`. Mock adapters are used in tests; they do not verify a live WhatsApp account, real pairing, or production connectivity.
+The pairing coordinator serializes connection lifecycle changes. The admitted `plogme@2.2.20` package and review are recorded in `config/accepted-library-behaviors.json` and `docs/live-pairing-review.md`. Mock adapters are used in tests; they do not verify a live WhatsApp account, real pairing, or production connectivity.
 
 ## Intended future process ownership
 

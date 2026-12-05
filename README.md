@@ -39,14 +39,14 @@ The current build includes:
 - Model triage decides whether to reply after hard access checks; owner-defined DM/group policies and non-owner tool settings are authoritative. Inbound text-screening failure produces no reply.
 - No browser agent-task submission or approval routes.
 - Secret storage in a private `.env` file with `0600` permissions.
-- A live `plogme@2.2.17` WhatsApp adapter with pairing-code authentication, auth persistence, reconnect handling, inbound text normalization, and outbound text dispatch.
+- A live `plogme@2.2.20` WhatsApp adapter with pairing-code authentication, auth persistence, reconnect handling, inbound text normalization, and outbound text dispatch.
 - A versioned EMMA operating prompt loaded by the agent runtime.
 - A Baileys reference library under `sockets/bailey/`.
 - Durable inbound/outbound message state with atomic duplicate claims, retryable delivery failures, and idempotency keys for acknowledgements, progress, final replies, follow-ups, and failure replies.
 
 ## WhatsApp runtime
 
-The exact dependency documented by the supplied EMMA material is installed and pinned as `plogme@2.2.17`. The live gateway is a required runtime dependency: EMMA uses the dashboard's phone-number pairing flow, receives new inbound WhatsApp text notifications, sends each to the configured model for a reply-or-ignore decision, and dispatches validated outbound text responses. Mocked adapters may be used for deterministic tests; those tests do not establish account-side connectivity.
+The exact dependency documented by the supplied EMMA material is installed and pinned as `plogme@2.2.20`. The live gateway is a required runtime dependency: EMMA uses the dashboard's phone-number pairing flow, receives new inbound WhatsApp text notifications, sends each to the configured model for a reply-or-ignore decision, and dispatches validated outbound text responses. Mocked adapters may be used for deterministic tests; those tests do not establish account-side connectivity.
 
 The live adapter owns the socket and auth files and does not return the raw socket object to the model. The agent can ask the gateway to discover and invoke public methods exposed by the installed socket, in addition to convenience operations for text and path-based media. Gateway tests use mocks; no live WhatsApp account is exercised by this implementation pass. Package review and integrity are recorded in [`docs/live-pairing-review.md`](docs/live-pairing-review.md) and [`config/accepted-library-behaviors.json`](config/accepted-library-behaviors.json).
 
@@ -198,7 +198,8 @@ Supported runtime variables:
 - `EMMA_PORT`: port from `1024` through `65535`; defaults to `3000`.
 - `EMMA_HOST`: bind host; defaults to `127.0.0.1`.
 - `EMMA_ALLOW_REMOTE=1`: explicitly permits non-loopback binding.
-- The live `plogme@2.2.17` adapter is required; there is no runtime mode switch.
+- The live `plogme@2.2.20` adapter is required; there is no runtime mode switch.
+- `EMMA_WA_BROWSER=android` (default) selects `plogme`'s Android-class companion profile so WhatsApp can deliver view-once media. Set `EMMA_WA_BROWSER=ubuntu` only when web-class compatibility is more important than view-once delivery.
 
 Remote binding is not safe for public exposure. The dashboard has no authentication suitable for an untrusted network and should not be published without a separate authenticated and encrypted access layer.
 
@@ -216,7 +217,9 @@ Configured owner numbers establish owner identity for policy management. DMs def
 
 ### WhatsApp gateway
 
-Enter the WhatsApp phone number with country code and digits only, start pairing, and enter the displayed pairing code in WhatsApp on the phone. EMMA persists the session under `$EMMA_HOME/auth/baileys` and reconnects recoverable sessions. New text notifications are screened; history backfill, media-only messages, and the account's own messages are excluded from this path.
+Enter the WhatsApp phone number with country code and digits only, start pairing, and enter the displayed pairing code in WhatsApp on the phone. EMMA persists the session under `$EMMA_HOME/auth/baileys` and reconnects recoverable sessions. The default Android-class companion profile is selected because WhatsApp may withhold view-once content from web-class linked devices; changing an already-linked session's profile requires deleting that session and completing a fresh pairing. Android-class linking may be rejected for some WhatsApp Business accounts, so use `EMMA_WA_BROWSER=ubuntu` when that account requires a web-class companion. New text and delivered media notifications are screened; history backfill and the account's own messages are excluded from this path.
+
+View-once image, video, and audio envelopes are unwrapped and passed to EMMA when WhatsApp delivers their content. The downloaded inbound file is retained under `$EMMA_HOME/media/inbound` using the existing private-media policy; EMMA does not add an automatic cache-deletion step. If WhatsApp sends only an unavailable view-once stub, EMMA reports that limitation instead of pretending to have read the media.
 
 The adapter must confirm a linked session before EMMA reports WhatsApp connectivity. Automated tests use mocked adapter behavior where account credentials or live WhatsApp access are unavailable.
 
