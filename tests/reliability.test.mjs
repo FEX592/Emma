@@ -52,6 +52,31 @@ test('saving the same fact under a new key updates the existing memory instead o
   assert.equal(store.dedupeMemories('u').removed, 1);
 });
 
+test('inbound claims recover after a crash without mixing actor episodes or storing binary payloads', async t => {
+  const { home, store } = await setup(); t.after(async () => { store.close(); await rm(home, { recursive: true, force: true }); });
+  const chat = '120363025246125486@g.us';
+  const aliceTask = store.createTask({ actorId: 'whatsapp:15551111111', actorRole: 'participant', conversationId: chat, goal: 'Alice private task' });
+  const bobTask = store.createTask({ actorId: 'whatsapp:15552222222', actorRole: 'participant', conversationId: chat, goal: 'Bob private task' });
+  store.recordEpisode({ actorId: 'whatsapp:15551111111', taskId: aliceTask.id, conversationId: chat, goal: aliceTask.goal, outcome: 'Alice private result' });
+  store.recordEpisode({ actorId: 'whatsapp:15552222222', taskId: bobTask.id, conversationId: chat, goal: bobTask.goal, outcome: 'Bob private result' });
+  assert.equal(store.searchEpisodes('whatsapp:15552222222', 'private').some(row => row.outcome === 'Alice private result'), false);
+  assert.equal(store.searchEpisodes({ actorId: 'whatsapp:15552222222', query: 'private', conversationId: chat, scope: 'actor' }).some(row => row.outcome === 'Alice private result'), false);
+  assert.equal(store.searchEpisodes({ actorId: 'whatsapp:15552222222', query: 'private', conversationId: chat, scope: 'chat' }).length, 2);
+
+  const first = store.claimInboundMessage({ conversationId: chat, messageId: 'crashed-message' });
+  assert.equal(first.claimed, true);
+  store.db.prepare("UPDATE inbound_messages SET updated_at=? WHERE conversation_id=? AND message_id=?").run('2020-01-01T00:00:00.000Z', chat, 'crashed-message');
+  const recovered = store.claimInboundMessage({ conversationId: chat, messageId: 'crashed-message', staleAfterMs: 1000 });
+  assert.equal(recovered.claimed, true);
+  assert.equal(recovered.attempts, 2);
+
+  store.addConversationMessage({ conversationId: chat, senderId: 'whatsapp:15551111111', content: '[image]', messageType: 'image', attachments: [{ kind: 'image', path: '/private/media/image.png', base64: 'secret-binary', bytes: 10 }] });
+  const message = store.listConversationMessages(chat)[0];
+  assert.equal(message.messageType, 'image');
+  assert.equal(JSON.stringify(message.metadata).includes('secret-binary'), false);
+  assert.equal(JSON.stringify(message.metadata).includes('/private/media'), false);
+});
+
 test('a failing tool is fed back to the model and the task still completes', async t => {
   const { home, store } = await setup(); t.after(async () => { store.close(); await rm(home, { recursive: true, force: true }); });
   const seen = []; let calls = 0;

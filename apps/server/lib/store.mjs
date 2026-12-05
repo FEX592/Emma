@@ -21,6 +21,13 @@ function relevance(text, terms) {
 }
 function normalizeText(text) { return String(text || '').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim(); }
 function recencyBonus(iso) { const days = Math.max(0, (Date.now() - (Date.parse(iso) || 0)) / 86_400_000); return Math.pow(0.5, days / 30); }
+function redactMetadata(value) {
+  if (Array.isArray(value)) return value.map(redactMetadata);
+  if (!value || typeof value !== 'object') return typeof value === 'string' ? redact(value) : value;
+  return Object.fromEntries(Object.entries(value)
+    .filter(([key]) => !['base64', 'path'].includes(key))
+    .map(([key, item]) => [key, redactMetadata(item)]));
+}
 
 export const MEMORY_KINDS = ['preference', 'rule', 'fact', 'person', 'project', 'lesson'];
 export const GLOBAL_ACTOR = 'global';
@@ -118,6 +125,8 @@ export class Store {
         sender_role TEXT NOT NULL,
         role TEXT NOT NULL,
         content TEXT NOT NULL,
+        message_type TEXT NOT NULL DEFAULT 'text',
+        metadata_json TEXT,
         message_id TEXT,
         created_at TEXT NOT NULL
       );
@@ -189,6 +198,10 @@ export class Store {
   }
 
   migrate() {
+    this.ensureColumns('conversation_messages', {
+      message_type: "TEXT NOT NULL DEFAULT 'text'",
+      metadata_json: 'TEXT'
+    });
     this.ensureColumns('agent_memory', {
       kind: "TEXT NOT NULL DEFAULT 'fact'",
       importance: 'INTEGER NOT NULL DEFAULT 3',
@@ -520,50 +533,57 @@ export class Store {
       .run(crypto.randomUUID(), String(actorId).slice(0, 160), taskId, redact(goal), redact(String(outcome).slice(0, 2000)), new Date().toISOString(), status, errorCode, resolvedConvId);
   }
 
-  searchEpisodes(actorIdOrOpts, query = '', limit = 8, conversationId = null) {
+  searchEpisodes(actorIdOrOpts, query = '', limit = 8, conversationId = null, scope = null) {
     let actorId = actorIdOrOpts;
     if (actorIdOrOpts && typeof actorIdOrOpts === 'object') {
       actorId = actorIdOrOpts.actorId;
       query = actorIdOrOpts.query ?? '';
       limit = actorIdOrOpts.limit ?? 8;
       conversationId = actorIdOrOpts.conversationId ?? null;
+      scope = actorIdOrOpts.scope ?? 'actor';
     }
     const actor = String(actorId || '').slice(0, 160);
-    const rows = conversationId
-      ? this.db.prepare('SELECT task_id AS taskId,actor_id AS actorId,conversation_id AS conversationId,goal,outcome,completed_at AS completedAt,status,error_code AS errorCode FROM agent_episodes WHERE actor_id=? OR conversation_id=?')
-          .all(actor, String(conversationId))
+    // A chat scope must be requested explicitly in object form; retain the
+    // legacy positional fourth argument as an explicit shared-chat request.
+    const shared = Boolean(conversationId && (scope === 'chat' || (scope === null && arguments.length >= 4)));
+    const rows = shared
+      ? this.db.prepare('SELECT task_id AS taskId,actor_id AS actorId,conversation_id AS conversationId,goal,outcome,completed_at AS completedAt,status,error_code AS errorCode FROM agent_episodes WHERE conversation_id=?')
+          .all(String(conversationId).slice(0, 200))
       : this.db.prepare('SELECT task_id AS taskId,actor_id AS actorId,conversation_id AS conversationId,goal,outcome,completed_at AS completedAt,status,error_code AS errorCode FROM agent_episodes WHERE actor_id=?')
           .all(actor);
     const terms = searchTerms(query);
-    return rows.map(row => ({ row, score: relevance(`${row.goal} ${row.outcome}`, terms) + (conversationId && row.conversationId === conversationId ? 0.5 : 0), time: Date.parse(row.completedAt) || 0 }))
+    return rows.map(row => ({ row, score: relevance(`${row.goal} ${row.outcome}`, terms) + (shared && row.conversationId === conversationId ? 0.5 : 0), time: Date.parse(row.completedAt) || 0 }))
       .filter(item => !terms.length || item.score > 0).sort((a, b) => b.score - a.score || b.time - a.time)
       .slice(0, Math.max(1, Math.min(20, limit))).map(item => item.row);
   }
 
-  addConversationMessage({ conversationId, senderId, senderName = null, senderRole = 'user', role = 'user', content, messageId = null }) {
+  addConversationMessage({ conversationId, senderId, senderName = null, senderRole = 'user', role = 'user', content, messageType = 'text', metadata = null, attachments = [], messageId = null }) {
     if (!conversationId || typeof content !== 'string' || !content.trim()) return null;
     const id = crypto.randomUUID();
     const conv = String(conversationId).slice(0, 200);
-    this.db.prepare(`INSERT INTO conversation_messages(id,conversation_id,sender_id,sender_name,sender_role,role,content,message_id,created_at) VALUES(?,?,?,?,?,?,?,?,?)`)
-      .run(id, conv, String(senderId || 'unknown').slice(0, 160), senderName ? redact(String(senderName).slice(0, 80)) : null, String(senderRole || 'user').slice(0, 40), String(role || 'user').slice(0, 20), redact(content).slice(0, 2000), messageId ? String(messageId).slice(0, 120) : null, new Date().toISOString());
+    const safeType = String(messageType || 'text').slice(0, 40);
+    const safeMetadata = metadata && typeof metadata === 'object' ? JSON.stringify(redactMetadata({ ...metadata, attachments })) : (attachments?.length ? JSON.stringify(redactMetadata({ attachments })) : null);
+    this.db.prepare(`INSERT INTO conversation_messages(id,conversation_id,sender_id,sender_name,sender_role,role,content,message_type,metadata_json,message_id,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)`)
+      .run(id, conv, String(senderId || 'unknown').slice(0, 160), senderName ? redact(String(senderName).slice(0, 80)) : null, String(senderRole || 'user').slice(0, 40), String(role || 'user').slice(0, 20), redact(content).slice(0, 2000), safeType, safeMetadata, messageId ? String(messageId).slice(0, 120) : null, new Date().toISOString());
     this.db.prepare(`DELETE FROM conversation_messages WHERE conversation_id=? AND id NOT IN (SELECT id FROM conversation_messages WHERE conversation_id=? ORDER BY created_at DESC LIMIT 250)`).run(conv, conv);
     return id;
   }
 
-  claimInboundMessage({ conversationId, messageId }) {
+  claimInboundMessage({ conversationId, messageId, staleAfterMs = 5 * 60_000, maxAttempts = 3 }) {
     if (!conversationId || !messageId) return { claimed: true, status: 'untracked' };
     const conv = String(conversationId).slice(0, 200);
     const msg = String(messageId).slice(0, 120);
     const now = new Date().toISOString();
     const insert = this.db.prepare(`INSERT OR IGNORE INTO inbound_messages(conversation_id,message_id,status,attempts,created_at,updated_at) VALUES(?,?,?,?,?,?)`)
       .run(conv, msg, 'processing', 1, now, now);
-    const row = this.db.prepare('SELECT conversation_id AS conversationId,message_id AS messageId,status,attempts,task_id AS taskId FROM inbound_messages WHERE conversation_id=? AND message_id=?')
+    const row = this.db.prepare('SELECT conversation_id AS conversationId,message_id AS messageId,status,attempts,task_id AS taskId,updated_at AS updatedAt FROM inbound_messages WHERE conversation_id=? AND message_id=?')
       .get(conv, msg);
     if (!row) return { claimed: false };
-    if (insert.changes !== 1 && row.status === 'retryable' && Number(row.attempts || 0) < 3) {
+    const staleProcessing = row.status === 'processing' && (Date.now() - (Date.parse(row.updatedAt) || 0)) >= Math.max(30_000, staleAfterMs);
+    if (insert.changes !== 1 && (row.status === 'retryable' || staleProcessing) && Number(row.attempts || 0) < maxAttempts) {
       this.db.prepare('UPDATE inbound_messages SET status=?,attempts=attempts+1,updated_at=? WHERE conversation_id=? AND message_id=?')
         .run('processing', now, conv, msg);
-      return { claimed: true, ...this.db.prepare('SELECT conversation_id AS conversationId,message_id AS messageId,status,attempts,task_id AS taskId FROM inbound_messages WHERE conversation_id=? AND message_id=?').get(conv, msg) };
+        return { claimed: true, ...this.db.prepare('SELECT conversation_id AS conversationId,message_id AS messageId,status,attempts,task_id AS taskId,updated_at AS updatedAt FROM inbound_messages WHERE conversation_id=? AND message_id=?').get(conv, msg) };
     }
     if (insert.changes !== 1) return { claimed: false, ...row };
     return { claimed: true, ...row };
@@ -601,7 +621,7 @@ export class Store {
 
   listConversationMessages(conversationId, { limit = 20, maxChars = 6000 } = {}) {
     if (!conversationId) return [];
-    const rows = this.db.prepare(`SELECT sender_id AS senderId,sender_name AS senderName,sender_role AS senderRole,role,content,message_id AS messageId,created_at AS createdAt
+    const rows = this.db.prepare(`SELECT sender_id AS senderId,sender_name AS senderName,sender_role AS senderRole,role,content,message_type AS messageType,metadata_json AS metadataJson,message_id AS messageId,created_at AS createdAt
       FROM conversation_messages WHERE conversation_id=? ORDER BY created_at DESC LIMIT ?`)
       .all(String(conversationId).slice(0, 200), Math.max(1, Math.min(50, limit))).reverse();
     const selected = [];
@@ -613,7 +633,7 @@ export class Store {
       selected.unshift(row);
       used += size;
     }
-    return selected;
+    return selected.map(row => ({ ...row, metadata: row.metadataJson ? JSON.parse(row.metadataJson) : null, metadataJson: undefined }));
   }
 
   getConversationMessageById(conversationId, messageId) {
@@ -621,11 +641,13 @@ export class Store {
     const idStr = String(messageId).slice(0, 120);
     const conv = conversationId ? String(conversationId).slice(0, 200) : '';
     const sql = conv
-      ? `SELECT sender_id AS senderId,sender_name AS senderName,sender_role AS senderRole,role,content,message_id AS messageId,created_at AS createdAt
+      ? `SELECT sender_id AS senderId,sender_name AS senderName,sender_role AS senderRole,role,content,message_type AS messageType,metadata_json AS metadataJson,message_id AS messageId,created_at AS createdAt
          FROM conversation_messages WHERE conversation_id=? AND message_id=? ORDER BY created_at DESC LIMIT 1`
-      : `SELECT sender_id AS senderId,sender_name AS senderName,sender_role AS senderRole,role,content,message_id AS messageId,created_at AS createdAt
+      : `SELECT sender_id AS senderId,sender_name AS senderName,sender_role AS senderRole,role,content,message_type AS messageType,metadata_json AS metadataJson,message_id AS messageId,created_at AS createdAt
          FROM conversation_messages WHERE message_id=? ORDER BY created_at DESC LIMIT 1`;
-    return (conv ? this.db.prepare(sql).get(conv, idStr) : this.db.prepare(sql).get(idStr)) || null;
+    const row = (conv ? this.db.prepare(sql).get(conv, idStr) : this.db.prepare(sql).get(idStr)) || null;
+    if (row) { row.metadata = row.metadataJson ? JSON.parse(row.metadataJson) : null; delete row.metadataJson; }
+    return row;
   }
 
   isAssistantMessage(conversationId, messageId) {

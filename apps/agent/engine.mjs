@@ -2756,7 +2756,12 @@ Return strictly ONE JSON object:
     const context = {
       messages: this.store.listTaskMessages(taskId), toolResults: [], rethinkHistory: [],
       memories: this.store.memoryContext({ actorId: task.actorId, conversationId: task.conversationId, goal: task.goal }),
-      memoryLinks: this.store.listMemoryPersonLinks?.(`whatsapp:${(this.store.getSetting('whatsapp.allowedNumbers') || [])[0] || ''}`, task.conversationId) || [],
+      memoryLinks: this.store.listMemoryPersonLinks?.(
+        ['owner', 'local-owner'].includes(task.actorRole)
+          ? task.actorId
+          : `whatsapp:${(this.store.getSetting('whatsapp.allowedNumbers') || [])[0] || ''}`,
+        task.conversationId
+      ) || [],
       chatAccess,
       transcript: this.store.listConversationMessages(task.conversationId, { limit: 20, maxChars: 6000 }),
       episodes: this.store.searchEpisodes(task.actorId, task.goal, 8),
@@ -2898,7 +2903,7 @@ Return strictly ONE JSON object:
       await maybeEmitAutoProgress(step, call);
       this.logger?.tool?.(`Calling ${call.tool}`, { taskId: taskId.slice(0, 8), step, args: compactArgs(effectiveArgs) });
       try {
-        const result = await executeTool(call.tool, effectiveArgs, { workspace: this.workspace, store: this.store, taskId, actorId: task.actorId, actorRole: task.actorRole, conversationId: task.conversationId, memoryLinkOwnerActorId: `whatsapp:${(this.store.getSetting('whatsapp.allowedNumbers') || [])[0] || ''}`, gateway: this.gateway, scheduler: this.scheduler, settings: this.settings, activeChildren: this.activeChildren });
+        const result = await executeTool(call.tool, effectiveArgs, { workspace: this.workspace, store: this.store, taskId, actorId: task.actorId, actorRole: task.actorRole, conversationId: task.conversationId, memoryLinkOwnerActorId: ['owner', 'local-owner'].includes(task.actorRole) ? task.actorId : `whatsapp:${(this.store.getSetting('whatsapp.allowedNumbers') || [])[0] || ''}`, gateway: this.gateway, scheduler: this.scheduler, settings: this.settings, activeChildren: this.activeChildren });
         context.toolResults.push({ step, tool: call.tool, args: compactArgs(effectiveArgs), result }); consecutiveToolFailures = 0;
         if (call.tool === 'whatsapp_operation') {
           rememberGroupNames(knownGroups, result);
@@ -2954,7 +2959,7 @@ Return strictly ONE JSON object:
             pruned: result?.pruned || undefined
           });
         }
-        if (call.tool === 'search_episodes') context.episodes = this.store.searchEpisodes(task.actorId, call.arguments.query || task.goal, 8, call.arguments.scope === 'chat' ? task.conversationId : null);
+        if (call.tool === 'search_episodes') context.episodes = this.store.searchEpisodes({ actorId: task.actorId, query: call.arguments.query || task.goal, limit: 8, conversationId: call.arguments.scope === 'chat' ? task.conversationId : null, scope: call.arguments.scope === 'chat' ? 'chat' : 'actor' });
         if (call.tool === 'manage_chat_access') context.chatAccess = validateChatAccess(this.store.getSetting('whatsapp.chatAccess') || DEFAULT_CHAT_ACCESS);
         const traceResult = ['run_command', 'run_python'].includes(call.tool)
           ? { ...result, stdout: result.stdout ? '[captured output]' : '', stderr: result.stderr ? '[captured output]' : '' }

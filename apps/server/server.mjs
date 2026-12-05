@@ -324,6 +324,9 @@ export async function createApp({ home, agentRoot = null, publicDir = resolve('p
         return;
       }
     }
+    const updateInbound = (status, taskId = null, error = null) => {
+      if (message?.messageId) store.updateInboundMessage?.({ conversationId: message.chatId, messageId: message.messageId, status, taskId, error });
+    };
 
     const actorId = `whatsapp:${senderNumber || message.senderJid}`;
     const senderName = message?.meta?.pushName || (senderNumber ? `+${senderNumber}` : String(message.senderJid));
@@ -367,6 +370,9 @@ export async function createApp({ home, agentRoot = null, publicDir = resolve('p
       senderRole: auth.role,
       role: 'user',
       content: transcriptContent,
+      messageType: message?.meta?.mediaKind || (message?.text ? 'text' : 'other'),
+      metadata: { rawType: message?.rawType || 'notify', quotedMessageId: message?.meta?.quotedMessageId || null },
+      attachments: message?.meta?.attachments || [],
       messageId: message.messageId
     });
     store.setChatPriority?.(message.chatId, { lastMessageAt: new Date().toISOString(), incrementUnread: true });
@@ -375,11 +381,13 @@ export async function createApp({ home, agentRoot = null, publicDir = resolve('p
       if (!hasProviderCredential(settings)) {
         appLogger.warn('MODEL', 'Model provider API key missing — message not screened', { provider: settings.provider });
         store.diagnostic({ level: 'warn', code: 'PROVIDER_NOT_CONFIGURED', summary: 'No model provider API key is configured; inbound WhatsApp message was not processed.', correlationId: message?.messageId });
+        updateInbound('retryable', null, 'Model provider API key is not configured.');
         return;
       }
       if (settings.provider === 'custom' && !settings.endpoint) {
         appLogger.warn('MODEL', 'Custom provider endpoint missing — message not screened');
         store.diagnostic({ level: 'warn', code: 'PROVIDER_ENDPOINT_NOT_CONFIGURED', summary: 'Custom provider endpoint is missing; inbound WhatsApp message was not processed.', correlationId: message?.messageId });
+        updateInbound('retryable', null, 'Custom model provider endpoint is not configured.');
         return;
       }
     }
@@ -416,9 +424,10 @@ export async function createApp({ home, agentRoot = null, publicDir = resolve('p
     } catch (error) {
       appLogger.warn('ROUTE', 'Model screening failed', { chat: message.chatId, code: error.code || 'WHATSAPP_SCREENING_FAILED', error: error.message });
       store.diagnostic({ level: 'warn', code: error.code || 'WHATSAPP_SCREENING_FAILED', summary: 'The inbound WhatsApp message could not be screened by the model; no reply was sent.', correlationId: message?.messageId, details: { retryable: Boolean(error.retryable) } });
+      updateInbound(error.retryable ? 'retryable' : 'ignored', null, error.message);
       return;
     }
-    if (!selection?.engage) return;
+    if (!selection?.engage) { updateInbound('ignored'); return; }
 
     const quietAction = Boolean(selection.actionIntent?.quietAction);
     const allowOwnerPolicyChange = Boolean(auth.isOwner && selection.actionIntent?.reason === 'owner_chat_policy_instruction');
@@ -432,6 +441,7 @@ export async function createApp({ home, agentRoot = null, publicDir = resolve('p
     if (!quietAction && !allowOwnerPolicyChange && !allowAcceptedInbound && !taskDestination.allowed) {
       appLogger.route('Withheld task because current group policy denied the destination before typing started', { chat: message.chatId, reason: taskDestination.reason });
       store.diagnostic({ level: 'warn', code: 'WHATSAPP_REPLY_WITHHELD', summary: `The task was stopped because the current owner group policy denied this destination (${taskDestination.reason}).`, correlationId: message?.messageId, details: { reason: taskDestination.reason, chat: message.chatId } });
+      updateInbound('ignored', null, `Destination denied: ${taskDestination.reason}`);
       return;
     }
     if (!quietAction) {
@@ -566,7 +576,7 @@ export async function createApp({ home, agentRoot = null, publicDir = resolve('p
           return progressRes;
         }
       });
-      store.updateInboundMessage?.({ conversationId: message.chatId, messageId: message.messageId, status: 'task_created', taskId: task.id });
+      updateInbound('task_created', task.id);
       const runPromise = agent.running.get(task.id);
       if (runPromise) await runPromise.catch(() => {});
       const current = store.getTask(task.id);
@@ -575,6 +585,7 @@ export async function createApp({ home, agentRoot = null, publicDir = resolve('p
           if (!quietAction) {
             try { await selectedAdapter.sendTyping?.(message.chatId, 'paused'); } catch {}
           }
+          updateInbound('completed', task.id);
           selector.noteProcessedMessage(message.messageId);
           return;
         }
@@ -665,7 +676,7 @@ export async function createApp({ home, agentRoot = null, publicDir = resolve('p
         }
           selector.noteReplySent(message.chatId);
           selector.noteProcessedMessage(message.messageId);
-          store.updateInboundMessage?.({ conversationId: message.chatId, messageId: message.messageId, status: deliveryFailed ? 'retryable' : 'completed', taskId: task.id, error: deliveryFailed ? 'One or more outbound replies were not delivered.' : null });
+          updateInbound(deliveryFailed ? 'retryable' : 'completed', task.id, deliveryFailed ? 'One or more outbound replies were not delivered.' : null);
           return;
       }
       if (current?.status === 'failed') {
@@ -684,7 +695,7 @@ export async function createApp({ home, agentRoot = null, publicDir = resolve('p
           allowOwnerPolicyChange,
           allowAcceptedInbound
         });
-        store.updateInboundMessage?.({ conversationId: message.chatId, messageId: message.messageId, status: failureRes?.ok ? 'completed' : 'retryable', taskId: task.id, error: failureRes?.ok ? null : 'Failure reply was not delivered.' });
+        updateInbound(failureRes?.ok ? 'completed' : 'retryable', task.id, failureRes?.ok ? null : 'Failure reply was not delivered.');
       }
     } finally {
       if (typingKeepalive) clearInterval(typingKeepalive);
@@ -716,6 +727,7 @@ export async function createApp({ home, agentRoot = null, publicDir = resolve('p
         activeInboundCount += 1;
         let work;
         work = Promise.resolve().then(() => processInbound(message)).catch(error => {
+          if (message?.messageId) store.updateInboundMessage?.({ conversationId: message.chatId, messageId: message.messageId, status: 'retryable', error: error?.message || 'Unexpected inbound processing failure.' });
           if (!shuttingDown) {
             store.diagnostic({ level: 'error', code: error?.code || 'WHATSAPP_INBOUND_FAILED', summary: 'Unexpected error handling inbound WhatsApp message.', correlationId: message?.messageId });
           }

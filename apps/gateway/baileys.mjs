@@ -4,7 +4,7 @@ import https from 'node:https';
 import { mkdir, chmod, rm, readFile, writeFile, stat, readdir } from 'node:fs/promises';
 import { basename, extname, resolve, join } from 'node:path';
 import { randomUUID } from 'node:crypto';
-import makeWASocket, { DisconnectReason, useMultiFileAuthState, downloadMediaMessage } from 'plogme';
+import makeWASocket, { DisconnectReason, useMultiFileAuthState, downloadMediaMessage, fetchLatestBaileysVersion } from 'plogme';
 import {
   GATEWAY_CONVENIENCE_OPERATIONS,
   SAFE_BAILEYS_SOCKET_METHODS,
@@ -175,6 +175,10 @@ function extractMediaKind(content) {
   if (content.videoMessage) return 'video';
   if (content.audioMessage) return 'audio';
   if (content.documentMessage) return 'document';
+  if (content.locationMessage || content.liveLocationMessage) return 'location';
+  if (content.contactMessage || content.contactsArrayMessage) return 'contact';
+  if (content.reactionMessage) return 'reaction';
+  if (content.pollCreationMessage || content.pollUpdateMessage) return 'poll';
   return null;
 }
 function messageText(message) {
@@ -184,6 +188,11 @@ function messageText(message) {
     || content?.imageMessage?.caption
     || content?.videoMessage?.caption
     || content?.documentMessage?.caption
+    || content?.contactMessage?.displayName
+    || content?.contactsArrayMessage?.contacts?.map(item => item?.displayName || item?.vcard).filter(Boolean).join(', ')
+    || content?.reactionMessage?.text
+    || content?.pollCreationMessage?.name
+    || (content?.locationMessage ? `[location: ${content.locationMessage.degreesLatitude}, ${content.locationMessage.degreesLongitude}]` : '')
     || content?.buttonsResponseMessage?.selectedDisplayText
     || content?.listResponseMessage?.title
     || content?.templateButtonReplyMessage?.selectedDisplayText
@@ -265,8 +274,8 @@ function sanitizeSocketResult(value, seen = new WeakSet()) {
 }
 
 export class BaileysAdapter {
-  constructor({ home, onMessage = null, onState = null, logger = undefined, appLogger = null, socketFactory = makeWASocket, authStateLoader = useMultiFileAuthState, mediaDownloader = undefined, antiBan = undefined } = {}) {
-    this.kind = 'baileys'; this.liveIntegration = true; this.home = resolve(home); this.authDir = resolve(this.home, 'auth', 'baileys'); this.mediaDir = resolve(this.home, 'media', 'inbound'); this.onMessage = onMessage; this.onState = onState; this.appLogger = appLogger; this.logger = createSafeLogger(logger || appLogger?.asBaileysLogger?.()); this.socketFactory = socketFactory; this.authStateLoader = authStateLoader; this.customMediaDownloader = typeof mediaDownloader === 'function' ? mediaDownloader : null; this.mediaDownloader = this.customMediaDownloader || downloadMediaMessage; this.sock = null; this.authState = null; this.saveCreds = null; this.pendingCredSaves = new Set(); this.status = 'unpaired'; this.lastErrorCode = null; this.pendingPairing = null; this.connecting = null; this.reconnectTimer = null; this.reconnectAttempt = 0; this.pairingRetries = 0; this.preferIPv4 = process.env.EMMA_WA_FORCE_IPV4 === '1' || process.env.EMMA_WA_FORCE_IPV4 === 'true'; this.lidToPhone = new Map(); this.phoneToLid = new Map(); this.jidNames = new Map(); this.groupParticipants = new Map(); this.groupMetadataCache = new Map(); this.recentMessages = new Map(); this.sentMessageIds = new Set(); this.readMessageIds = new Set(); this.connectionWaiters = new Set(); this.stopped = false;
+  constructor({ home, onMessage = null, onState = null, logger = undefined, appLogger = null, socketFactory = makeWASocket, authStateLoader = useMultiFileAuthState, mediaDownloader = undefined, versionFetcher = fetchLatestBaileysVersion, antiBan = undefined } = {}) {
+    this.kind = 'baileys'; this.liveIntegration = true; this.home = resolve(home); this.authDir = resolve(this.home, 'auth', 'baileys'); this.mediaDir = resolve(this.home, 'media', 'inbound'); this.onMessage = onMessage; this.onState = onState; this.appLogger = appLogger; this.logger = createSafeLogger(logger || appLogger?.asBaileysLogger?.()); this.socketFactory = socketFactory; this.versionFetcher = versionFetcher; this.waVersion = null; this.authStateLoader = authStateLoader; this.customMediaDownloader = typeof mediaDownloader === 'function' ? mediaDownloader : null; this.mediaDownloader = this.customMediaDownloader || downloadMediaMessage; this.sock = null; this.authState = null; this.saveCreds = null; this.pendingCredSaves = new Set(); this.status = 'unpaired'; this.lastErrorCode = null; this.pendingPairing = null; this.connecting = null; this.reconnectTimer = null; this.reconnectAttempt = 0; this.pairingRetries = 0; this.preferIPv4 = process.env.EMMA_WA_FORCE_IPV4 === '1' || process.env.EMMA_WA_FORCE_IPV4 === 'true'; this.lidToPhone = new Map(); this.phoneToLid = new Map(); this.jidNames = new Map(); this.groupParticipants = new Map(); this.groupMetadataCache = new Map(); this.recentMessages = new Map(); this.sentMessageIds = new Set(); this.readMessageIds = new Set(); this.connectionWaiters = new Set(); this.stopped = false;
     this.antiBan = antiBan instanceof WhatsAppAntiBanRegulator
       ? antiBan
       : new WhatsAppAntiBanRegulator({ logger: appLogger, ...(antiBan && typeof antiBan === 'object' ? antiBan : {}) });
@@ -365,6 +374,20 @@ export class BaileysAdapter {
   async initialize() {
     await mkdir(this.authDir, { recursive: true, mode: 0o700 }); await chmod(this.authDir, 0o700).catch(() => {});
     const auth = await this.authStateLoader(this.authDir); this.authState = auth.state; this.saveCreds = auth.saveCreds;
+    if (this.socketFactory === makeWASocket && this.versionFetcher && process.env.EMMA_WA_UPDATE_ON_BOOT !== '0') {
+      try {
+        const latest = await Promise.race([
+          Promise.resolve().then(() => this.versionFetcher()),
+          new Promise((_, reject) => setTimeout(() => reject(Object.assign(new Error('Baileys version check timed out.'), { code: 'BAILEYS_VERSION_CHECK_TIMEOUT' })), 8_000))
+        ]);
+        if (Array.isArray(latest?.version) && latest.version.length >= 3) {
+          this.waVersion = latest.version;
+          this.appLogger?.gateway?.('Baileys protocol version refreshed on boot', { version: latest.version.join('.') });
+        }
+      } catch (error) {
+        this.logger?.warn?.({ errorCode: error?.code || 'BAILEYS_VERSION_CHECK_FAILED' }, 'Baileys latest-version check failed; using the pinned compatibility default');
+      }
+    }
     if (this.authState.creds.registered) await this.connect(); else this.status = 'unpaired'; this.onState?.(this.state());
     return this.state();
   }
@@ -658,6 +681,7 @@ export class BaileysAdapter {
       }
       const socketConfig = {
         auth: this.authState,
+        ...(this.waVersion ? { version: this.waVersion } : {}),
         markOnlineOnConnect: false,
         syncFullHistory: false,
         printQRInTerminal: false,
@@ -966,7 +990,9 @@ export class BaileysAdapter {
         });
       }
       const fileName = unwrapped?.documentMessage?.fileName || '';
-      const downloadedAttachment = mediaKind ? await this.extractInboundAttachment(message, unwrapped, mediaKind) : null;
+      const downloadedAttachment = ['image', 'sticker', 'video', 'audio', 'document'].includes(mediaKind)
+        ? await this.extractInboundAttachment(message, unwrapped, mediaKind)
+        : null;
       const attachments = downloadedAttachment ? [downloadedAttachment] : [];
       const payload = { messageId: message.key.id || randomUUID(), chatId: jid, senderJid, text, timestamp: message.messageTimestamp || Math.floor(Date.now() / 1000), rawType: type };
       Object.defineProperty(payload, 'meta', {
