@@ -167,6 +167,8 @@ test('chat access API allows configuring DM, group, and non-owner tool policies 
       dmPolicy: 'allowlist',
       groupPolicy: 'allowlist',
       nonOwnerTools: 'full',
+      groupTagging: { mode: 'allowlist', numbers: ['+15558880000'] },
+      chatOverrides: { '120363025246125486@g.us': { groupReadMode: 'tagged_only', groupTagging: { mode: 'allowlist', numbers: ['+15557770000'] } } },
       directNumbers: ['+15557654321'],
       blockedNumbers: ['15550001111'],
       groupJids: ['120363025246125486@g.us'],
@@ -176,6 +178,8 @@ test('chat access API allows configuring DM, group, and non-owner tool policies 
   assert.equal(updated.status, 200);
   const saved = await updated.json();
   assert.equal(saved.dmPolicy, 'allowlist');
+  assert.deepEqual(saved.groupTagging, { mode: 'allowlist', numbers: ['15558880000'] });
+  assert.deepEqual(saved.chatOverrides['120363025246125486@g.us'], { groupReadMode: 'tagged_only', groupTagging: { mode: 'allowlist', numbers: ['15557770000'] } });
   assert.equal(saved.groupReadMode, 'tagged_only', "updating other access fields must not reset the owner's reply-only-when-tagged choice");
   assert.deepEqual(saved.directNumbers, ['15557654321']);
   assert.deepEqual(saved.groupJids, ['120363025246125486@g.us']);

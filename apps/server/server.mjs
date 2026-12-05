@@ -825,7 +825,7 @@ export async function createApp({ home, agentRoot = null, publicDir = resolve('p
         const submittedPolicy = await bodyJson(req);
         const nextPolicy = validateChatAccess({ ...chatAccessPolicy(store), ...submittedPolicy });
         store.setSetting('whatsapp.chatAccess', nextPolicy);
-        store.audit({ action: 'whatsapp.chatAccess.update', correlationId, details: { dmPolicy: nextPolicy.dmPolicy, groupPolicy: nextPolicy.groupPolicy, nonOwnerTools: nextPolicy.nonOwnerTools } });
+        store.audit({ action: 'whatsapp.chatAccess.update', correlationId, details: { dmPolicy: nextPolicy.dmPolicy, groupPolicy: nextPolicy.groupPolicy, groupReadMode: nextPolicy.groupReadMode, groupTaggerMode: nextPolicy.groupTagging.mode, groupTaggerNumberCount: nextPolicy.groupTagging.numbers.length, nonOwnerTools: nextPolicy.nonOwnerTools } });
         return send(res, 200, { ...nextPolicy, saved: true });
       }
       if (isApi && req.method === 'GET' && url.pathname === '/api/whatsapp/sessions') {

@@ -85,6 +85,7 @@ export const DEFAULT_CHAT_ACCESS = Object.freeze({
   dmPolicy: 'all',
   groupPolicy: 'all',
   groupReadMode: 'adaptive',
+  groupTagging: { mode: 'anyone', numbers: [] },
   directNumbers: [],
   blockedNumbers: [],
   groupJids: [],
@@ -97,6 +98,7 @@ export const DEFAULT_CHAT_ACCESS = Object.freeze({
 const DM_POLICIES = new Set(['all', 'allowlist', 'owners_only']);
 const GROUP_POLICIES = new Set(['all', 'allowlist', 'disabled']);
 const GROUP_READ_MODES = new Set(['adaptive', 'random', 'tagged_only', 'continuous']);
+const GROUP_TAGGER_MODES = new Set(['anyone', 'owners_only', 'allowlist']);
 const NON_OWNER_TOOLS = new Set(['chat', 'full']);
 
 function normalizePhoneList(input, fieldName) {
@@ -155,12 +157,20 @@ function validateChatOverrides(input) {
     const jid = normalizePolicyChatId(rawJid);
     if (!jid || !jid.endsWith('@g.us')) throw new TypeError('Per-chat setting keys must be WhatsApp group JIDs.');
     if (!rawOverride || typeof rawOverride !== 'object' || Array.isArray(rawOverride)) throw new TypeError(`Invalid per-chat settings for ${jid}.`);
-    for (const key of Object.keys(rawOverride)) if (key !== 'groupReadMode') throw new TypeError(`Unsupported per-chat setting: ${key}`);
+    for (const key of Object.keys(rawOverride)) if (!['groupReadMode', 'groupTagging'].includes(key)) throw new TypeError(`Unsupported per-chat setting: ${key}`);
     const groupReadMode = rawOverride.groupReadMode;
     if (groupReadMode !== undefined && !GROUP_READ_MODES.has(groupReadMode)) throw new TypeError('Per-chat groupReadMode must be adaptive, random, tagged_only, or continuous.');
-    if (groupReadMode) out[jid] = { groupReadMode };
+    const groupTagging = rawOverride.groupTagging === undefined ? undefined : validateGroupTagging(rawOverride.groupTagging, 'Per-chat groupTagging');
+    if (groupReadMode || groupTagging) out[jid] = { ...(groupReadMode ? { groupReadMode } : {}), ...(groupTagging ? { groupTagging } : {}) };
   }
   return out;
+}
+
+function validateGroupTagging(input, label = 'groupTagging') {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) throw new TypeError(`${label} must be an object.`);
+  const mode = input.mode ?? 'anyone';
+  if (!GROUP_TAGGER_MODES.has(mode)) throw new TypeError(`${label}.mode must be anyone, owners_only, or allowlist.`);
+  return { mode, numbers: normalizePhoneList(input.numbers, `${label}.numbers`) };
 }
 
 function validateCustomPolicies(input) {
@@ -187,6 +197,7 @@ export function policyForConversation(input, conversationId) {
   return {
     ...policy,
     groupReadMode: (jid && policy.chatOverrides[jid]?.groupReadMode) || policy.groupReadMode,
+    groupTagging: (jid && policy.chatOverrides[jid]?.groupTagging) || policy.groupTagging,
     chatOverrides: {},
     customPolicies: {
       global: policy.customPolicies.global,
@@ -200,6 +211,7 @@ export function validateChatAccess(input = {}) {
   const dmPolicy = input.dmPolicy ?? DEFAULT_CHAT_ACCESS.dmPolicy;
   const groupPolicy = input.groupPolicy ?? DEFAULT_CHAT_ACCESS.groupPolicy;
   const groupReadMode = input.groupReadMode ?? DEFAULT_CHAT_ACCESS.groupReadMode;
+  const groupTagging = validateGroupTagging(input.groupTagging ?? DEFAULT_CHAT_ACCESS.groupTagging);
   const nonOwnerTools = input.nonOwnerTools ?? DEFAULT_CHAT_ACCESS.nonOwnerTools;
   if (!DM_POLICIES.has(dmPolicy)) throw new TypeError('dmPolicy must be all, allowlist, or owners_only.');
   if (!GROUP_POLICIES.has(groupPolicy)) throw new TypeError('groupPolicy must be all, allowlist, or disabled.');
@@ -209,6 +221,7 @@ export function validateChatAccess(input = {}) {
     dmPolicy,
     groupPolicy,
     groupReadMode,
+    groupTagging,
     directNumbers: normalizePhoneList(input.directNumbers, 'directNumbers'),
     blockedNumbers: normalizePhoneList(input.blockedNumbers, 'blockedNumbers'),
     groupJids: normalizeGroupList(input.groupJids, 'groupJids'),

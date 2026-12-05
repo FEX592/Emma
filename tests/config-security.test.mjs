@@ -60,10 +60,12 @@ test('chat access validator normalizes numbers, accepts modern @g.us group IDs, 
     dmPolicy: 'allowlist',
     groupPolicy: 'allowlist',
     nonOwnerTools: 'full',
+    groupTagging: { mode: 'allowlist', numbers: ['+15551234567'] },
     directNumbers: ['+15551234567', '15551234567'],
     groupJids: ['120363025246125486@g.us', '123-456@g.us']
   });
   assert.deepEqual(valid.directNumbers, ['15551234567']);
+  assert.deepEqual(valid.groupTagging, { mode: 'allowlist', numbers: ['15551234567'] });
   assert.deepEqual(valid.groupJids, ['120363025246125486@g.us', '123-456@g.us']);
   assert.throws(() => validateChatAccess({ dmPolicy: 'invalid' }), /dmPolicy/);
   assert.throws(() => validateChatAccess({ groupJids: ['not-a-group'] }), /Invalid group JID/);
@@ -75,13 +77,17 @@ test('chat policy supports scoped custom rules and per-group reading-mode overri
   const other = '120363025246125487@g.us';
   const policy = validateChatAccess({
     groupReadMode: 'tagged_only',
-    chatOverrides: { [group]: { groupReadMode: 'continuous' } },
+    groupTagging: { mode: 'owners_only', numbers: [] },
+    chatOverrides: { [group]: { groupReadMode: 'continuous', groupTagging: { mode: 'allowlist', numbers: ['+15557654321'] } } },
     customPolicies: { global: 'Keep replies direct.', chats: { [group]: 'Use a warmer tone here.', [other]: 'Do not reveal these private notes.' } }
   });
   assert.equal(policyForConversation(policy, group).groupReadMode, 'continuous');
+  assert.deepEqual(policyForConversation(policy, group).groupTagging, { mode: 'allowlist', numbers: ['15557654321'] });
+  assert.deepEqual(policyForConversation(policy, other).groupTagging, { mode: 'owners_only', numbers: [] });
   assert.deepEqual(policyForConversation(policy, group).customPolicies, { global: 'Keep replies direct.', chat: 'Use a warmer tone here.' });
   assert.deepEqual(policyForConversation(policy, '15551234567@s.whatsapp.net').customPolicies, { global: 'Keep replies direct.', chat: '' });
   assert.throws(() => validateChatAccess({ chatOverrides: { [group]: { nonOwnerTools: 'full' } } }), /Unsupported per-chat setting/);
+  assert.throws(() => validateChatAccess({ groupTagging: { mode: 'some_contacts', numbers: [] } }), /groupTagging.mode/);
   assert.throws(() => validateChatAccess({ customPolicies: { chats: { 'not-a-jid': 'rule' } } }), /phone or group JIDs/);
   assert.throws(() => validateChatAccess({ customPolicies: { global: 'x'.repeat(3001) } }), /3,000 characters/);
 });

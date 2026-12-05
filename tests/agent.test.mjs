@@ -536,6 +536,8 @@ test('manage_chat_access tool is owner-only and persists chat access rules', asy
   await assert.rejects(executeTool('manage_chat_access', { action: 'mute_group', target: '120363025246125486@g.us' }, nonOwner), { code: 'ACCESS_DENIED' });
   await executeTool('manage_chat_access', { action: 'set_policy', dmPolicy: 'allowlist', nonOwnerTools: 'full' }, owner);
   await executeTool('manage_chat_access', { action: 'set_policy', groupReadMode: 'tagged_only' }, owner);
+  await assert.rejects(executeTool('manage_chat_access', { action: 'set_policy', groupTaggerMode: 'allowlist', groupTaggerNumbers: ['+15558880000'] }, nonOwner), { code: 'ACCESS_DENIED' });
+  await executeTool('manage_chat_access', { action: 'set_policy', groupTaggerMode: 'allowlist', groupTaggerNumbers: ['+15558880000'] }, owner);
   await assert.rejects(executeTool('manage_chat_access', { action: 'set_policy', groupReadMode: 'adaptive' }, nonOwner), { code: 'ACCESS_DENIED' });
   await assert.rejects(executeTool('whatsapp_operation', { operation: 'set_reading_priority', jid: '120363025246125486@g.us', priority: 'normal' }, nonOwner), { code: 'ACCESS_DENIED' });
   await executeTool('manage_chat_access', { action: 'allow_contact', target: '+15552223333' }, owner);
@@ -544,15 +546,16 @@ test('manage_chat_access tool is owner-only and persists chat access rules', asy
   await executeTool('manage_chat_access', { action: 'set_custom_policy', scope: 'global', text: 'Keep messages concise.' }, owner);
   const groupOwner = { ...owner, taskId: 'a-policy', conversationId: '120363025246125486@g.us' };
   await executeTool('manage_chat_access', { action: 'set_custom_policy', scope: 'chat', text: 'Use a warmer tone in this group.' }, groupOwner);
-  await executeTool('manage_chat_access', { action: 'set_chat_policy', groupReadMode: 'continuous' }, groupOwner);
+  await executeTool('manage_chat_access', { action: 'set_chat_policy', groupReadMode: 'continuous', groupTaggerMode: 'allowlist', groupTaggerNumbers: ['+15557770000'] }, groupOwner);
   const policy = store.getSetting('whatsapp.chatAccess');
   assert.equal(policy.dmPolicy, 'allowlist');
   assert.equal(policy.groupReadMode, 'tagged_only');
   assert.equal(policy.nonOwnerTools, 'full');
   assert.deepEqual(policy.directNumbers, ['15552223333']);
+  assert.deepEqual(policy.groupTagging, { mode: 'allowlist', numbers: ['15558880000'] });
   assert.deepEqual(policy.blockedGroupJids, ['120363025246125486@g.us']);
   assert.deepEqual(policy.customPolicies, { global: 'Keep messages concise.', chats: { '120363025246125486@g.us': 'Use a warmer tone in this group.' } });
-  assert.deepEqual(policy.chatOverrides, { '120363025246125486@g.us': { groupReadMode: 'continuous' } });
+  assert.deepEqual(policy.chatOverrides, { '120363025246125486@g.us': { groupReadMode: 'continuous', groupTagging: { mode: 'allowlist', numbers: ['15557770000'] } } });
   await executeTool('manage_chat_access', { action: 'clear_custom_policy', scope: 'chat' }, groupOwner);
   assert.deepEqual(store.getSetting('whatsapp.chatAccess').customPolicies.chats, {});
 

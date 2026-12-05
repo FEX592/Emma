@@ -14,14 +14,14 @@ export function isGroupJid(jid) {
 
 export function isAccessPolicyRequest(text) {
   const value = String(text || '');
-  return /\b(?:private|allow|enable|add|remove|block|disable|grant|revoke|restrict|authorize|authorized|permission|permitted|access|manage|let|talk|text|chat|reply|respond|join|mute|unmute|turn\s+on|switch\s+to|set\s+up)\b/i.test(value)
+  return /\b(?:private|allow|enable|add|remove|block|disable|grant|revoke|restrict|authorize|authorized|permission|permitted|access|manage|let|talk|text|chat|reply|respond|join|mute|unmute|tag|tagged|tagging|trigger|triggers|turn\s+on|switch\s+to|set\s+up)\b/i.test(value)
     && /\b(?:group|groups|gc|number|contact|people|person|dm|dms|privacy|private|tools|everyone)\b/i.test(value);
 }
 
 export function isOwnerChatPolicyInstruction(text) {
   const value = String(text || '').trim();
   if (!value || value.length > 2000) return false;
-  const interaction = String.raw`(?:chat|talk|message|reply|respond|contact|dm|join)`;
+  const interaction = String.raw`(?:chat|talk|message|reply|respond|contact|dm|join|tag|tagged|trigger|triggers)`;
   const target = String.raw`(?:group|groups|group\s+chat|groupchat|gc|chat|chats|dm|dms|contact|contacts|person|people|number|everyone|anyone|here|there|this|that|@[\w.-]+|\+?\d{8,15})`;
   const givesDirection = new RegExp(String.raw`\b(?:from\s+now\s+on|going\s+forward|please|i\s+want\s+you\s+to|you\s+can|you\s+may|you\s+should|you\s+must|only|exclusively|never|don't|do\s+not|stop|avoid)\b[\s\S]{0,120}\b${interaction}\b`, 'i');
   const changesAccess = new RegExp(String.raw`\b(?:allow|permit|whitelist|block|ban|unblock|mute|unmute|restrict|limit|enable|disable|grant|revoke|authorize|permission|permitted)\b[\s\S]{0,100}\b${target}\b`, 'i');
@@ -205,9 +205,12 @@ export class ChatSelector {
       return { engage: false, allowed: true, isGroup, auth, reason: 'provider_not_configured' };
     }
 
-    const isTagged = isGroup
-      ? isDirectGroupTag({ message, text: message?.text || '', isOwner: auth.isOwner })
-      : false;
+    const rawIsTagged = isGroup && isDirectGroupTag({ message, text: message?.text || '', isOwner: auth.isOwner });
+    const taggerPolicy = chatSettings.groupTagging || { mode: 'anyone', numbers: [] };
+    const canTriggerByTag = auth.isOwner
+      || taggerPolicy.mode === 'anyone'
+      || (taggerPolicy.mode === 'allowlist' && taggerPolicy.numbers.includes(senderNumber));
+    const isTagged = rawIsTagged && canTriggerByTag;
     const priority = !isGroup
       ? 'direct_dm'
       : isTagged

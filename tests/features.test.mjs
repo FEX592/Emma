@@ -8,10 +8,16 @@ import { PassThrough } from 'node:stream';
 import { formatPrettyLog, createLogger, installSignalLogFilter } from '../apps/server/lib/logger.mjs';
 import { Store } from '../apps/server/lib/store.mjs';
 import { DEFAULT_CHAT_ACCESS } from '../apps/server/lib/settings.mjs';
-import { ChatSelector } from '../apps/agent/chat-selector.mjs';
+import { ChatSelector, isAccessPolicyRequest, isOwnerChatPolicyInstruction } from '../apps/agent/chat-selector.mjs';
 import { BaileysAdapter } from '../apps/gateway/baileys.mjs';
 import { AgentRuntime, OpenAIProvider, validateProposal, executeTool } from '../apps/agent/engine.mjs';
 import { createApp } from '../apps/server/server.mjs';
+
+test('owner-defined group tagger allowlists are recognized as access-policy changes', () => {
+  const instruction = 'Only owners and +15557770000 can trigger EMMA by tag in this group.';
+  assert.equal(isOwnerChatPolicyInstruction(instruction), true);
+  assert.equal(isAccessPolicyRequest(instruction), true);
+});
 
 test('pretty logger formats colored ASCII tree, redacts secrets, and suppresses raw SessionEntry noise', () => {
   const formatted = formatPrettyLog({
@@ -145,6 +151,43 @@ test('ChatSelector defaults to adaptive screening and model triage cannot rewrit
   assert.equal(screened[0].chatSettings.groupReadMode, 'continuous');
   assert.deepEqual(screened[0].chatSettings.customPolicies, { global: 'Keep it concise.', chat: 'Use a warmer tone here.' });
   assert.equal(store.searchMemory('15557654321', 'latency', { conversationId: group, scope: 'chat' }).length, 1);
+
+  const tagSelector = new ChatSelector({ store });
+  const tagPolicy = {
+    ...DEFAULT_CHAT_ACCESS,
+    groupReadMode: 'tagged_only',
+    groupTagging: { mode: 'allowlist', numbers: ['15557654321'] }
+  };
+  const taggedMessage = (id, number) => ({
+    messageId: id,
+    chatId: group,
+    senderJid: `${number}@s.whatsapp.net`,
+    text: '@EMMA help',
+    meta: { mentionedSelf: true }
+  });
+  const excludedTag = await tagSelector.select({
+    message: taggedMessage('unauthorized-tag', '15559999999'),
+    transcriptContent: '@EMMA help', senderNumber: '15559999999', senderName: 'Other',
+    ownerNumbers: ['15551234567'], policy: tagPolicy, agent, store
+  });
+  assert.equal(excludedTag.engage, false);
+  assert.equal(excludedTag.reason, 'ambient_tagged_only');
+  assert.equal(screened.length, 1, 'an unauthorized tag must not reach model screening in tagged_only mode');
+
+  const allowedTag = await tagSelector.select({
+    message: taggedMessage('allowed-tag', '15557654321'),
+    transcriptContent: '@EMMA help', senderNumber: '15557654321', senderName: 'Sam',
+    ownerNumbers: ['15551234567'], policy: tagPolicy, agent, store
+  });
+  assert.equal(allowedTag.isTagged, true);
+  assert.equal(allowedTag.priority, 'tagged_group');
+
+  const ownerTag = await tagSelector.select({
+    message: taggedMessage('owner-tag', '15551234567'),
+    transcriptContent: '@EMMA help', senderNumber: '15551234567', senderName: 'Owner',
+    ownerNumbers: ['15551234567'], policy: { ...tagPolicy, groupTagging: { mode: 'owners_only', numbers: [] } }, agent, store
+  });
+  assert.equal(ownerTag.isTagged, true, 'configured owners always remain allowed even when not in the custom list');
 });
 
 test('BaileysAdapter downloads inbound attachments to EMMA_HOME and supports quoted replies with explicit @mentions', async t => {
