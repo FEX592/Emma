@@ -13,8 +13,8 @@ This file is the authoritative inventory of EMMA's supported tools and WhatsApp/
 
 | Actor Role | Policy (`nonOwnerTools`) | Available Tools |
 |---|---|---|
-| `owner` / `local-owner` | any | All 15 tools (`STANDARD_AGENT_TOOLS` + owner-only management tools) |
-| `participant` / non-owner | `full` | 12 tools (`STANDARD_AGENT_TOOLS`, excluding owner-only management tools) |
+| `owner` / `local-owner` | any | All 16 tools (`STANDARD_AGENT_TOOLS` + owner-only management tools) |
+| `participant` / non-owner | `full` | 13 tools (`STANDARD_AGENT_TOOLS`, excluding owner-only management tools) |
 | `participant` / non-owner | `chat` (default) | 4 memory tools (`save_memory`, `search_memory`, `delete_memory`, `search_episodes`) |
 
 ---
@@ -63,9 +63,9 @@ This file is the authoritative inventory of EMMA's supported tools and WhatsApp/
 
 ### 6. Live WhatsApp Gateway (`whatsapp_operation`)
 - **`whatsapp_operation`** — Dispatched through EMMA's strict capability guard (`apps/agent/engine.mjs` + `apps/gateway/baileys.mjs`).
-  - Core arguments: `{ operation: string (required — must be in the verified allowlists below), jid?: string, query?: string, limit?: integer (1–50), text?: string, mediaType?: "image"|"video"|"audio"|"document"|"sticker", path?: string, caption?: string, filename?: string, mimetype?: string, ptt?: boolean, gifPlayback?: boolean, asDocument?: boolean, mentions?: string[], messageId?: string, messageIds?: string[], quotedMessageId?: string, priority?: "high"|"normal"|"low"|"muted", reason?: string, emoji?: string, fromMe?: boolean, participant?: string, groupAction?: "subject"|"description"|"setting"|"invite_code"|"revoke_invite"|"leave"|"ephemeral", subject?: string, description?: string, setting?: "announcement"|"not_announcement"|"locked"|"unlocked", duration?: integer (>=0), question?: string, options?: string[], selectableCount?: integer (>=1), latitude?: number, longitude?: number, name?: string, address?: string, state?: "available"|"unavailable"|"composing"|"recording"|"paused", numbers?: string[], participantAction?: "add"|"remove"|"promote"|"demote", socketArgs?: string[] }`
+  - Core arguments: `{ operation: string (required — must be in the verified allowlists below), jid?: string, query?: string, limit?: integer (1–50), text?: string, mediaType?: "image"|"video"|"audio"|"document"|"sticker", kind?: "image"|"video"|"audio"|"document"|"sticker", mediaId?: string, path?: string, caption?: string, filename?: string, mimetype?: string, ptt?: boolean, gifPlayback?: boolean, asDocument?: boolean, mentions?: string[], messageId?: string, messageIds?: string[], quotedMessageId?: string, priority?: "high"|"normal"|"low"|"muted", reason?: string, emoji?: string, fromMe?: boolean, participant?: string, groupAction?: "subject"|"description"|"setting"|"invite_code"|"revoke_invite"|"leave"|"ephemeral", subject?: string, description?: string, setting?: "announcement"|"not_announcement"|"locked"|"unlocked", duration?: integer (>=0), question?: string, options?: string[], selectableCount?: integer (>=1), latitude?: number, longitude?: number, name?: string, address?: string, state?: "available"|"unavailable"|"composing"|"recording"|"paused", numbers?: string[], participantAction?: "add"|"remove"|"promote"|"demote", socketArgs?: string[] }`
 
-#### Verified Store & Gateway Convenience Operations (23 total)
+#### Verified Store & Gateway Convenience Operations (25 total)
 - **Capability inspection**:
   - `discover` — Lists all currently supported & live-callable operations for the paired socket.
 - **Messaging & targeted replies**:
@@ -78,6 +78,9 @@ This file is the authoritative inventory of EMMA's supported tools and WhatsApp/
   - `send_poll` — Send a poll (`question`, `options` with >=2 items, optional `selectableCount`).
   - `send_location` — Send GPS coordinates (`latitude`, `longitude`, optional `name`, `address`).
   - `send_presence` — Update presence (`state`: `"available"|"unavailable"|"composing"|"recording"|"paused"`).
+- **Inbound media pulling (SQLite media index & gateway cache)**:
+  - `list_media` — List recently received inbound attachments (`jid`, `kind`, `query`, `limit`) without manually hunting through folders.
+  - `pull_media` — Pull a specific or latest inbound attachment by `mediaId`, `messageId` (`"quoted"` for the quoted reply's attachment, `"current"` for trigger, or omit for latest), `kind`, `query`, or `jid`, returning path, metadata, text preview, and auto-attaching inline media into context.
 - **Reading priorities & chat history (SQLite store)**:
   - `read_chat_history` — Read buffered messages from `jid` (or current chat) and mark them read.
   - `set_reading_priority` — Set chat priority (`priority`: `"high"|"normal"|"low"|"muted"`, optional `reason`).
@@ -91,6 +94,13 @@ This file is the authoritative inventory of EMMA's supported tools and WhatsApp/
   - `contact_lookup` — Check phone numbers via `onWhatsApp` (`numbers`).
   - `profile_picture` — Fetch profile picture URL for `jid`.
   - `block_contact` / `unblock_contact` — Block or unblock a contact JID.
+
+### 7. Quick Actions & Self-Learning 1-Shot Launch Codes (`quick_action`)
+- **`quick_action`** — Execute, inspect, or save reusable, parameterized 1-shot launch commands (`quick-actions/*.md`, indexed in `quick-actions/index.md`) that combine `skills/`, `sockets/`, `whatsapp_operation`, inbound media, memory, and shell/Python steps into a single tool call.
+  - Arguments: `{ action: "list"|"inspect"|"run"|"save"|"delete" (required), name?: string, slug?: string, command?: string (e.g. "/pull-media target=quoted"), params?: object, title?: string, description?: string, parameters?: [{ name, description?, required?, default? }], steps?: [{ alias?, tool, arguments, optional? }], combines?: { skills?: string[], sockets?: string[], tools?: string[] }, definition?: object }`
+  - Rules:
+    - `save` and `delete` are **owner-only** (`owner` / `local-owner`) and automatically regenerate `quick-actions/index.md`.
+    - Saved quick actions must **never hardcode** secrets, fixed WhatsApp JIDs, or fixed `media/inbound/` file paths—use `{{param}}`, `{{param|default}}`, runtime tokens (`{{chatId}}`, `{{quotedMessageId}}`), and `{{steps.alias.field}}` step chaining (plus `QA_*` / `EMMA_QA_PARAMS_JSON` inside `run_command`/`run_python`).
 
 #### Verified Allowlisted Safe Baileys (`plogme@2.2.20`) Socket Methods
 Use `operation: "<exactMethodName>"` with positional `socketArgs` (objects/arrays can be passed as JSON strings):

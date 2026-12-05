@@ -379,6 +379,23 @@ export async function createApp({ home, agentRoot = null, publicDir = resolve('p
       attachments: message?.meta?.attachments || [],
       messageId: message.messageId
     });
+    for (const att of message?.meta?.attachments || []) {
+      if (!att?.path) continue;
+      store.recordInboundMedia?.({
+        conversationId: message.chatId,
+        messageId: att.sourceMessageId || message.messageId,
+        senderId: actorId,
+        senderName,
+        kind: att.kind || message?.meta?.mediaKind || 'document',
+        fileName: att.fileName || null,
+        mimetype: att.mimetype || null,
+        bytes: att.bytes || 0,
+        path: att.path,
+        caption: message.text || null,
+        isViewOnce: Boolean(att.isViewOnce),
+        downloaded: att.downloaded !== false
+      });
+    }
     store.setChatPriority?.(message.chatId, { lastMessageAt: new Date().toISOString(), incrementUnread: true });
 
     if (!agentProvider) {
@@ -527,6 +544,7 @@ export async function createApp({ home, agentRoot = null, publicDir = resolve('p
         participants,
         attachments: message?.meta?.attachments || [],
         triggerMessageId: message?.messageId || null,
+        quotedMessageId: message?.meta?.quotedMessageId || null,
         autoTaskAck: shouldAutoAck,
         initialSent,
         isTagged: Boolean(selection.isTagged),

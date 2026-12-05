@@ -438,7 +438,7 @@ test('owners receive full runtime tools including chat and memory-link managemen
   const created = await agent.createTask({ goal: 'Create notes.txt', actorId, actorRole: 'owner' });
   for (let i = 0; i < 20 && store.getTask(created.id).status !== 'completed'; i += 1) await new Promise(resolve => setTimeout(resolve, 10));
   assert.equal(store.getTask(created.id).status, 'completed');
-  assert.deepEqual(offered.sort(), ['delete_memory', 'diagnose', 'list_files', 'manage_chat_access', 'manage_memory_links', 'manage_scheduled_task', 'read_file', 'repair', 'run_command', 'run_python', 'save_memory', 'search_episodes', 'search_memory', 'whatsapp_operation', 'write_file']);
+  assert.deepEqual(offered.sort(), ['delete_memory', 'diagnose', 'list_files', 'manage_chat_access', 'manage_memory_links', 'manage_scheduled_task', 'quick_action', 'read_file', 'repair', 'run_command', 'run_python', 'save_memory', 'search_episodes', 'search_memory', 'whatsapp_operation', 'write_file']);
   assert.match(prompt, /Use tools iteratively/);
   assert.match(prompt, /Authoritative saved chat settings for this task/);
   assert.match(systemPrompt, new RegExp(join(home, 'workspace').replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
@@ -872,14 +872,16 @@ test('provider supports multi-tool-call OpenAI responses, Anthropic tool_use blo
   assert.match(prompts[2], /Current date\/time:/);
 });
 
-test('system prompt preloads index_tools.md, skills/index.md, and sockets/index.md and reflects workspace edits live', async t => {
+test('system prompt preloads index_tools.md, skills/index.md, sockets/index.md, and quick-actions/index.md and reflects workspace edits live', async t => {
   const { home, store } = await setup(); t.after(async () => { store.close(); await rm(home, { recursive: true, force: true }); });
   const workspace = join(home, 'workspace');
   await mkdir(join(workspace, 'skills'), { recursive: true });
   await mkdir(join(workspace, 'sockets'), { recursive: true });
+  await mkdir(join(workspace, 'quick-actions'), { recursive: true });
   await writeFile(join(workspace, 'index_tools.md'), '# Custom Tool Edit\nCUSTOM_TOOL_MARKER');
   await writeFile(join(workspace, 'skills', 'index.md'), '# Custom Skill Edit\nCUSTOM_SKILL_MARKER');
   await writeFile(join(workspace, 'sockets', 'index.md'), '# Custom Socket Edit\nCUSTOM_SOCKET_MARKER');
+  await writeFile(join(workspace, 'quick-actions', 'index.md'), '# Custom Quick Action Edit\nCUSTOM_QUICK_ACTION_MARKER');
 
   let capturedSystem = '';
   const provider = {
@@ -897,11 +899,14 @@ test('system prompt preloads index_tools.md, skills/index.md, and sockets/index.
   assert.match(capturedSystem, /EMMA Tool Index/);
   assert.match(capturedSystem, /### skills\/index\.md/);
   assert.match(capturedSystem, /### sockets\/index\.md/);
+  assert.match(capturedSystem, /### quick-actions\/index\.md/);
   assert.match(capturedSystem, /CUSTOM_TOOL_MARKER/);
   assert.match(capturedSystem, /CUSTOM_SKILL_MARKER/);
   assert.match(capturedSystem, /CUSTOM_SOCKET_MARKER/);
+  assert.match(capturedSystem, /CUSTOM_QUICK_ACTION_MARKER/);
   assert.ok(capturedSystem.indexOf('### skills/index.md') < capturedSystem.indexOf('### skills/memory-protocol.md'));
   assert.ok(capturedSystem.indexOf('### sockets/index.md') < capturedSystem.indexOf('### sockets/bailey/README.md'));
+  assert.ok(capturedSystem.indexOf('### quick-actions/index.md') < capturedSystem.indexOf('### quick-actions/pull-media.md'));
 });
 
 test('validateProposal routes WhatsApp sub-ops, prefixes, and action replies cleanly while enforcing role restrictions', () => {
@@ -968,8 +973,8 @@ test('AgentRuntime scopes active callable tools in prompts by actor role and kee
   for (let i = 0; i < 30 && !['completed', 'failed'].includes(store.getTask(guestTask.id).status); i += 1) await new Promise(resolve => setTimeout(resolve, 10));
 
   assert.equal(seen.length, 2);
-  assert.match(seen[0].system, /## Active callable tools for this task \(15\)/);
-  assert.match(seen[0].user, /Allowed tool names ONLY \(15\):/);
+  assert.match(seen[0].system, /## Active callable tools for this task \(16\)/);
+  assert.match(seen[0].user, /Allowed tool names ONLY \(16\):/);
   const whatsappTool = seen[0].tools.find(tool => tool.name === 'whatsapp_operation');
   assert.equal(whatsappTool.arguments.properties.socketArgs.items.type, 'string');
 

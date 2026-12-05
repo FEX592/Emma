@@ -20,7 +20,8 @@ export const EMMA_CORE_TOOLS = new Set([
   'diagnose',
   'repair',
   'whatsapp_operation',
-  'manage_chat_access'
+  'manage_chat_access',
+  'quick_action'
 ]);
 
 export const TOOL_ALIASES = new Map([
@@ -80,13 +81,19 @@ export const TOOL_ALIASES = new Map([
   ['inspect_failure', 'diagnose'],
   ['system_repair', 'repair'],
   ['chat_access', 'manage_chat_access'],
-  ['access_control', 'manage_chat_access']
+  ['access_control', 'manage_chat_access'],
+  ['quick_actions', 'quick_action'],
+  ['quickaction', 'quick_action'],
+  ['run_quick_action', 'quick_action'],
+  ['launch_quick_action', 'quick_action']
 ]);
 
 export const STORE_WHATSAPP_OPERATIONS = new Set([
   'read_chat_history',
   'set_reading_priority',
-  'get_reading_priorities'
+  'get_reading_priorities',
+  'list_media',
+  'pull_media'
 ]);
 
 export const GATEWAY_CONVENIENCE_OPERATIONS = new Set([
@@ -239,7 +246,17 @@ export const WHATSAPP_OPERATION_ALIASES = new Map([
   ['presence', 'send_presence'],
   ['group_update', 'group_update'],
   ['block_contact', 'block_contact'],
-  ['unblock_contact', 'unblock_contact']
+  ['unblock_contact', 'unblock_contact'],
+  ['list_media', 'list_media'],
+  ['list_inbound_media', 'list_media'],
+  ['recent_media', 'list_media'],
+  ['media_history', 'list_media'],
+  ['pull_media', 'pull_media'],
+  ['pull_inbound_media', 'pull_media'],
+  ['get_media', 'pull_media'],
+  ['fetch_media', 'pull_media'],
+  ['download_media', 'pull_media'],
+  ['get_inbound_media', 'pull_media']
 ]);
 
 export function resolveSupportedWhatsAppOperation(rawOp, liveCapabilities = null) {

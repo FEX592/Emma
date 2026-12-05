@@ -1177,6 +1177,18 @@ export class BaileysAdapter {
         || quotedRecord?.key?.fromMe === true
         || (quotedMessageId && this.isSelfMessageId(quotedMessageId))
       );
+      if (quotedMessageId && contextInfo?.quotedMessage && !quotedRecord) {
+        const quotedWrapper = {
+          key: {
+            remoteJid: jid,
+            id: quotedMessageId,
+            fromMe: repliedToSelf,
+            ...(quotedParticipant ? { participant: quotedParticipant } : {})
+          },
+          message: contextInfo.quotedMessage
+        };
+        this.rememberMessageKey(quotedWrapper.key, quotedWrapper, jid);
+      }
       const quotedSenderName = repliedToSelf
         ? 'EMMA'
         : (quotedParticipant ? this.lookupName(quotedParticipant) : '');
@@ -1202,6 +1214,32 @@ export class BaileysAdapter {
         ? await this.extractInboundAttachment(message, unwrapped, mediaKind, { isViewOnce })
         : null;
       const attachments = downloadedAttachment ? [downloadedAttachment] : [];
+      if (!downloadedAttachment && contextInfo?.quotedMessage) {
+        const quotedMsgContainer = {
+          key: {
+            remoteJid: jid,
+            id: quotedMessageId || randomUUID(),
+            fromMe: repliedToSelf,
+            ...(quotedParticipant ? { participant: quotedParticipant } : {})
+          },
+          message: contextInfo.quotedMessage
+        };
+        const quotedUnwrapped = unwrapMessage(quotedMsgContainer);
+        const quotedMediaKind = extractMediaKind(quotedUnwrapped);
+        if (['image', 'sticker', 'video', 'audio', 'document'].includes(quotedMediaKind)) {
+          const quotedAttachment = await this.extractInboundAttachment(
+            quotedMsgContainer,
+            quotedUnwrapped,
+            quotedMediaKind,
+            { isViewOnce: isViewOnceMessage(quotedMsgContainer, quotedUnwrapped) }
+          );
+          if (quotedAttachment) {
+            quotedAttachment.fromQuotedMessage = true;
+            if (quotedMessageId) quotedAttachment.sourceMessageId = quotedMessageId;
+            attachments.push(quotedAttachment);
+          }
+        }
+      }
       const payload = { messageId: message.key.id || randomUUID(), chatId: jid, senderJid, text, timestamp: message.messageTimestamp || Math.floor(Date.now() / 1000), rawType: type };
       Object.defineProperty(payload, 'meta', {
         value: {
@@ -1217,7 +1255,7 @@ export class BaileysAdapter {
           repliedToSelf,
           mediaKind,
           isViewOnce,
-          fileName: fileName || downloadedAttachment?.fileName || '',
+          fileName: fileName || attachments[0]?.fileName || '',
           attachments,
           isMediaOnly: Boolean(!text && mediaKind),
           fromSelf: false,
@@ -1373,11 +1411,121 @@ export class BaileysAdapter {
     return list;
   }
 
-  async executeOperation({ operation, jid, text, mediaType, path, caption = '', filename, fileName, mimetype, ptt = false, gifPlayback = false, asDocument = false, mentions = [], numbers, participantAction, socketArgs = [], query, limit, messageId, messageIds, quotedMessageId, emoji, fromMe = false, participant, groupAction, subject, description, setting, duration, question, options, values, selectableCount, latitude, longitude, name, address, state } = {}) {
+  async buildInlineAttachmentFromPath(savedPath, meta = {}) {
+    const info = await stat(savedPath).catch(() => null);
+    if (!info?.isFile()) return null;
+    const rawBase = basename(savedPath);
+    const strippedName = rawBase.replace(/^\d{10,}-[a-f0-9]{6,}-/i, '') || rawBase;
+    const descriptor = inferMediaDescriptor(savedPath, meta.kind || meta.mediaType);
+    const attachment = {
+      kind: meta.kind || descriptor.mediaType,
+      mimetype: meta.mimetype || descriptor.mimetype,
+      fileName: meta.fileName || strippedName,
+      bytes: info.size,
+      path: savedPath,
+      downloaded: true,
+      isViewOnce: Boolean(meta.isViewOnce),
+      createdAt: meta.createdAt || new Date(info.mtimeMs).toISOString()
+    };
+    const buf = info.size <= MAX_MODEL_INLINE_BYTES ? await readFile(savedPath).catch(() => null) : null;
+    if (buf) {
+      if (isTextLikeAttachment(attachment.mimetype, attachment.fileName)) {
+        attachment.textPreview = buf.toString('utf8').slice(0, MAX_TEXT_PREVIEW_CHARS);
+      } else if (['image', 'sticker', 'audio', 'document', 'video'].includes(attachment.kind)) {
+        attachment.base64 = buf.toString('base64');
+      }
+    }
+    return attachment;
+  }
+
+  async listInboundMedia({ jid = null, kind = null, mediaType = null, query = '', limit = 20 } = {}) {
+    await mkdir(this.mediaDir, { recursive: true, mode: 0o700 }).catch(() => {});
+    const entries = await readdir(this.mediaDir, { withFileTypes: true }).catch(() => []);
+    const cap = Math.max(1, Math.min(50, Number.isInteger(limit) ? limit : 20));
+    const kindFilter = String(kind || mediaType || '').trim().toLowerCase();
+    const needle = String(query || '').trim().toLowerCase();
+    const items = [];
+    for (const entry of entries) {
+      if (!entry.isFile()) continue;
+      const fullPath = join(this.mediaDir, entry.name);
+      const info = await stat(fullPath).catch(() => null);
+      if (!info?.isFile()) continue;
+      const cleanName = entry.name.replace(/^\d{10,}-[a-f0-9]{6,}-/i, '') || entry.name;
+      const descriptor = inferMediaDescriptor(fullPath);
+      if (kindFilter && descriptor.mediaType !== kindFilter) continue;
+      if (needle && !cleanName.toLowerCase().includes(needle) && !entry.name.toLowerCase().includes(needle) && !descriptor.mimetype.toLowerCase().includes(needle)) continue;
+      items.push({
+        fileName: cleanName,
+        storedName: entry.name,
+        kind: descriptor.mediaType,
+        mimetype: descriptor.mimetype,
+        bytes: info.size,
+        path: fullPath,
+        downloaded: true,
+        mtimeMs: info.mtimeMs,
+        createdAt: new Date(info.mtimeMs).toISOString()
+      });
+    }
+    items.sort((a, b) => b.mtimeMs - a.mtimeMs);
+    const sliced = items.slice(0, cap).map(({ mtimeMs, ...rest }) => rest);
+    return {
+      directory: this.mediaDir,
+      jid: jid || null,
+      total: items.length,
+      count: sliced.length,
+      items: sliced
+    };
+  }
+
+  async pullInboundMedia({ jid = null, messageId = null, quotedMessageId = null, kind = null, mediaType = null, query = '' } = {}) {
+    const targetMsgId = String(quotedMessageId || messageId || '').trim();
+    if (targetMsgId && !['latest', 'recent', 'last', 'quoted', 'current'].includes(targetMsgId.toLowerCase())) {
+      const cached = (jid && this.recentMessages.get(`${jid}:${targetMsgId}`))
+        || this.recentMessages.get(`id:${targetMsgId}`)
+        || null;
+      if (cached?.message) {
+        const unwrapped = unwrapMessage(cached.message);
+        const mediaKind = extractMediaKind(unwrapped);
+        if (['image', 'sticker', 'video', 'audio', 'document'].includes(mediaKind)) {
+          const att = await this.extractInboundAttachment(cached.message, unwrapped, mediaKind, {
+            isViewOnce: isViewOnceMessage(cached.message, unwrapped)
+          });
+          if (att?.downloaded && att?.path) {
+            return {
+              ok: true,
+              source: 'gateway_message',
+              messageId: targetMsgId,
+              conversationId: cached.key?.remoteJid || jid || null,
+              ...att
+            };
+          }
+        }
+      }
+    }
+    const listed = await this.listInboundMedia({ jid, kind: kind || mediaType, query: query || (targetMsgId && !['latest', 'recent', 'last', 'quoted', 'current'].includes(targetMsgId.toLowerCase()) ? targetMsgId : ''), limit: 1 });
+    const match = listed.items[0];
+    if (!match) {
+      return { ok: false, error: 'MEDIA_NOT_FOUND', message: 'No matching inbound media file was found in gateway cache or inbound media directory.', directory: this.mediaDir };
+    }
+    const hydrated = await this.buildInlineAttachmentFromPath(match.path, match);
+    if (!hydrated) {
+      return { ok: false, error: 'MEDIA_NOT_FOUND', message: 'Matched media file no longer exists on disk.', directory: this.mediaDir };
+    }
+    return {
+      ok: true,
+      source: 'media_dir',
+      conversationId: jid || null,
+      ...hydrated
+    };
+  }
+
+  async executeOperation({ operation, jid, text, mediaType, kind, path, caption = '', filename, fileName, mimetype, ptt = false, gifPlayback = false, asDocument = false, mentions = [], numbers, participantAction, socketArgs = [], query, limit, messageId, messageIds, quotedMessageId, emoji, fromMe = false, participant, groupAction, subject, description, setting, duration, question, options, values, selectableCount, latitude, longitude, name, address, state } = {}) {
     if (!this.sock || this.status !== 'paired') throw Object.assign(new Error('Baileys session is not connected.'), { code: 'SESSION_NOT_PAIRED' });
     const op = typeof operation === 'string' ? operation.trim() : '';
     const requireJid = () => { if (typeof jid !== 'string' || !jid.includes('@')) throw Object.assign(new Error('A WhatsApp JID is required.'), { code: 'WHATSAPP_JID_INVALID' }); return jid; };
     if (op === 'discover') return this.capabilities();
+    if (op === 'list_media') return this.listInboundMedia({ jid, kind: kind || mediaType, query, limit });
+    if (op === 'pull_media') return this.pullInboundMedia({ jid, messageId, quotedMessageId, kind: kind || mediaType, query });
     if (op === 'send_text') return this.sendText(requireJid(), String(text || ''), { mentions, quotedMessageId, fromMe, participant });
     if (op === 'send_media' || op === 'send_file') {
       requireJid();

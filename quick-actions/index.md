@@ -1,0 +1,19 @@
+# EMMA Quick Actions Index (`quick-actions/index.md`)
+
+This directory contains **reusable 1-shot launch commands** (`/command`) for EMMA, parallel to `skills/` (`skills/index.md`) and `sockets/` (`sockets/index.md`). All Markdown files in `quick-actions/` are preloaded into every model call (with this index first).
+
+Quick actions turn repeated multi-step tasks (combining `skills/`, `sockets/`, `whatsapp_operation`, inbound media pulling, memory, and shell/Python steps) into **single-shot parameterized launch codes**. Never hardcode fixed WhatsApp JIDs, secrets, or literal `media/inbound/` paths inside a quick action—parameterize them so every saved quick action remains reusable across chats and tasks.
+
+## Available Quick Actions
+
+| Launch Code | File | Summary | Parameters | Combines |
+|---|---|---|---|---|
+| `/chat-catchup` | `quick-actions/chat-catchup.md` | Read recent messages, list recent inbound media, and check shared chat memory in a single call. | `query`, `chatId` | `skills/memory-protocol.md`, `skills/whatsapp-groups-and-contacts.md`, `sockets/bailey/message-management.md`, `sockets/bailey/media.md`, `whatsapp_operation:read_chat_history`, `whatsapp_operation:list_media` |
+| `/forward-media` | `quick-actions/forward-media.md` | Pull a recent or quoted inbound media file and forward it to a named WhatsApp group in one shot. | `group*`, `target`, `kind`, `caption` | `skills/whatsapp-groups-and-contacts.md`, `sockets/bailey/media.md`, `sockets/bailey/groups.md`, `whatsapp_operation:pull_media`, `whatsapp_operation:find_group`, `whatsapp_operation:send_media` |
+| `/group-tag-announce` | `quick-actions/group-tag-announce.md` | Look up a WhatsApp group by name, hydrate participant names, and send a natively tagged message in one shot. | `group*`, `text*`, `mention` | `skills/whatsapp-groups-and-contacts.md`, `sockets/bailey/groups.md`, `sockets/bailey/mentions.md`, `whatsapp_operation:find_group`, `whatsapp_operation:group_metadata`, `whatsapp_operation:send_text` |
+| `/pull-media` | `quick-actions/pull-media.md` | Instantly pull the latest, quoted, or matching inbound media file into context without scanning folders. | `target`, `kind`, `query`, `chatId` | `skills/whatsapp-groups-and-contacts.md`, `sockets/bailey/media.md`, `whatsapp_operation:pull_media` |
+
+## Maintaining Quick Actions
+1. When you complete a multi-step workflow that is likely to repeat across future tasks, generalize it (using `{{param}}` placeholders and `{{steps.alias.field}}` chaining) and save it via `quick_action(action="save", ...)`.
+2. This `quick-actions/index.md` table updates automatically whenever quick actions are saved or deleted via the `quick_action` tool.
+3. Run any quick action in one shot via `quick_action(action="run", name="...", params={...})` or `quick_action(action="run", command="/slug key=val ...")`, or directly from CLI with `pnpm run qa -- /slug ...`.

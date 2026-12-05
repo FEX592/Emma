@@ -224,12 +224,40 @@ export class Store {
         last_read_at TEXT,
         updated_at TEXT NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS inbound_media (
+        id TEXT PRIMARY KEY,
+        conversation_id TEXT NOT NULL,
+        message_id TEXT,
+        sender_id TEXT,
+        sender_name TEXT,
+        kind TEXT NOT NULL,
+        file_name TEXT,
+        mimetype TEXT,
+        bytes INTEGER NOT NULL DEFAULT 0,
+        file_path TEXT NOT NULL,
+        caption TEXT,
+        is_view_once INTEGER NOT NULL DEFAULT 0,
+        downloaded INTEGER NOT NULL DEFAULT 1,
+        created_at TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS quick_action_stats (
+        slug TEXT PRIMARY KEY,
+        run_count INTEGER NOT NULL DEFAULT 0,
+        success_count INTEGER NOT NULL DEFAULT 0,
+        failure_count INTEGER NOT NULL DEFAULT 0,
+        total_duration_ms INTEGER NOT NULL DEFAULT 0,
+        last_run_at TEXT,
+        last_error_code TEXT,
+        updated_at TEXT NOT NULL
+      );
       CREATE INDEX IF NOT EXISTS agent_memory_actor_kind ON agent_memory(actor_id, kind);
       CREATE INDEX IF NOT EXISTS agent_episodes_conv_completed ON agent_episodes(conversation_id, completed_at DESC);
       CREATE INDEX IF NOT EXISTS tasks_conversation_created ON tasks(conversation_id, created_at DESC);
       CREATE INDEX IF NOT EXISTS tasks_status ON tasks(status);
       CREATE INDEX IF NOT EXISTS task_traces_task_created ON task_traces(task_id, created_at);
       CREATE INDEX IF NOT EXISTS chat_reading_priorities_rank ON chat_reading_priorities(priority, unread_count DESC, updated_at DESC);
+      CREATE INDEX IF NOT EXISTS inbound_media_conv_created ON inbound_media(conversation_id, created_at DESC);
+      CREATE INDEX IF NOT EXISTS inbound_media_msg_id ON inbound_media(message_id);
     `);
   }
 
@@ -744,6 +772,187 @@ export class Store {
   deleteMemory(actorId, key, { scope = 'actor', conversationId = null } = {}) {
     const targetActor = this.resolveMemoryTarget(actorId, { scope, conversationId });
     return this.db.prepare('DELETE FROM agent_memory WHERE actor_id=? AND memory_key=?').run(targetActor, String(key).trim().slice(0, 80)).changes > 0;
+  }
+
+  recordInboundMedia({
+    id = null,
+    conversationId,
+    messageId = null,
+    senderId = null,
+    senderName = null,
+    kind = 'document',
+    fileName = null,
+    mimetype = null,
+    bytes = 0,
+    path = '',
+    caption = null,
+    isViewOnce = false,
+    downloaded = true
+  } = {}) {
+    if (!conversationId || typeof path !== 'string' || !path.trim()) return null;
+    const conv = String(conversationId).slice(0, 200);
+    const msgId = messageId ? String(messageId).slice(0, 120) : null;
+    const filePath = String(path).trim().slice(0, 1000);
+    const existing = this.db.prepare(
+      'SELECT id FROM inbound_media WHERE conversation_id=? AND file_path=? LIMIT 1'
+    ).get(conv, filePath);
+    const recordId = existing?.id || (id ? String(id).slice(0, 80) : crypto.randomUUID());
+    const now = new Date().toISOString();
+    if (existing?.id) {
+      this.db.prepare(`
+        UPDATE inbound_media
+        SET message_id=COALESCE(?,message_id), sender_id=COALESCE(?,sender_id), sender_name=COALESCE(?,sender_name),
+            kind=?, file_name=COALESCE(?,file_name), mimetype=COALESCE(?,mimetype), bytes=?, caption=COALESCE(?,caption),
+            is_view_once=?, downloaded=?, created_at=?
+        WHERE id=?
+      `).run(
+        msgId,
+        senderId ? String(senderId).slice(0, 160) : null,
+        senderName ? redact(String(senderName).slice(0, 80)) : null,
+        String(kind || 'document').slice(0, 32),
+        fileName ? String(fileName).slice(0, 240) : null,
+        mimetype ? String(mimetype).slice(0, 120) : null,
+        Math.max(0, Number(bytes) || 0),
+        caption ? redact(String(caption).slice(0, 400)) : null,
+        isViewOnce ? 1 : 0,
+        downloaded ? 1 : 0,
+        now,
+        recordId
+      );
+    } else {
+      this.db.prepare(`
+        INSERT INTO inbound_media(id,conversation_id,message_id,sender_id,sender_name,kind,file_name,mimetype,bytes,file_path,caption,is_view_once,downloaded,created_at)
+        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+      `).run(
+        recordId,
+        conv,
+        msgId,
+        senderId ? String(senderId).slice(0, 160) : null,
+        senderName ? redact(String(senderName).slice(0, 80)) : null,
+        String(kind || 'document').slice(0, 32),
+        fileName ? String(fileName).slice(0, 240) : null,
+        mimetype ? String(mimetype).slice(0, 120) : null,
+        Math.max(0, Number(bytes) || 0),
+        filePath,
+        caption ? redact(String(caption).slice(0, 400)) : null,
+        isViewOnce ? 1 : 0,
+        downloaded ? 1 : 0,
+        now
+      );
+      this.db.prepare('DELETE FROM inbound_media WHERE id NOT IN (SELECT id FROM inbound_media ORDER BY created_at DESC LIMIT 500)').run();
+    }
+    return this.getInboundMediaById(recordId);
+  }
+
+  getInboundMediaById(id) {
+    if (!id) return null;
+    const row = this.db.prepare(`
+      SELECT id AS mediaId, conversation_id AS conversationId, message_id AS messageId, sender_id AS senderId,
+             sender_name AS senderName, kind, file_name AS fileName, mimetype, bytes, file_path AS path,
+             caption, is_view_once AS isViewOnce, downloaded, created_at AS createdAt
+      FROM inbound_media WHERE id=? LIMIT 1
+    `).get(String(id));
+    if (!row) return null;
+    return { ...row, isViewOnce: Boolean(row.isViewOnce), downloaded: Boolean(row.downloaded) };
+  }
+
+  listInboundMedia({ conversationId = null, kind = null, query = '', limit = 15, allChats = false } = {}) {
+    const cap = Math.max(1, Math.min(50, Number.isInteger(limit) ? limit : 15));
+    const where = [];
+    const params = [];
+    if (!allChats && conversationId) {
+      where.push('conversation_id=?');
+      params.push(String(conversationId).slice(0, 200));
+    }
+    if (kind && typeof kind === 'string') {
+      where.push('lower(kind)=lower(?)');
+      params.push(kind.trim().slice(0, 32));
+    }
+    const sql = `
+      SELECT id AS mediaId, conversation_id AS conversationId, message_id AS messageId, sender_id AS senderId,
+             sender_name AS senderName, kind, file_name AS fileName, mimetype, bytes, file_path AS path,
+             caption, is_view_once AS isViewOnce, downloaded, created_at AS createdAt
+      FROM inbound_media
+      ${where.length ? `WHERE ${where.join(' AND ')}` : ''}
+      ORDER BY created_at DESC
+      LIMIT ?
+    `;
+    const rows = this.db.prepare(sql).all(...params, 100).map(row => ({
+      ...row,
+      isViewOnce: Boolean(row.isViewOnce),
+      downloaded: Boolean(row.downloaded)
+    }));
+    const needle = String(query || '').trim().toLowerCase();
+    const filtered = needle
+      ? rows.filter(row => [row.fileName, row.caption, row.senderName, row.mimetype, row.kind, row.messageId]
+          .some(v => typeof v === 'string' && v.toLowerCase().includes(needle)))
+      : rows;
+    return filtered.slice(0, cap);
+  }
+
+  findInboundMedia({ mediaId = null, conversationId = null, messageId = null, kind = null, query = '', allChats = false } = {}) {
+    if (mediaId) {
+      const exact = this.getInboundMediaById(mediaId);
+      if (exact && (allChats || !conversationId || exact.conversationId === conversationId)) return exact;
+    }
+    if (messageId && !['latest', 'recent', 'last'].includes(String(messageId).trim().toLowerCase())) {
+      const msgStr = String(messageId).trim().slice(0, 120);
+      const sql = !allChats && conversationId
+        ? `SELECT id AS mediaId, conversation_id AS conversationId, message_id AS messageId, sender_id AS senderId,
+                  sender_name AS senderName, kind, file_name AS fileName, mimetype, bytes, file_path AS path,
+                  caption, is_view_once AS isViewOnce, downloaded, created_at AS createdAt
+           FROM inbound_media WHERE conversation_id=? AND message_id=? ORDER BY created_at DESC LIMIT 1`
+        : `SELECT id AS mediaId, conversation_id AS conversationId, message_id AS messageId, sender_id AS senderId,
+                  sender_name AS senderName, kind, file_name AS fileName, mimetype, bytes, file_path AS path,
+                  caption, is_view_once AS isViewOnce, downloaded, created_at AS createdAt
+           FROM inbound_media WHERE message_id=? ORDER BY created_at DESC LIMIT 1`;
+      const row = (!allChats && conversationId
+        ? this.db.prepare(sql).get(String(conversationId).slice(0, 200), msgStr)
+        : this.db.prepare(sql).get(msgStr)) || null;
+      if (row) return { ...row, isViewOnce: Boolean(row.isViewOnce), downloaded: Boolean(row.downloaded) };
+    }
+    return this.listInboundMedia({ conversationId, kind, query, limit: 1, allChats })[0] || null;
+  }
+
+  recordQuickActionRun({ slug, success = true, durationMs = 0, errorCode = null } = {}) {
+    if (!slug || typeof slug !== 'string') return null;
+    const cleanSlug = slug.trim().toLowerCase().slice(0, 80);
+    const now = new Date().toISOString();
+    const dur = Math.max(0, Math.round(Number(durationMs) || 0));
+    this.db.prepare(`
+      INSERT INTO quick_action_stats(slug, run_count, success_count, failure_count, total_duration_ms, last_run_at, last_error_code, updated_at)
+      VALUES(?, 1, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(slug) DO UPDATE SET
+        run_count = quick_action_stats.run_count + 1,
+        success_count = quick_action_stats.success_count + excluded.success_count,
+        failure_count = quick_action_stats.failure_count + excluded.failure_count,
+        total_duration_ms = quick_action_stats.total_duration_ms + excluded.total_duration_ms,
+        last_run_at = excluded.last_run_at,
+        last_error_code = excluded.last_error_code,
+        updated_at = excluded.updated_at
+    `).run(
+      cleanSlug,
+      success ? 1 : 0,
+      success ? 0 : 1,
+      dur,
+      now,
+      success ? null : (errorCode ? String(errorCode).slice(0, 80) : 'QUICK_ACTION_FAILED'),
+      now
+    );
+    return this.listQuickActionStats().find(item => item.slug === cleanSlug) || null;
+  }
+
+  listQuickActionStats() {
+    return this.db.prepare(`
+      SELECT slug, run_count AS runCount, success_count AS successCount, failure_count AS failureCount,
+             total_duration_ms AS totalDurationMs, last_run_at AS lastRunAt, last_error_code AS lastErrorCode,
+             updated_at AS updatedAt
+      FROM quick_action_stats
+      ORDER BY run_count DESC, updated_at DESC
+    `).all().map(row => ({
+      ...row,
+      avgDurationMs: row.runCount > 0 ? Math.round(row.totalDurationMs / row.runCount) : 0
+    }));
   }
 
   close() {

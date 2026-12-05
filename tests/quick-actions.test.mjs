@@ -1,0 +1,575 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { promisify } from 'node:util';
+import { Store } from '../apps/server/lib/store.mjs';
+import { AgentRuntime, executeTool } from '../apps/agent/engine.mjs';
+import { BaileysAdapter } from '../apps/gateway/baileys.mjs';
+import {
+  deleteQuickAction,
+  getQuickAction,
+  listQuickActions,
+  parseBotLaunchCommand,
+  parseQuickActionMarkdown,
+  renderQuickActionMarkdown,
+  resolveStepTemplates,
+  runQuickAction,
+  saveQuickAction,
+  validateQuickActionDefinition
+} from '../apps/agent/quick-actions.mjs';
+
+const execFileAsync = promisify(execFile);
+
+const baseSettings = {
+  provider: 'custom',
+  model: 'test-model',
+  endpoint: 'http://127.0.0.1:1',
+  requestTimeoutMs: 1000,
+  maxRetries: 0
+};
+
+async function makeTempEnv(t) {
+  const dir = await mkdtemp(join(tmpdir(), 'emma-qa-'));
+  const store = await new Store(join(dir, 'data', 'emma.sqlite')).open();
+  t.after(async () => {
+    store.close();
+    await rm(dir, { recursive: true, force: true });
+  });
+  return { dir, store };
+}
+
+test('Store indexes inbound media without leaking file paths or base64 into conversation_messages metadata', async t => {
+  const { dir, store } = await makeTempEnv(t);
+  const mediaDir = join(dir, 'media', 'inbound');
+  await mkdir(mediaDir, { recursive: true });
+  const imgPath = join(mediaDir, '2026-invoice-scan.png');
+  const docPath = join(mediaDir, 'release-notes.txt');
+  await writeFile(imgPath, Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]));
+  await writeFile(docPath, 'Build 91 release notes');
+
+  const chatA = '15551110000@s.whatsapp.net';
+  const chatB = '120363025246125486@g.us';
+
+  const imgRec = store.recordInboundMedia({
+    conversationId: chatA,
+    messageId: 'MSG-IMG-1',
+    senderId: 'whatsapp:15551110000',
+    senderName: 'Sam',
+    kind: 'image',
+    fileName: '2026-invoice-scan.png',
+    mimetype: 'image/png',
+    bytes: 8,
+    path: imgPath,
+    caption: 'March invoice'
+  });
+  store.recordInboundMedia({
+    conversationId: chatB,
+    messageId: 'MSG-DOC-1',
+    senderId: 'whatsapp:15552220000',
+    senderName: 'Ada',
+    kind: 'document',
+    fileName: 'release-notes.txt',
+    mimetype: 'text/plain',
+    bytes: 21,
+    path: docPath
+  });
+
+  store.addConversationMessage({
+    conversationId: chatA,
+    senderId: 'whatsapp:15551110000',
+    senderName: 'Sam',
+    role: 'user',
+    content: 'Here is the invoice',
+    messageId: 'MSG-IMG-1',
+    attachments: [{ kind: 'image', path: imgPath, base64: 'AAAA', fileName: '2026-invoice-scan.png' }]
+  });
+  const storedMsg = store.getConversationMessageById(chatA, 'MSG-IMG-1');
+  assert.equal(storedMsg.metadata.attachments[0].path, undefined);
+  assert.equal(storedMsg.metadata.attachments[0].base64, undefined);
+
+  const listA = store.listInboundMedia({ conversationId: chatA });
+  assert.equal(listA.length, 1);
+  assert.equal(listA[0].mediaId, imgRec.mediaId);
+  assert.equal(listA[0].path, imgPath);
+
+  const byMsg = store.findInboundMedia({ conversationId: chatA, messageId: 'MSG-IMG-1' });
+  assert.equal(byMsg.fileName, '2026-invoice-scan.png');
+
+  const byQuery = store.findInboundMedia({ allChats: true, kind: 'document', query: 'release' });
+  assert.equal(byQuery.conversationId, chatB);
+  assert.equal(byQuery.messageId, 'MSG-DOC-1');
+});
+
+test('BaileysAdapter auto-extracts quoted message media and supports list_media and pull_media', async t => {
+  const home = await mkdtemp(join(tmpdir(), 'emma-baileys-media-'));
+  t.after(() => rm(home, { recursive: true, force: true }));
+
+  const received = [];
+  const fakePng = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10, 1, 2, 3, 4]);
+  const adapter = new BaileysAdapter({
+    home,
+    onMessage: m => received.push(m),
+    antiBan: { delay: async () => {}, minTypingMs: 0, maxTypingMs: 0 },
+    authStateLoader: async () => ({
+      state: { creds: { registered: true, me: { id: '15550001111:1@s.whatsapp.net' } }, keys: {} },
+      saveCreds: async () => {}
+    }),
+    socketFactory: () => ({
+      ev: { on() {}, off() {} },
+      user: { id: '15550001111:1@s.whatsapp.net' },
+      sendPresenceUpdate: async () => {},
+      sendMessage: async () => ({ key: { id: 'OUT-1' } }),
+      end() {}
+    }),
+    mediaDownloader: async () => fakePng
+  });
+  await adapter.initialize();
+  await adapter.connect();
+  adapter.status = 'paired';
+
+  // Trigger a reply quoting a message that carries an image
+  const jid = '15559990000@s.whatsapp.net';
+  await adapter.handleMessages({
+    type: 'notify',
+    messages: [{
+      key: { remoteJid: jid, id: 'REPLY-WITH-QUOTE-1', fromMe: false },
+      pushName: 'Owner',
+      message: {
+        extendedTextMessage: {
+          text: 'Pull that photo I quoted',
+          contextInfo: {
+            stanzaId: 'QUOTED-IMG-99',
+            quotedMessage: {
+              imageMessage: {
+                mimetype: 'image/png',
+                caption: 'Diagram snap'
+              }
+            }
+          }
+        }
+      }
+    }]
+  });
+
+  assert.equal(received.length, 1);
+  assert.equal(received[0].meta.quotedMessageId, 'QUOTED-IMG-99');
+  assert.equal(received[0].meta.attachments.length, 1);
+  assert.equal(received[0].meta.attachments[0].fromQuotedMessage, true);
+  assert.equal(received[0].meta.attachments[0].sourceMessageId, 'QUOTED-IMG-99');
+  assert.equal(received[0].meta.attachments[0].kind, 'image');
+  assert.equal(received[0].meta.attachments[0].downloaded, true);
+
+  const listed = await adapter.executeOperation({ operation: 'list_media', kind: 'image' });
+  assert.equal(listed.items.length >= 1, true);
+  assert.equal(listed.items[0].kind, 'image');
+
+  const pulled = await adapter.executeOperation({ operation: 'pull_media', jid, messageId: 'QUOTED-IMG-99' });
+  assert.equal(pulled.ok, true);
+  assert.equal(pulled.kind, 'image');
+  assert.equal(pulled.downloaded, true);
+  assert.equal(Buffer.from(pulled.base64, 'base64').equals(fakePng), true);
+});
+
+test('AgentRuntime pull_media resolves quoted/current/latest media, attaches binary into multimodal context, and strips base64 from text trace', async t => {
+  const { dir, store } = await makeTempEnv(t);
+  const mediaDir = join(dir, 'media', 'inbound');
+  await mkdir(mediaDir, { recursive: true });
+  const photoPath = join(mediaDir, 'diagram.png');
+  const pngBytes = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10, 5, 6, 7]);
+  await writeFile(photoPath, pngBytes);
+
+  const chatId = '15551234567@s.whatsapp.net';
+  store.recordInboundMedia({
+    conversationId: chatId,
+    messageId: 'MSG-QUOTED-77',
+    senderId: 'whatsapp:15551234567',
+    senderName: 'Owner',
+    kind: 'image',
+    fileName: 'diagram.png',
+    mimetype: 'image/png',
+    bytes: pngBytes.length,
+    path: photoPath
+  });
+
+  const seenRequests = [];
+  let step = 0;
+  const agent = new AgentRuntime({
+    store,
+    settings: baseSettings,
+    workspace: dir,
+    provider: {
+      async complete(messages) {
+        seenRequests.push(messages[1]);
+        step += 1;
+        if (step === 1) {
+          return {
+            type: 'tool_call',
+            tool: 'whatsapp_operation',
+            arguments: { operation: 'pull_media', messageId: 'quoted' }
+          };
+        }
+        return { type: 'final', text: 'Pulled diagram.png right into context!' };
+      }
+    }
+  });
+
+  const task = await agent.createTask({
+    goal: 'Check the photo I replied to',
+    actorId: 'whatsapp:15551234567',
+    actorRole: 'owner',
+    conversationId: chatId,
+    triggerMessageId: 'TRIGGER-88',
+    quotedMessageId: 'MSG-QUOTED-77'
+  });
+  await agent.running.get(task.id);
+
+  assert.equal(store.getTask(task.id).status, 'completed');
+  assert.match(seenRequests[0].content, /Trigger quoted message ID.*MSG-QUOTED-77/);
+  assert.match(seenRequests[0].content, /Recent inbound media in this chat/);
+  assert.match(seenRequests[0].content, /diagram\.png/);
+  // Step 2 must have hydrated attachment with base64 while NOT flooding text prompt with base64 blob
+  assert.equal(seenRequests[1].attachments.length, 1);
+  assert.equal(seenRequests[1].attachments[0].fileName, 'diagram.png');
+  assert.equal(seenRequests[1].attachments[0].base64, pngBytes.toString('base64'));
+  assert.equal(seenRequests[1].content.includes(pngBytes.toString('base64')), false);
+  assert.match(seenRequests[1].content, /"hasInlineMedia":true/);
+});
+
+test('quick-actions.mjs validates non-fixed templates, auto-syncs index.md, parses /commands, chains steps, and guards shell params', async t => {
+  const { dir, store } = await makeTempEnv(t);
+  const workspace = join(dir, 'ws');
+  await mkdir(workspace, { recursive: true });
+
+  // Reject secrets, hardcoded JIDs, hardcoded media/inbound paths, and recursive quick_action steps
+  assert.throws(() => validateQuickActionDefinition({
+    slug: 'bad-jid',
+    description: 'Should fail',
+    steps: [{ tool: 'whatsapp_operation', arguments: { operation: 'send_text', jid: '120363025246125486@g.us', text: 'hi' } }]
+  }), { code: 'QUICK_ACTION_FIXED_TARGET_DENIED' });
+
+  assert.throws(() => validateQuickActionDefinition({
+    slug: 'bad-path',
+    description: 'Should fail',
+    steps: [{ tool: 'read_file', arguments: { path: '/tmp/media/inbound/1735000000000-abcdef12-photo.png' } }]
+  }), { code: 'QUICK_ACTION_FIXED_TARGET_DENIED' });
+
+  assert.throws(() => validateQuickActionDefinition({
+    slug: 'bad-secret',
+    description: 'Should fail',
+    steps: [{ tool: 'run_command', arguments: { command: 'echo api_key=sk-1234567890abcdef' } }]
+  }), { code: 'QUICK_ACTION_SECRET_DENIED' });
+
+  assert.throws(() => validateQuickActionDefinition({
+    slug: 'bad-step-tool',
+    description: 'Should fail',
+    steps: [{ tool: 'quick_action', arguments: { action: 'list' } }]
+  }), { code: 'QUICK_ACTION_STEP_TOOL_UNSUPPORTED' });
+
+  // Save valid parameterized quick action and check Markdown + auto-generated index.md
+  const saved = await saveQuickAction({
+    slug: 'summarize-media-and-note',
+    title: 'Summarize Inbound Media & Note',
+    description: 'Pull latest or quoted media and record a chat note via Python.',
+    combines: {
+      skills: ['skills/whatsapp-groups-and-contacts.md'],
+      sockets: ['sockets/bailey/media.md'],
+      tools: ['whatsapp_operation:pull_media', 'run_python']
+    },
+    parameters: [
+      { name: 'target', description: 'quoted|latest|messageId', default: 'latest' },
+      { name: 'notePrefix', description: 'Optional label', required: false, default: 'Media' }
+    ],
+    steps: [
+      { alias: 'media', tool: 'whatsapp_operation', arguments: { operation: 'pull_media', messageId: '{{target|latest}}' } },
+      { alias: 'optionalCheck', tool: 'read_file', arguments: { path: 'optional-missing.txt' }, optional: true },
+      { alias: 'inspect', tool: 'run_python', arguments: { code: 'import os; print(os.environ.get("QA_NOTE_PREFIX") + ":" + "{{steps.media.fileName}}")' } }
+    ]
+  }, { workspace });
+
+  assert.equal(saved.saved, true);
+  assert.equal(saved.command, '/summarize-media-and-note');
+
+  const mdContent = await readFile(saved.filePath, 'utf8');
+  const reparsed = parseQuickActionMarkdown(mdContent);
+  assert.equal(reparsed.slug, 'summarize-media-and-note');
+  assert.equal(reparsed.steps.length, 3);
+
+  const indexMd = await readFile(saved.indexPath, 'utf8');
+  assert.match(indexMd, /\/summarize-media-and-note/);
+  assert.match(indexMd, /Summarize Inbound Media & Note|Pull latest or quoted media/);
+
+  const rendered = renderQuickActionMarkdown(reparsed);
+  assert.match(rendered, /```json quick-action/);
+
+  // Command parsing with quoted positional + named flags
+  const parsedForward = parseBotLaunchCommand('/forward-media "Engineering Team" target=quoted caption="Please review"', workspace);
+  assert.equal(parsedForward.matched, true);
+  assert.equal(parsedForward.params.group, 'Engineering Team');
+  assert.equal(parsedForward.params.target, 'quoted');
+  assert.equal(parsedForward.params.caption, 'Please review');
+
+  // Shell metacharacter injection guard on direct template interpolation inside run_command
+  assert.throws(
+    () => resolveStepTemplates({ command: 'ls {{dir}}' }, { dir: 'foo; rm -rf /' }, {}, { shellSafe: true }),
+    { code: 'QUICK_ACTION_UNSAFE_PARAM' }
+  );
+
+  // Execute saved quick action end-to-end (with optional step recovery + env vars + SQLite stats)
+  const sampleFile = join(dir, 'sample.txt');
+  await writeFile(sampleFile, 'hello media world');
+  store.recordInboundMedia({
+    conversationId: '15551234567@s.whatsapp.net',
+    messageId: 'M-1',
+    kind: 'document',
+    fileName: 'sample.txt',
+    mimetype: 'text/plain',
+    bytes: 17,
+    path: sampleFile
+  });
+
+  const runRes = await runQuickAction({
+    nameOrCommand: '/summarize-media-and-note target=latest notePrefix="Invoice"',
+    workspace,
+    store,
+    runtimeContext: { chatId: '15551234567@s.whatsapp.net', actorId: 'whatsapp:15551234567', actorRole: 'owner' },
+    executeStep: (tool, args, meta) => executeTool(tool, args, {
+      workspace,
+      store,
+      taskId: 'qa-unit-1',
+      actorId: 'whatsapp:15551234567',
+      actorRole: 'owner',
+      conversationId: '15551234567@s.whatsapp.net',
+      env: meta.env || process.env
+    })
+  });
+
+  assert.equal(runRes.ok, true);
+  assert.equal(runRes.steps[0].ok, true);
+  assert.equal(runRes.steps[1].skipped, true);
+  assert.equal(runRes.steps[2].ok, true);
+  assert.match(runRes.finalResult.stdout, /Invoice:sample\.txt/);
+  assert.equal(runRes.stats.runCount, 1);
+
+  const stats = store.listQuickActionStats();
+  assert.equal(stats[0].slug, 'summarize-media-and-note');
+  assert.equal(stats[0].successCount, 1);
+
+  // Delete cleans file and updates index.md
+  const deleted = await deleteQuickAction('summarize-media-and-note', { workspace });
+  assert.equal(deleted.deleted, true);
+  const indexAfter = await readFile(deleted.indexPath, 'utf8');
+  assert.doesNotMatch(indexAfter, /\/summarize-media-and-note/);
+});
+
+test('executeTool quick_action enforces owner-only save/delete and runs /forward-media 1-shot across pulled media + group lookup + send_media', async t => {
+  const { dir, store } = await makeTempEnv(t);
+  const mediaDir = join(dir, 'media', 'inbound');
+  await mkdir(mediaDir, { recursive: true });
+  const pdfPath = join(mediaDir, 'spec-v2.pdf');
+  await writeFile(pdfPath, '%PDF-1.4\n%test');
+
+  const sourceChat = '15551112222@s.whatsapp.net';
+  const targetGroup = '120363025246125486@g.us';
+  store.recordInboundMedia({
+    conversationId: sourceChat,
+    messageId: 'SRC-MEDIA-1',
+    senderName: 'Owner',
+    kind: 'document',
+    fileName: 'spec-v2.pdf',
+    mimetype: 'application/pdf',
+    bytes: 14,
+    path: pdfPath
+  });
+
+  const nonOwnerCtx = { workspace: dir, store, taskId: 'no-1', actorId: 'whatsapp:15553334444', actorRole: 'participant', conversationId: sourceChat };
+  await assert.rejects(
+    executeTool('quick_action', { action: 'save', slug: 'hack', description: 'Nope', steps: [{ tool: 'list_files', arguments: { path: '.' } }] }, nonOwnerCtx),
+    { code: 'ACCESS_DENIED' }
+  );
+  await assert.rejects(
+    executeTool('quick_action', { action: 'delete', name: 'pull-media' }, nonOwnerCtx),
+    { code: 'ACCESS_DENIED' }
+  );
+
+  const gatewayOps = [];
+  const gateway = {
+    state: () => ({ state: 'paired', adapter: 'baileys', registered: true }),
+    capabilities: () => ['find_group', 'send_media', 'pull_media', 'list_media'],
+    executeOperation: async args => {
+      gatewayOps.push(args);
+      if (args.operation === 'find_group') {
+        return { matches: [{ id: targetGroup, subject: 'Dev Team' }] };
+      }
+      if (args.operation === 'send_media') {
+        return { ok: true, accepted: true, messageId: 'SENT-FWD-1', path: args.path, jid: args.jid };
+      }
+      return { ok: true };
+    }
+  };
+
+  let step = 0;
+  let seenPrompt = '';
+  const agent = new AgentRuntime({
+    store,
+    settings: baseSettings,
+    workspace: dir,
+    gateway,
+    provider: {
+      async complete(messages) {
+        step += 1;
+        if (step === 1) {
+          seenPrompt = messages[1].content;
+          return {
+            type: 'tool_call',
+            tool: 'quick_action',
+            arguments: { action: 'run', command: '/forward-media "Dev Team" target=SRC-MEDIA-1 caption="Latest spec"' }
+          };
+        }
+        return { type: 'final', text: 'Forwarded spec-v2.pdf to Dev Team in one shot~' };
+      }
+    }
+  });
+
+  const task = await agent.createTask({
+    goal: '/forward-media "Dev Team" target=SRC-MEDIA-1 caption="Latest spec"',
+    actorId: 'whatsapp:15551112222',
+    actorRole: 'owner',
+    conversationId: sourceChat
+  });
+  await agent.running.get(task.id);
+
+  assert.equal(store.getTask(task.id).status, 'completed');
+  assert.match(seenPrompt, /Detected 1-shot launch command in request/);
+  assert.equal(gatewayOps.length, 2);
+  assert.equal(gatewayOps[0].operation, 'find_group');
+  assert.equal(gatewayOps[0].query, 'Dev Team');
+  assert.equal(gatewayOps[1].operation, 'send_media');
+  assert.equal(gatewayOps[1].jid, targetGroup);
+  assert.equal(gatewayOps[1].path, pdfPath);
+  assert.equal(gatewayOps[1].caption, 'Latest spec');
+});
+
+test('Self-learning & rethink guard: EMMA saves a generalized quick action, reuses it across chats, and blocks cross-chat cold-DMs inside steps', async t => {
+  const { dir, store } = await makeTempEnv(t);
+  const groupJid = '120363025246125486@g.us';
+  const memberJid = '15557778888@s.whatsapp.net';
+
+  const gateway = {
+    state: () => ({ state: 'paired', adapter: 'baileys', registered: true }),
+    capabilities: () => ['send_text'],
+    executeOperation: async () => ({ ok: true, messageId: 'SENT-1' })
+  };
+
+  // 1. Agent saves a generalized quick action in task 1 and runs it in task 2
+  let step = 0;
+  const agent = new AgentRuntime({
+    store,
+    settings: baseSettings,
+    workspace: dir,
+    gateway,
+    provider: {
+      async complete() {
+        step += 1;
+        if (step === 1) {
+          return {
+            type: 'tool_call',
+            tool: 'quick_action',
+            arguments: {
+              action: 'save',
+              slug: 'ping-with-memory',
+              description: 'Save a project status note in chat memory and run an optional command check.',
+              parameters: [
+                { name: 'topic', description: 'Memory key suffix', required: true },
+                { name: 'note', description: 'Status note', required: true }
+              ],
+              steps: [
+                { alias: 'mem', tool: 'save_memory', arguments: { key: 'status.{{topic}}', content: '{{note}}', scope: 'chat', kind: 'project' } }
+              ]
+            }
+          };
+        }
+        if (step === 2) {
+          return {
+            type: 'tool_call',
+            tool: 'quick_action',
+            arguments: { action: 'run', name: 'ping-with-memory', params: { topic: 'alpha', note: 'Green on build 10' } }
+          };
+        }
+        return { type: 'final', text: 'Saved and ran /ping-with-memory!' };
+      }
+    }
+  });
+
+  const task1 = await agent.createTask({
+    goal: 'Save a quick action for logging chat project status notes and run it for alpha.',
+    actorId: 'whatsapp:15559999999',
+    actorRole: 'owner',
+    conversationId: groupJid
+  });
+  await agent.running.get(task1.id);
+  assert.equal(store.getTask(task1.id).status, 'completed');
+  assert.ok(getQuickAction('/ping-with-memory', dir));
+  assert.equal(listQuickActions(dir).some(q => q.slug === 'ping-with-memory'), true);
+  assert.equal(store.searchMemory('whatsapp:15559999999', 'Green on build 10', { conversationId: groupJid, scope: 'chat' }).length, 1);
+
+  // 2. Pre-action rethink still blocks an unsolicited cold-DM inside a quick action step!
+  await saveQuickAction({
+    slug: 'dm-user-param',
+    description: 'Send text to a parameterized JID',
+    parameters: [{ name: 'targetJid', required: true }, { name: 'msg', required: true }],
+    steps: [{ alias: 'send', tool: 'whatsapp_operation', arguments: { operation: 'send_text', jid: '{{targetJid}}', text: '{{msg}}' } }]
+  }, { workspace: dir });
+
+  let rogueStep = 0;
+  const rogueAgent = new AgentRuntime({
+    store,
+    settings: baseSettings,
+    workspace: dir,
+    gateway,
+    provider: {
+      async complete(messages) {
+        rogueStep += 1;
+        if (rogueStep === 1) {
+          return {
+            type: 'tool_call',
+            tool: 'quick_action',
+            arguments: { action: 'run', name: 'dm-user-param', params: { targetJid: memberJid, msg: 'Sliding into DM' } }
+          };
+        }
+        assert.match(messages[1].content, /ACTION_RETHINK_BLOCKED|cross-chat|DM/i);
+        return { type: 'final', text: 'Stopped before sending an unsolicited DM!' };
+      }
+    }
+  });
+  const rogueTask = await rogueAgent.createTask({
+    goal: '[Sam]: Haha anyone want tacos?',
+    actorId: 'whatsapp:15559999999',
+    actorRole: 'owner',
+    conversationId: groupJid
+  });
+  await rogueAgent.running.get(rogueTask.id);
+  assert.equal(store.getTask(rogueTask.id).result, 'Stopped before sending an unsolicited DM!');
+});
+
+test('CLI helper scripts/qa.mjs lists and dry-runs 1-shot quick actions cleanly', async () => {
+  const listed = await execFileAsync(process.execPath, ['scripts/qa.mjs', 'list'], { cwd: process.cwd() });
+  const parsedList = JSON.parse(listed.stdout);
+  assert.equal(parsedList.count >= 4, true);
+  assert.equal(parsedList.actions.some(a => a.command === '/pull-media'), true);
+  assert.equal(parsedList.actions.some(a => a.command === '/forward-media'), true);
+
+  const dry = await execFileAsync(
+    process.execPath,
+    ['scripts/qa.mjs', '/forward-media', 'Engineering', 'target=quoted', 'caption=Check this', '--dry-run'],
+    { cwd: process.cwd() }
+  );
+  const parsedDry = JSON.parse(dry.stdout);
+  assert.equal(parsedDry.dryRun, true);
+  assert.equal(parsedDry.command, '/forward-media');
+  assert.equal(parsedDry.steps[0].arguments.messageId, 'quoted');
+  assert.equal(parsedDry.steps[1].arguments.query, 'Engineering');
+  assert.equal(parsedDry.steps[2].arguments.caption, 'Check this');
+});
