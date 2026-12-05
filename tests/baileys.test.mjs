@@ -80,6 +80,32 @@ test('live adapter unwraps ephemeral messages and uses phone JIDs when WhatsApp 
   assert.deepEqual(received, [{ messageId: 'in-lid', chatId: '15551234567@s.whatsapp.net', senderJid: '15551234567@s.whatsapp.net', text: 'hello through a wrapper', timestamp: received[0].timestamp, rawType: 'notify' }]);
 });
 
+test('phone resolver extracts phone JIDs and mapped LIDs but never treats opaque LID digits as a phone', async t => {
+  const fixture = await setup(); t.after(() => rm(fixture.home, { recursive: true, force: true }));
+  await fixture.adapter.connect();
+  fixture.adapter.rememberLidPhoneMapping('987654321@lid', '15551234567@s.whatsapp.net');
+  assert.equal(await fixture.adapter.resolvePhoneNumber('15551234567@s.whatsapp.net'), '15551234567');
+  assert.equal(await fixture.adapter.resolvePhoneNumber('987654321@lid'), '15551234567');
+  assert.equal(await fixture.adapter.resolvePhoneNumber('123456789@lid'), null);
+  assert.equal(await fixture.adapter.resolvePhoneNumber('123456789'), '123456789');
+});
+
+test('phone resolver maps participant @tags and only unambiguous group names', async t => {
+  const fixture = await setup(); t.after(() => rm(fixture.home, { recursive: true, force: true }));
+  await fixture.adapter.connect();
+  const groupJid = '120363025246125486@g.us';
+  fixture.adapter.rememberGroupMetadata({ id: groupJid, participants: [
+    { id: '987654321@lid', lid: '987654321@lid', pn: '15551234567@s.whatsapp.net', notify: 'Alice' },
+    { id: '123456789@lid', lid: '123456789@lid', pn: '15557654321@s.whatsapp.net', notify: 'Bob' },
+    { id: '456456456@lid', lid: '456456456@lid', pn: '15550001111@s.whatsapp.net', notify: 'Alice' }
+  ] });
+  assert.equal(await fixture.adapter.resolvePhoneNumber('@987654321', { groupJid }), '15551234567');
+  assert.equal(await fixture.adapter.resolvePhoneNumber('@15557654321', { groupJid }), '15557654321');
+  assert.equal(await fixture.adapter.resolvePhoneNumber('Bob', { groupJid }), '15557654321');
+  assert.equal(await fixture.adapter.resolvePhoneNumber('Alice', { groupJid }), null);
+  assert.equal(fixture.adapter.getChatParticipants(groupJid).find(p => p.name === 'Bob').phoneNumber, '15557654321');
+});
+
 test('live adapter resolves a group LID through participantAlt so the configured owner stays owner', async t => {
   const received = []; const fixture = await setup({ onMessage: message => received.push(message) }); t.after(() => rm(fixture.home, { recursive: true, force: true }));
   await fixture.adapter.initialize();

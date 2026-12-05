@@ -1086,7 +1086,7 @@ async function repair(args, { store, gateway, actorId }) {
   throw new AgentError('REPAIR_ACTION_INVALID', 'action must be reconnect_whatsapp, dedupe_memory or close_stuck_tasks.');
 }
 
-function manageChatAccess(args, { store, taskId, actorRole, conversationId }) {
+async function manageChatAccess(args, { store, taskId, actorRole, conversationId, gateway }) {
   if (!['owner', 'local-owner'].includes(actorRole)) {
     throw new AgentError('ACCESS_DENIED', 'Only configured owners can change WhatsApp chat access settings.');
   }
@@ -1104,14 +1104,18 @@ function manageChatAccess(args, { store, taskId, actorRole, conversationId }) {
     chatOverrides: { ...current.chatOverrides },
     customPolicies: { global: current.customPolicies.global, chats: { ...current.customPolicies.chats } }
   };
-  const cleanPhone = value => {
-    const normalized = String(value || '').trim().replace(/^\+/, '').replace(/[\s().-]/g, '');
-    if (!/^[1-9]\d{7,14}$/.test(normalized)) throw new AgentError('INPUT_INVALID', 'Provide a phone number with country code and 8–15 digits.');
+  const cleanPhone = async (value, { groupJid = conversationId } = {}) => {
+    const normalized = typeof gateway?.resolvePhoneNumber === 'function'
+      ? await gateway.resolvePhoneNumber(String(value || ''), { groupJid })
+      : String(value || '').trim().replace(/^\+/, '').replace(/[\s().-]/g, '');
+    if (!/^[1-9]\d{7,14}$/.test(normalized || '')) {
+      throw new AgentError('INPUT_INVALID', 'Provide a phone number, phone JID, mapped LID, participant @tag, or an unambiguous participant name.');
+    }
     return normalized;
   };
-  const cleanTaggerNumbers = values => {
-    if (!Array.isArray(values) || values.length > 200) throw new AgentError('INPUT_INVALID', 'Provide up to 200 phone numbers for the group tagger allowlist.');
-    return [...new Set(values.map(cleanPhone))];
+  const cleanTaggerNumbers = async (values, groupJid = conversationId) => {
+    if (!Array.isArray(values) || values.length > 200) throw new AgentError('INPUT_INVALID', 'Provide up to 200 phone numbers or resolvable participant identities for the group tagger allowlist.');
+    return [...new Set(await Promise.all(values.map(value => cleanPhone(value, { groupJid }))))];
   };
   const cleanGroup = value => {
     const candidate = value ? String(value).trim() : (typeof conversationId === 'string' && /@g\.us$/i.test(conversationId) ? conversationId : '');
@@ -1134,7 +1138,7 @@ function manageChatAccess(args, { store, taskId, actorRole, conversationId }) {
     if (args.groupTaggerMode !== undefined || args.groupTaggerNumbers !== undefined) {
       next.groupTagging = {
         mode: args.groupTaggerMode ?? current.groupTagging.mode,
-        numbers: args.groupTaggerNumbers === undefined ? current.groupTagging.numbers : cleanTaggerNumbers(args.groupTaggerNumbers)
+        numbers: args.groupTaggerNumbers === undefined ? current.groupTagging.numbers : await cleanTaggerNumbers(args.groupTaggerNumbers)
       };
     }
     if (args.nonOwnerTools !== undefined) next.nonOwnerTools = args.nonOwnerTools;
@@ -1152,7 +1156,7 @@ function manageChatAccess(args, { store, taskId, actorRole, conversationId }) {
     if (hasTaggerChange) {
       next.chatOverrides[jid].groupTagging = {
         mode: args.groupTaggerMode ?? currentTagging.mode,
-        numbers: args.groupTaggerNumbers === undefined ? currentTagging.numbers : cleanTaggerNumbers(args.groupTaggerNumbers)
+        numbers: args.groupTaggerNumbers === undefined ? currentTagging.numbers : await cleanTaggerNumbers(args.groupTaggerNumbers, jid)
       };
     }
   } else if (action === 'clear_chat_policy') {
@@ -1170,16 +1174,16 @@ function manageChatAccess(args, { store, taskId, actorRole, conversationId }) {
       else delete next.customPolicies.chats[jid];
     }
   } else if (action === 'allow_contact') {
-    const num = cleanPhone(args.phoneNumber ?? args.target);
+    const num = await cleanPhone(args.phoneNumber ?? args.target);
     next.blockedNumbers = next.blockedNumbers.filter(x => x !== num);
     if (!next.directNumbers.includes(num)) next.directNumbers.push(num);
   } else if (action === 'block_contact') {
-    const num = cleanPhone(args.phoneNumber ?? args.target);
+    const num = await cleanPhone(args.phoneNumber ?? args.target);
     if (ownerNumbers.includes(num)) throw new AgentError('ACCESS_DENIED', 'Configured owner numbers cannot be blocked from WhatsApp; remove them from the dashboard if needed.');
     next.directNumbers = next.directNumbers.filter(x => x !== num);
     if (!next.blockedNumbers.includes(num)) next.blockedNumbers.push(num);
   } else if (action === 'unblock_contact') {
-    const num = cleanPhone(args.phoneNumber ?? args.target);
+    const num = await cleanPhone(args.phoneNumber ?? args.target);
     next.blockedNumbers = next.blockedNumbers.filter(x => x !== num);
   } else if (action === 'allow_group') {
     const jid = cleanGroup(args.groupJid ?? args.target);
@@ -1207,7 +1211,7 @@ function manageChatAccess(args, { store, taskId, actorRole, conversationId }) {
 export async function executeTool(name, args, { workspace, store, taskId, actorId, actorRole, conversationId, memoryLinkOwnerActorId = null, gateway, scheduler = null, settings = null, env = process.env, activeChildren = null }) {
   const definition = TOOL_DEFINITIONS.find(tool => tool.name === name);
   if (!definition) throw new AgentError('CAPABILITY_UNSUPPORTED', `Tool ${name} is not available.`);
-  if (name === 'manage_chat_access') return manageChatAccess(args, { store, taskId, actorRole, conversationId });
+  if (name === 'manage_chat_access') return manageChatAccess(args, { store, taskId, actorRole, conversationId, gateway });
   if (actorRole !== undefined) {
     const chatAccess = validateChatAccess(store?.getSetting?.('whatsapp.chatAccess') || DEFAULT_CHAT_ACCESS);
     const allowedForRole = toolsFor(actorRole, { nonOwnerTools: chatAccess.nonOwnerTools });
@@ -2125,7 +2129,7 @@ export class AgentRuntime {
       lastMessageWasSelf: lastMessageWasSelf ? true : undefined,
       quotedText: quotedText || undefined,
       chatPriority: chatPriority || undefined,
-      participants: Array.isArray(participants) && participants.length ? participants.map(p => p.name).filter(Boolean).slice(0, 30) : undefined,
+      participants: Array.isArray(participants) && participants.length ? participants.map(p => ({ name: p.name, phoneNumber: p.phoneNumber || undefined })).filter(p => p.name || p.phoneNumber).slice(0, 30) : undefined,
       recentTranscript: Array.isArray(transcript) ? annotateTranscriptSelfMarkers(transcript.slice(-8)) : undefined,
       mayStartAgentTask: Boolean(mayStartAgentTask) || true
     };

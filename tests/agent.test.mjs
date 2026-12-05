@@ -565,6 +565,23 @@ test('manage_chat_access tool is owner-only and persists chat access rules', asy
   assert.deepEqual(reopened.chatAccess.groupJids, ['120363025246125486@g.us']);
 });
 
+test('manage_chat_access resolves LIDs, JIDs, tags, and participant names before saving numbers', async t => {
+  const { home, store } = await setup(); t.after(async () => { store.close(); await rm(home, { recursive: true, force: true }); });
+  const calls = [];
+  const gateway = { resolvePhoneNumber: async (value, { groupJid } = {}) => {
+    calls.push({ value, groupJid });
+    return ({ '987654321@lid': '15551234567', '15557654321@s.whatsapp.net': '15557654321', '@123456789': '15559876543', Alice: '15550001111' })[value] || null;
+  } };
+  const owner = { workspace: home, store, taskId: 'resolver-policy', actorId: 'whatsapp:15559999999', actorRole: 'owner', conversationId: '120363025246125486@g.us', gateway };
+  await executeTool('manage_chat_access', { action: 'allow_contact', target: '987654321@lid' }, owner);
+  await executeTool('manage_chat_access', { action: 'set_chat_policy', groupTaggerMode: 'allowlist', groupTaggerNumbers: ['15557654321@s.whatsapp.net', '@123456789', 'Alice'] }, owner);
+  const access = store.getSetting('whatsapp.chatAccess');
+  assert.deepEqual(access.directNumbers, ['15551234567']);
+  assert.deepEqual(access.chatOverrides['120363025246125486@g.us'].groupTagging.numbers, ['15557654321', '15559876543', '15550001111']);
+  assert.equal(calls.some(call => call.value === 'Alice' && call.groupJid === '120363025246125486@g.us'), true);
+  await assert.rejects(executeTool('manage_chat_access', { action: 'allow_contact', target: '999999999@lid' }, owner), { code: 'INPUT_INVALID' });
+});
+
 test('run_command runs directly in proot with environment, unrestricted paths and optional timeout', async t => {
   const { home, store } = await setup(); t.after(async () => { store.close(); await rm(home, { recursive: true, force: true }); });
   const root = join(home, 'workspace'); await mkdir(root, { recursive: true });

@@ -280,7 +280,9 @@ export async function createApp({ home, agentRoot = null, publicDir = resolve('p
   let closingPromise = null;
   const processInbound = async message => {
     if (shuttingDown) return;
-    const senderNumber = phoneNumberFromJid(message?.senderJid);
+    const senderNumber = (typeof selectedAdapter?.resolvePhoneNumber === 'function'
+      ? await selectedAdapter.resolvePhoneNumber(message?.senderJid, { groupJid: isGroupJid(message?.chatId) ? message.chatId : null })
+      : null) || phoneNumberFromJid(message?.senderJid);
     if (!agent || !selectedAdapter?.sendText) return;
     const isMediaOnly = Boolean(message?.meta?.isMediaOnly && message?.meta?.mediaKind);
     if ((!message?.text && !isMediaOnly) || !message?.chatId) return;
@@ -393,6 +395,10 @@ export async function createApp({ home, agentRoot = null, publicDir = resolve('p
     }
 
     const participants = selectedAdapter.getChatParticipants?.(message.chatId) || [];
+    for (const mentioned of message?.meta?.mentionedContacts || []) {
+      if (!mentioned?.phoneNumber || participants.some(participant => participant.phoneNumber === mentioned.phoneNumber)) continue;
+      participants.push({ name: mentioned.name || `+${mentioned.phoneNumber}`, phoneNumber: mentioned.phoneNumber, user: mentioned.user || '' });
+    }
 
     const selectionMessage = repliedToSelf && !message?.meta?.repliedToSelf
       ? {

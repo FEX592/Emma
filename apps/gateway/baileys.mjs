@@ -493,6 +493,46 @@ export class BaileysAdapter {
     return true;
   }
 
+  async resolvePhoneNumber(value, { groupJid = null } = {}) {
+    if (typeof value !== 'string' || !value.trim()) return null;
+    const raw = value.trim();
+    const phoneJid = canonicalPhoneJid(raw);
+    if (phoneJid) return jidUser(phoneJid);
+    const barePhone = raw.replace(/^\+/, '').replace(/[\s().-]/g, '');
+    if (/^[1-9]\d{7,14}$/.test(barePhone)) return barePhone;
+
+    const directJid = raw.replace(/^@/, '');
+    if (directJid.endsWith('@lid')) {
+      const resolved = await this.resolvePhoneJid(directJid, { groupJid });
+      const number = canonicalPhoneJid(resolved);
+      return number ? jidUser(number) : null; // Never mistake opaque LID digits for a phone number.
+    }
+    if (directJid.includes('@')) {
+      const resolved = canonicalPhoneJid(directJid);
+      return resolved ? jidUser(resolved) : null;
+    }
+
+    const groupMap = typeof groupJid === 'string' ? this.groupParticipants.get(groupJid) : null;
+    const needle = directJid.replace(/^@/, '');
+    const taggedDigits = needle.match(/^(\d{6,20})$/)?.[1];
+    if (taggedDigits) {
+      const matches = [...(groupMap?.values() || [])].filter(entry =>
+        entry.user === taggedDigits
+        || jidUser(entry.id) === taggedDigits
+        || jidUser(entry.lid || '') === taggedDigits
+        || jidUser(entry.pn || '') === taggedDigits
+      );
+      const numbers = [...new Set(matches.map(entry => canonicalPhoneJid(entry.pn || this.lidToPhone.get(entry.id) || this.lidToPhone.get(entry.lid || '') || entry.id)).filter(Boolean).map(jidUser))];
+      return numbers.length === 1 ? numbers[0] : null;
+    }
+
+    const normalized = this.normalizeName(needle);
+    if (!normalized || !groupMap) return null;
+    const matches = [...groupMap.values()].filter(entry => this.normalizeName(entry.name || this.lookupName(entry.id) || '') === normalized);
+    const numbers = [...new Set(matches.map(entry => canonicalPhoneJid(entry.pn || this.lidToPhone.get(entry.id) || this.lidToPhone.get(entry.lid || '') || entry.id)).filter(Boolean).map(jidUser))];
+    return numbers.length === 1 ? numbers[0] : null;
+  }
+
   async resolvePhoneJid(jid, { groupJid = null } = {}) {
     if (typeof jid !== 'string' || !jid) return jid;
     const phoneJid = canonicalPhoneJid(jid);
@@ -623,6 +663,8 @@ export class BaileysAdapter {
         id: entry.id,
         user: entry.user || jidUser(entry.id),
         name: entry.name || this.lookupName(entry.id) || (entry.pn ? `+${jidUser(entry.pn)}` : ''),
+        phoneNumber: canonicalPhoneJid(entry.pn || this.lidToPhone.get(entry.id) || this.lidToPhone.get(entry.lid || '') || entry.id)
+          ? jidUser(canonicalPhoneJid(entry.pn || this.lidToPhone.get(entry.id) || this.lidToPhone.get(entry.lid || '') || entry.id)) : null,
         admin: entry.admin || null
       }));
   }
@@ -1030,6 +1072,7 @@ export class BaileysAdapter {
 
       // Translate opaque WhatsApp @<lid/digits> mentions into readable @<Name> tokens for EMMA.
       if (text && mentionedJids.length) {
+        if (jid.endsWith('@g.us')) await this.fetchGroupParticipants(jid);
         for (const mJid of mentionedJids) {
           const u = jidUser(mJid);
           if (!u) continue;
@@ -1038,6 +1081,18 @@ export class BaileysAdapter {
             text = text.replace(new RegExp(`@${escapeRegex(u)}\\b`, 'g'), `@${label}`);
           }
         }
+      }
+
+      const mentionedContacts = [];
+      for (const mentionedJid of mentionedJids.slice(0, 30)) {
+        if (isSelfMention(mentionedJid)) continue;
+        const phoneNumber = await this.resolvePhoneNumber(mentionedJid, { groupJid: jid.endsWith('@g.us') ? jid : null });
+        if (!phoneNumber) continue;
+        mentionedContacts.push({
+          name: this.lookupName(mentionedJid) || this.lookupName(`${phoneNumber}@s.whatsapp.net`) || '',
+          phoneNumber,
+          user: jidUser(mentionedJid) || ''
+        });
       }
 
       const quotedMessageId = contextInfo?.stanzaId || '';
@@ -1087,6 +1142,7 @@ export class BaileysAdapter {
           mentionedSelf,
           mentionedOther,
           mentionedJids,
+          mentionedContacts,
           repliedToSelf,
           mediaKind,
           fileName: fileName || downloadedAttachment?.fileName || '',
