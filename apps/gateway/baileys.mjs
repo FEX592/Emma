@@ -210,6 +210,20 @@ function canonicalPhoneJid(value) {
   const match = trimmed.match(/^([1-9]\d{7,14})(?::\d+)?@(?:s\.whatsapp\.net|c\.us)$/i);
   return match ? `${match[1]}@s.whatsapp.net` : null;
 }
+function identityJid(value) {
+  if (typeof value !== 'string' || !value.trim()) return null;
+  const trimmed = value.trim();
+  return canonicalPhoneJid(trimmed) || (trimmed.includes('@') ? trimmed.replace(/:\d+@/, '@') : null);
+}
+function participantIdentityJids(participant = {}) {
+  return [...new Set([
+    participant?.id,
+    participant?.jid,
+    participant?.lid,
+    participant?.phoneNumber,
+    participant?.pn
+  ].map(identityJid).filter(Boolean))];
+}
 function withOperationTimeout(work, timeoutMs = 30_000) {
   let timer;
   return Promise.race([
@@ -522,9 +536,7 @@ export class BaileysAdapter {
     if (taggedDigits) {
       const matches = [...(groupMap?.values() || [])].filter(entry =>
         entry.user === taggedDigits
-        || jidUser(entry.id) === taggedDigits
-        || jidUser(entry.lid || '') === taggedDigits
-        || jidUser(entry.pn || '') === taggedDigits
+        || [entry.id, entry.lid, entry.pn, ...(entry.aliases || [])].some(alias => jidUser(alias) === taggedDigits)
       );
       const numbers = [...new Set(matches.map(entry => canonicalPhoneJid(entry.pn || this.lidToPhone.get(entry.id) || this.lidToPhone.get(entry.lid || '') || entry.id)).filter(Boolean).map(jidUser))];
       return numbers.length === 1 ? numbers[0] : null;
@@ -532,7 +544,9 @@ export class BaileysAdapter {
 
     const normalized = this.normalizeName(needle);
     if (!normalized || !groupMap) return null;
-    const matches = [...groupMap.values()].filter(entry => this.normalizeName(entry.name || this.lookupName(entry.id) || '') === normalized);
+    const matches = [...groupMap.values()].filter(entry => this.normalizeName(
+      entry.name || [entry.id, ...(entry.aliases || [])].map(alias => this.lookupName(alias)).find(Boolean) || ''
+    ) === normalized);
     const numbers = [...new Set(matches.map(entry => canonicalPhoneJid(entry.pn || this.lidToPhone.get(entry.id) || this.lidToPhone.get(entry.lid || '') || entry.id)).filter(Boolean).map(jidUser))];
     return numbers.length === 1 ? numbers[0] : null;
   }
@@ -586,17 +600,34 @@ export class BaileysAdapter {
 
     const map = this.groupParticipants.get(groupId) || new Map();
     for (const participant of group?.participants || []) {
-      const id = participant?.id;
-      if (typeof id !== 'string' || !id.includes('@')) continue;
-      const lid = typeof participant?.lid === 'string' && participant.lid.endsWith('@lid') ? participant.lid : (id.endsWith('@lid') ? id : this.phoneToLid.get(id) || null);
-      const rawPn = participant?.phoneNumber || participant?.pn || (id.endsWith('@s.whatsapp.net') || id.endsWith('@c.us') ? id : null);
+      const aliases = participantIdentityJids(participant);
+      if (!aliases.length) continue;
+      const id = identityJid(participant?.id) || identityJid(participant?.jid) || aliases[0];
+      const lid = aliases.find(value => value.endsWith('@lid')) || this.phoneToLid.get(id) || null;
+      const rawPn = participant?.phoneNumber || participant?.pn || aliases.find(value => value.endsWith('@s.whatsapp.net'));
       const pn = canonicalPhoneJid(rawPn) || this.lidToPhone.get(id) || null;
-      if (lid && pn) {
-        this.rememberLidPhoneMapping(lid, pn);
-      }
-      const name = participant?.notify || participant?.name || this.lookupName(id) || this.lookupName(lid || '') || this.lookupName(pn || '');
-      if (name) this.recordContactName(id, name);
-      map.set(id, { id, lid, pn, name: name || '', admin: participant?.admin || null, user: jidUser(id) });
+      if (lid && pn) this.rememberLidPhoneMapping(lid, pn);
+
+      const matched = [...map.entries()].find(([, entry]) => {
+        const known = [entry?.id, entry?.lid, entry?.pn, ...(entry?.aliases || [])].map(identityJid).filter(Boolean);
+        return aliases.some(alias => known.includes(alias));
+      });
+      const mapKey = matched?.[0] || id;
+      const previous = matched?.[1] || {};
+      const mergedAliases = [...new Set([...(previous.aliases || []), ...aliases].map(identityJid).filter(Boolean))];
+      const name = participant?.notify || participant?.name || participant?.verifiedName ||
+        mergedAliases.map(alias => this.lookupName(alias)).find(Boolean) || '';
+      if (name) for (const alias of mergedAliases) this.recordContactName(alias, name);
+      map.set(mapKey, {
+        ...previous,
+        id: previous.id || id,
+        aliases: mergedAliases,
+        lid: lid || previous.lid || null,
+        pn: pn || previous.pn || null,
+        name: name || previous.name || '',
+        admin: participant?.admin ?? previous.admin ?? null,
+        user: jidUser(id)
+      });
     }
     this.groupParticipants.set(groupId, map);
   }
@@ -1027,12 +1058,16 @@ export class BaileysAdapter {
       const unwrapped = unwrapMessage(message);
       const mediaKind = extractMediaKind(unwrapped);
       let text = messageText(message);
-      const rawJid = message?.key?.remoteJid;
-      const alternateJid = message?.key?.remoteJidAlt;
-      const rawParticipant = message?.key?.participant || null;
-      const alternateParticipantJid = message?.key?.participantAlt || message?.key?.participantPn || null;
+      const key = message?.key || {};
+      const rawJid = key.remoteJid;
+      const alternateJid = key.remoteJidAlt;
+      const rawParticipant = key.participant || key.participantLid || null;
+      const participantAliases = [key.participantAlt, key.participantPn, key.senderPn, key.senderLid].filter(Boolean);
+      const alternateParticipantJid = participantAliases.find(value => canonicalPhoneJid(value)) || participantAliases[0] || null;
       if (rawJid?.endsWith('@lid')) this.rememberLidPhoneMapping(rawJid, alternateJid);
-      if (rawParticipant?.endsWith('@lid')) this.rememberLidPhoneMapping(rawParticipant, alternateParticipantJid);
+      if (rawParticipant?.endsWith('@lid')) this.rememberLidPhoneMapping(rawParticipant, alternateParticipantJid || key.senderPn || key.participantPn);
+      if (key.senderLid?.endsWith('@lid')) this.rememberLidPhoneMapping(key.senderLid, key.senderPn || alternateParticipantJid);
+      if (key.participantLid?.endsWith('@lid')) this.rememberLidPhoneMapping(key.participantLid, key.participantPn || alternateParticipantJid);
       const jid = rawJid?.endsWith('@lid')
         ? (canonicalPhoneJid(alternateJid) || await this.resolvePhoneJid(rawJid))
         : rawJid;
@@ -1051,8 +1086,22 @@ export class BaileysAdapter {
       if (jid?.endsWith('@g.us') && (rawParticipant || senderJid)) {
         const groupMap = this.groupParticipants.get(jid) || new Map();
         const participantKey = rawParticipant || senderJid;
-        const prev = groupMap.get(participantKey) || { id: participantKey, lid: participantKey.endsWith('@lid') ? participantKey : this.phoneToLid.get(participantKey) || null, pn: senderJid.endsWith('@s.whatsapp.net') ? senderJid : null, admin: null, user: jidUser(participantKey) };
-        groupMap.set(participantKey, { ...prev, name: pushName || prev.name || this.lookupName(participantKey) || '' });
+        const participantIds = [participantKey, senderJid, ...participantAliases].map(identityJid).filter(Boolean);
+        const matched = [...groupMap.entries()].find(([, entry]) =>
+          participantIds.some(candidate => [entry?.id, entry?.lid, entry?.pn, ...(entry?.aliases || [])].map(identityJid).includes(candidate))
+        );
+        const mapKey = matched?.[0] || participantKey;
+        const prev = matched?.[1] || groupMap.get(mapKey) || {};
+        const aliases = [...new Set([...(prev.aliases || []), ...participantIds].map(identityJid).filter(Boolean))];
+        groupMap.set(mapKey, {
+          ...prev,
+          id: prev.id || participantKey,
+          aliases,
+          lid: aliases.find(value => value.endsWith('@lid')) || prev.lid || null,
+          pn: aliases.find(value => value.endsWith('@s.whatsapp.net')) || prev.pn || null,
+          name: pushName || prev.name || aliases.map(alias => this.lookupName(alias)).find(Boolean) || '',
+          user: jidUser(prev.id || participantKey)
+        });
         this.groupParticipants.set(jid, groupMap);
       }
       const senderUser = jidUser(rawSender) || jidUser(senderJid);

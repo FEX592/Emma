@@ -150,6 +150,34 @@ test('live adapter resolves inbound group LID from group metadata when participa
   assert.equal(fixture.adapter.lidToPhone.get('987654321@lid'), '15551234567@s.whatsapp.net');
 });
 
+test('live adapter matches participant aliases when id is missing and consumes sender PN/LID fields', async t => {
+  const received = [];
+  const fixture = await setup({ onMessage: message => received.push(message) });
+  t.after(() => rm(fixture.home, { recursive: true, force: true }));
+  await fixture.adapter.connect();
+  const groupJid = '120363025246125486@g.us';
+  const lid = '987654321@lid';
+  const phone = '15551234567@s.whatsapp.net';
+  fixture.socket.groupMetadata = async jid => ({
+    id: jid,
+    participants: [{ jid: lid, phoneNumber: phone, notify: 'Nami' }]
+  });
+  fixture.adapter.rememberGroupMetadata(await fixture.socket.groupMetadata(groupJid));
+
+  await fixture.adapter.handleMessages({ type: 'notify', messages: [{
+    key: { remoteJid: groupJid, participant: lid, senderLid: lid, senderPn: phone, id: 'sender-alias-fields' },
+    message: { conversation: 'Hello from a mapped participant' }
+  }] });
+
+  assert.equal(received[0].senderJid, phone);
+  assert.equal(fixture.adapter.lidToPhone.get(lid), phone);
+  assert.equal(await fixture.adapter.resolvePhoneNumber('@987654321', { groupJid }), '15551234567');
+  assert.equal(await fixture.adapter.resolvePhoneNumber('Nami', { groupJid }), '15551234567');
+  assert.deepEqual(fixture.adapter.getChatParticipants(groupJid).map(({ name, phoneNumber }) => ({ name, phoneNumber })), [
+    { name: 'Nami', phoneNumber: '15551234567' }
+  ]);
+});
+
 test('live adapter falls back to Plogme findUserId for unresolved direct-chat and group-sender LIDs', async t => {
   const received = [];
   const fixture = await setup({ onMessage: message => received.push(message) });
