@@ -1,3 +1,4 @@
 allowBuilds:
   plogme: true
   protobufjs: true
+pmOnFail: ignore
