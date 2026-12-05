@@ -21,7 +21,8 @@ export const EMMA_CORE_TOOLS = new Set([
   'repair',
   'whatsapp_operation',
   'manage_chat_access',
-  'quick_action'
+  'quick_action',
+  'manage_system_update'
 ]);
 
 export const TOOL_ALIASES = new Map([
@@ -85,7 +86,15 @@ export const TOOL_ALIASES = new Map([
   ['quick_actions', 'quick_action'],
   ['quickaction', 'quick_action'],
   ['run_quick_action', 'quick_action'],
-  ['launch_quick_action', 'quick_action']
+  ['launch_quick_action', 'quick_action'],
+  ['system_update', 'manage_system_update'],
+  ['self_update', 'manage_system_update'],
+  ['update_system', 'manage_system_update'],
+  ['update_emma', 'manage_system_update'],
+  ['check_updates', 'manage_system_update'],
+  ['restart_service', 'manage_system_update'],
+  ['restart_emma', 'manage_system_update'],
+  ['system_restart', 'manage_system_update']
 ]);
 
 export const STORE_WHATSAPP_OPERATIONS = new Set([

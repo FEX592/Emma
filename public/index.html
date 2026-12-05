@@ -149,6 +149,26 @@
                 <a class="button secondary small" href="#activity" data-route="activity">View Full Activity →</a>
               </div>
             </article>
+
+            <article class="panel summary-panel wide" id="overview-update-panel" aria-labelledby="overview-update-heading">
+              <div class="panel-top">
+                <div>
+                  <div class="eyebrow">Software lifecycle</div>
+                  <h2 id="overview-update-heading">Updates &amp; restart</h2>
+                </div>
+                <span class="state-pill" id="overview-update-pill">Checking…</span>
+              </div>
+              <dl class="detail-list compact update-summary-list">
+                <div><dt>Branch &amp; commit</dt><dd id="overview-update-ref" class="mono">—</dd></div>
+                <div><dt>Runtime command</dt><dd class="mono">pnpm install &amp;&amp; ./run.sh</dd></div>
+                <div><dt>Update status</dt><dd id="overview-update-status">Inspecting repository…</dd></div>
+              </dl>
+              <div class="summary-actions">
+                <button class="button secondary small" id="overview-update-check-btn" type="button">Check updates</button>
+                <button class="button primary small" id="overview-update-apply-btn" type="button">Pull &amp; restart</button>
+                <a class="button secondary small" href="#settings" data-route="settings">Manage in Settings →</a>
+              </div>
+            </article>
           </section>
         </section>
 
@@ -450,6 +470,58 @@
                 </div>
               </form>
               <div class="security-footnote"><span>●</span> Not shown again after saving · file permissions 0600</div>
+            </article>
+
+            <article class="panel update-panel wide" id="system-update-panel" aria-labelledby="system-update-heading">
+              <div class="panel-top">
+                <div>
+                  <div class="eyebrow">Self-update &amp; process supervisor</div>
+                  <h2 id="system-update-heading">System updates &amp; restart</h2>
+                </div>
+                <span class="state-pill" id="update-state-pill">Checking…</span>
+              </div>
+              <p class="panel-intro">Pull fast-forward repository updates from git, verify dependencies with <code>pnpm install</code>, and trigger a detached restart via <code>pnpm install &amp;&amp; ./run.sh</code>. Failures abort safely before stopping the active service.</p>
+
+              <div class="update-meta-grid">
+                <div class="update-meta-item">
+                  <span class="status-label">Git branch</span>
+                  <strong id="update-branch" class="mono">—</strong>
+                  <small id="update-remote">Remote not checked</small>
+                </div>
+                <div class="update-meta-item">
+                  <span class="status-label">Current commit</span>
+                  <strong id="update-commit" class="mono">—</strong>
+                  <small id="update-commit-subject">No commit loaded</small>
+                </div>
+                <div class="update-meta-item">
+                  <span class="status-label">Working tree</span>
+                  <strong id="update-dirty">—</strong>
+                  <small id="update-pnpm">pnpm check pending</small>
+                </div>
+                <div class="update-meta-item">
+                  <span class="status-label">Last update check</span>
+                  <strong id="update-last-check">Never</strong>
+                  <small id="update-last-run">No restart recorded</small>
+                </div>
+              </div>
+
+              <div id="update-commits-wrap" class="contract-box" hidden>
+                <div class="contract-head" id="update-commits-heading">Incoming updates</div>
+                <pre id="update-commits-list" class="contract-code"></pre>
+              </div>
+
+              <div class="update-controls">
+                <label class="check-label">
+                  <input type="checkbox" id="update-allow-dirty">
+                  <span>Allow update with local uncommitted changes</span>
+                </label>
+                <div class="action-row">
+                  <button class="button secondary" id="update-check-btn" type="button">Check for updates</button>
+                  <button class="button primary" id="update-apply-btn" type="button">Pull updates &amp; restart</button>
+                  <button class="button secondary" id="restart-service-btn" type="button">Restart (pnpm install &amp;&amp; ./run.sh)</button>
+                </div>
+              </div>
+              <p id="update-message" class="inline-status" role="status"></p>
             </article>
           </div>
         </section>

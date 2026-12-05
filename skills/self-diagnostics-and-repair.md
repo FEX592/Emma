@@ -30,3 +30,10 @@ Use when a task failed, a tool returned an error, WhatsApp seems disconnected, o
 
 ## 4. Reporting
 Tell the person what failed, why, what you changed or tried, and whether it is verified. Never claim a fix without tool evidence. Never answer “what failed?” by asking them what failed.
+
+## 5. Self-update and clean restart on command
+When an **owner** asks you to check for updates, pull updates, or restart EMMA:
+1. Call `manage_system_update(action="check")` or `manage_system_update(action="update")` (or run `/update-restart` via `quick_action`).
+2. `manage_system_update` validates the repository, runs `git pull --ff-only` and `pnpm install` while EMMA is still online (so any error is reported cleanly without dropping offline), saves a pending-restart notice in SQLite, and spawns a detached supervisor that waits for the old process PID to exit before running `pnpm install && ./run.sh`.
+3. Send a concise reply confirming the update/restart is underway; EMMA will automatically log completion and notify the requesting WhatsApp chat once back online.
+

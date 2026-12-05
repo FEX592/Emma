@@ -13,7 +13,7 @@ This file is the authoritative inventory of EMMA's supported tools and WhatsApp/
 
 | Actor Role | Policy (`nonOwnerTools`) | Available Tools |
 |---|---|---|
-| `owner` / `local-owner` | any | All 16 tools (`STANDARD_AGENT_TOOLS` + owner-only management tools) |
+| `owner` / `local-owner` | any | All 17 tools (`STANDARD_AGENT_TOOLS` + owner-only management tools) |
 | `participant` / non-owner | `full` | 13 tools (`STANDARD_AGENT_TOOLS`, excluding owner-only management tools) |
 | `participant` / non-owner | `chat` (default) | 4 memory tools (`save_memory`, `search_memory`, `delete_memory`, `search_episodes`) |
 
@@ -60,6 +60,10 @@ This file is the authoritative inventory of EMMA's supported tools and WhatsApp/
 ### 5. Durable Scheduling *(Owner-Only)*
 - **`manage_scheduled_task`** — Create, list, pause, resume, or cancel persistent schedules. One-time runs require an ISO-8601 `runAt` with explicit `Z`/UTC offset; recurring tasks use standard five-field cron and an IANA timezone. Schedules default to the current chat and can explicitly target a WhatsApp number/JID or `local-dashboard`. Due jobs use the normal EMMA agent loop as their owner, including actor-scoped memory, current chat policy, tools, task traces, and normal reply delivery. Restart recovery avoids replaying an interrupted occurrence to prevent duplicate actions.
   - Arguments: `{ action: "create"|"list"|"pause"|"resume"|"cancel" (required), id?: string, goal?: string (max 4,000 chars), runAt?: ISO-8601 string, cronExpression?: five-field cron string, timezone?: IANA zone, destination?: current chat|WhatsApp number/JID|"local-dashboard" }`
+
+### 5b. Self-Update & Detached Restart *(Owner-Only)*
+- **`manage_system_update`** — Check git repository status/updates, pull fast-forward updates (`git pull --ff-only`), run `pnpm install`, and trigger a clean detached restart executing `pnpm install && ./run.sh`. Aborts safely before stopping if `git pull` or `pnpm install` fails, and notifies the requesting chat once back online.
+  - Arguments: `{ action: "status"|"check"|"update"|"restart" (required), remote?: string, branch?: string, allowDirty?: boolean, restart?: boolean (default true) }`
 
 ### 6. Live WhatsApp Gateway (`whatsapp_operation`)
 - **`whatsapp_operation`** — Dispatched through EMMA's strict capability guard (`apps/agent/engine.mjs` + `apps/gateway/baileys.mjs`).

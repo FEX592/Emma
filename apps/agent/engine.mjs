@@ -4,6 +4,7 @@ import { readFileSync, readdirSync } from 'node:fs';
 import { spawn } from 'node:child_process';
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { DEFAULT_CHAT_ACCESS, normalizeGroupJid, policyForConversation, validateChatAccess } from '../server/lib/settings.mjs';
+import { UpdateError, coerceBool, isValidGitRef } from '../server/lib/updater.mjs';
 import {
   EMMA_CORE_TOOLS,
   TOOL_ALIASES,
@@ -220,7 +221,8 @@ const QUICK_ACTION_TOOL = {
 const STANDARD_AGENT_TOOLS = [...FILE_TOOL_DEFINITIONS, ...MEMORY_TOOLS, ...DIAGNOSTIC_TOOLS, WHATSAPP_TOOL, QUICK_ACTION_TOOL];
 const MEMORY_LINK_TOOL = { name: 'manage_memory_links', description: 'Owner-only. Explicitly link/unlink a named person’s actor-scoped memories for the current chat, or list links. Linked people memory is never loaded automatically; search_memory must use the exact label and a specific query. Links are limited to the current conversation.', arguments: { type: 'object', required: ['action'], properties: { action: { type: 'string', enum: ['list', 'link', 'unlink'] }, personActorId: { type: 'string', maxLength: 160, description: 'Exact person actor ID, in whatsapp:<phone> form.' }, label: { type: 'string', maxLength: 80 } } } };
 const SCHEDULE_TOOL = { name: 'manage_scheduled_task', description: 'Owner-only durable scheduling. Create a one-time agent task with runAt as ISO-8601 including Z/UTC offset, or a recurring task with a standard five-field cronExpression and IANA timezone. The task runs through EMMA’s normal agent loop as the owner, with current actor memory, saved chat rules, tools, trace, and result delivery in the selected destination (defaults to this chat). Also list, pause, resume, or cancel schedules. Ask for clarification rather than guessing an ambiguous time or destination.', arguments: { type: 'object', required: ['action'], properties: { action: { type: 'string', enum: ['create', 'list', 'pause', 'resume', 'cancel'] }, id: { type: 'string' }, goal: { type: 'string', maxLength: 4000 }, runAt: { type: 'string', description: 'One-time execution time as ISO-8601 with explicit Z or UTC offset.' }, cronExpression: { type: 'string', description: 'Recurring cadence as a standard five-field cron expression.' }, timezone: { type: 'string', description: 'IANA time zone, e.g. Europe/London or America/New_York; defaults to UTC.' }, destination: { type: 'string', description: 'Optional WhatsApp phone number/JID or local-dashboard. Defaults to this conversation.' } } } };
-const TOOL_DEFINITIONS = [...STANDARD_AGENT_TOOLS, ACCESS_CONTROL_TOOL, MEMORY_LINK_TOOL, SCHEDULE_TOOL];
+const SYSTEM_UPDATE_TOOL = { name: 'manage_system_update', description: 'Owner-only self-update and restart manager. action="status" checks git branch, commit, working tree, and pnpm readiness; action="check" fetches upstream updates without restarting; action="update" runs git pull --ff-only, pnpm install, and launches a detached restart running pnpm install && ./run.sh (set restart=false only when asked not to restart); action="restart" triggers a clean detached restart running pnpm install && ./run.sh. Failures abort safely before exiting so EMMA stays online.', arguments: { type: 'object', required: ['action'], properties: { action: { type: 'string', enum: ['status', 'check', 'update', 'restart'] }, remote: { type: 'string', maxLength: 64 }, branch: { type: 'string', maxLength: 128 }, allowDirty: { type: 'boolean' }, restart: { type: 'boolean', description: 'For action="update", launch detached pnpm install && ./run.sh restart afterward (default true).' } } } };
+const TOOL_DEFINITIONS = [...STANDARD_AGENT_TOOLS, ACCESS_CONTROL_TOOL, MEMORY_LINK_TOOL, SCHEDULE_TOOL, SYSTEM_UPDATE_TOOL];
 
 export class AgentError extends Error {
   constructor(code, message, retryable = false, details = {}) { super(message); this.name = 'AgentError'; this.code = code; this.retryable = retryable; this.details = details; }
@@ -338,6 +340,16 @@ function normalizeToolArguments(toolName, rawArgs, sourceAlias = '') {
       const parsed = tryParseJsonObject(args.params);
       if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) args.params = parsed;
     }
+  } else if (toolName === 'manage_system_update') {
+    const alias = sourceAlias.toLowerCase();
+    if (args.action === undefined) {
+      if (alias === 'check_updates') args.action = 'check';
+      else if (['restart_service', 'restart_emma', 'system_restart'].includes(alias)) args.action = 'restart';
+      else if (['system_update', 'self_update', 'update_system', 'update_emma'].includes(alias)) args.action = 'update';
+      else args.action = 'status';
+    }
+    if (args.allowDirty !== undefined) args.allowDirty = coerceBool(args.allowDirty, false);
+    if (args.restart !== undefined) args.restart = coerceBool(args.restart, true);
   }
   return args;
 }
@@ -551,6 +563,7 @@ const VALID_REPAIR_ACTIONS = new Set(['reconnect_whatsapp', 'dedupe_memory', 'cl
 const VALID_CHAT_ACCESS_ACTIONS = new Set(['get', 'set_policy', 'allow_contact', 'block_contact', 'unblock_contact', 'allow_group', 'mute_group', 'unmute_group']);
 const VALID_QUICK_ACTION_ACTIONS = new Set(['list', 'inspect', 'run', 'save', 'delete']);
 const VALID_SCHEDULE_ACTIONS = new Set(['create', 'list', 'pause', 'resume', 'cancel']);
+const VALID_SYSTEM_UPDATE_ACTIONS = new Set(['status', 'check', 'update', 'restart']);
 const VALID_DM_POLICIES = new Set(['all', 'allowlist', 'owners_only']);
 const VALID_GROUP_POLICIES = new Set(['all', 'allowlist', 'disabled']);
 const VALID_GROUP_READ_MODES = new Set(['adaptive', 'random', 'tagged_only', 'continuous']);
@@ -702,6 +715,22 @@ function validateStrictToolArguments(toolName, rawArgs, { liveWhatsappCapabiliti
     if (!VALID_SCHEDULE_ACTIONS.has(action)) throw new AgentError('MODEL_PROPOSAL_INVALID', 'Use create, list, pause, resume, or cancel for manage_scheduled_task.');
     if (action === 'create' && (typeof args.goal !== 'string' || !args.goal.trim() || args.goal.length > 4000)) throw new AgentError('MODEL_PROPOSAL_INVALID', 'A scheduled task description of 1–4,000 characters is required.');
     for (const key of ['id', 'goal', 'runAt', 'cronExpression', 'timezone', 'destination']) if (args[key] !== undefined && typeof args[key] !== 'string') throw new AgentError('MODEL_PROPOSAL_INVALID', `${key} must be text.`);
+    return args;
+  }
+  if (toolName === 'manage_system_update') {
+    const action = String(args.action || '').trim().toLowerCase();
+    if (!VALID_SYSTEM_UPDATE_ACTIONS.has(action)) {
+      throw new AgentError('CAPABILITY_UNSUPPORTED', `Unsupported manage_system_update action "${args.action || '(missing)'}". Valid actions are: status, check, update, restart.`, false, { tool: 'manage_system_update' });
+    }
+    args.action = action;
+    if (args.remote !== undefined && args.remote !== '' && !isValidGitRef(String(args.remote))) {
+      throw new AgentError('MODEL_PROPOSAL_INVALID', 'Invalid git remote name.');
+    }
+    if (args.branch !== undefined && args.branch !== '' && !isValidGitRef(String(args.branch))) {
+      throw new AgentError('MODEL_PROPOSAL_INVALID', 'Invalid git branch name.');
+    }
+    args.allowDirty = coerceBool(args.allowDirty, false);
+    args.restart = coerceBool(args.restart, true);
     return args;
   }
   if (toolName === 'save_memory' || toolName === 'search_memory' || toolName === 'delete_memory') {
@@ -1356,7 +1385,7 @@ async function manageChatAccess(args, { store, taskId, actorRole, conversationId
   return { saved: true, ownerNumbers, chatAccess: validated };
 }
 
-export async function executeTool(name, args, { workspace, store, taskId, actorId, actorRole, conversationId, memoryLinkOwnerActorId = null, gateway, scheduler = null, settings = null, env = process.env, activeChildren = null, triggerMessageId = null, quotedMessageId = null, quickActionStepRunner = null }) {
+export async function executeTool(name, args, { workspace, store, taskId, actorId, actorRole, conversationId, memoryLinkOwnerActorId = null, gateway, scheduler = null, updater = null, settings = null, env = process.env, activeChildren = null, triggerMessageId = null, quotedMessageId = null, quickActionStepRunner = null }) {
   const definition = TOOL_DEFINITIONS.find(tool => tool.name === name);
   if (!definition) throw new AgentError('CAPABILITY_UNSUPPORTED', `Tool ${name} is not available.`);
   if (name === 'manage_chat_access') return manageChatAccess(args, { store, taskId, actorRole, conversationId, gateway });
@@ -1438,6 +1467,7 @@ export async function executeTool(name, args, { workspace, store, taskId, actorI
               memoryLinkOwnerActorId,
               gateway,
               scheduler,
+              updater,
               settings,
               env: stepMeta?.env || env,
               activeChildren,
@@ -1644,6 +1674,38 @@ export async function executeTool(name, args, { workspace, store, taskId, actorI
       cronExpression: validatedArgs.cronExpression || null,
       timezone: validatedArgs.timezone || 'UTC'
     });
+  }
+  if (name === 'manage_system_update') {
+    if (!['owner', 'local-owner'].includes(actorRole)) throw new AgentError('ACCESS_DENIED', 'Only configured owners can check updates, pull updates, or restart EMMA.');
+    if (!updater) throw new AgentError('UPDATER_UNAVAILABLE', 'The system updater is not configured in this runtime.');
+    try {
+      if (validatedArgs.action === 'status') return await updater.getStatus();
+      if (validatedArgs.action === 'check') {
+        return await updater.checkForUpdates({ remote: validatedArgs.remote, branch: validatedArgs.branch });
+      }
+      if (validatedArgs.action === 'update') {
+        return await updater.applyUpdate({
+          remote: validatedArgs.remote,
+          branch: validatedArgs.branch,
+          allowDirty: validatedArgs.allowDirty,
+          restart: validatedArgs.restart,
+          conversationId,
+          actorId,
+          source: 'whatsapp-owner'
+        });
+      }
+      if (validatedArgs.action === 'restart') {
+        return await updater.restartService({
+          conversationId,
+          actorId,
+          source: 'whatsapp-owner'
+        });
+      }
+    } catch (error) {
+      if (error instanceof AgentError) throw error;
+      if (error instanceof UpdateError) throw new AgentError(error.code, error.message, false, error.details);
+      throw normalizeError(error);
+    }
   }
   if (name === 'run_python') {
     const quotedCode = `'${validatedArgs.code.replace(/'/g, "'\\''")}'`;
@@ -2393,13 +2455,14 @@ const DEFAULT_SASSY_PROGRESS = [
 ];
 
 export class AgentRuntime {
-  constructor({ store, settings, workspace, provider = null, gateway = null, scheduler = null, reviewResponses = false, rethinkActions = !provider, logger = null } = {}) {
+  constructor({ store, settings, workspace, provider = null, gateway = null, scheduler = null, updater = null, reviewResponses = false, rethinkActions = !provider, logger = null } = {}) {
     this.store = store;
     this.settings = settings;
     this.workspace = resolve(workspace);
     this.provider = provider || new OpenAIProvider({ settings });
     this.gateway = gateway;
     this.scheduler = scheduler;
+    this.updater = updater;
     this.reviewResponses = Boolean(reviewResponses);
     this.rethinkActions = Boolean(rethinkActions);
     this.logger = logger;
@@ -2515,7 +2578,7 @@ Choose whichever natural action fits best:
 1. "engage" ({"shouldReply":true,"decision":"engage",...}): Reply or perform the requested work.
    - Normally engage for a substantive request or question when a useful response/action is warranted, but weigh every message for relevance and value. A DM, tag, greeting, or conversational remark is not by itself a command to answer; choose watch/ignore if replying would be empty, repetitive, disruptive, or unnecessary. Do not suppress clear actionable requests or owner policy instructions that require a persisted change.
    - Set "isTask": true when tools/files/commands/multi-step work are needed. Include a short "ack" only when an immediate separate message would genuinely help because the person will otherwise wait through substantial work; omit it when a useful final answer is likely to be timely or an acknowledgment would merely repeat the request. Progress is optional and only for a meaningful wait or milestone.
-   - Owner instructions about who/where to chat or not chat MUST be isTask=true and use the owner-only policy/priority tool to persist the requested change; do not merely acknowledge them.
+   - Owner instructions about who/where to chat or not chat, or owner commands to check/pull updates or restart EMMA ("pull updates", "update and restart", "/update-restart"), MUST be isTask=true and use the owner-only policy/priority/update tool; do not merely acknowledge them.
 2. "act" ({"shouldReply":false,"decision":"act","needsAction":true,"quietAction":true,"suggestedAction":"...","reason":"..."} OR {"shouldReply":true,"decision":"act","needsAction":true,"quietAction":false,"ack":"...","suggestedAction":"..."}): Escalate seamlessly to the agent loop when YOU decide an actual necessary action of your own is needed right now (e.g. updating memory/priorities, inspecting files/system diagnostics, repairing state, or executing a verified needed task), even if nobody issued a formal command. Set "quietAction": true if no public chat reply is needed unless the action yields something worth telling the chat.
 3. "delay" ({"shouldReply":true,"decision":"delay","delayMs":3000,"reason":"..."}): Wait briefly (500-15000ms) before replying/acting when someone seems mid-thought or pausing feels more natural, then proceed.
 4. "watch" / "defer" ({"shouldReply":false,"decision":"watch","reason":"..."}): Quietly watch without interrupting when people are talking amongst themselves, a DM/tag is only a greeting or casual banter, or a reply adds no value. Even a direct address/question is not an automatic response requirement: decide whether an answer would actually help. Do not use this to dodge a clear substantive task or owner policy change.
@@ -3004,7 +3067,18 @@ Return strictly one JSON object:
       }
     }
 
+    if (toolName === 'manage_system_update' && !['owner', 'local-owner'].includes(task?.actorRole)) {
+      return {
+        action: 'rethink',
+        deterministic: true,
+        code: 'ACCESS_DENIED',
+        reason: 'owner_only_update_restart',
+        feedback: 'Pre-action rethink BLOCKED manage_system_update: only configured owners can update or restart EMMA.'
+      };
+    }
+
     const isConsequential = (toolName === 'whatsapp_operation' && consequentialWaOps.has(op))
+      || (toolName === 'manage_system_update' && ['update', 'restart'].includes(effectiveArgs?.action))
       || ['run_command', 'run_python', 'write_file', 'manage_chat_access', 'manage_memory_links', 'manage_scheduled_task', 'repair'].includes(toolName);
 
     if (!allowModelCheck || !isConsequential || typeof this.provider?.complete !== 'function') {
@@ -3427,6 +3501,7 @@ Return strictly ONE JSON object:
         memoryLinkOwnerActorId: ['owner', 'local-owner'].includes(task.actorRole) ? task.actorId : `whatsapp:${(this.store.getSetting('whatsapp.allowedNumbers') || [])[0] || ''}`,
         gateway: this.gateway,
         scheduler: this.scheduler,
+        updater: this.updater,
         settings: this.settings,
         activeChildren: this.activeChildren,
         triggerMessageId: context.triggerMessageId,

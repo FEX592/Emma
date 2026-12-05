@@ -15,6 +15,7 @@ import { TTSProvider } from '../agent/tts.mjs';
 import { guardOutboundText } from '../agent/outbound-guard.mjs';
 import { ChatSelector, evaluateChatAccess, isGroupJid, phoneNumberFromJid } from '../agent/chat-selector.mjs';
 import { ScheduledTaskService } from './lib/scheduler.mjs';
+import { SystemUpdater } from './lib/updater.mjs';
 
 const TYPES = { '.html':'text/html; charset=utf-8','.css':'text/css; charset=utf-8','.js':'text/javascript; charset=utf-8','.json':'application/json; charset=utf-8','.svg':'image/svg+xml' };
 const MAX_BODY = 16 * 1024;
@@ -126,7 +127,7 @@ function getRequestOrigin(req) {
   return `${proto}://${host}`;
 }
 
-export async function createApp({ home, agentRoot = null, publicDir = resolve('public'), host = '127.0.0.1', port = 3000, allowRemote = false, adapter, agentProvider = null, reviewResponses = !agentProvider, store: providedStore, chatSelector = null, logger = null, autoTaskAck = undefined, typingOptions = undefined } = {}) {
+export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'), publicDir = resolve('public'), host = '127.0.0.1', port = 3000, allowRemote = false, adapter, agentProvider = null, reviewResponses = !agentProvider, store: providedStore, chatSelector = null, updater: providedUpdater = null, onRestartRequested = null, logger = null, autoTaskAck = undefined, typingOptions = undefined } = {}) {
   const remote = !['127.0.0.1', '::1', 'localhost'].includes(host);
   if (remote && !allowRemote) throw new Error('Non-loopback bind refused. Set EMMA_ALLOW_REMOTE=1 only behind trusted authentication and TLS.');
   const actualHome = home || process.env.EMMA_HOME || resolve(process.env.HOME || '.', '.emma');
@@ -134,6 +135,13 @@ export async function createApp({ home, agentRoot = null, publicDir = resolve('p
   const appLogger = logger || createLogger();
   const store = providedStore || await new Store(resolve(actualHome, 'data', 'emma.sqlite')).open();
   const selector = chatSelector || new ChatSelector({ appLogger, store });
+  const updater = providedUpdater || new SystemUpdater({
+    repoRoot,
+    home: actualHome,
+    store,
+    logger: appLogger,
+    onShutdownRequested: onRestartRequested
+  });
   let agent;
   const activeRepliesByChat = new Map();
   const currentGroupReplyAllowed = chatId => {
@@ -771,6 +779,28 @@ export async function createApp({ home, agentRoot = null, publicDir = resolve('p
       drainInboundQueues();
     });
   };
+  let pendingWhatsAppRestartNotice = null;
+  let sendingRestartNotice = false;
+  const maybeSendRestartCompletionNotice = async () => {
+    if (!pendingWhatsAppRestartNotice || sendingRestartNotice || shuttingDown) return;
+    if (selectedAdapter?.state?.().state !== 'paired' || !selectedAdapter?.sendText) return;
+    sendingRestartNotice = true;
+    const notice = pendingWhatsAppRestartNotice;
+    pendingWhatsAppRestartNotice = null;
+    try {
+      const shortBefore = notice.previousCommit ? notice.previousCommit.slice(0, 7) : null;
+      const shortAfter = notice.targetCommit ? notice.targetCommit.slice(0, 7) : null;
+      const text = notice.kind === 'update' && notice.updated && shortBefore && shortAfter
+        ? `I pulled the latest updates (${shortBefore} -> ${shortAfter}), ran pnpm install, and restarted cleanly—back online now!`
+        : 'Restarted cleanly via pnpm install && ./run.sh—I’m back online!';
+      await sendSafeReply(notice.conversationId, text, `restart-${Date.now()}`, {
+        dedupeKey: `system-restart-complete:${notice.requestedAt || 'latest'}`,
+        kind: 'system_notice'
+      });
+    } finally {
+      sendingRestartNotice = false;
+    }
+  };
   const onGatewayState = snapshot => {
     if (!snapshot?.state || !['unpaired', 'pairing', 'reconnecting', 'paired', 'logged_out', 'failed'].includes(snapshot.state)) return;
     agent?.recordGatewayConnectionState?.(snapshot.state);
@@ -780,6 +810,9 @@ export async function createApp({ home, agentRoot = null, publicDir = resolve('p
       ? 'WhatsApp pairing is starting. The code is private; display it only on this local dashboard.'
       : null;
     store.setPairing({ state: snapshot.state, mode: snapshot.adapter, sessionHint: hint, lastErrorCode: snapshot.lastErrorCode || null });
+    if (snapshot.state === 'paired') {
+      maybeSendRestartCompletionNotice().catch(() => {});
+    }
   };
   if (process.env.EMMA_WHATSAPP_MODE && process.env.EMMA_WHATSAPP_MODE !== 'live') throw new Error('Unsupported EMMA_WHATSAPP_MODE; remove it and use the live WhatsApp adapter.');
   const selectedAdapter = adapter || new BaileysAdapter({ home: actualHome, onMessage: message => handleInbound(message), onState: onGatewayState, appLogger });
@@ -806,7 +839,35 @@ export async function createApp({ home, agentRoot = null, publicDir = resolve('p
   // A crash or restart leaves tasks 'running' forever; close them honestly before accepting new work.
   const interruptedTasks = store.sweepStuckTasks();
   if (interruptedTasks) store.diagnostic({ level: 'warn', code: 'TASK_INTERRUPTED', summary: `${interruptedTasks} task(s) were interrupted by a restart and were marked failed.` });
-  agent = new AgentRuntime({ store, settings, workspace: actualAgentRoot, provider: agentProvider, gateway: selectedAdapter, reviewResponses, logger: appLogger });
+  const pendingRestart = store.getSetting('system.pendingUpdateRestart');
+  if (pendingRestart && typeof pendingRestart === 'object') {
+    store.setSetting('system.pendingUpdateRestart', null);
+    const completedAt = new Date().toISOString();
+    store.setSetting('system.lastCompletedRestart', { ...pendingRestart, completedAt });
+    const shortBefore = pendingRestart.previousCommit ? String(pendingRestart.previousCommit).slice(0, 7) : null;
+    const shortAfter = pendingRestart.targetCommit ? String(pendingRestart.targetCommit).slice(0, 7) : null;
+    store.diagnostic({
+      level: 'info',
+      code: pendingRestart.kind === 'update' ? 'SYSTEM_UPDATE_RESTART_COMPLETED' : 'SYSTEM_RESTART_COMPLETED',
+      summary: pendingRestart.kind === 'update' && pendingRestart.updated && shortBefore && shortAfter
+        ? `Update restart completed (${shortBefore} -> ${shortAfter}) via pnpm install && ./run.sh.`
+        : 'Service restart completed cleanly via pnpm install && ./run.sh.'
+    });
+    store.audit({
+      action: 'system.restart.completed',
+      details: {
+        kind: pendingRestart.kind || 'restart',
+        source: pendingRestart.source || 'unknown',
+        updated: Boolean(pendingRestart.updated),
+        previousCommit: pendingRestart.previousCommit || null,
+        targetCommit: pendingRestart.targetCommit || null
+      }
+    });
+    if (typeof pendingRestart.conversationId === 'string' && /@(?:s\.whatsapp\.net|g\.us|lid)$/i.test(pendingRestart.conversationId)) {
+      pendingWhatsAppRestartNotice = pendingRestart;
+    }
+  }
+  agent = new AgentRuntime({ store, settings, workspace: actualAgentRoot, provider: agentProvider, gateway: selectedAdapter, updater, reviewResponses, logger: appLogger });
   agent.recordGatewayConnectionState?.(selectedAdapter.state?.().state);
   const scheduler = new ScheduledTaskService({
     store,
@@ -816,6 +877,9 @@ export async function createApp({ home, agentRoot = null, publicDir = resolve('p
   });
   agent.scheduler = scheduler;
   await scheduler.start();
+  if (pendingWhatsAppRestartNotice && selectedAdapter.state?.().state === 'paired') {
+    maybeSendRestartCompletionNotice().catch(() => {});
+  }
   const server = httpCreateServer(async (req, res) => {
     const correlationId = randomUUID();
     try {
@@ -979,6 +1043,36 @@ export async function createApp({ home, agentRoot = null, publicDir = resolve('p
         return send(res, 200, { name, configured: false, removed: true });
       }
       if (isApi && req.method === 'GET' && url.pathname === '/api/diagnostics') return send(res, 200, { events: store.listDiagnostics(), audit: store.db.prepare('SELECT created_at AS createdAt,action,outcome,correlation_id AS correlationId,details_json AS detailsJson FROM audit_events ORDER BY created_at DESC LIMIT 100').all().map(row => ({ ...row, details: JSON.parse(row.detailsJson), detailsJson: undefined })) });
+      if (isApi && req.method === 'GET' && url.pathname === '/api/system/update') {
+        const status = await updater.getStatus();
+        return send(res, 200, { ...status, lastCompletedRestart: store.getSetting('system.lastCompletedRestart') || null });
+      }
+      if (isApi && req.method === 'POST' && url.pathname === '/api/system/update/check') {
+        const body = await bodyJson(req).catch(() => ({}));
+        const result = await updater.checkForUpdates({ remote: body.remote, branch: body.branch });
+        return send(res, 200, result);
+      }
+      if (isApi && req.method === 'POST' && url.pathname === '/api/system/update/apply') {
+        const body = await bodyJson(req).catch(() => ({}));
+        const result = await updater.applyUpdate({
+          remote: body.remote,
+          branch: body.branch,
+          allowDirty: Boolean(body.allowDirty),
+          restart: body.restart === undefined ? true : Boolean(body.restart),
+          conversationId: 'local-dashboard',
+          actorId: 'local-owner',
+          source: 'dashboard'
+        });
+        return send(res, 200, result);
+      }
+      if (isApi && req.method === 'POST' && url.pathname === '/api/system/restart') {
+        const result = await updater.restartService({
+          conversationId: 'local-dashboard',
+          actorId: 'local-owner',
+          source: 'dashboard'
+        });
+        return send(res, 200, result);
+      }
       if (isApi) return send(res, 404, { error: { code: 'NOT_FOUND', summary: 'API route not found.' } });
 
       const pathname = url.pathname === '/' ? '/index.html' : decodeURIComponent(url.pathname);
@@ -996,7 +1090,7 @@ export async function createApp({ home, agentRoot = null, publicDir = resolve('p
       return res.end(data);
     } catch (error) {
       const normalized = safeError(error);
-      const statusByCode = { PAIRING_STATE_CONFLICT: 409, SESSION_NOT_PAIRED: 409, INVALID_STATE_TRANSITION: 409, PAIRING_EXPIRED: 410, PAIRING_CODE_INVALID: 400, UNSUPPORTED_OPERATION: 400, ENV_KEY_NOT_ALLOWED: 400, ENV_VALUE_INVALID: 400, TASK_INVALID: 400, TASK_NOT_FOUND: 404, PROVIDER_NOT_CONFIGURED: 503 };
+      const statusByCode = { PAIRING_STATE_CONFLICT: 409, SESSION_NOT_PAIRED: 409, INVALID_STATE_TRANSITION: 409, PAIRING_EXPIRED: 410, PAIRING_CODE_INVALID: 400, UNSUPPORTED_OPERATION: 400, ENV_KEY_NOT_ALLOWED: 400, ENV_VALUE_INVALID: 400, TASK_INVALID: 400, TASK_NOT_FOUND: 404, PROVIDER_NOT_CONFIGURED: 503, NOT_GIT_REPO: 400, GIT_REMOTE_INVALID: 400, GIT_BRANCH_INVALID: 400, GIT_DIRTY_WORKING_TREE: 409, UPDATE_IN_PROGRESS: 409, GIT_NOT_FOUND: 503, PNPM_NOT_FOUND: 503, RESTART_UNAVAILABLE: 503, RUN_SCRIPT_NOT_FOUND: 500, GIT_CHECK_FAILED: 502, GIT_PULL_FAILED: 502, PNPM_INSTALL_FAILED: 502, RESTART_SPAWN_FAILED: 500 };
       const status = error.status || (error instanceof TypeError ? 400 : statusByCode[error.code] || 500);
       const safeSummary = ({ PAIRING_STATE_CONFLICT: 'A session is already active. Reconnect or reset it explicitly first.', SESSION_NOT_PAIRED: 'There is no connected WhatsApp session to reconnect.', INVALID_STATE_TRANSITION: 'That pairing state change is not allowed.' })[error.code] || normalized.summary;
       store.diagnostic({ level: status >= 500 ? 'error' : 'warn', code: normalized.code, summary: normalized.summary, correlationId, details: { diagnostic: normalized.diagnostic } });
@@ -1054,5 +1148,5 @@ export async function createApp({ home, agentRoot = null, publicDir = resolve('p
     return closingPromise;
   };
 
-  return { server, store, pairing, agent, scheduler, chatSelector: selector, host, port, remote, agentRoot: actualAgentRoot, close };
+  return { server, store, pairing, agent, scheduler, updater, chatSelector: selector, host, port, remote, agentRoot: actualAgentRoot, close };
 }

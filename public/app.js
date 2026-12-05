@@ -31,7 +31,9 @@ const state = {
   sessions: [],
   settings: null,
   ownerCount: 0,
-  ttsKeyConfigured: false
+  ttsKeyConfigured: false,
+  updateStatus: null,
+  restarting: false
 };
 
 function say(message, error = false) {
@@ -143,6 +145,8 @@ function renderOverview() {
   previewList.replaceChildren();
   const topEvents = state.activityRows.slice(0, 4);
   $('#overview-event-count').textContent = `${state.activityRows.length} event${state.activityRows.length === 1 ? '' : 's'}`;
+  renderUpdateStatus();
+
   if (!topEvents.length) {
     const empty = document.createElement('div');
     empty.className = 'empty-state compact';
@@ -164,6 +168,121 @@ function renderOverview() {
     row.append(code, time);
     previewList.append(row);
   }
+}
+
+function renderUpdateStatus() {
+  const info = state.updateStatus;
+  const ovPill = $('#overview-update-pill');
+  const stPill = $('#update-state-pill');
+  if (!info) return;
+
+  let pillText = 'Ready';
+  let pillClass = 'state-pill';
+  let summaryText = '';
+
+  if (state.restarting) {
+    pillText = 'Restarting…';
+    summaryText = 'Detached restart running (pnpm install && ./run.sh)… reconnecting automatically.';
+  } else if (!info.isGitRepo) {
+    pillText = 'Non-git install';
+    summaryText = 'No .git checkout found; restart via pnpm install && ./run.sh is available.';
+  } else if (info.updateAvailable) {
+    pillText = `${info.behindCount || 1} update${info.behindCount === 1 ? '' : 's'} ready`;
+    pillClass = 'state-pill paired';
+    summaryText = `${info.behindCount} commit(s) behind ${info.remote || 'origin'}${info.branch ? `/${info.branch}` : ''}.`;
+  } else if (info.lastCheckedAt) {
+    pillText = 'Up to date';
+    pillClass = 'state-pill paired';
+    summaryText = `Up to date on ${info.branch || 'HEAD'} (${info.shortCommit || 'local'}).`;
+  } else {
+    pillText = info.dirty ? 'Modified tree' : 'Git ready';
+    summaryText = info.dirty
+      ? `${info.dirtyFilesCount} uncommitted change(s) in working tree.`
+      : `On ${info.branch || 'branch'} (${info.shortCommit || 'unknown'}). Click Check updates to fetch upstream.`;
+  }
+
+  if (ovPill) {
+    ovPill.textContent = pillText;
+    ovPill.className = pillClass;
+  }
+  if (stPill) {
+    stPill.textContent = pillText;
+    stPill.className = pillClass;
+  }
+
+  const refLabel = info.isGitRepo
+    ? `${info.branch || 'HEAD'} · ${info.shortCommit || '—'}`
+    : `v${info.appVersion || '0.1.0'} (non-git)`;
+  if ($('#overview-update-ref')) $('#overview-update-ref').textContent = refLabel;
+  if ($('#overview-update-status')) $('#overview-update-status').textContent = summaryText;
+
+  if ($('#update-branch')) $('#update-branch').textContent = info.isGitRepo ? (info.branch || 'HEAD') : 'Not a git repo';
+  if ($('#update-remote')) $('#update-remote').textContent = info.remote ? `${info.remote}${info.remoteUrl ? ` · ${info.remoteUrl}` : ''}` : 'No remote configured';
+  if ($('#update-commit')) $('#update-commit').textContent = info.shortCommit || '—';
+  if ($('#update-commit-subject')) $('#update-commit-subject').textContent = info.commitSubject || (info.isGitRepo ? 'HEAD commit' : 'Non-git deployment');
+  if ($('#update-dirty')) $('#update-dirty').textContent = info.isGitRepo ? (info.dirty ? `${info.dirtyFilesCount} modified` : 'Clean') : 'N/A';
+  if ($('#update-pnpm')) $('#update-pnpm').textContent = info.pnpmAvailable ? `pnpm ${info.pnpmVersion || ''} · run.sh ${info.runScriptPresent ? 'ready' : 'missing'}` : 'pnpm not detected on PATH';
+  if ($('#update-last-check')) $('#update-last-check').textContent = info.lastCheckedAt ? new Date(info.lastCheckedAt).toLocaleString() : 'Never';
+  if ($('#update-last-run')) {
+    const completed = info.lastCompletedRestart;
+    $('#update-last-run').textContent = completed?.completedAt
+      ? `Last restart ${new Date(completed.completedAt).toLocaleTimeString()}`
+      : 'No restart recorded yet';
+  }
+
+  const commitsWrap = $('#update-commits-wrap');
+  const commitsList = $('#update-commits-list');
+  const incoming = Array.isArray(info.incomingCommits) ? info.incomingCommits : [];
+  if (commitsWrap && commitsList) {
+    commitsWrap.hidden = incoming.length === 0;
+    if (incoming.length > 0) {
+      $('#update-commits-heading').textContent = `Incoming commits (${incoming.length})`;
+      commitsList.textContent = incoming.map(c => `${c.hash}  ${c.subject}`).join('\n');
+    }
+  }
+
+  const canGitUpdate = Boolean(info.isGitRepo && info.gitAvailable && info.pnpmAvailable && !state.restarting);
+  const canRestart = Boolean(info.restartAvailable && !state.restarting);
+  if ($('#overview-update-check-btn')) $('#overview-update-check-btn').disabled = state.busy || !info.isGitRepo || !info.gitAvailable;
+  if ($('#update-check-btn')) $('#update-check-btn').disabled = state.busy || !info.isGitRepo || !info.gitAvailable;
+  if ($('#overview-update-apply-btn')) $('#overview-update-apply-btn').disabled = state.busy || !canGitUpdate || !canRestart;
+  if ($('#update-apply-btn')) $('#update-apply-btn').disabled = state.busy || !canGitUpdate || !canRestart;
+  if ($('#restart-service-btn')) $('#restart-service-btn').disabled = state.busy || !canRestart;
+}
+
+async function refreshUpdateStatus() {
+  try {
+    state.updateStatus = await api('/api/system/update');
+    renderUpdateStatus();
+  } catch (error) {
+    if ($('#update-message')) $('#update-message').textContent = error.message;
+  }
+}
+
+async function waitForRestartReconnect() {
+  state.restarting = true;
+  renderUpdateStatus();
+  if ($('#update-message')) $('#update-message').textContent = 'Restarting EMMA via pnpm install && ./run.sh… Waiting for server to reconnect.';
+  say('Restart initiated; waiting for EMMA to come back online…');
+  await new Promise(resolve => setTimeout(resolve, 1800));
+  for (let attempt = 0; attempt < 25; attempt += 1) {
+    try {
+      const healthRes = await fetch('/api/health', { cache: 'no-store' });
+      if (healthRes.ok) {
+        await fetch('/', { credentials: 'same-origin', cache: 'no-store' });
+        state.restarting = false;
+        await Promise.all([refreshStatus(), refreshSessions(), refreshAllowlist(), refreshSettings(), refreshSecrets(), refreshActivity(), refreshUpdateStatus()]);
+        if ($('#update-message')) $('#update-message').textContent = 'EMMA restarted cleanly and reconnected.';
+        say('EMMA restarted cleanly and is back online');
+        return;
+      }
+    } catch {}
+    await new Promise(resolve => setTimeout(resolve, 1400));
+  }
+  state.restarting = false;
+  renderUpdateStatus();
+  if ($('#update-message')) $('#update-message').textContent = 'Still waiting for server restart; check ~/.emma/logs/update-restart.log or reload shortly.';
+  say('Restart is taking longer than expected; reload in a few seconds.', true);
 }
 
 function updatePairing(pairing) {
@@ -602,9 +721,9 @@ async function withAction(action) {
   setBusy(true);
   try {
     await action();
-    await Promise.all([refreshStatus(), refreshSessions(), refreshActivity()]);
+    await Promise.all([refreshStatus(), refreshSessions(), refreshActivity(), refreshUpdateStatus()]);
   } catch (error) { say(error.message, true); }
-  finally { setBusy(false); }
+  finally { setBusy(false); renderUpdateStatus(); }
 }
 
 for (const link of $$('[data-route]')) {
@@ -790,12 +909,68 @@ for (const btn of $$('.seg-btn[data-filter]')) {
   });
 }
 
-$('#refresh-button').addEventListener('click', () => Promise.all([refreshStatus(), refreshSessions(), refreshAllowlist(), refreshSettings(), refreshSecrets(), refreshActivity()]));
+const handleCheckUpdates = () => withAction(async () => {
+  if ($('#update-message')) $('#update-message').textContent = 'Fetching git remote…';
+  const res = await api('/api/system/update/check', { method: 'POST', body: '{}' });
+  state.updateStatus = res;
+  renderUpdateStatus();
+  const msg = res.updateAvailable
+    ? `${res.behindCount} update(s) available on ${res.remote}/${res.branch}.`
+    : `Already up to date (${res.shortCommit || 'HEAD'}).`;
+  if ($('#update-message')) $('#update-message').textContent = msg;
+  say(msg);
+});
+
+const handleApplyUpdates = async () => {
+  const allowDirty = Boolean($('#update-allow-dirty')?.checked);
+  const confirmed = await askConfirm({
+    title: 'Pull updates and restart EMMA',
+    message: 'EMMA will run git pull --ff-only, run pnpm install, and launch a detached restart via pnpm install && ./run.sh. If git pull or pnpm install fails, EMMA aborts safely and stays online.',
+    confirmLabel: 'Pull & restart'
+  });
+  if (!confirmed) return;
+  await withAction(async () => {
+    if ($('#update-message')) $('#update-message').textContent = 'Pulling updates and running pnpm install…';
+    const res = await api('/api/system/update/apply', {
+      method: 'POST',
+      body: JSON.stringify({ allowDirty, restart: true })
+    });
+    if ($('#update-message')) $('#update-message').textContent = res.message || 'Update pulled; restarting…';
+    if (res.restarting) {
+      await waitForRestartReconnect();
+    }
+  });
+};
+
+const handleRestartService = async () => {
+  const confirmed = await askConfirm({
+    title: 'Restart EMMA service',
+    message: 'Launch a clean detached restart running pnpm install && ./run.sh? Active connections will briefly drop while EMMA restarts.',
+    confirmLabel: 'Restart now'
+  });
+  if (!confirmed) return;
+  await withAction(async () => {
+    if ($('#update-message')) $('#update-message').textContent = 'Launching detached restart…';
+    const res = await api('/api/system/restart', { method: 'POST', body: '{}' });
+    if ($('#update-message')) $('#update-message').textContent = res.message || 'Restarting…';
+    if (res.restarting) {
+      await waitForRestartReconnect();
+    }
+  });
+};
+
+$('#overview-update-check-btn')?.addEventListener('click', handleCheckUpdates);
+$('#update-check-btn')?.addEventListener('click', handleCheckUpdates);
+$('#overview-update-apply-btn')?.addEventListener('click', handleApplyUpdates);
+$('#update-apply-btn')?.addEventListener('click', handleApplyUpdates);
+$('#restart-service-btn')?.addEventListener('click', handleRestartService);
+
+$('#refresh-button').addEventListener('click', () => Promise.all([refreshStatus(), refreshSessions(), refreshAllowlist(), refreshSettings(), refreshSecrets(), refreshActivity(), refreshUpdateStatus()]));
 $('#activity-refresh').addEventListener('click', refreshActivity);
 $('#current-time').textContent = new Date().toLocaleDateString(undefined, { weekday: 'short', month: 'short', day: 'numeric' });
 
 navigateTo(routeFromHash(), { updateHash: !location.hash });
-await Promise.all([refreshStatus(), refreshSessions(), refreshAllowlist(), refreshSettings(), refreshSecrets(), refreshActivity()]);
+await Promise.all([refreshStatus(), refreshSessions(), refreshAllowlist(), refreshSettings(), refreshSecrets(), refreshActivity(), refreshUpdateStatus()]);
 setInterval(refreshStatus, 8000);
 setInterval(refreshSessions, 15000);
 setInterval(refreshActivity, 8000);

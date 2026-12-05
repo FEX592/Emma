@@ -13,7 +13,8 @@ export const ALLOWED_QUICK_ACTION_STEP_TOOLS = new Set([
   'search_memory',
   'read_file',
   'write_file',
-  'list_files'
+  'list_files',
+  'manage_system_update'
 ]);
 
 const SLUG_RE = /^[a-z0-9][a-z0-9-]{1,48}$/;

@@ -23,7 +23,7 @@ html { scroll-behavior: smooth; }
 body { margin: 0; background: var(--bg); color: var(--text); font: 14px/1.5 var(--sans); }
 button, input, select, textarea { font: inherit; }
 button { cursor: pointer; }
-button:disabled { cursor: wait; opacity: .6; }
+button:disabled { cursor: not-allowed; opacity: .5; }
 a { color: inherit; }
 :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 [hidden] { display: none !important; }
@@ -95,7 +95,19 @@ h1 { margin: 6px 0; font-size: 28px; font-weight: 600; line-height: 1.15; letter
 .mini-event-time { color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; white-space: nowrap; }
 
 .panel { min-width: 0; background: var(--surface); border: 1px solid var(--line); border-radius: 14px; }
-.gateway-panel, .access-panel, .settings-panel, .secrets-panel, .activity-panel, .sessions-panel { padding: 24px; }
+.gateway-panel, .access-panel, .settings-panel, .secrets-panel, .activity-panel, .sessions-panel, .update-panel { padding: 24px; }
+.mono { font-family: var(--mono); }
+.detail-list.compact.update-summary-list { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
+.detail-list.compact.update-summary-list div { flex-direction: column; justify-content: flex-start; gap: 4px; padding: 12px 14px; background: var(--raised); border: 1px solid var(--line); border-radius: 10px; }
+.detail-list.compact.update-summary-list dt { font-size: 12px; }
+.detail-list.compact.update-summary-list dd { text-align: left; color: var(--text); font-size: 13px; }
+.update-panel { display: grid; gap: 16px; }
+.update-panel .panel-intro { margin: 0; }
+.update-meta-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; }
+.update-meta-item { display: flex; flex-direction: column; gap: 4px; padding: 14px 16px; background: var(--raised); border: 1px solid var(--line); border-radius: 10px; min-width: 0; }
+.update-meta-item strong { color: var(--text); font-size: 14px; font-weight: 600; overflow-wrap: anywhere; }
+.update-meta-item small { color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
+.update-controls { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 14px; padding-top: 6px; border-top: 1px solid var(--line); }
 .panel-top { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; }
 .panel h2 { margin: 4px 0 0; font-size: 18px; font-weight: 600; line-height: 1.3; }
 .panel h3 { margin: 8px 0 16px; font-size: 16px; font-weight: 500; }
@@ -152,6 +164,7 @@ input::placeholder, textarea::placeholder { color: var(--faint); }
 .button { display: inline-flex; min-height: 40px; align-items: center; justify-content: center; gap: 8px; padding: 8px 16px; border: 1px solid transparent; border-radius: 8px; font-size: 13px; font-weight: 500; text-decoration: none; white-space: nowrap; transition: color 160ms var(--ease), background-color 160ms var(--ease), border-color 160ms var(--ease); }
 .button:active { transform: scale(.98); }
 .button.primary { background: var(--text); color: var(--bg); }
+.button.primary:disabled { opacity: .36; }
 .button.primary:hover { background: #dbe3ee; }
 .button.secondary { background: var(--raised); border-color: var(--line); color: var(--text); }
 .button.secondary:hover { background: #263141; }
@@ -284,7 +297,8 @@ footer { display: flex; justify-content: space-between; gap: 16px; margin-top: 2
   .rail { width: 224px; }
   .main { margin-left: 224px; }
   .content { padding: 24px; }
-  .status-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .status-strip, .update-meta-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .detail-list.compact.update-summary-list { grid-template-columns: 1fr; }
   .gateway-layout, .access-layout, .settings-layout { grid-template-columns: 1fr; }
   .gateway-content { grid-template-columns: minmax(160px, 200px) minmax(0, 1fr); gap: 16px; }
 }
@@ -304,8 +318,8 @@ footer { display: flex; justify-content: space-between; gap: 16px; margin-top: 2
   .content { padding: 20px 16px 28px; }
   .page-head { align-items: flex-start; flex-direction: column; gap: 14px; }
   h1 { font-size: 24px; }
-  .status-strip { grid-template-columns: 1fr; gap: 8px; }
-  .gateway-panel, .access-panel, .settings-panel, .secrets-panel, .activity-panel, .detail-panel, .policy-panel, .sessions-panel { padding: 18px 16px; }
+  .status-strip, .update-meta-grid { grid-template-columns: 1fr; gap: 8px; }
+  .gateway-panel, .access-panel, .settings-panel, .secrets-panel, .activity-panel, .detail-panel, .policy-panel, .sessions-panel, .update-panel { padding: 18px 16px; }
   .gateway-content { grid-template-columns: 1fr; gap: 18px; padding: 16px 0; }
   .connection-diagram { max-width: 300px; }
   .connection-node { min-height: 92px; }

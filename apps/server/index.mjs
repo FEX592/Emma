@@ -126,7 +126,19 @@ const port = Number(process.env.EMMA_PORT || (isManagedContainer ? process.env.P
 if (!Number.isInteger(port) || port < 1024 || port > 65535) throw new Error('EMMA_PORT must be an integer from 1024 through 65535.');
 const allowRemote = process.env.EMMA_ALLOW_REMOTE === '1' || process.env.EMMA_ALLOW_REMOTE === 'true' || host === '0.0.0.0' || isManagedContainer;
 if (!['127.0.0.1', '::1', 'localhost', '0.0.0.0'].includes(host) && !allowRemote) throw new Error('Refusing non-loopback bind; set EMMA_ALLOW_REMOTE=1 only behind trusted authentication and TLS.');
-app = await createApp({ home, agentRoot, host, port, allowRemote, logger: appLogger });
+app = await createApp({
+  home,
+  agentRoot,
+  repoRoot: resolve('.'),
+  host,
+  port,
+  allowRemote,
+  logger: appLogger,
+  onRestartRequested: ({ reason = 'SELF_UPDATE_RESTART', delayMs = 1200 } = {}) => {
+    const timer = setTimeout(() => { shutdown(reason); }, Math.max(50, delayMs));
+    timer.unref?.();
+  }
+});
 if (shuttingDown) {
   await app.close({ forceTimeoutMs: 2000 });
   process.exit(0);
