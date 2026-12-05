@@ -279,6 +279,7 @@ export class BaileysAdapter {
     this.antiBan = antiBan instanceof WhatsAppAntiBanRegulator
       ? antiBan
       : new WhatsAppAntiBanRegulator({ logger: appLogger, ...(antiBan && typeof antiBan === 'object' ? antiBan : {}) });
+    this.pendingContactHydrations = new Set();
   }
 
   recordSentMessageId(messageId) {
@@ -428,8 +429,8 @@ export class BaileysAdapter {
   rememberContacts(contacts = []) {
     for (const contact of contacts || []) {
       const lid = typeof contact?.lid === 'string' && contact.lid.endsWith('@lid') ? contact.lid : (typeof contact?.id === 'string' && contact.id.endsWith('@lid') ? contact.id : null);
-      const rawPn = typeof contact?.phoneNumber === 'string' ? contact.phoneNumber : (typeof contact?.pn === 'string' ? contact.pn : (typeof contact?.id === 'string' && /@(s\.whatsapp\.net|c\.us)$/i.test(contact.id) ? contact.id : null));
-      const pn = rawPn ? (canonicalPhoneJid(rawPn) || (rawPn.includes('@') ? rawPn : `${rawPn}@s.whatsapp.net`)) : null;
+      const rawPn = typeof contact?.phoneNumber === 'string' ? contact.phoneNumber : (typeof contact?.pn === 'string' ? contact.pn : (typeof contact?.id === 'string' && canonicalPhoneJid(contact.id) ? contact.id : null));
+      const pn = rawPn ? canonicalPhoneJid(rawPn) : null;
       if (lid && pn) {
         this.rememberLidPhoneMapping(lid, pn);
       }
@@ -437,6 +438,49 @@ export class BaileysAdapter {
       if (lid && displayName) this.recordContactName(lid, displayName);
       if (pn && displayName) this.recordContactName(pn, displayName);
       if (typeof contact?.id === 'string' && displayName) this.recordContactName(contact.id, displayName);
+    }
+  }
+
+  trackContactHydration(contacts = []) {
+    const work = this.hydrateContactAliases(contacts);
+    this.pendingContactHydrations.add(work);
+    work.then(
+      () => this.pendingContactHydrations.delete(work),
+      () => this.pendingContactHydrations.delete(work)
+    );
+    return work;
+  }
+
+  async hydrateContactAliases(contacts = []) {
+    const list = Array.isArray(contacts) ? contacts : [];
+    this.rememberContacts(list);
+    const pending = [];
+    for (const contact of list) {
+      const lid = typeof contact?.lid === 'string' && contact.lid.endsWith('@lid')
+        ? contact.lid
+        : (typeof contact?.id === 'string' && contact.id.endsWith('@lid') ? contact.id : null);
+      const rawPhone = contact?.phoneNumber || contact?.pn || (typeof contact?.id === 'string' ? contact.id : null);
+      const phone = canonicalPhoneJid(rawPhone);
+      const lookupId = phone || lid;
+      if (!lookupId || !this.sock?.findUserId) continue;
+      pending.push(async () => {
+        try {
+          const identity = await this.sock.findUserId(lookupId);
+          const resolvedPhone = canonicalPhoneJid(identity?.phoneNumber) || phone;
+          const resolvedLid = typeof identity?.lid === 'string' && identity.lid.endsWith('@lid') ? identity.lid : lid;
+          if (resolvedPhone && resolvedLid) {
+            this.rememberLidPhoneMapping(resolvedLid, resolvedPhone);
+            const displayName = contact?.notify || contact?.name || contact?.verifiedName || contact?.pushName || '';
+            if (displayName) {
+              this.recordContactName(resolvedPhone, displayName);
+              this.recordContactName(resolvedLid, displayName);
+            }
+          }
+        } catch {}
+      });
+    }
+    for (let i = 0; i < pending.length; i += 20) {
+      await Promise.all(pending.slice(i, i + 20).map(resolve => resolve()));
     }
   }
 
@@ -760,8 +804,9 @@ export class BaileysAdapter {
           save.finally(() => this.pendingCredSaves.delete(save)).catch(() => {});
         }
       });
-      sock.ev.on('contacts.upsert', contacts => { if (sock === this.sock) this.rememberContacts(contacts); });
-      sock.ev.on('contacts.update', contacts => { if (sock === this.sock) this.rememberContacts(contacts); });
+      sock.ev.on('contacts.upsert', contacts => { if (sock === this.sock) return this.trackContactHydration(contacts); });
+      sock.ev.on('contacts.update', contacts => { if (sock === this.sock) return this.trackContactHydration(contacts); });
+      sock.ev.on('messaging-history.set', history => { if (sock === this.sock) return this.trackContactHydration(history?.contacts || []); });
       sock.ev.on('groups.upsert', groups => { if (sock === this.sock && Array.isArray(groups)) groups.forEach(group => this.rememberGroupMetadata(group)); });
       sock.ev.on('groups.update', groups => { if (sock === this.sock && Array.isArray(groups)) groups.forEach(group => this.rememberGroupMetadata(group)); });
       sock.ev.on('group-participants.update', event => { if (sock === this.sock) this.applyGroupParticipantsUpdate(event); });
@@ -929,6 +974,7 @@ export class BaileysAdapter {
 
   async handleMessages({ messages, type }) {
     if (type !== 'notify') return;
+    if (this.pendingContactHydrations.size) await Promise.allSettled([...this.pendingContactHydrations]);
     const botUser = jidUser(this.sock?.user?.id || this.authState?.creds?.me?.id || '');
     const botLid = jidUser(this.sock?.user?.lid || this.authState?.creds?.me?.lid || '');
     for (const message of messages || []) {

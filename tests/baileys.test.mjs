@@ -144,6 +144,30 @@ test('live adapter falls back to Plogme findUserId for unresolved direct-chat an
   assert.equal(fixture.adapter.lidToPhone.get('123456789@lid'), '15557654321@s.whatsapp.net');
 });
 
+test('live adapter links phone-only history contacts to inbound LIDs before sender authorization', async t => {
+  const received = [];
+  const fixture = await setup({ onMessage: message => received.push(message) });
+  t.after(() => rm(fixture.home, { recursive: true, force: true }));
+  await fixture.adapter.connect();
+  const phoneJid = '15551234567@s.whatsapp.net';
+  const lid = '987654321@lid';
+  fixture.socket.findUserId = async query => query === phoneJid
+    ? { lid, phoneNumber: phoneJid }
+    : { lid: query, phoneNumber: undefined };
+
+  await fixture.events.emit('messaging-history.set', { contacts: [{ id: phoneJid, name: 'FEX' }] });
+  const groupJid = '120363025246125486@g.us';
+  fixture.adapter.rememberGroupMetadata({ id: groupJid, participants: [{ id: lid }] });
+  await fixture.adapter.handleMessages({ type: 'notify', messages: [{
+    key: { remoteJid: groupJid, participant: lid, id: 'contact-cache-lid' },
+    message: { conversation: 'Owner request' }
+  }] });
+
+  assert.equal(fixture.adapter.lidToPhone.get(lid), phoneJid);
+  assert.equal(fixture.adapter.getChatParticipants(groupJid)[0].name, 'FEX');
+  assert.equal(received[0].senderJid, phoneJid);
+});
+
 test('live adapter leaves unknown LIDs unresolved rather than inventing a phone number', async t => {
   const received = [];
   const fixture = await setup({ onMessage: message => received.push(message) });
