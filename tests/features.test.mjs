@@ -126,7 +126,12 @@ test('ChatSelector defaults to adaptive screening and model triage cannot rewrit
     senderNumber: '15557654321',
     senderName: 'Sam',
     ownerNumbers: ['15551234567'],
-    policy: DEFAULT_CHAT_ACCESS,
+    policy: {
+      ...DEFAULT_CHAT_ACCESS,
+      groupReadMode: 'tagged_only',
+      chatOverrides: { [group]: { groupReadMode: 'continuous' } },
+      customPolicies: { global: 'Keep it concise.', chats: { [group]: 'Use a warmer tone here.', '120363025246125487@g.us': 'Do not leak this other chat rule.' } }
+    },
     agent,
     store
   });
@@ -137,7 +142,8 @@ test('ChatSelector defaults to adaptive screening and model triage cannot rewrit
   assert.equal(screened[0].priority, 'ambient_adaptive');
   assert.equal(screened[0].attachments.length, 1);
   assert.equal(store.getChatPriority(group)?.priority, 'normal', 'a model suggestion cannot persistently change the owner-controlled reading priority');
-  assert.equal(screened[0].chatSettings.groupReadMode, 'adaptive');
+  assert.equal(screened[0].chatSettings.groupReadMode, 'continuous');
+  assert.deepEqual(screened[0].chatSettings.customPolicies, { global: 'Keep it concise.', chat: 'Use a warmer tone here.' });
   assert.equal(store.searchMemory('15557654321', 'latency', { conversationId: group, scope: 'chat' }).length, 1);
 });
 

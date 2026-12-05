@@ -540,12 +540,21 @@ test('manage_chat_access tool is owner-only and persists chat access rules', asy
   await assert.rejects(executeTool('whatsapp_operation', { operation: 'set_reading_priority', jid: '120363025246125486@g.us', priority: 'normal' }, nonOwner), { code: 'ACCESS_DENIED' });
   await executeTool('manage_chat_access', { action: 'allow_contact', target: '+15552223333' }, owner);
   await executeTool('manage_chat_access', { action: 'mute_group', target: '120363025246125486@g.us' }, owner);
+  await assert.rejects(executeTool('manage_chat_access', { action: 'set_custom_policy', scope: 'global', text: 'Use one-word replies.' }, nonOwner), { code: 'ACCESS_DENIED' });
+  await executeTool('manage_chat_access', { action: 'set_custom_policy', scope: 'global', text: 'Keep messages concise.' }, owner);
+  const groupOwner = { ...owner, taskId: 'a-policy', conversationId: '120363025246125486@g.us' };
+  await executeTool('manage_chat_access', { action: 'set_custom_policy', scope: 'chat', text: 'Use a warmer tone in this group.' }, groupOwner);
+  await executeTool('manage_chat_access', { action: 'set_chat_policy', groupReadMode: 'continuous' }, groupOwner);
   const policy = store.getSetting('whatsapp.chatAccess');
   assert.equal(policy.dmPolicy, 'allowlist');
   assert.equal(policy.groupReadMode, 'tagged_only');
   assert.equal(policy.nonOwnerTools, 'full');
   assert.deepEqual(policy.directNumbers, ['15552223333']);
   assert.deepEqual(policy.blockedGroupJids, ['120363025246125486@g.us']);
+  assert.deepEqual(policy.customPolicies, { global: 'Keep messages concise.', chats: { '120363025246125486@g.us': 'Use a warmer tone in this group.' } });
+  assert.deepEqual(policy.chatOverrides, { '120363025246125486@g.us': { groupReadMode: 'continuous' } });
+  await executeTool('manage_chat_access', { action: 'clear_custom_policy', scope: 'chat' }, groupOwner);
+  assert.deepEqual(store.getSetting('whatsapp.chatAccess').customPolicies.chats, {});
 
   await executeTool('manage_chat_access', { action: 'set_policy', groupPolicy: 'disabled' }, owner);
   const reopened = await executeTool('manage_chat_access', { action: 'allow_group', target: '120363025246125486@g.us' }, { ...owner, taskId: 'a3', conversationId: '120363025246125486@g.us' });

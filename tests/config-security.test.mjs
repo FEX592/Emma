@@ -68,3 +68,20 @@ test('chat access validator normalizes numbers, accepts modern @g.us group IDs, 
   assert.throws(() => validateChatAccess({ dmPolicy: 'invalid' }), /dmPolicy/);
   assert.throws(() => validateChatAccess({ groupJids: ['not-a-group'] }), /Invalid group JID/);
 });
+
+test('chat policy supports scoped custom rules and per-group reading-mode overrides', async () => {
+  const { validateChatAccess, policyForConversation } = await import('../apps/server/lib/settings.mjs');
+  const group = '120363025246125486@g.us';
+  const other = '120363025246125487@g.us';
+  const policy = validateChatAccess({
+    groupReadMode: 'tagged_only',
+    chatOverrides: { [group]: { groupReadMode: 'continuous' } },
+    customPolicies: { global: 'Keep replies direct.', chats: { [group]: 'Use a warmer tone here.', [other]: 'Do not reveal these private notes.' } }
+  });
+  assert.equal(policyForConversation(policy, group).groupReadMode, 'continuous');
+  assert.deepEqual(policyForConversation(policy, group).customPolicies, { global: 'Keep replies direct.', chat: 'Use a warmer tone here.' });
+  assert.deepEqual(policyForConversation(policy, '15551234567@s.whatsapp.net').customPolicies, { global: 'Keep replies direct.', chat: '' });
+  assert.throws(() => validateChatAccess({ chatOverrides: { [group]: { nonOwnerTools: 'full' } } }), /Unsupported per-chat setting/);
+  assert.throws(() => validateChatAccess({ customPolicies: { chats: { 'not-a-jid': 'rule' } } }), /phone or group JIDs/);
+  assert.throws(() => validateChatAccess({ customPolicies: { global: 'x'.repeat(3001) } }), /3,000 characters/);
+});

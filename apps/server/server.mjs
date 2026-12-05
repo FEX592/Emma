@@ -126,7 +126,7 @@ function getRequestOrigin(req) {
   return `${proto}://${host}`;
 }
 
-export async function createApp({ home, agentRoot = null, publicDir = resolve('public'), host = '127.0.0.1', port = 3000, allowRemote = false, adapter, agentProvider = null, store: providedStore, chatSelector = null, logger = null, autoTaskAck = undefined, typingOptions = undefined } = {}) {
+export async function createApp({ home, agentRoot = null, publicDir = resolve('public'), host = '127.0.0.1', port = 3000, allowRemote = false, adapter, agentProvider = null, reviewResponses = !agentProvider, store: providedStore, chatSelector = null, logger = null, autoTaskAck = undefined, typingOptions = undefined } = {}) {
   const remote = !['127.0.0.1', '::1', 'localhost'].includes(host);
   if (remote && !allowRemote) throw new Error('Non-loopback bind refused. Set EMMA_ALLOW_REMOTE=1 only behind trusted authentication and TLS.');
   const actualHome = home || process.env.EMMA_HOME || resolve(process.env.HOME || '.', '.emma');
@@ -780,7 +780,7 @@ export async function createApp({ home, agentRoot = null, publicDir = resolve('p
   // A crash or restart leaves tasks 'running' forever; close them honestly before accepting new work.
   const interruptedTasks = store.sweepStuckTasks();
   if (interruptedTasks) store.diagnostic({ level: 'warn', code: 'TASK_INTERRUPTED', summary: `${interruptedTasks} task(s) were interrupted by a restart and were marked failed.` });
-  agent = new AgentRuntime({ store, settings, workspace: actualAgentRoot, provider: agentProvider, gateway: selectedAdapter, reviewResponses: !agentProvider, logger: appLogger });
+  agent = new AgentRuntime({ store, settings, workspace: actualAgentRoot, provider: agentProvider, gateway: selectedAdapter, reviewResponses, logger: appLogger });
   agent.recordGatewayConnectionState?.(selectedAdapter.state?.().state);
   const scheduler = new ScheduledTaskService({
     store,

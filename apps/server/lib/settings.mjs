@@ -89,7 +89,9 @@ export const DEFAULT_CHAT_ACCESS = Object.freeze({
   blockedNumbers: [],
   groupJids: [],
   blockedGroupJids: [],
-  nonOwnerTools: 'chat'
+  nonOwnerTools: 'chat',
+  chatOverrides: {},
+  customPolicies: { global: '', chats: {} }
 });
 
 const DM_POLICIES = new Set(['all', 'allowlist', 'owners_only']);
@@ -128,6 +130,71 @@ export function normalizeGroupJid(value) {
   return /^[^@\s]+@g\.us$/i.test(text) ? `${text.slice(0, text.indexOf('@'))}@g.us` : null;
 }
 
+function normalizePolicyChatId(value) {
+  const text = String(value || '').trim();
+  if (/^[^@\s]+@g\.us$/i.test(text)) return normalizeGroupJid(text);
+  if (/^[1-9]\d{7,14}@(s\.whatsapp\.net|c\.us)$/i.test(text)) return text.replace(/@c\.us$/i, '@s.whatsapp.net');
+  return null;
+}
+
+function normalizePolicyText(value, fieldName) {
+  if (typeof value !== 'string') throw new TypeError(`${fieldName} must be text.`);
+  if (value.length > 3000 || /[\u0000-\u0008\u000B\u000C\u000E-\u001F]/.test(value)) {
+    throw new TypeError(`${fieldName} must be at most 3,000 characters and contain no control characters.`);
+  }
+  return value.trim();
+}
+
+function validateChatOverrides(input) {
+  if (input === undefined) return {};
+  if (!input || typeof input !== 'object' || Array.isArray(input) || Object.keys(input).length > 200) {
+    throw new TypeError('chatOverrides must be an object with at most 200 chat entries.');
+  }
+  const out = {};
+  for (const [rawJid, rawOverride] of Object.entries(input)) {
+    const jid = normalizePolicyChatId(rawJid);
+    if (!jid || !jid.endsWith('@g.us')) throw new TypeError('Per-chat setting keys must be WhatsApp group JIDs.');
+    if (!rawOverride || typeof rawOverride !== 'object' || Array.isArray(rawOverride)) throw new TypeError(`Invalid per-chat settings for ${jid}.`);
+    for (const key of Object.keys(rawOverride)) if (key !== 'groupReadMode') throw new TypeError(`Unsupported per-chat setting: ${key}`);
+    const groupReadMode = rawOverride.groupReadMode;
+    if (groupReadMode !== undefined && !GROUP_READ_MODES.has(groupReadMode)) throw new TypeError('Per-chat groupReadMode must be adaptive, random, tagged_only, or continuous.');
+    if (groupReadMode) out[jid] = { groupReadMode };
+  }
+  return out;
+}
+
+function validateCustomPolicies(input) {
+  if (input === undefined) return { global: '', chats: {} };
+  if (!input || typeof input !== 'object' || Array.isArray(input)) throw new TypeError('customPolicies must be an object.');
+  const global = normalizePolicyText(input.global ?? '', 'Global custom policy');
+  const chatsInput = input.chats ?? {};
+  if (!chatsInput || typeof chatsInput !== 'object' || Array.isArray(chatsInput) || Object.keys(chatsInput).length > 200) {
+    throw new TypeError('Per-chat custom policies must be an object with at most 200 chat entries.');
+  }
+  const chats = {};
+  for (const [rawJid, rawText] of Object.entries(chatsInput)) {
+    const jid = normalizePolicyChatId(rawJid);
+    if (!jid) throw new TypeError('Per-chat custom policy keys must be WhatsApp phone or group JIDs.');
+    const text = normalizePolicyText(rawText, `Custom policy for ${jid}`);
+    if (text) chats[jid] = text;
+  }
+  return { global, chats };
+}
+
+export function policyForConversation(input, conversationId) {
+  const policy = validateChatAccess(input || DEFAULT_CHAT_ACCESS);
+  const jid = normalizePolicyChatId(conversationId);
+  return {
+    ...policy,
+    groupReadMode: (jid && policy.chatOverrides[jid]?.groupReadMode) || policy.groupReadMode,
+    chatOverrides: {},
+    customPolicies: {
+      global: policy.customPolicies.global,
+      chat: jid ? (policy.customPolicies.chats[jid] || '') : ''
+    }
+  };
+}
+
 export function validateChatAccess(input = {}) {
   if (!input || typeof input !== 'object' || Array.isArray(input)) throw new TypeError('Chat access settings must be an object.');
   const dmPolicy = input.dmPolicy ?? DEFAULT_CHAT_ACCESS.dmPolicy;
@@ -146,6 +213,8 @@ export function validateChatAccess(input = {}) {
     blockedNumbers: normalizePhoneList(input.blockedNumbers, 'blockedNumbers'),
     groupJids: normalizeGroupList(input.groupJids, 'groupJids'),
     blockedGroupJids: normalizeGroupList(input.blockedGroupJids, 'blockedGroupJids'),
-    nonOwnerTools
+    nonOwnerTools,
+    chatOverrides: validateChatOverrides(input.chatOverrides),
+    customPolicies: validateCustomPolicies(input.customPolicies)
   };
 }

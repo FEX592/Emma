@@ -1,4 +1,4 @@
-import { DEFAULT_CHAT_ACCESS, normalizeGroupJid, validateChatAccess } from '../server/lib/settings.mjs';
+import { DEFAULT_CHAT_ACCESS, normalizeGroupJid, policyForConversation, validateChatAccess } from '../server/lib/settings.mjs';
 
 export function phoneNumberFromJid(jid) {
   if (typeof jid !== 'string') return null;
@@ -178,7 +178,8 @@ export class ChatSelector {
     }
     const isGroup = isGroupJid(chatId);
     const isMediaOnly = Boolean(message?.meta?.isMediaOnly && message?.meta?.mediaKind);
-    const readMode = policy?.groupReadMode || 'adaptive';
+    const chatSettings = policyForConversation(policy || DEFAULT_CHAT_ACCESS, chatId);
+    const readMode = chatSettings.groupReadMode || 'adaptive';
     const auth = evaluateChatAccess({
       senderNumber,
       chatId,
@@ -240,7 +241,7 @@ export class ChatSelector {
       isGroup,
       senderName,
       isOwner: auth.isOwner,
-      chatSettings: policy,
+      chatSettings,
       mentionedOther: Boolean(message?.meta?.mentionedOther),
       mediaKind: message?.meta?.mediaKind || null,
       attachments: message?.meta?.attachments || [],
