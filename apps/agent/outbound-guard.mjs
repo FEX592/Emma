@@ -101,6 +101,7 @@ export const STORE_WHATSAPP_OPERATIONS = new Set([
   'read_chat_history',
   'set_reading_priority',
   'get_reading_priorities',
+  'list_events',
   'list_media',
   'pull_media'
 ]);
@@ -247,6 +248,11 @@ export const WHATSAPP_OPERATION_ALIASES = new Map([
   ['reading_priority', 'set_reading_priority'],
   ['get_reading_priorities', 'get_reading_priorities'],
   ['reading_priorities', 'get_reading_priorities'],
+  ['list_events', 'list_events'],
+  ['recent_events', 'list_events'],
+  ['whatsapp_events', 'list_events'],
+  ['get_events', 'list_events'],
+  ['list_whatsapp_events', 'list_events'],
   ['send_poll', 'send_poll'],
   ['poll', 'send_poll'],
   ['send_location', 'send_location'],

@@ -797,3 +797,223 @@ test('server outbound firewall blocks leaked tool JSON or thinking tags before s
   assert.equal(second.adapter.sent.some(m => m.text.includes('"write_file"')), false);
   assert.equal(app.store.listDiagnostics().length >= 0, true);
 });
+
+test('server receives all WhatsApp inbound events, welcomes group joiners with @mentions, enforces policies, and exposes /api/whatsapp/events & list_events', async t => {
+  const screenedEvents = [];
+  const taskGoals = [];
+  let listEventsResult = null;
+  let toolCallCount = 0;
+  const agentProvider = {
+    screenInbound: async messages => {
+      const payload = JSON.parse(messages[1].content);
+      screenedEvents.push(payload);
+      if (payload.inboundEvent?.event === 'group-participants.update' && payload.inboundEvent?.action === 'add') {
+        return { shouldReply: true, isTask: false };
+      }
+      if (payload.inboundEvent?.event === 'call') {
+        return { shouldReply: false };
+      }
+      return { shouldReply: true };
+    },
+    complete: async messages => {
+      taskGoals.push(messages[1].content);
+      if (messages[1].content.includes('check recent whatsapp events')) {
+        toolCallCount += 1;
+        if (toolCallCount === 1) {
+          return { type: 'tool_call', tool: 'whatsapp_operation', arguments: { operation: 'list_events', limit: 20 } };
+        }
+        const toolMsg = messages.findLast(m => m.role === 'tool' || (typeof m.content === 'string' && m.content.includes('group-participants.update')));
+        listEventsResult = toolMsg?.content || '';
+        return { type: 'final', text: 'Checked recent WhatsApp events.' };
+      }
+      return { type: 'final', text: 'Welcome to Build Crew, @Zara!' };
+    }
+  };
+
+  const home = await mkdtemp(join(tmpdir(), 'emma-events-api-'));
+  const sent = [];
+  const adapter = new LiveAdapterFixture();
+  adapter.onEvent = null;
+  adapter.sendText = async (chatId, text, options = {}) => {
+    sent.push({ chatId, text, options });
+    return { messageId: `out-${sent.length}`, accepted: true };
+  };
+  adapter.getChatParticipants = () => [
+    { id: '9988776655@lid', user: '15559876543', name: 'Zara', phoneNumber: '15559876543', admin: null }
+  ];
+
+  const wrappedProvider = {
+    complete: async (messages, tools) => {
+      if (messages[0]?.content?.includes('## Inbound WhatsApp message screening')) {
+        return agentProvider.screenInbound(messages, tools);
+      }
+      return agentProvider.complete(messages, tools);
+    }
+  };
+
+  const app = await createApp({ home, host: '127.0.0.1', port: 0, adapter, agentProvider: wrappedProvider });
+  await new Promise(resolve => app.server.listen(0, '127.0.0.1', resolve));
+  const port = app.server.address().port;
+  const base = `http://127.0.0.1:${port}`;
+  const page = await fetch(base);
+  const cookie = page.headers.get('set-cookie').split(';')[0];
+  t.after(async () => { await app.close(); await rm(home, { recursive: true, force: true }); });
+  const call = (path, { method = 'GET', body } = {}) => fetch(`${base}${path}`, {
+    method,
+    headers: { cookie, origin: base, ...(body === undefined ? {} : { 'content-type': 'application/json' }) },
+    body: body === undefined ? undefined : JSON.stringify(body)
+  });
+
+  // Unauthenticated request to /api/whatsapp/events fails closed
+  assert.equal((await fetch(`${base}/api/whatsapp/events`)).status, 403);
+
+  const owner = '15551234567';
+  const groupJid = '120363025246125486@g.us';
+  const disabledGroup = '120363999999999999@g.us';
+
+  // Even when no owner is configured yet, events are persisted for diagnostics without replying
+  await adapter.onEvent({
+    eventId: 'presence-before-owner',
+    event: 'presence.update',
+    chatId: groupJid,
+    isGroup: true,
+    action: 'composing',
+    summary: 'presence.update (group)',
+    timestamp: new Date().toISOString(),
+    actionable: false,
+    fromSelf: false,
+    data: { id: groupJid }
+  });
+  assert.equal(sent.length, 0);
+
+  await call('/api/whatsapp/allowlist', { method: 'PUT', body: { numbers: [owner] } });
+  await call('/api/whatsapp/access', { method: 'PUT', body: { blockedGroupJids: [disabledGroup] } });
+
+  // 1. Someone joins group -> triggers welcome reply with auto-attached @mention & marks event handled
+  await adapter.onEvent({
+    eventId: 'gp-join-zara-1',
+    event: 'group-participants.update',
+    chatId: groupJid,
+    isGroup: true,
+    actorJid: `${owner}@s.whatsapp.net`,
+    actorNumber: owner,
+    actorName: 'Alex',
+    senderJid: `${owner}@s.whatsapp.net`,
+    participants: [{ jid: '15559876543@s.whatsapp.net', lid: '9988776655@lid', phoneNumber: '15559876543', name: 'Zara', isSelf: false }],
+    action: 'add',
+    subject: 'Build Crew',
+    summary: 'Zara joined Build Crew (by Alex)',
+    timestamp: new Date().toISOString(),
+    actionable: true,
+    fromSelf: false,
+    data: { id: groupJid, action: 'add' }
+  });
+  assert.equal(screenedEvents.length, 1);
+  assert.equal(screenedEvents[0].priority, 'whatsapp_event');
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].chatId, groupJid);
+  assert.equal(sent[0].text, 'Welcome to Build Crew, @Zara!');
+  assert.deepEqual(sent[0].options.mentions, ['Zara']);
+
+  // Duplicate eventId is ignored without double welcoming
+  await adapter.onEvent({
+    eventId: 'gp-join-zara-1',
+    event: 'group-participants.update',
+    chatId: groupJid,
+    isGroup: true,
+    participants: [{ jid: '15559876543@s.whatsapp.net', phoneNumber: '15559876543', name: 'Zara', isSelf: false }],
+    action: 'add',
+    subject: 'Build Crew',
+    summary: 'Zara joined Build Crew',
+    timestamp: new Date().toISOString(),
+    actionable: true,
+    fromSelf: false
+  });
+  assert.equal(sent.length, 1);
+
+  // 2. Blocked group & muted chat & self events are stored cleanly without replying
+  await adapter.onEvent({
+    eventId: 'gp-join-blocked',
+    event: 'group-participants.update',
+    chatId: disabledGroup,
+    isGroup: true,
+    participants: [{ jid: '15554443333@s.whatsapp.net', phoneNumber: '15554443333', name: 'BlockedUser', isSelf: false }],
+    action: 'add',
+    summary: 'BlockedUser joined blocked group',
+    timestamp: new Date().toISOString(),
+    actionable: true,
+    fromSelf: false
+  });
+  await adapter.onEvent({
+    eventId: 'gp-self-action',
+    event: 'group-participants.update',
+    chatId: groupJid,
+    isGroup: true,
+    participants: [{ jid: '15550000000@s.whatsapp.net', isSelf: true }],
+    action: 'add',
+    summary: 'EMMA joined Build Crew',
+    timestamp: new Date().toISOString(),
+    actionable: false,
+    fromSelf: true
+  });
+  assert.equal(sent.length, 1);
+
+  // 3. Call event screened as shouldReply: false does not reply
+  await adapter.onEvent({
+    eventId: 'call-offer-1',
+    event: 'call',
+    chatId: `${owner}@s.whatsapp.net`,
+    isGroup: false,
+    actorJid: `${owner}@s.whatsapp.net`,
+    actorNumber: owner,
+    actorName: 'Alex',
+    action: 'offer',
+    summary: 'voice call (offer) from Alex',
+    timestamp: new Date().toISOString(),
+    actionable: true,
+    fromSelf: false
+  });
+  assert.equal(sent.length, 1);
+
+  // 4. GET /api/whatsapp/events returns persisted events with filters
+  const allRes = await call('/api/whatsapp/events?limit=20');
+  assert.equal(allRes.status, 200);
+  const allData = await allRes.json();
+  assert.equal(allData.events.some(e => e.eventId === 'gp-join-zara-1' && e.handled === true), true);
+  assert.equal(allData.events.some(e => e.eventId === 'presence-before-owner' && e.actionable === false), true);
+  assert.equal(allData.events.some(e => e.eventId === 'gp-join-blocked'), true);
+
+  const filteredRes = await call('/api/whatsapp/events?event=group-participants.update&actionableOnly=true');
+  assert.equal(filteredRes.status, 200);
+  const filteredData = await filteredRes.json();
+  assert.equal(filteredData.events.every(e => e.event === 'group-participants.update' && e.actionable === true), true);
+
+  // Muted chat does not reply to actionable events either
+  app.store.setChatPriority(groupJid, { priority: 'muted', reason: 'test mute' });
+  await adapter.onEvent({
+    eventId: 'gp-join-muted',
+    event: 'group-participants.update',
+    chatId: groupJid,
+    isGroup: true,
+    participants: [{ jid: '15556667777@s.whatsapp.net', phoneNumber: '15556667777', name: 'MutedJoiner', isSelf: false }],
+    action: 'add',
+    subject: 'Build Crew',
+    summary: 'MutedJoiner joined Build Crew',
+    timestamp: new Date().toISOString(),
+    actionable: true,
+    fromSelf: false
+  });
+  assert.equal(sent.length, 1);
+
+  // 5. Agent can inspect captured WhatsApp events via whatsapp_operation(operation="list_events")
+  await adapter.receive({
+    senderJid: `${owner}@s.whatsapp.net`,
+    chatId: `${owner}@s.whatsapp.net`,
+    text: 'check recent whatsapp events',
+    messageId: 'owner-check-events-1'
+  });
+  assert.equal(toolCallCount, 2);
+  assert.match(listEventsResult || '', /gp-join-zara-1/);
+  assert.equal(sent.some(m => m.text === 'Checked recent WhatsApp events.'), true);
+});
+

@@ -700,3 +700,107 @@ test('gateway supports reactions, edits, deletes, read receipts, polls, location
 
   await adapter.shutdown();
 });
+
+test('live adapter captures all WhatsApp inbound socket events, populates joiner mentions, deduplicates stubs, and redacts secrets/QR', async t => {
+  const capturedEvents = [];
+  const receivedMessages = [];
+  const home = await mkdtemp(join(tmpdir(), 'emma-baileys-all-events-'));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const events = new Events();
+  const sentOps = [];
+  const adapter = new BaileysAdapter({
+    home,
+    onMessage: m => receivedMessages.push(m),
+    onEvent: e => capturedEvents.push(e),
+    authStateLoader: async () => ({
+      state: { creds: { registered: true, me: { id: '15550000000:1@s.whatsapp.net', lid: '111111@lid' } }, keys: {} },
+      saveCreds: async () => {}
+    }),
+    socketFactory: () => ({
+      ev: events,
+      user: { id: '15550000000:1@s.whatsapp.net', lid: '111111@lid' },
+      groupMetadata: async jid => ({ id: jid, subject: 'Build Crew', participants: [] }),
+      sendMessage: async (jid, content, options) => {
+        sentOps.push({ jid, content, options });
+        return { key: { id: `out-${sentOps.length}`, remoteJid: jid, fromMe: true }, message: content };
+      },
+      end() {}
+    })
+  });
+
+  await adapter.initialize();
+  adapter.status = 'paired';
+  await events.emit('connection.update', { connection: 'open' });
+
+  const { ALL_WHATSAPP_INBOUND_EVENTS } = await import('../apps/gateway/baileys.mjs');
+  for (const eventName of ALL_WHATSAPP_INBOUND_EVENTS) {
+    assert.equal((events.handlers.get(eventName) || []).length >= 1, true, `missing socket listener for ${eventName}`);
+  }
+
+  // 1. Secret material and QR codes are redacted in normalized events
+  await events.emit('creds.update', { noiseKey: { private: 'secret' }, registrationId: 42 });
+  const credsEvent = capturedEvents.find(e => e.event === 'creds.update');
+  assert.equal(credsEvent.actionable, false);
+  assert.equal(JSON.stringify(credsEvent).includes('noiseKey'), false);
+
+  await events.emit('connection.update', { qr: 'raw-qr-secret-token' });
+  const qrEvent = capturedEvents.find(e => e.event === 'connection.update' && e.action === 'qr');
+  assert.equal(qrEvent.data.qr, '[REDACTED]');
+
+  // 2. Group join event with object-shaped participant + LID/PN + display name populates caches and @mentions
+  const groupJid = '120363025246125486@g.us';
+  await events.emit('group-participants.update', {
+    id: groupJid,
+    author: '15551234567@s.whatsapp.net',
+    action: 'add',
+    participants: [{ id: '9988776655@lid', lid: '9988776655@lid', phoneNumber: '15559876543@s.whatsapp.net', notify: 'Zara' }]
+  });
+  const joinEvent = capturedEvents.find(e => e.event === 'group-participants.update' && e.action === 'add');
+  assert.ok(joinEvent);
+  assert.equal(joinEvent.actionable, true);
+  assert.equal(joinEvent.fromSelf, false);
+  assert.equal(joinEvent.subject, 'Build Crew');
+  assert.equal(joinEvent.participants[0].name, 'Zara');
+  assert.equal(joinEvent.participants[0].phoneNumber, '15559876543');
+  assert.match(joinEvent.summary, /Zara joined Build Crew/);
+
+  // Sending a welcome immediately resolves @Zara to native mention
+  await adapter.sendText(groupJid, 'Welcome @Zara!');
+  assert.deepEqual(sentOps.at(-1).content.mentions, ['9988776655@lid']);
+
+  // Duplicate stub emitted right after group-participants.update is deduplicated as non-actionable
+  await events.emit('messages.upsert', {
+    type: 'notify',
+    messages: [{
+      key: { remoteJid: groupJid, id: 'stub-join-1', fromMe: false },
+      messageStubType: 27, // GROUP_PARTICIPANT_ADD
+      messageStubParameters: ['15559876543@s.whatsapp.net']
+    }]
+  });
+  const dupStubEvent = capturedEvents.find(e => e.eventId === `stub:${groupJid}:stub-join-1`);
+  assert.equal(dupStubEvent.action, 'GROUP_PARTICIPANT_ADD');
+  assert.equal(dupStubEvent.actionable, false);
+  assert.equal(dupStubEvent.data.duplicateOfGroupEvent, true);
+
+  // 3. Join requests, group updates, calls, reactions, poll votes, presence, and append history are all captured
+  await events.emit('group.join-request', { id: groupJid, participant: '15553339999@s.whatsapp.net', action: 'created', method: 'invite_link' });
+  await events.emit('groups.update', [{ id: groupJid, subject: 'Build Crew v2' }]);
+  await events.emit('call', [{ id: 'call-1', from: '15552223333@s.whatsapp.net', status: 'offer', isVideo: false, isGroup: false }]);
+  await events.emit('messages.reaction', [{ key: { remoteJid: groupJid, id: 'm1' }, reaction: { key: { participant: '15551234567@s.whatsapp.net', fromMe: false }, text: '🚀' } }]);
+  await events.emit('poll.vote', [{ pollCreationMessageKey: { remoteJid: groupJid, id: 'p1' }, voter: '15551234567@s.whatsapp.net', selectedOptions: [new Uint8Array([1])] }]);
+  await events.emit('presence.update', { id: groupJid, presences: { '15551234567@s.whatsapp.net': { lastKnownPresence: 'composing' } } });
+  await events.emit('messages.upsert', { type: 'append', messages: [{ key: { remoteJid: groupJid, id: 'hist-1' }, message: { conversation: 'synced' } }] });
+
+  assert.equal(capturedEvents.some(e => e.event === 'group.join-request' && e.actionable === true), true);
+  assert.equal(capturedEvents.some(e => e.event === 'groups.update' && e.subject === 'Build Crew v2' && e.actionable === true), true);
+  assert.equal(capturedEvents.some(e => e.event === 'call' && e.action === 'offer' && e.actionable === true), true);
+  assert.equal(capturedEvents.some(e => e.event === 'messages.reaction' && e.action === 'react' && e.actionable === true), true);
+  assert.equal(capturedEvents.some(e => e.event === 'poll.vote' && e.actionable === true), true);
+  assert.equal(capturedEvents.some(e => e.event === 'presence.update' && e.actionable === false), true);
+  assert.equal(capturedEvents.some(e => e.event === 'messages.upsert' && e.action === 'append' && e.actionable === false), true);
+  // Existing onMessage contract must still ignore type: 'append'
+  assert.equal(receivedMessages.some(m => m.messageId === 'hist-1'), false);
+
+  await adapter.shutdown();
+});
+

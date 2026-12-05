@@ -779,6 +779,250 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
       drainInboundQueues();
     });
   };
+  const processInboundEvent = async event => {
+    if (!event || typeof event !== 'object') return;
+    try {
+      store.recordWhatsAppEvent?.(event);
+    } catch {}
+    if (shuttingDown || !event.actionable || event.fromSelf || !event.chatId) return;
+    if (!agent || !selectedAdapter?.sendText) return;
+
+    const ownerNumbers = store.getSetting('whatsapp.allowedNumbers') || [];
+    const policy = chatAccessPolicy(store);
+    const senderNumber = event.actorNumber || event.participants?.[0]?.phoneNumber || null;
+    const auth = evaluateChatAccess({ senderNumber, chatId: event.chatId, text: event.summary || event.event || '', ownerNumbers, policy });
+    if (!auth.allowed) {
+      appLogger.route('Ignored unauthorized inbound WhatsApp event', { chat: event.chatId, event: event.event, reason: auth.reason });
+      return;
+    }
+
+    if (event.eventId) {
+      const claim = store.claimInboundMessage?.({ conversationId: event.chatId, messageId: event.eventId });
+      if (claim && !claim.claimed) {
+        appLogger.route('Ignored duplicate inbound WhatsApp event', { chat: event.chatId, event: event.event, eventId: event.eventId });
+        return;
+      }
+    }
+
+    const participants = [...(selectedAdapter.getChatParticipants?.(event.chatId) || [])];
+    for (const p of Array.isArray(event.participants) ? event.participants : []) {
+      if (!p || p.isSelf) continue;
+      const already = participants.some(item =>
+        (p.phoneNumber && item.phoneNumber === p.phoneNumber)
+        || (p.jid && item.id === p.jid)
+        || (p.name && item.name && item.name.toLowerCase() === p.name.toLowerCase())
+      );
+      if (!already) {
+        participants.push({
+          id: p.jid || p.lid || '',
+          user: p.phoneNumber || '',
+          name: p.name || (p.phoneNumber ? `+${p.phoneNumber}` : ''),
+          phoneNumber: p.phoneNumber || null,
+          admin: p.admin || null
+        });
+      }
+    }
+
+    const isGroup = isGroupJid(event.chatId);
+    const actorId = `whatsapp:${senderNumber || event.senderJid || event.chatId}`;
+    const actorLabel = event.actorName || event.participants?.[0]?.name || (senderNumber ? `+${senderNumber}` : 'WhatsApp');
+    const eventTranscriptText = `[WhatsApp Event · ${event.event}] ${event.summary || event.action || 'update'}`;
+    appLogger.waIn('Inbound WhatsApp event', {
+      chat: event.chatId,
+      event: event.event,
+      action: event.action || undefined,
+      subject: event.subject || undefined,
+      participants: event.participants?.length || undefined
+    }, event.summary || event.event);
+
+    const priorTranscript = store.listConversationMessages(event.chatId, { limit: 8 });
+    try {
+      store.addConversationMessage({
+        conversationId: event.chatId,
+        senderId: actorId,
+        senderName: actorLabel,
+        senderRole: auth.role,
+        role: 'user',
+        content: eventTranscriptText,
+        messageType: 'event',
+        metadata: { eventId: event.eventId || null, event: event.event, action: event.action || null, subject: event.subject || '' },
+        messageId: event.eventId || null
+      });
+    } catch {}
+
+    if (!agentProvider) {
+      if (!hasProviderCredential(settings)) {
+        appLogger.warn('MODEL', 'Model provider API key missing — WhatsApp event not screened', { provider: settings.provider, event: event.event });
+        return;
+      }
+      if (settings.provider === 'custom' && !settings.endpoint) {
+        appLogger.warn('MODEL', 'Custom provider endpoint missing — WhatsApp event not screened', { event: event.event });
+        return;
+      }
+    }
+
+    let selection;
+    try {
+      selection = await selector.selectEvent({
+        event,
+        ownerNumbers,
+        policy,
+        participants,
+        transcript: priorTranscript,
+        agent,
+        store,
+        hasModel: true
+      });
+    } catch (error) {
+      appLogger.warn('ROUTE', 'Model screening failed for WhatsApp event', { chat: event.chatId, event: event.event, code: error.code || 'WHATSAPP_EVENT_SCREENING_FAILED', error: error.message });
+      return;
+    }
+    if (!selection?.engage) return;
+
+    const quietAction = Boolean(selection.actionIntent?.quietAction);
+    const allowAcceptedInbound = Boolean(selection.allowed && selection.auth?.allowed);
+    const taskDestination = currentGroupReplyAllowed(event.chatId);
+    if (!quietAction && !allowAcceptedInbound && !taskDestination.allowed) return;
+
+    const participantsNote = Array.isArray(event.participants) && event.participants.length
+      ? ` — Members: ${event.participants.map(p => p.name || (p.phoneNumber ? `+${p.phoneNumber}` : p.jid)).filter(Boolean).join(', ')}`
+      : '';
+    const goal = `[WhatsApp Event · ${event.event}${event.action ? ` (${event.action})` : ''}]: ${event.summary || event.event}${participantsNote}`;
+    const sentTextsForEvent = [];
+    let lastBotMessageId = null;
+    const recordSentEventMsg = (content, messageId = null) => {
+      if (typeof content === 'string' && content.trim()) sentTextsForEvent.push(content.trim());
+      if (messageId) lastBotMessageId = messageId;
+      try {
+        store.addConversationMessage({
+          conversationId: event.chatId,
+          senderId: 'emma',
+          senderName: 'EMMA',
+          senderRole: 'assistant',
+          role: 'assistant',
+          content,
+          messageId
+        });
+      } catch {}
+    };
+
+    const task = await agent.createTask({
+      goal,
+      actorId,
+      actorRole: auth.role,
+      conversationId: event.chatId,
+      participants,
+      triggerMessageId: null,
+      quotedMessageId: null,
+      autoTaskAck: false,
+      isTagged: false,
+      inboundEvent: event,
+      screeningContext: {
+        ...(selection.actionIntent || {}),
+        acceptedInbound: allowAcceptedInbound,
+        inboundEvent: event
+      },
+      onOutboundAction: (targetJid, actionResult) => {
+        if (targetJid) selector.noteReplySent(targetJid);
+        if (targetJid === event.chatId) {
+          if (typeof actionResult?.text === 'string' && actionResult.text.trim()) sentTextsForEvent.push(actionResult.text.trim());
+          if (actionResult?.messageId) lastBotMessageId = actionResult.messageId;
+        }
+      },
+      initialMessage: { role: 'user', content: goal }
+    });
+    const runPromise = agent.running.get(task.id);
+    if (runPromise) await runPromise.catch(() => {});
+    const current = store.getTask(task.id);
+    if (current?.status === 'completed') {
+      if (current.resultType === 'no_reply' || !String(current.result || '').trim()) {
+        store.markWhatsAppEventHandled?.(event.eventId, true);
+        return;
+      }
+      const replyOpts = agent.getTaskReplyOptions?.(task.id) || { mentions: agent.getTaskMentions?.(task.id) || [], quotedMessageId: null };
+      const followUps = agent.getTaskFollowUps?.(task.id) || [];
+      const defaultMentions = isGroup
+        ? (Array.isArray(replyOpts.mentions) && replyOpts.mentions.length > 0
+            ? replyOpts.mentions
+            : (event.participants || []).filter(p => !p.isSelf).map(p => p.name || p.jid).filter(Boolean))
+        : (replyOpts.mentions || []);
+      const alreadyNorm = sentTextsForEvent.map(t => String(t || '').trim().toLowerCase().replace(/\s+/g, ' ')).filter(Boolean);
+      const currentNorm = String(current.result || '').trim().toLowerCase().replace(/\s+/g, ' ');
+      if (currentNorm && !alreadyNorm.includes(currentNorm)) {
+        let voiceSent = false;
+        let voiceFallback = false;
+        if (replyOpts.delivery === 'voice') {
+          const voiceRes = await sendSafeVoiceReply(event.chatId, replyOpts.speechText || current.result, replyOpts.emotion, task.id, {
+            dedupeKey: `${event.chatId}:event:${event.eventId}:final:voice`,
+            taskId: task.id,
+            allowAcceptedInbound
+          });
+          voiceSent = Boolean(voiceRes?.ok);
+          voiceFallback = Boolean(voiceRes?.fallbackText);
+          if (voiceSent) recordSentEventMsg(current.result, voiceRes.messageId || null);
+        }
+        if (!voiceSent && (replyOpts.delivery !== 'voice' || voiceFallback)) {
+          const primaryRes = await sendSafeReply(event.chatId, current.result, task.id, {
+            mentions: defaultMentions,
+            dedupeKey: `${event.chatId}:event:${event.eventId}:final`,
+            taskId: task.id,
+            kind: 'event_reply',
+            allowAcceptedInbound
+          });
+          if (primaryRes?.ok) recordSentEventMsg(current.result, primaryRes.messageId || null);
+        }
+      }
+      for (const [idx, extra] of followUps.entries()) {
+        const extraRes = await sendSafeReply(event.chatId, extra.text, task.id, {
+          mentions: extra.mentions || defaultMentions,
+          quotedMessageId: lastBotMessageId || null,
+          fromMe: Boolean(lastBotMessageId),
+          dedupeKey: `${event.chatId}:event:${event.eventId}:followup:${idx}`,
+          taskId: task.id,
+          kind: 'event_followup',
+          allowAcceptedInbound
+        });
+        if (extraRes?.ok) recordSentEventMsg(extra.text, extraRes.messageId || null);
+      }
+      selector.noteReplySent(event.chatId);
+      store.markWhatsAppEventHandled?.(event.eventId, true);
+    }
+  };
+  const handleInboundEvent = event => {
+    if (!event || typeof event !== 'object') return Promise.resolve();
+    if (!event.actionable || event.fromSelf || !event.chatId || shuttingDown) {
+      try { store.recordWhatsAppEvent?.(event); } catch {}
+      return Promise.resolve();
+    }
+    const key = String(event.chatId || 'default');
+    let queue = chatQueues.get(key);
+    if (!queue) {
+      queue = { active: 0, pending: [], promises: new Set() };
+      chatQueues.set(key, queue);
+    }
+    return new Promise(resolveEvent => {
+      const start = () => {
+        queue.active += 1;
+        activeInboundCount += 1;
+        let work;
+        work = Promise.resolve().then(() => processInboundEvent(event)).catch(error => {
+          if (!shuttingDown) {
+            store.diagnostic({ level: 'error', code: error?.code || 'WHATSAPP_EVENT_FAILED', summary: 'Unexpected error handling inbound WhatsApp socket event.', correlationId: event?.eventId });
+          }
+        }).finally(() => {
+          queue.active -= 1;
+          activeInboundCount -= 1;
+          queue.promises.delete(work);
+          if (queue.active === 0 && queue.pending.length === 0 && chatQueues.get(key) === queue) chatQueues.delete(key);
+          drainInboundQueues();
+          resolveEvent();
+        });
+        queue.promises.add(work);
+      };
+      queue.pending.push(start);
+      drainInboundQueues();
+    });
+  };
   let pendingWhatsAppRestartNotice = null;
   let sendingRestartNotice = false;
   const maybeSendRestartCompletionNotice = async () => {
@@ -815,9 +1059,10 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
     }
   };
   if (process.env.EMMA_WHATSAPP_MODE && process.env.EMMA_WHATSAPP_MODE !== 'live') throw new Error('Unsupported EMMA_WHATSAPP_MODE; remove it and use the live WhatsApp adapter.');
-  const selectedAdapter = adapter || new BaileysAdapter({ home: actualHome, onMessage: message => handleInbound(message), onState: onGatewayState, appLogger });
+  const selectedAdapter = adapter || new BaileysAdapter({ home: actualHome, onMessage: message => handleInbound(message), onEvent: event => handleInboundEvent(event), onState: onGatewayState, appLogger });
   if (!selectedAdapter.liveIntegration) throw new Error('A live WhatsApp adapter is required.');
   if (selectedAdapter.liveIntegration && selectedAdapter.onMessage !== undefined) selectedAdapter.onMessage = message => handleInbound(message);
+  if (selectedAdapter.liveIntegration && selectedAdapter.onEvent !== undefined) selectedAdapter.onEvent = event => handleInboundEvent(event);
   if (selectedAdapter.liveIntegration && selectedAdapter.onState !== undefined) selectedAdapter.onState = onGatewayState;
   const pairing = new PairingCoordinator({ store, adapter: selectedAdapter });
   if (selectedAdapter.initialize) await selectedAdapter.initialize();
@@ -917,6 +1162,14 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
         store.setSetting('whatsapp.chatAccess', nextPolicy);
         store.audit({ action: 'whatsapp.chatAccess.update', correlationId, details: { dmPolicy: nextPolicy.dmPolicy, groupPolicy: nextPolicy.groupPolicy, groupReadMode: nextPolicy.groupReadMode, groupTaggerMode: nextPolicy.groupTagging.mode, groupTaggerNumberCount: nextPolicy.groupTagging.numbers.length, nonOwnerTools: nextPolicy.nonOwnerTools } });
         return send(res, 200, { ...nextPolicy, saved: true });
+      }
+      if (isApi && req.method === 'GET' && url.pathname === '/api/whatsapp/events') {
+        const eventFilter = url.searchParams.get('event') || null;
+        const chatFilter = url.searchParams.get('chatId') || null;
+        const actionableOnly = ['1', 'true'].includes(String(url.searchParams.get('actionableOnly') || url.searchParams.get('actionable') || '').toLowerCase());
+        const rawLimit = Number.parseInt(url.searchParams.get('limit') || '30', 10);
+        const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(100, rawLimit)) : 30;
+        return send(res, 200, { events: store.listWhatsAppEvents({ event: eventFilter, conversationId: chatFilter, actionableOnly, limit }) });
       }
       if (isApi && req.method === 'GET' && url.pathname === '/api/whatsapp/sessions') {
         const sessions = await pairing.listSessions();

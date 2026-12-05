@@ -250,6 +250,22 @@ export class Store {
         last_error_code TEXT,
         updated_at TEXT NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS whatsapp_events (
+        id TEXT PRIMARY KEY,
+        event_type TEXT NOT NULL,
+        conversation_id TEXT,
+        actor_jid TEXT,
+        actor_name TEXT,
+        action TEXT,
+        subject TEXT,
+        summary TEXT NOT NULL,
+        participants_json TEXT NOT NULL DEFAULT '[]',
+        data_json TEXT NOT NULL DEFAULT '{}',
+        actionable INTEGER NOT NULL DEFAULT 0,
+        from_self INTEGER NOT NULL DEFAULT 0,
+        handled INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL
+      );
       CREATE INDEX IF NOT EXISTS agent_memory_actor_kind ON agent_memory(actor_id, kind);
       CREATE INDEX IF NOT EXISTS agent_episodes_conv_completed ON agent_episodes(conversation_id, completed_at DESC);
       CREATE INDEX IF NOT EXISTS tasks_conversation_created ON tasks(conversation_id, created_at DESC);
@@ -258,6 +274,9 @@ export class Store {
       CREATE INDEX IF NOT EXISTS chat_reading_priorities_rank ON chat_reading_priorities(priority, unread_count DESC, updated_at DESC);
       CREATE INDEX IF NOT EXISTS inbound_media_conv_created ON inbound_media(conversation_id, created_at DESC);
       CREATE INDEX IF NOT EXISTS inbound_media_msg_id ON inbound_media(message_id);
+      CREATE INDEX IF NOT EXISTS whatsapp_events_created ON whatsapp_events(created_at DESC);
+      CREATE INDEX IF NOT EXISTS whatsapp_events_conv_created ON whatsapp_events(conversation_id, created_at DESC);
+      CREATE INDEX IF NOT EXISTS whatsapp_events_type_created ON whatsapp_events(event_type, created_at DESC);
     `);
   }
 
@@ -952,6 +971,111 @@ export class Store {
     `).all().map(row => ({
       ...row,
       avgDurationMs: row.runCount > 0 ? Math.round(row.totalDurationMs / row.runCount) : 0
+    }));
+  }
+
+  recordWhatsAppEvent({
+    eventId = null,
+    event,
+    chatId = null,
+    actorJid = null,
+    actorName = '',
+    action = '',
+    subject = '',
+    summary = '',
+    participants = [],
+    data = {},
+    actionable = false,
+    fromSelf = false,
+    handled = false,
+    timestamp = null
+  } = {}) {
+    if (!this.db || !event || typeof event !== 'string') return null;
+    const id = (eventId && typeof eventId === 'string' ? eventId.trim() : crypto.randomUUID()).slice(0, 180);
+    const createdAt = typeof timestamp === 'string' && timestamp ? timestamp : new Date().toISOString();
+    const safeParticipants = JSON.stringify(redactMetadata(Array.isArray(participants) ? participants.slice(0, 50) : []));
+    const safeData = JSON.stringify(redactMetadata(data && typeof data === 'object' ? data : {})).slice(0, 12_000);
+    this.db.prepare(`
+      INSERT INTO whatsapp_events(id, event_type, conversation_id, actor_jid, actor_name, action, subject, summary, participants_json, data_json, actionable, from_self, handled, created_at)
+      VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+      ON CONFLICT(id) DO UPDATE SET
+        event_type=excluded.event_type,
+        conversation_id=COALESCE(excluded.conversation_id, whatsapp_events.conversation_id),
+        actor_jid=COALESCE(excluded.actor_jid, whatsapp_events.actor_jid),
+        actor_name=CASE WHEN excluded.actor_name <> '' THEN excluded.actor_name ELSE whatsapp_events.actor_name END,
+        action=COALESCE(excluded.action, whatsapp_events.action),
+        subject=CASE WHEN excluded.subject <> '' THEN excluded.subject ELSE whatsapp_events.subject END,
+        summary=excluded.summary,
+        participants_json=excluded.participants_json,
+        data_json=excluded.data_json,
+        actionable=MAX(whatsapp_events.actionable, excluded.actionable),
+        from_self=excluded.from_self,
+        handled=MAX(whatsapp_events.handled, excluded.handled)
+    `).run(
+      id,
+      redact(event.trim().slice(0, 80)),
+      chatId ? String(chatId).slice(0, 200) : null,
+      actorJid ? String(actorJid).slice(0, 160) : null,
+      actorName ? redact(String(actorName).slice(0, 100)) : '',
+      action ? redact(String(action).slice(0, 80)) : '',
+      subject ? redact(String(subject).slice(0, 200)) : '',
+      redact(String(summary || event).slice(0, 400)),
+      safeParticipants,
+      safeData,
+      actionable ? 1 : 0,
+      fromSelf ? 1 : 0,
+      handled ? 1 : 0,
+      createdAt
+    );
+    this.db.prepare('DELETE FROM whatsapp_events WHERE id NOT IN (SELECT id FROM whatsapp_events ORDER BY created_at DESC LIMIT 1000)').run();
+    return this.listWhatsAppEvents({ limit: 1 }).find(item => item.eventId === id) || { eventId: id, event, chatId, summary, actionable: Boolean(actionable), handled: Boolean(handled), createdAt };
+  }
+
+  markWhatsAppEventHandled(eventId, handled = true) {
+    if (!this.db || !eventId) return false;
+    return this.db.prepare('UPDATE whatsapp_events SET handled=? WHERE id=?').run(handled ? 1 : 0, String(eventId).slice(0, 180)).changes > 0;
+  }
+
+  listWhatsAppEvents({ event = null, conversationId = null, actionableOnly = false, limit = 30 } = {}) {
+    if (!this.db) return [];
+    const cap = Math.max(1, Math.min(100, Number.isInteger(limit) ? limit : 30));
+    const where = [];
+    const params = [];
+    if (event && typeof event === 'string' && event.trim()) {
+      where.push('lower(event_type)=lower(?)');
+      params.push(event.trim().slice(0, 80));
+    }
+    if (conversationId && typeof conversationId === 'string' && conversationId.trim()) {
+      where.push('conversation_id=?');
+      params.push(conversationId.trim().slice(0, 200));
+    }
+    if (actionableOnly) {
+      where.push('actionable=1');
+    }
+    const rows = this.db.prepare(`
+      SELECT id AS eventId, event_type AS event, conversation_id AS chatId, actor_jid AS actorJid,
+             actor_name AS actorName, action, subject, summary, participants_json AS participantsJson,
+             data_json AS dataJson, actionable, from_self AS fromSelf, handled, created_at AS createdAt
+      FROM whatsapp_events
+      ${where.length ? `WHERE ${where.join(' AND ')}` : ''}
+      ORDER BY created_at DESC
+      LIMIT ?
+    `).all(...params, cap);
+    return rows.map(row => ({
+      eventId: row.eventId,
+      event: row.event,
+      chatId: row.chatId,
+      actorJid: row.actorJid,
+      actorName: row.actorName,
+      action: row.action,
+      subject: row.subject,
+      summary: row.summary,
+      participants: JSON.parse(row.participantsJson || '[]'),
+      data: JSON.parse(row.dataJson || '{}'),
+      actionable: Boolean(row.actionable),
+      fromSelf: Boolean(row.fromSelf),
+      handled: Boolean(row.handled),
+      createdAt: row.createdAt
     }));
   }
 

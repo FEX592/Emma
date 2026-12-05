@@ -406,4 +406,153 @@ export class ChatSelector {
         : (priority === 'ambient_random' ? 'model_selected_random' : 'model_selected_priority')
     };
   }
+
+  async selectEvent({
+    event,
+    ownerNumbers,
+    policy,
+    participants = [],
+    transcript = [],
+    agent,
+    store = this.store,
+    hasModel = true,
+    onMissingModel = null
+  } = {}) {
+    const chatId = event?.chatId;
+    const eventId = event?.eventId;
+    if (!event?.actionable || event?.fromSelf || !chatId) {
+      return { engage: false, allowed: true, isGroup: isGroupJid(chatId), reason: event?.fromSelf ? 'self_event' : 'non_actionable_event' };
+    }
+    if (eventId && !this.tryClaimMessage(eventId)) {
+      this.appLogger?.route?.('Skipped duplicate inbound WhatsApp event', { chat: chatId, event: event.event, eventId });
+      return { engage: false, allowed: true, isGroup: isGroupJid(chatId), reason: 'duplicate_event_guard' };
+    }
+    const isGroup = isGroupJid(chatId);
+    const chatSettings = policyForConversation(policy || DEFAULT_CHAT_ACCESS, chatId);
+    const senderNumber = event.actorNumber || event.participants?.[0]?.phoneNumber || null;
+    const senderName = event.actorName || event.participants?.[0]?.name || (senderNumber ? `+${senderNumber}` : 'WhatsApp');
+    const auth = evaluateChatAccess({
+      senderNumber,
+      chatId,
+      text: event.summary || event.event || '',
+      ownerNumbers,
+      policy
+    });
+    if (!auth.allowed) {
+      this.appLogger?.route?.('Inbound WhatsApp event blocked by access policy', { chat: chatId, event: event.event, reason: auth.reason });
+      return { engage: false, allowed: false, isGroup, auth, reason: auth.reason };
+    }
+
+    const chatPriorityRecord = store?.getChatPriority?.(chatId) || null;
+    if (chatPriorityRecord?.priority === 'muted') {
+      this.appLogger?.route?.('Inbound WhatsApp event skipped because chat is muted', { chat: chatId, event: event.event });
+      return { engage: false, allowed: true, isGroup, auth, priority: 'muted_chat', reason: 'muted_chat' };
+    }
+
+    if (!hasModel) {
+      onMissingModel?.();
+      this.appLogger?.warn?.('ROUTE', 'Model missing — skipped inbound event screening', { chat: chatId, event: event.event });
+      return { engage: false, allowed: true, isGroup, auth, reason: 'provider_not_configured' };
+    }
+
+    const screening = await agent.screenInboundMessage({
+      text: event.summary || `${event.event}${event.action ? ` (${event.action})` : ''}`,
+      isGroup,
+      senderName,
+      isOwner: auth.isOwner,
+      chatSettings,
+      messageId: eventId || '',
+      participants,
+      transcript,
+      chatPriority: chatPriorityRecord,
+      mayStartAgentTask: true,
+      isTagged: false,
+      priority: 'whatsapp_event',
+      inboundEvent: event
+    });
+
+    if (screening?.reactionEmoji && event?.data?.messageId && agent?.gateway?.executeOperation && chatId) {
+      try {
+        await agent.gateway.executeOperation({
+          operation: 'react',
+          jid: chatId,
+          messageId: event.data.messageId,
+          emoji: screening.reactionEmoji
+        });
+      } catch {}
+    }
+
+    if (screening?.memoryNote?.key && screening?.memoryNote?.content && store?.saveMemory) {
+      try {
+        const noteKind = ['preference', 'rule', 'fact', 'person', 'project', 'lesson'].includes(screening.memoryNote.kind)
+          ? screening.memoryNote.kind
+          : 'fact';
+        const noteContent = String(screening.memoryNote.content).trim().slice(0, 800);
+        if (noteContent) {
+          store.saveMemory(`whatsapp:${senderNumber || chatId}`, String(screening.memoryNote.key).slice(0, 80), noteContent, {
+            scope: isGroup ? 'chat' : 'actor',
+            conversationId: chatId,
+            kind: auth.isOwner && noteKind !== 'rule' && noteKind !== 'preference' ? noteKind : 'fact',
+            importance: 1,
+            pinned: false,
+            source: 'screening_event'
+          });
+        }
+      } catch {}
+    }
+
+    const wantsAutonomousAction = Boolean(screening?.needsAction || screening?.decision === 'act');
+    const shouldEngage = Boolean(screening?.shouldReply || wantsAutonomousAction);
+    if (!shouldEngage) {
+      this.appLogger?.route?.('Model chose not to respond to WhatsApp event', {
+        chat: chatId,
+        event: event.event,
+        action: event.action,
+        reason: screening?.reason || 'watching'
+      });
+      return {
+        engage: false,
+        allowed: true,
+        isGroup,
+        isTagged: false,
+        priority: 'whatsapp_event',
+        auth,
+        screening,
+        reason: screening?.decision === 'ignore' ? 'model_ignored' : 'model_declined'
+      };
+    }
+
+    const quietAction = Boolean(wantsAutonomousAction && (screening?.quietAction === true || screening?.shouldReply === false));
+    const actionIntent = {
+      decision: screening?.decision || (wantsAutonomousAction ? 'act' : 'engage'),
+      needsAction: Boolean(screening?.isTask || wantsAutonomousAction),
+      quietAction,
+      suggestedAction: typeof screening?.suggestedAction === 'string' ? screening.suggestedAction : '',
+      reason: typeof screening?.reason === 'string' ? screening.reason : ''
+    };
+
+    let delayed = false;
+    if (screening?.decision === 'delay' && Number(screening?.delayMs) > 0) {
+      const waitMs = Math.max(200, Math.min(15_000, Math.round(Number(screening.delayMs))));
+      await new Promise(resolveWait => setTimeout(resolveWait, waitMs));
+      delayed = true;
+    }
+
+    if (!quietAction && store?.setChatPriority && chatId) {
+      store.setChatPriority(chatId, { markRead: true });
+    }
+
+    return {
+      engage: true,
+      allowed: true,
+      isGroup,
+      isTagged: false,
+      priority: 'whatsapp_event',
+      delayed,
+      auth,
+      screening,
+      actionIntent,
+      reason: wantsAutonomousAction ? 'model_autonomous_event_action' : 'model_selected_event'
+    };
+  }
 }
