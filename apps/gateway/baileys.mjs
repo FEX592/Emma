@@ -204,6 +204,83 @@ function unwrapMessage(message) {
   }
   return content;
 }
+function inspectWhatsAppMessageShape(message) {
+  let content = message?.message;
+  const wrapperTypes = [];
+  const wrapperKeys = [
+    'ephemeralMessage',
+    'viewOnceMessage',
+    'viewOnceMessageV2',
+    'viewOnceMessageV2Extension',
+    'documentWithCaptionMessage',
+    'editedMessage',
+    'botInvokeMessage'
+  ];
+  for (let depth = 0; depth < 4; depth += 1) {
+    if (!content || typeof content !== 'object') break;
+    const hitKey = wrapperKeys.find(k => content[k]?.message);
+    if (!hitKey) break;
+    wrapperTypes.push(hitKey);
+    content = content[hitKey].message;
+  }
+  const ignoredKeys = new Set(['messageContextInfo', 'senderKeyDistributionMessage']);
+  const contentKeys = content && typeof content === 'object'
+    ? Object.keys(content).filter(k => !ignoredKeys.has(k) && content[k] !== undefined && content[k] !== null)
+    : [];
+  const waMessageType = contentKeys[0] || (typeof message?.messageStubType === 'number' ? 'protocolStub' : 'unknown');
+  const mediaKind = extractMediaKind(content);
+  const isViewOnce = isViewOnceMessage(message, content);
+  const isVoiceNote = Boolean(content?.audioMessage?.ptt);
+  return { unwrapped: content, wrapperTypes, waMessageType, mediaKind, isViewOnce, isVoiceNote };
+}
+function chatCategoryFromJid(jid) {
+  if (typeof jid !== 'string' || !jid) return 'system';
+  if (jid.endsWith('@g.us')) return 'group';
+  if (jid.endsWith('@newsletter')) return 'newsletter';
+  if (jid.endsWith('@broadcast')) return 'broadcast';
+  if (jid.includes('@')) return 'dm';
+  return 'system';
+}
+function eventCategoryForSocketEvent(eventName, isStub = false) {
+  if (isStub) return 'message_stub';
+  const map = {
+    'connection.update': 'connection',
+    'creds.update': 'credentials',
+    'messaging-history.set': 'history',
+    'messaging-history.status': 'history',
+    'chats.upsert': 'chat',
+    'chats.update': 'chat',
+    'chats.delete': 'chat',
+    'chats.lock': 'chat',
+    'chats.phoneNumberShare': 'chat',
+    'contacts.upsert': 'contact',
+    'contacts.update': 'contact',
+    'lid-mapping.update': 'contact',
+    'messages.upsert': 'message',
+    'messages.update': 'message_update',
+    'messages.delete': 'message_delete',
+    'messages.media-update': 'message_media',
+    'messages.reaction': 'reaction',
+    'message-receipt.update': 'receipt',
+    'message-capping.update': 'message_update',
+    'groups.upsert': 'group_metadata',
+    'groups.update': 'group_metadata',
+    'group-participants.update': 'group_participants',
+    'group.join-request': 'group_join_request',
+    'group.member-tag.update': 'group_member_tag',
+    'presence.update': 'presence',
+    'poll.vote': 'poll_vote',
+    call: 'call',
+    'blocklist.set': 'blocklist',
+    'blocklist.update': 'blocklist',
+    'labels.edit': 'labels',
+    'labels.association': 'labels',
+    'settings.update': 'settings'
+  };
+  if (map[eventName]) return map[eventName];
+  if (String(eventName || '').startsWith('newsletter')) return 'newsletter';
+  return 'socket_event';
+}
 function isViewOnceMessage(message, unwrapped = null) {
   const content = message?.message;
   return Boolean(
@@ -1102,13 +1179,19 @@ export class BaileysAdapter {
       const keys = rawPayload && typeof rawPayload === 'object' ? Object.keys(rawPayload).filter(k => !/key|secret|noise|identity|signed/i.test(k)) : [];
       return {
         eventId: safeEventId,
+        direction: 'inbound',
         event: eventName,
+        socketEvent: eventName,
+        eventCategory: 'credentials',
+        protocolType: 'creds.update',
+        chatType: 'system',
         chatId: null,
         isGroup: false,
         actorJid: null,
         actorNumber: null,
         actorName: '',
         senderJid: null,
+        messageId: null,
         participants: [],
         action: 'creds_update',
         subject: '',
@@ -1123,17 +1206,24 @@ export class BaileysAdapter {
     if (eventName === 'connection.update') {
       const sanitized = sanitizeSocketResult(rawPayload || {});
       if (sanitized && typeof sanitized === 'object' && 'qr' in sanitized) sanitized.qr = '[REDACTED]';
+      const connAction = rawPayload?.connection || (rawPayload?.qr ? 'qr' : 'update');
       return {
         eventId: safeEventId,
+        direction: 'inbound',
         event: eventName,
+        socketEvent: eventName,
+        eventCategory: 'connection',
+        protocolType: `connection.${connAction}`,
+        chatType: 'system',
         chatId: null,
         isGroup: false,
         actorJid: null,
         actorNumber: null,
         actorName: '',
         senderJid: null,
+        messageId: null,
         participants: [],
-        action: rawPayload?.connection || (rawPayload?.qr ? 'qr' : 'update'),
+        action: connAction,
         subject: '',
         summary: `Connection update: ${rawPayload?.connection || (rawPayload?.qr ? 'pairing_code_ready' : 'status')}`,
         timestamp,
@@ -1146,13 +1236,19 @@ export class BaileysAdapter {
     if (eventName === 'messaging-history.set') {
       return {
         eventId: safeEventId,
+        direction: 'inbound',
         event: eventName,
+        socketEvent: eventName,
+        eventCategory: 'history',
+        protocolType: 'messaging-history.set',
+        chatType: 'system',
         chatId: null,
         isGroup: false,
         actorJid: null,
         actorNumber: null,
         actorName: '',
         senderJid: null,
+        messageId: null,
         participants: [],
         action: 'history_sync',
         subject: '',
@@ -1212,13 +1308,19 @@ export class BaileysAdapter {
       const eventId = `gp:${chatId || 'unknown'}:${action}:${participants.map(p => jidUser(p.jid)).join(',') || randomUUID().slice(0, 6)}:${Math.floor(Date.now() / 5000)}`;
       return {
         eventId,
+        direction: 'inbound',
         event: eventName,
+        socketEvent: eventName,
+        eventCategory: 'group_participants',
+        protocolType: `group-participants.${action}`,
+        chatType: chatCategoryFromJid(chatId),
         chatId,
         isGroup: Boolean(chatId?.endsWith('@g.us')),
         actorJid: actorResolved?.jid || rawAuthor || null,
         actorNumber: actorResolved?.phoneNumber || null,
         actorName: actorResolved?.name || '',
         senderJid: actorResolved?.jid || participants[0]?.jid || null,
+        messageId: null,
         participants,
         action,
         subject,
@@ -1248,13 +1350,19 @@ export class BaileysAdapter {
       const summary = `${reqLabel} join request (${action}) in ${subject || 'this group'}${rawPayload?.method ? ` via ${rawPayload.method}` : ''}`;
       return {
         eventId: `gjr:${chatId || 'unknown'}:${jidUser(requester?.jid || '') || randomUUID().slice(0, 6)}:${action}:${Math.floor(Date.now() / 5000)}`,
+        direction: 'inbound',
         event: eventName,
+        socketEvent: eventName,
+        eventCategory: 'group_join_request',
+        protocolType: `group.join-request.${action}`,
+        chatType: chatCategoryFromJid(chatId),
         chatId,
         isGroup: Boolean(chatId?.endsWith('@g.us')),
         actorJid: author?.jid || requester?.jid || null,
         actorNumber: author?.phoneNumber || requester?.phoneNumber || null,
         actorName: author?.name || requester?.name || '',
         senderJid: requester?.jid || author?.jid || null,
+        messageId: null,
         participants: requester ? [requester] : [],
         action,
         subject,
@@ -1275,26 +1383,33 @@ export class BaileysAdapter {
       const actor = author ? await this.resolveEventParticipant({ id: author, phoneNumber: first.authorPn || first.subjectOwnerPn || first.ownerPn }, { groupJid: chatId }) : null;
       const fromSelf = Boolean(actor?.isSelf);
       const changedKeys = Object.keys(first).filter(k => !['id', 'author', 'authorPn'].includes(k));
+      const action = eventName === 'groups.upsert' ? 'upsert' : (changedKeys[0] || 'update');
       const summary = eventName === 'groups.upsert'
         ? `Joined or discovered group "${subject || chatId || 'group'}" (${first.participants?.length || 0} members)`
         : `Group "${subject || chatId || 'group'}" updated (${changedKeys.join(', ') || 'metadata'})`;
       return {
         eventId: `${eventName}:${chatId || 'multi'}:${changedKeys.join(',') || 'meta'}:${Math.floor(Date.now() / 5000)}`,
+        direction: 'inbound',
         event: eventName,
+        socketEvent: eventName,
+        eventCategory: 'group_metadata',
+        protocolType: `${eventName}.${action}`,
+        chatType: chatCategoryFromJid(chatId),
         chatId,
         isGroup: Boolean(chatId?.endsWith('@g.us')),
         actorJid: actor?.jid || null,
         actorNumber: actor?.phoneNumber || null,
         actorName: actor?.name || '',
         senderJid: actor?.jid || null,
+        messageId: null,
         participants: [],
-        action: eventName === 'groups.upsert' ? 'upsert' : (changedKeys[0] || 'update'),
+        action,
         subject,
         summary,
         timestamp,
         actionable: !fromSelf && Boolean(chatId) && (eventName === 'groups.upsert' || changedKeys.some(k => ['subject', 'desc', 'announce', 'restrict', 'memberAddMode', 'joinApprovalMode'].includes(k))),
         fromSelf,
-        data: sanitizeSocketResult(list.length <= 5 ? list : { count: list.length, ids: list.map(g => g?.id).filter(Boolean) })
+        data: sanitizeSocketResult(list.length <= 5 ? { changedFields: changedKeys, updates: list } : { changedFields: changedKeys, count: list.length, ids: list.map(g => g?.id).filter(Boolean) })
       };
     }
 
@@ -1314,13 +1429,19 @@ export class BaileysAdapter {
       const summary = `${first.isGroup ? 'Group ' : ''}${callKind} call (${status}) from ${callerLabel}`;
       return {
         eventId: `call:${first.id || randomUUID().slice(0, 8)}:${status}`,
+        direction: 'inbound',
         event: eventName,
+        socketEvent: eventName,
+        eventCategory: 'call',
+        protocolType: `call.${callKind}.${status}`,
+        chatType: chatCategoryFromJid(chatId),
         chatId,
         isGroup: Boolean(first.isGroup || chatId?.endsWith('@g.us')),
         actorJid: caller?.jid || null,
         actorNumber: caller?.phoneNumber || null,
         actorName: caller?.name || '',
         senderJid: caller?.jid || null,
+        messageId: first.id || null,
         participants: caller ? [caller] : [],
         action: status,
         subject: first.groupJid ? await this.resolveGroupSubject(first.groupJid) : '',
@@ -1328,7 +1449,7 @@ export class BaileysAdapter {
         timestamp,
         actionable: !fromSelf && Boolean(chatId) && ['offer', 'timeout'].includes(status),
         fromSelf,
-        data: sanitizeSocketResult(calls)
+        data: sanitizeSocketResult({ callId: first.id || null, status, isVideo: Boolean(first.isVideo), isGroup: Boolean(first.isGroup), calls })
       };
     }
 
@@ -1348,13 +1469,19 @@ export class BaileysAdapter {
         : `${reactor?.name || 'Someone'} removed a reaction`;
       return {
         eventId: `react:${chatId || 'unknown'}:${key.id || 'msg'}:${jidUser(reactor?.jid || '') || 'u'}:${emoji || 'clear'}:${Math.floor(Date.now() / 2000)}`,
+        direction: 'inbound',
         event: eventName,
+        socketEvent: eventName,
+        eventCategory: 'reaction',
+        protocolType: 'reactionMessage',
+        chatType: chatCategoryFromJid(chatId),
         chatId,
         isGroup: Boolean(chatId?.endsWith('@g.us')),
         actorJid: reactor?.jid || null,
         actorNumber: reactor?.phoneNumber || null,
         actorName: reactor?.name || '',
         senderJid: reactor?.jid || null,
+        messageId: key.id || null,
         participants: reactor ? [reactor] : [],
         action: emoji ? 'react' : 'unreact',
         subject: await this.resolveGroupSubject(chatId),
@@ -1362,7 +1489,7 @@ export class BaileysAdapter {
         timestamp,
         actionable: !fromSelf && Boolean(chatId) && Boolean(emoji),
         fromSelf,
-        data: sanitizeSocketResult(items)
+        data: sanitizeSocketResult({ targetMessageId: key.id || null, emoji, items })
       };
     }
 
@@ -1376,13 +1503,19 @@ export class BaileysAdapter {
       const fromSelf = Boolean(voter?.isSelf);
       return {
         eventId: `poll:${chatId || 'unknown'}:${key.id || 'poll'}:${jidUser(voter?.jid || '') || randomUUID().slice(0, 6)}:${Math.floor(Date.now() / 2000)}`,
+        direction: 'inbound',
         event: eventName,
+        socketEvent: eventName,
+        eventCategory: 'poll_vote',
+        protocolType: 'pollUpdateMessage',
+        chatType: chatCategoryFromJid(chatId),
         chatId,
         isGroup: Boolean(chatId?.endsWith('@g.us')),
         actorJid: voter?.jid || null,
         actorNumber: voter?.phoneNumber || null,
         actorName: voter?.name || '',
         senderJid: voter?.jid || null,
+        messageId: key.id || null,
         participants: voter ? [voter] : [],
         action: 'vote',
         subject: await this.resolveGroupSubject(chatId),
@@ -1390,7 +1523,154 @@ export class BaileysAdapter {
         timestamp,
         actionable: !fromSelf && Boolean(chatId),
         fromSelf,
-        data: sanitizeSocketResult(items)
+        data: sanitizeSocketResult({ pollMessageId: key.id || null, selectedOptionCount: Array.isArray(first.selectedOptions) ? first.selectedOptions.length : 0, items })
+      };
+    }
+
+    if (eventName === 'messages.update') {
+      const items = Array.isArray(rawPayload) ? rawPayload : (rawPayload ? [rawPayload] : []);
+      const first = items[0] || {};
+      const key = first.key || {};
+      const rawChat = key.remoteJid || null;
+      const chatId = rawChat?.endsWith('@lid') ? (canonicalPhoneJid(key.remoteJidAlt) || await this.resolvePhoneJid(rawChat)) : rawChat;
+      const update = first.update || {};
+      const editedText = update.message ? messageText({ message: update.message }) : '';
+      const hasEdit = Boolean(update.message);
+      const hasPollUpdates = Array.isArray(update.pollUpdates) && update.pollUpdates.length > 0;
+      const action = hasEdit ? 'message_edit' : (hasPollUpdates ? 'poll_update' : (update.status !== undefined ? `status_${update.status}` : 'message_update'));
+      const rawSender = key.participantPn || key.participant || rawChat;
+      const actor = rawSender ? await this.resolveEventParticipant({ id: rawSender }, { groupJid: chatId?.endsWith('@g.us') ? chatId : null }) : null;
+      const fromSelf = Boolean(key.fromMe || actor?.isSelf || this.isSelfMessageId(key.id));
+      return {
+        eventId: `msgupd:${chatId || 'unknown'}:${key.id || 'msg'}:${action}:${Math.floor(Date.now() / 2000)}`,
+        direction: 'inbound',
+        event: eventName,
+        socketEvent: eventName,
+        eventCategory: 'message_update',
+        protocolType: hasEdit ? 'protocolMessage.MESSAGE_EDIT' : (hasPollUpdates ? 'pollUpdateMessage' : 'messages.update'),
+        chatType: chatCategoryFromJid(chatId),
+        chatId,
+        isGroup: Boolean(chatId?.endsWith('@g.us')),
+        actorJid: actor?.jid || null,
+        actorNumber: actor?.phoneNumber || null,
+        actorName: actor?.name || '',
+        senderJid: actor?.jid || null,
+        messageId: key.id || null,
+        participants: actor ? [actor] : [],
+        action,
+        subject: await this.resolveGroupSubject(chatId),
+        summary: hasEdit
+          ? `${actor?.name || 'Someone'} edited a message${editedText ? `: "${editedText.slice(0, 120)}"` : ''}`
+          : `${eventName} (${action})`,
+        timestamp,
+        actionable: false,
+        fromSelf,
+        data: sanitizeSocketResult({ messageId: key.id || null, action, editedText: editedText || undefined, status: update.status ?? undefined, count: items.length })
+      };
+    }
+
+    if (eventName === 'messages.delete') {
+      const isAll = Boolean(rawPayload?.all);
+      const keys = Array.isArray(rawPayload?.keys) ? rawPayload.keys : [];
+      const firstKey = keys[0] || {};
+      const chatId = rawPayload?.jid || firstKey.remoteJid || null;
+      const rawActor = firstKey.participantPn || firstKey.participant || null;
+      const actor = rawActor ? await this.resolveEventParticipant({ id: rawActor }, { groupJid: chatId?.endsWith('@g.us') ? chatId : null }) : null;
+      const fromSelf = Boolean(firstKey.fromMe || actor?.isSelf || this.isSelfMessageId(firstKey.id));
+      const deletedIds = keys.map(k => k?.id).filter(Boolean);
+      return {
+        eventId: `msgdel:${chatId || 'unknown'}:${deletedIds[0] || (isAll ? 'all' : 'batch')}:${Math.floor(Date.now() / 2000)}`,
+        direction: 'inbound',
+        event: eventName,
+        socketEvent: eventName,
+        eventCategory: 'message_delete',
+        protocolType: isAll ? 'messages.delete.all' : 'protocolMessage.REVOKE',
+        chatType: chatCategoryFromJid(chatId),
+        chatId,
+        isGroup: Boolean(chatId?.endsWith('@g.us')),
+        actorJid: actor?.jid || null,
+        actorNumber: actor?.phoneNumber || null,
+        actorName: actor?.name || '',
+        senderJid: actor?.jid || null,
+        messageId: deletedIds[0] || null,
+        participants: actor ? [actor] : [],
+        action: isAll ? 'clear_chat' : 'delete',
+        subject: await this.resolveGroupSubject(chatId),
+        summary: isAll
+          ? `Chat history cleared`
+          : `${actor?.name || (fromSelf ? 'EMMA' : 'Someone')} deleted ${deletedIds.length || 1} message(s)`,
+        timestamp,
+        actionable: false,
+        fromSelf,
+        data: sanitizeSocketResult({ all: isAll, deletedIds })
+      };
+    }
+
+    if (eventName === 'message-receipt.update') {
+      const items = Array.isArray(rawPayload) ? rawPayload : (rawPayload ? [rawPayload] : []);
+      const first = items[0] || {};
+      const key = first.key || {};
+      const receipt = first.receipt || {};
+      const chatId = key.remoteJid || null;
+      const rawUser = receipt.userJid || key.participant || chatId;
+      const actor = rawUser ? await this.resolveEventParticipant({ id: rawUser }, { groupJid: chatId?.endsWith('@g.us') ? chatId : null }) : null;
+      const receiptStatus = receipt.playedTimestamp ? 'played' : (receipt.readTimestamp ? 'read' : (receipt.receiptTimestamp ? 'delivered' : 'receipt'));
+      return {
+        eventId: `receipt:${chatId || 'unknown'}:${key.id || 'msg'}:${receiptStatus}:${jidUser(actor?.jid || '') || 'u'}`,
+        direction: 'inbound',
+        event: eventName,
+        socketEvent: eventName,
+        eventCategory: 'receipt',
+        protocolType: `receipt.${receiptStatus}`,
+        chatType: chatCategoryFromJid(chatId),
+        chatId,
+        isGroup: Boolean(chatId?.endsWith('@g.us')),
+        actorJid: actor?.jid || null,
+        actorNumber: actor?.phoneNumber || null,
+        actorName: actor?.name || '',
+        senderJid: actor?.jid || null,
+        messageId: key.id || null,
+        participants: actor ? [actor] : [],
+        action: receiptStatus,
+        subject: await this.resolveGroupSubject(chatId),
+        summary: `${actor?.name || 'Recipient'} ${receiptStatus} message${items.length > 1 ? ` (${items.length} updates)` : ''}`,
+        timestamp,
+        actionable: false,
+        fromSelf: Boolean(actor?.isSelf),
+        data: sanitizeSocketResult({ status: receiptStatus, messageIds: items.map(i => i?.key?.id).filter(Boolean).slice(0, 10) })
+      };
+    }
+
+    if (eventName === 'presence.update') {
+      const rawChat = rawPayload?.id || null;
+      const chatId = rawChat?.endsWith('@lid') ? await this.resolvePhoneJid(rawChat) : rawChat;
+      const entries = Object.entries(rawPayload?.presences || {});
+      const [participantRaw, presenceData] = entries[0] || [];
+      const actor = participantRaw ? await this.resolveEventParticipant({ id: participantRaw }, { groupJid: chatId?.endsWith('@g.us') ? chatId : null }) : null;
+      const presenceState = String(presenceData?.lastKnownPresence || 'unknown');
+      return {
+        eventId: `presence:${chatId || 'unknown'}:${jidUser(actor?.jid || participantRaw || '') || 'u'}:${presenceState}:${Math.floor(Date.now() / 3000)}`,
+        direction: 'inbound',
+        event: eventName,
+        socketEvent: eventName,
+        eventCategory: 'presence',
+        protocolType: `presence.${presenceState}`,
+        chatType: chatCategoryFromJid(chatId),
+        chatId,
+        isGroup: Boolean(chatId?.endsWith('@g.us')),
+        actorJid: actor?.jid || null,
+        actorNumber: actor?.phoneNumber || null,
+        actorName: actor?.name || '',
+        senderJid: actor?.jid || null,
+        messageId: null,
+        participants: actor ? [actor] : [],
+        action: presenceState,
+        subject: await this.resolveGroupSubject(chatId),
+        summary: `${actor?.name || 'Participant'} presence: ${presenceState}`,
+        timestamp,
+        actionable: false,
+        fromSelf: Boolean(actor?.isSelf),
+        data: sanitizeSocketResult({ presenceState, participant: actor || participantRaw || null })
       };
     }
 
@@ -1456,13 +1736,19 @@ export class BaileysAdapter {
         ]);
         return {
           eventId: key.id ? `stub:${chatId || 'chat'}:${key.id}` : safeEventId,
+          direction: 'inbound',
           event: eventName,
+          socketEvent: eventName,
+          eventCategory: 'message_stub',
+          protocolType: `stub.${stubName}`,
+          chatType: chatCategoryFromJid(chatId),
           chatId,
           isGroup: Boolean(chatId?.endsWith('@g.us')),
           actorJid: actor?.jid || null,
           actorNumber: actor?.phoneNumber || null,
           actorName: actor?.name || first.pushName || '',
           senderJid: actor?.jid || participants[0]?.jid || null,
+          messageId: key.id || null,
           participants,
           action: stubName,
           subject,
@@ -1473,32 +1759,51 @@ export class BaileysAdapter {
           data: sanitizeSocketResult({ type, messageId: key.id || null, stubType: stubCode, stubName, parameters: parsedParams, duplicateOfGroupEvent: alreadyHandledByGroupEvent })
         };
       }
+      const shape = inspectWhatsAppMessageShape(first);
+      const rawSender = key.participantPn || key.participantAlt || key.participant || key.senderPn || key.remoteJidAlt || chatId;
+      const actor = rawSender ? await this.resolveEventParticipant(
+        { id: rawSender, phoneNumber: key.participantPn || key.senderPn, pushName: first.pushName },
+        { groupJid: chatId?.endsWith('@g.us') ? chatId : null }
+      ) : null;
+      const fromSelf = Boolean(key.fromMe || actor?.isSelf || this.isSelfMessageId(key.id));
+      const shapeTag = shape.isViewOnce ? 'view_once' : (shape.isVoiceNote ? 'ptt_voice_note' : shape.waMessageType);
+      const actorLabel = first.pushName || actor?.name || (actor?.phoneNumber ? `+${actor.phoneNumber}` : 'sender');
       return {
         eventId: key.id ? `msg:${chatId || 'chat'}:${key.id}:${type}` : safeEventId,
+        direction: 'inbound',
         event: eventName,
+        socketEvent: eventName,
+        eventCategory: 'message',
+        protocolType: shape.waMessageType,
+        chatType: chatCategoryFromJid(chatId),
         chatId,
         isGroup: Boolean(chatId?.endsWith('@g.us')),
-        actorJid: key.participant || chatId || null,
-        actorNumber: null,
-        actorName: first.pushName || '',
-        senderJid: key.participant || chatId || null,
-        participants: [],
-        action: type,
+        actorJid: actor?.jid || key.participant || chatId || null,
+        actorNumber: actor?.phoneNumber || null,
+        actorName: actorLabel,
+        senderJid: actor?.jid || key.participant || chatId || null,
+        messageId: key.id || null,
+        participants: actor ? [actor] : [],
+        action: `${type}:${shape.waMessageType}`,
         subject: chatId?.endsWith('@g.us') ? await this.resolveGroupSubject(chatId) : '',
-        summary: `${type} message batch (${msgs.length} item${msgs.length === 1 ? '' : 's'})`,
+        summary: `Inbound ${type} ${shape.waMessageType}${shape.isVoiceNote ? ' (voice note)' : ''}${shape.isViewOnce ? ' (view-once)' : ''} from ${actorLabel}${msgs.length > 1 ? ` (+${msgs.length - 1} more)` : ''}`,
         timestamp,
         actionable: false,
-        fromSelf: Boolean(key.fromMe),
+        fromSelf,
         data: {
           type,
+          waMessageType: shape.waMessageType,
+          wrapperTypes: shape.wrapperTypes,
+          mediaKind: shape.mediaKind,
+          isVoiceNote: shape.isVoiceNote,
+          isViewOnce: shape.isViewOnce,
           count: msgs.length,
           messageIds: msgs.slice(0, 10).map(m => m?.key?.id).filter(Boolean)
         }
       };
     }
 
-    // Generic observational normalization for remaining events (presence.update, message-receipt.update,
-    // messages.update, messages.delete, chats.*, contacts.*, lid-mapping.update, blocklist.*, labels.*, settings.update, newsletter.*)
+    // Generic observational normalization for remaining events (chats.*, contacts.*, lid-mapping.update, blocklist.*, labels.*, settings.update, newsletter.*)
     const firstItem = Array.isArray(rawPayload) ? (rawPayload[0] || {}) : (rawPayload && typeof rawPayload === 'object' ? rawPayload : {});
     const rawChat = firstItem?.id
       || firstItem?.chatId
@@ -1511,17 +1816,24 @@ export class BaileysAdapter {
       : (typeof rawChat === 'string' ? rawChat : null);
     const actorRaw = firstItem?.participant || firstItem?.key?.participant || (firstItem?.presences ? Object.keys(firstItem.presences)[0] : null) || null;
     const actor = actorRaw ? await this.resolveEventParticipant({ id: actorRaw }, { groupJid: chatId?.endsWith('@g.us') ? chatId : null }) : null;
+    const genericAction = String(firstItem?.type || firstItem?.status || firstItem?.action || eventName.split('.').pop() || 'update');
     return {
       eventId: safeEventId,
+      direction: 'inbound',
       event: eventName,
+      socketEvent: eventName,
+      eventCategory: eventCategoryForSocketEvent(eventName, false),
+      protocolType: `${eventName}.${genericAction}`,
+      chatType: chatCategoryFromJid(chatId),
       chatId,
       isGroup: Boolean(chatId?.endsWith('@g.us')),
       actorJid: actor?.jid || null,
       actorNumber: actor?.phoneNumber || null,
       actorName: actor?.name || '',
       senderJid: actor?.jid || null,
+      messageId: firstItem?.key?.id || null,
       participants: actor ? [actor] : [],
-      action: String(firstItem?.type || firstItem?.status || eventName.split('.').pop() || 'update'),
+      action: genericAction,
       subject: chatId?.endsWith('@g.us') ? await this.resolveGroupSubject(chatId) : '',
       summary: `${eventName}${chatId ? ` (${chatId.endsWith('@g.us') ? 'group' : 'chat'})` : ''}`,
       timestamp,
@@ -1529,6 +1841,62 @@ export class BaileysAdapter {
       fromSelf: Boolean(firstItem?.key?.fromMe || actor?.isSelf),
       data: sanitizeSocketResult(Array.isArray(rawPayload) ? rawPayload.slice(0, 10) : rawPayload)
     };
+  }
+
+  emitOutboundEvent({
+    event,
+    socketEvent,
+    protocolType,
+    operation = '',
+    action = '',
+    chatId = null,
+    messageId = null,
+    quotedMessageId = null,
+    targetMessageId = null,
+    participants = [],
+    subject = '',
+    summary = '',
+    data = {}
+  } = {}) {
+    if (!this.onEvent || typeof this.onEvent !== 'function' || !event) return null;
+    const botJid = identityJid(this.sock?.user?.id || this.authState?.creds?.me?.id || '');
+    const botNumber = botJid ? jidUser(botJid) : null;
+    const normalized = {
+      eventId: `out:${event}:${chatId || 'global'}:${messageId || randomUUID().slice(0, 8)}:${Date.now()}`,
+      direction: 'outbound',
+      event,
+      socketEvent: socketEvent || event,
+      eventCategory: 'outbound',
+      protocolType: protocolType || operation || event,
+      operation: operation || event,
+      chatType: chatCategoryFromJid(chatId),
+      chatId: chatId || null,
+      isGroup: Boolean(typeof chatId === 'string' && chatId.endsWith('@g.us')),
+      actorJid: botJid || null,
+      actorNumber: botNumber || null,
+      actorName: 'EMMA',
+      senderJid: botJid || null,
+      messageId: messageId || targetMessageId || null,
+      participants: Array.isArray(participants) ? participants : [],
+      action: action || operation || event,
+      subject: subject || (typeof chatId === 'string' && chatId.endsWith('@g.us') ? (this.getCachedGroupMetadata(chatId)?.subject || '') : ''),
+      summary: summary || `Sent ${protocolType || operation || event}${chatId ? '' : ' (global)'}`,
+      timestamp: new Date().toISOString(),
+      actionable: false,
+      fromSelf: true,
+      handled: true,
+      data: sanitizeSocketResult({
+        operation: operation || undefined,
+        messageId: messageId || undefined,
+        quotedMessageId: quotedMessageId || undefined,
+        targetMessageId: targetMessageId || undefined,
+        ...data
+      })
+    };
+    Promise.resolve(this.onEvent(normalized)).catch(error => {
+      this.logger?.error?.({ errorCode: error?.code || 'OUTBOUND_EVENT_HANDLER_FAILED', event }, 'Outbound socket event handling failed');
+    });
+    return normalized;
   }
 
   async handleInboundSocketEvent(eventName, rawPayload) {
@@ -1705,9 +2073,10 @@ export class BaileysAdapter {
     const botUser = jidUser(this.sock?.user?.id || this.authState?.creds?.me?.id || '');
     const botLid = jidUser(this.sock?.user?.lid || this.authState?.creds?.me?.lid || '');
     for (const message of messages || []) {
-      const unwrapped = unwrapMessage(message);
-      const isViewOnce = isViewOnceMessage(message, unwrapped);
-      const mediaKind = extractMediaKind(unwrapped);
+      const shape = inspectWhatsAppMessageShape(message);
+      const unwrapped = shape.unwrapped;
+      const isViewOnce = shape.isViewOnce;
+      const mediaKind = shape.mediaKind;
       let text = messageText(message);
       const key = message?.key || {};
       const rawJid = key.remoteJid;
@@ -1879,6 +2248,10 @@ export class BaileysAdapter {
       const payload = { messageId: message.key.id || randomUUID(), chatId: jid, senderJid, text, timestamp: message.messageTimestamp || Math.floor(Date.now() / 1000), rawType: type };
       Object.defineProperty(payload, 'meta', {
         value: {
+          socketEvent: 'messages.upsert',
+          waMessageType: shape.waMessageType,
+          wrapperTypes: shape.wrapperTypes,
+          isVoiceNote: shape.isVoiceNote,
           pushName,
           senderLid: rawParticipant?.endsWith('@lid') ? rawParticipant : (rawJid?.endsWith('@lid') ? rawJid : null),
           quotedMessageId,
@@ -2001,6 +2374,19 @@ export class BaileysAdapter {
         : this.sock.sendMessage(jid, content)))
     );
     if (result?.key?.id) this.rememberMessageKey({ ...result.key, fromMe: true }, result, jid);
+    this.emitOutboundEvent({
+      event: 'outbound.message',
+      socketEvent: 'messages.upsert',
+      protocolType: resolved.mentions.length || quotedMessageId ? 'extendedTextMessage' : 'conversation',
+      operation: 'send_text',
+      action: 'send_text',
+      chatId: jid,
+      messageId: result?.key?.id || null,
+      quotedMessageId: quotedMessageId || null,
+      participants: resolved.mentions.map(m => ({ jid: m, name: this.lookupName(m) || undefined })),
+      summary: `Sent text (${resolved.mentions.length ? 'with @mentions' : 'message'})`,
+      data: { mentionsCount: resolved.mentions.length, hasQuote: Boolean(quotedMessageId), typing: typing !== false }
+    });
     this.appLogger?.waOut?.('Sent WhatsApp text', {
       chat: jid,
       quoted: quotedMessageId || undefined,
@@ -2209,6 +2595,19 @@ export class BaileysAdapter {
           : this.sock.sendMessage(jid, content)))
       );
       if (sent?.key?.id) this.rememberMessageKey({ ...sent.key, fromMe: true }, sent, jid);
+      const isVoiceNoteOut = effectiveType === 'audio' && Boolean(content.ptt);
+      this.emitOutboundEvent({
+        event: isVoiceNoteOut ? 'outbound.voice_note' : 'outbound.media',
+        socketEvent: 'messages.upsert',
+        protocolType: `${effectiveType}Message`,
+        operation: op,
+        action: isVoiceNoteOut ? 'ptt' : effectiveType,
+        chatId: jid,
+        messageId: sent?.key?.id || null,
+        quotedMessageId: quotedMessageId || null,
+        summary: `Sent ${isVoiceNoteOut ? 'voice note (audioMessage ptt)' : `${effectiveType}Message`}${effectiveName ? `: ${effectiveName}` : ''}`,
+        data: { mediaType: effectiveType, mimetype: effectiveMime, fileName: effectiveName, ptt: Boolean(content.ptt), gifPlayback: Boolean(content.gifPlayback) }
+      });
       this.appLogger?.waOut?.('Sent WhatsApp media/file', {
         chat: jid,
         mediaType: effectiveType,
@@ -2226,6 +2625,18 @@ export class BaileysAdapter {
         { chatId: jid, kind: 'control' },
         async () => this.sock.sendMessage(jid, { react: { text: reactionText, key: record.key } })
       );
+      this.emitOutboundEvent({
+        event: 'outbound.reaction',
+        socketEvent: 'messages.reaction',
+        protocolType: 'reactionMessage',
+        operation: 'react',
+        action: reactionText ? 'react' : 'unreact',
+        chatId: jid,
+        messageId: sent?.key?.id || null,
+        targetMessageId: record.key.id,
+        summary: reactionText ? `Reacted ${reactionText} to message` : 'Removed reaction from message',
+        data: { emoji: reactionText, targetMessageId: record.key.id }
+      });
       return { messageId: sent?.key?.id || null, targetMessageId: record.key.id, emoji: reactionText, accepted: true };
     }
     if (op === 'edit_message') {
@@ -2246,6 +2657,18 @@ export class BaileysAdapter {
         async () => this.sock.sendMessage(jid, editContent)
       );
       if (sent?.key?.id) this.rememberMessageKey({ ...sent.key, fromMe: true }, sent, jid);
+      this.emitOutboundEvent({
+        event: 'outbound.edit',
+        socketEvent: 'messages.update',
+        protocolType: 'protocolMessage.MESSAGE_EDIT',
+        operation: 'edit_message',
+        action: 'edit',
+        chatId: jid,
+        messageId: sent?.key?.id || record.key.id,
+        targetMessageId: record.key.id,
+        summary: `Edited message ${record.key.id}`,
+        data: { editedMessageId: record.key.id }
+      });
       return { messageId: sent?.key?.id || record.key.id, editedMessageId: record.key.id, accepted: true };
     }
     if (op === 'delete_message') {
@@ -2255,6 +2678,18 @@ export class BaileysAdapter {
         { chatId: jid, kind: 'control' },
         async () => this.sock.sendMessage(jid, { delete: record.key })
       );
+      this.emitOutboundEvent({
+        event: 'outbound.delete',
+        socketEvent: 'messages.delete',
+        protocolType: 'protocolMessage.REVOKE',
+        operation: 'delete_message',
+        action: 'delete',
+        chatId: jid,
+        messageId: sent?.key?.id || record.key.id,
+        targetMessageId: record.key.id,
+        summary: `Deleted message ${record.key.id}`,
+        data: { deletedMessageId: record.key.id }
+      });
       return { messageId: sent?.key?.id || record.key.id, deletedMessageId: record.key.id, accepted: true };
     }
     if (op === 'mark_read') {
@@ -2285,6 +2720,17 @@ export class BaileysAdapter {
           if (oldest !== undefined) this.readMessageIds.delete(oldest);
         }
       }
+      this.emitOutboundEvent({
+        event: 'outbound.read_receipt',
+        socketEvent: 'message-receipt.update',
+        protocolType: 'receipt.read',
+        operation: 'mark_read',
+        action: 'read',
+        chatId: jid,
+        messageId: keys[0]?.id || null,
+        summary: `Sent read receipt for ${keys.length} message(s)`,
+        data: { messageIds: keys.map(k => k.id) }
+      });
       return { jid, count: keys.length, messageIds: keys.map(k => k.id), accepted: true };
     }
     if (op === 'send_poll') {
@@ -2308,6 +2754,17 @@ export class BaileysAdapter {
         async () => this.sock.sendMessage(jid, { poll: { name: guardedTitle.text, values: pollValues, selectableCount: count } })
       );
       if (sent?.key?.id) this.rememberMessageKey({ ...sent.key, fromMe: true }, sent, jid);
+      this.emitOutboundEvent({
+        event: 'outbound.poll',
+        socketEvent: 'messages.upsert',
+        protocolType: 'pollCreationMessage',
+        operation: 'send_poll',
+        action: 'poll',
+        chatId: jid,
+        messageId: sent?.key?.id || null,
+        summary: `Sent poll "${guardedTitle.text}" (${pollValues.length} options)`,
+        data: { question: guardedTitle.text, optionsCount: pollValues.length, selectableCount: count }
+      });
       return { messageId: sent?.key?.id || null, accepted: true };
     }
     if (op === 'send_location') {
@@ -2325,6 +2782,17 @@ export class BaileysAdapter {
         async () => this.sock.sendMessage(jid, { location })
       );
       if (sent?.key?.id) this.rememberMessageKey({ ...sent.key, fromMe: true }, sent, jid);
+      this.emitOutboundEvent({
+        event: 'outbound.location',
+        socketEvent: 'messages.upsert',
+        protocolType: 'locationMessage',
+        operation: 'send_location',
+        action: 'location',
+        chatId: jid,
+        messageId: sent?.key?.id || null,
+        summary: `Sent location${location.name ? ` (${location.name})` : ''}`,
+        data: { latitude: lat, longitude: lng, name: location.name || undefined }
+      });
       return { messageId: sent?.key?.id || null, accepted: true };
     }
     if (op === 'send_presence') {
@@ -2334,6 +2802,16 @@ export class BaileysAdapter {
         throw Object.assign(new Error('Unsupported presence state.'), { code: 'PRESENCE_STATE_INVALID' });
       }
       await this.sock.sendPresenceUpdate(presenceState, targetJid);
+      this.emitOutboundEvent({
+        event: 'outbound.presence',
+        socketEvent: 'presence.update',
+        protocolType: `presence.${presenceState}`,
+        operation: 'send_presence',
+        action: presenceState,
+        chatId: targetJid || null,
+        summary: `Updated WhatsApp presence to ${presenceState}`,
+        data: { state: presenceState }
+      });
       return { jid: targetJid || null, state: presenceState, accepted: true };
     }
     if (op === 'group_metadata') {
@@ -2377,20 +2855,35 @@ export class BaileysAdapter {
       requireJid();
       if (!Array.isArray(numbers) || !numbers.length) throw Object.assign(new Error('Provide participant phone numbers.'), { code: 'WHATSAPP_CONTACTS_REQUIRED' });
       if (!['add', 'remove', 'promote', 'demote'].includes(participantAction)) throw Object.assign(new Error('Unsupported participant action.'), { code: 'WHATSAPP_GROUP_ACTION_INVALID' });
-      return this.antiBan.schedule(
+      const cleanNumbers = numbers.map(value => String(value).replace(/\D/g, ''));
+      const gpResult = await this.antiBan.schedule(
         { chatId: jid, kind: 'control' },
-        async () => this.sock.groupParticipantsUpdate(jid, numbers.map(value => String(value).replace(/\D/g, '')), participantAction)
+        async () => this.sock.groupParticipantsUpdate(jid, cleanNumbers, participantAction)
       );
+      this.emitOutboundEvent({
+        event: 'outbound.group_participants',
+        socketEvent: 'group-participants.update',
+        protocolType: `group-participants.${participantAction}`,
+        operation: 'group_participants',
+        action: participantAction,
+        chatId: jid,
+        participants: cleanNumbers.map(n => ({ phoneNumber: n, name: this.lookupName(`${n}@s.whatsapp.net`) || `+${n}` })),
+        summary: `Updated group participants (${participantAction}) for ${cleanNumbers.length} member(s)`,
+        data: { participantAction, count: cleanNumbers.length }
+      });
+      return gpResult;
     }
     if (op === 'group_update') {
       requireJid();
       const act = String(groupAction || '').trim().toLowerCase();
       if (act === 'subject') {
         await this.antiBan.schedule({ chatId: jid, kind: 'control' }, async () => this.sock.groupUpdateSubject(jid, String(subject ?? text ?? '')));
+        this.emitOutboundEvent({ event: 'outbound.group_update', socketEvent: 'groups.update', protocolType: 'groups.update.subject', operation: 'group_update', action: 'subject', chatId: jid, subject: String(subject ?? text ?? ''), summary: `Updated group subject to "${String(subject ?? text ?? '')}"` });
         return { jid, action: 'subject', accepted: true };
       }
       if (act === 'description') {
         await this.antiBan.schedule({ chatId: jid, kind: 'control' }, async () => this.sock.groupUpdateDescription(jid, String(description ?? text ?? '')));
+        this.emitOutboundEvent({ event: 'outbound.group_update', socketEvent: 'groups.update', protocolType: 'groups.update.description', operation: 'group_update', action: 'description', chatId: jid, summary: 'Updated group description' });
         return { jid, action: 'description', accepted: true };
       }
       if (act === 'setting') {
@@ -2398,21 +2891,26 @@ export class BaileysAdapter {
           throw Object.assign(new Error('Unsupported group setting.'), { code: 'WHATSAPP_GROUP_ACTION_INVALID' });
         }
         await this.antiBan.schedule({ chatId: jid, kind: 'control' }, async () => this.sock.groupSettingUpdate(jid, setting));
+        this.emitOutboundEvent({ event: 'outbound.group_update', socketEvent: 'groups.update', protocolType: `groups.update.${setting}`, operation: 'group_update', action: 'setting', chatId: jid, summary: `Updated group setting to ${setting}`, data: { setting } });
         return { jid, action: 'setting', setting, accepted: true };
       }
       if (act === 'invite_code') {
         return { jid, action: 'invite_code', code: await this.sock.groupInviteCode(jid) };
       }
       if (act === 'revoke_invite') {
-        return { jid, action: 'revoke_invite', code: await this.antiBan.schedule({ chatId: jid, kind: 'control' }, async () => this.sock.groupRevokeInvite(jid)) };
+        const nextCode = await this.antiBan.schedule({ chatId: jid, kind: 'control' }, async () => this.sock.groupRevokeInvite(jid));
+        this.emitOutboundEvent({ event: 'outbound.group_update', socketEvent: 'groups.update', protocolType: 'groups.update.revoke_invite', operation: 'group_update', action: 'revoke_invite', chatId: jid, summary: 'Revoked and regenerated group invite link' });
+        return { jid, action: 'revoke_invite', code: nextCode };
       }
       if (act === 'leave') {
         await this.antiBan.schedule({ chatId: jid, kind: 'control' }, async () => this.sock.groupLeave(jid));
+        this.emitOutboundEvent({ event: 'outbound.group_update', socketEvent: 'group-participants.update', protocolType: 'group-participants.leave', operation: 'group_update', action: 'leave', chatId: jid, summary: 'Left WhatsApp group' });
         return { jid, action: 'leave', accepted: true };
       }
       if (act === 'ephemeral') {
         const seconds = Number.isFinite(Number(duration)) ? Number(duration) : 0;
         await this.antiBan.schedule({ chatId: jid, kind: 'control' }, async () => this.sock.groupToggleEphemeral(jid, seconds));
+        this.emitOutboundEvent({ event: 'outbound.group_update', socketEvent: 'groups.update', protocolType: 'groups.update.ephemeral', operation: 'group_update', action: 'ephemeral', chatId: jid, summary: `Updated disappearing messages duration to ${seconds}s`, data: { duration: seconds } });
         return { jid, action: 'ephemeral', duration: seconds, accepted: true };
       }
       throw Object.assign(new Error('Unsupported group_update action.'), { code: 'WHATSAPP_GROUP_ACTION_INVALID' });
@@ -2421,6 +2919,15 @@ export class BaileysAdapter {
       requireJid();
       const action = op === 'block_contact' ? 'block' : 'unblock';
       await this.antiBan.schedule({ chatId: jid, kind: 'control' }, async () => this.sock.updateBlockStatus(jid, action));
+      this.emitOutboundEvent({
+        event: 'outbound.blocklist',
+        socketEvent: 'blocklist.update',
+        protocolType: `blocklist.${action}`,
+        operation: op,
+        action,
+        chatId: jid,
+        summary: `${action === 'block' ? 'Blocked' : 'Unblocked'} WhatsApp contact`
+      });
       return { jid, status: action === 'block' ? 'blocked' : 'unblocked', accepted: true };
     }
     if (op && SAFE_BAILEYS_SOCKET_METHODS.has(op) && typeof this.sock[op] === 'function') {
@@ -2485,6 +2992,45 @@ export class BaileysAdapter {
       }
       if (result?.key?.id && !READ_ONLY_SAFE_SOCKET_METHODS.has(op)) {
         this.rememberMessageKey({ ...result.key, fromMe: true }, result, typeof parsedArgs[0] === 'string' ? parsedArgs[0] : undefined);
+      }
+      if (!READ_ONLY_SAFE_SOCKET_METHODS.has(op)) {
+        const targetChat = typeof parsedArgs[0] === 'string' && parsedArgs[0].includes('@') ? parsedArgs[0] : null;
+        const msgObj = op === 'sendMessage' && parsedArgs[1] && typeof parsedArgs[1] === 'object' ? parsedArgs[1] : null;
+        const contentShape = msgObj ? inspectWhatsAppMessageShape({ message: msgObj }) : null;
+        const inferredSocketEvent = op === 'sendMessage' || op === 'relayMessage'
+          ? (msgObj?.react ? 'messages.reaction' : (msgObj?.edit ? 'messages.update' : (msgObj?.delete ? 'messages.delete' : 'messages.upsert')))
+          : op === 'readMessages'
+            ? 'message-receipt.update'
+            : op === 'sendPresenceUpdate'
+              ? 'presence.update'
+              : op === 'groupParticipantsUpdate'
+                ? 'group-participants.update'
+                : op.startsWith('group')
+                  ? 'groups.update'
+                  : op === 'updateBlockStatus'
+                    ? 'blocklist.update'
+                    : op;
+        const inferredProtocol = msgObj?.react
+          ? 'reactionMessage'
+          : msgObj?.edit
+            ? 'protocolMessage.MESSAGE_EDIT'
+            : msgObj?.delete
+              ? 'protocolMessage.REVOKE'
+              : msgObj?.poll
+                ? 'pollCreationMessage'
+                : (contentShape?.waMessageType && contentShape.waMessageType !== 'unknown'
+                    ? contentShape.waMessageType
+                    : (typeof msgObj?.text === 'string' ? 'extendedTextMessage' : op));
+        this.emitOutboundEvent({
+          event: `outbound.socket_call`,
+          socketEvent: inferredSocketEvent,
+          protocolType: inferredProtocol,
+          operation: op,
+          action: op,
+          chatId: targetChat,
+          messageId: result?.key?.id || null,
+          summary: `Executed WhatsApp socket method ${op}${targetChat ? '' : ' (global)'}`
+        });
       }
       return sanitizeSocketResult(result);
     }

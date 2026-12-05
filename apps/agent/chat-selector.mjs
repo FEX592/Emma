@@ -73,6 +73,46 @@ export function isDirectGroupTag({ message, text = '', isOwner = false } = {}) {
   );
 }
 
+function compactWhatsAppEvents(store, chatId, limit = 6) {
+  if (!store?.listWhatsAppEvents || !chatId) return [];
+  try {
+    return store.listWhatsAppEvents({ conversationId: chatId, limit }).map(item => ({
+      direction: item.direction || (String(item.event || '').startsWith('outbound.') ? 'outbound' : 'inbound'),
+      event: item.event,
+      socketEvent: item.socketEvent || item.event,
+      ...(item.protocolType ? { protocolType: item.protocolType } : {}),
+      ...(item.operation ? { operation: item.operation } : {}),
+      ...(item.action ? { action: item.action } : {}),
+      ...(item.actorName ? { actorName: item.actorName } : {}),
+      ...(item.subject ? { subject: item.subject } : {}),
+      ...(item.messageId ? { messageId: item.messageId } : {}),
+      summary: item.summary,
+      createdAt: item.createdAt
+    }));
+  } catch {
+    return [];
+  }
+}
+
+export function describeInboundMessageEvent(message, isGroup) {
+  const meta = message?.meta || {};
+  return {
+    direction: 'inbound',
+    event: 'messages.upsert',
+    socketEvent: meta.socketEvent || 'messages.upsert',
+    protocolType: meta.waMessageType || (meta.mediaKind ? `${meta.mediaKind}Message` : 'text'),
+    rawType: message?.rawType || 'notify',
+    wrapperTypes: Array.isArray(meta.wrapperTypes) ? meta.wrapperTypes : [],
+    mediaKind: meta.mediaKind || null,
+    isVoiceNote: Boolean(meta.isVoiceNote),
+    isViewOnce: Boolean(meta.isViewOnce),
+    quotedMessageId: meta.quotedMessageId || null,
+    mentionedSelf: Boolean(meta.mentionedSelf),
+    chatType: isGroup ? 'group' : 'dm',
+    messageId: message?.messageId || null
+  };
+}
+
 export class ChatSelector {
   constructor({
     random = Math.random,
@@ -168,7 +208,8 @@ export class ChatSelector {
     agent,
     store = this.store,
     hasModel = true,
-    onMissingModel = null
+    onMissingModel = null,
+    inboundMessageEvent = null
   } = {}) {
     const chatId = message?.chatId;
     const msgId = message?.messageId;
@@ -239,6 +280,9 @@ export class ChatSelector {
     const lastMessageWasSelf = Boolean(lastPrior && (lastPrior.role === 'assistant' || lastPrior.senderId === 'emma'));
     const repliedToSelf = Boolean(message?.meta?.repliedToSelf);
 
+    const resolvedInboundMessageEvent = inboundMessageEvent || describeInboundMessageEvent(message, isGroup);
+    const recentWhatsAppEvents = compactWhatsAppEvents(store, chatId, 6);
+
     let screening = await agent.screenInboundMessage({
       text: transcriptContent,
       isGroup,
@@ -259,7 +303,9 @@ export class ChatSelector {
       chatPriority: chatPriorityRecord,
       mayStartAgentTask: true,
       isTagged,
-      priority
+      priority,
+      inboundMessageEvent: resolvedInboundMessageEvent,
+      recentWhatsAppEvents
     });
 
     // A clear owner policy instruction must reach the tool loop even if the triage model
@@ -455,6 +501,8 @@ export class ChatSelector {
       return { engage: false, allowed: true, isGroup, auth, reason: 'provider_not_configured' };
     }
 
+    const recentWhatsAppEvents = compactWhatsAppEvents(store, chatId, 6);
+
     const screening = await agent.screenInboundMessage({
       text: event.summary || `${event.event}${event.action ? ` (${event.action})` : ''}`,
       isGroup,
@@ -468,7 +516,8 @@ export class ChatSelector {
       mayStartAgentTask: true,
       isTagged: false,
       priority: 'whatsapp_event',
-      inboundEvent: event
+      inboundEvent: event,
+      recentWhatsAppEvents
     });
 
     if (screening?.reactionEmoji && event?.data?.messageId && agent?.gateway?.executeOperation && chatId) {

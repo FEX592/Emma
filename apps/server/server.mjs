@@ -13,7 +13,7 @@ import { SECRET_KEYS, secretStatuses, setSecret, unsetSecret } from './lib/env.m
 import { AgentRuntime } from '../agent/engine.mjs';
 import { TTSProvider } from '../agent/tts.mjs';
 import { guardOutboundText } from '../agent/outbound-guard.mjs';
-import { ChatSelector, evaluateChatAccess, isGroupJid, phoneNumberFromJid } from '../agent/chat-selector.mjs';
+import { ChatSelector, describeInboundMessageEvent, evaluateChatAccess, isGroupJid, phoneNumberFromJid } from '../agent/chat-selector.mjs';
 import { ScheduledTaskService } from './lib/scheduler.mjs';
 import { SystemUpdater } from './lib/updater.mjs';
 
@@ -211,7 +211,31 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
           : await selectedAdapter.sendText(chatId, cleanText);
       }
       store.finishOutbound?.({ dedupeKey, status: 'sent', sentMessageId: sendRes?.messageId || null });
-      return { ok: true, messageId: sendRes?.messageId || null, text: cleanText, quotedMessageId };
+      const outboundEvent = {
+        direction: 'outbound',
+        event: 'outbound.message',
+        socketEvent: 'messages.upsert',
+        protocolType: mentions.length > 0 || quotedMessageId ? 'extendedTextMessage' : 'conversation',
+        operation: 'send_text',
+        action: opts.kind || 'reply',
+        chatId,
+        ...(sendRes?.messageId ? { messageId: sendRes.messageId } : {})
+      };
+      if (!selectedAdapter?.emitOutboundEvent) {
+        try {
+          store.recordWhatsAppEvent?.({
+            eventId: `out:message:${chatId}:${sendRes?.messageId || randomUUID().slice(0, 8)}:${Date.now()}`,
+            ...outboundEvent,
+            actorName: 'EMMA',
+            summary: `Sent WhatsApp text (${outboundEvent.protocolType})`,
+            fromSelf: true,
+            handled: true,
+            actionable: false,
+            data: { messageId: sendRes?.messageId || undefined, quotedMessageId: quotedMessageId || undefined }
+          });
+        } catch {}
+      }
+      return { ok: true, messageId: sendRes?.messageId || null, text: cleanText, quotedMessageId, outboundEvent };
     } catch (error) {
       appLogger.error('WA_OUT', 'WhatsApp could not send reply', { code: error.code || 'WHATSAPP_REPLY_FAILED', chat: chatId, error: error?.message });
       store.finishOutbound?.({ dedupeKey, status: 'retryable', error: error?.message || 'send failed' });
@@ -241,6 +265,30 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
       }
       const sent = await selectedAdapter.executeOperation({ operation: 'send_media', jid: chatId, mediaType: 'audio', path: filePath, ptt: true, mimetype: generated.mimetype, quotedMessageId: options.quotedMessageId || undefined, fromMe: Boolean(options.fromMe) });
       store.finishOutbound?.({ dedupeKey, status: 'sent', sentMessageId: sent?.messageId || null });
+      const outboundEvent = {
+        direction: 'outbound',
+        event: 'outbound.voice_note',
+        socketEvent: 'messages.upsert',
+        protocolType: 'audioMessage (ptt)',
+        operation: 'send_media',
+        action: 'voice_note',
+        chatId,
+        ...(sent?.messageId ? { messageId: sent.messageId } : {})
+      };
+      if (!selectedAdapter?.emitOutboundEvent) {
+        try {
+          store.recordWhatsAppEvent?.({
+            eventId: `out:voice:${chatId}:${sent?.messageId || randomUUID().slice(0, 8)}:${Date.now()}`,
+            ...outboundEvent,
+            actorName: 'EMMA',
+            summary: 'Sent WhatsApp voice note (audioMessage ptt)',
+            fromSelf: true,
+            handled: true,
+            actionable: false,
+            data: { mediaType: 'audio', ptt: true, mimetype: generated.mimetype, messageId: sent?.messageId || undefined }
+          });
+        } catch {}
+      }
       appLogger.waOut('Sent WhatsApp voice note', {
         chat: chatId,
         messageId: sent?.messageId || undefined,
@@ -249,7 +297,7 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
         voice: generated.voice || undefined,
         emotion: emotion || 'Neutral'
       });
-      return { ok: true, messageId: sent?.messageId || null };
+      return { ok: true, messageId: sent?.messageId || null, outboundEvent };
     } catch (error) {
       store.finishOutbound?.({ dedupeKey, status: 'retryable', error: error?.message || 'TTS failed' });
       const failureCode = /^TTS_[A-Z_]{1,64}$/.test(String(error.code || '')) ? error.code : 'VOICE_DELIVERY_FAILED';
@@ -375,6 +423,7 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
       messageId: message?.messageId || undefined
     }, transcriptContent);
 
+    const inboundMessageEvent = describeInboundMessageEvent(message, isGroup);
     store.addConversationMessage({
       conversationId: message.chatId,
       senderId: actorId,
@@ -383,7 +432,14 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
       role: 'user',
       content: transcriptContent,
       messageType: message?.meta?.mediaKind || (message?.text ? 'text' : 'other'),
-      metadata: { rawType: message?.rawType || 'notify', quotedMessageId: message?.meta?.quotedMessageId || null },
+      metadata: {
+        rawType: message?.rawType || 'notify',
+        socketEvent: inboundMessageEvent.socketEvent,
+        protocolType: inboundMessageEvent.protocolType,
+        isVoiceNote: inboundMessageEvent.isVoiceNote,
+        isViewOnce: inboundMessageEvent.isViewOnce,
+        quotedMessageId: message?.meta?.quotedMessageId || null
+      },
       attachments: message?.meta?.attachments || [],
       messageId: message.messageId
     });
@@ -452,7 +508,8 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
         transcript: store.listConversationMessages(message.chatId, { limit: 8 }),
         agent,
         store,
-        hasModel: true
+        hasModel: true,
+        inboundMessageEvent
       });
     } catch (error) {
       appLogger.warn('ROUTE', 'Model screening failed', { chat: message.chatId, code: error.code || 'WHATSAPP_SCREENING_FAILED', error: error.message });
@@ -496,7 +553,7 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
       let deliveryFailed = false;
       let sentCountForMessage = 0;
       let lastBotMessageId = null;
-      const recordSentMessage = (content, messageId = null) => {
+      const recordSentMessage = (content, messageId = null, outboundEvent = null) => {
         sentCountForMessage += 1;
         if (typeof content === 'string' && content.trim()) sentTextsForInbound.push(content.trim());
         if (messageId) lastBotMessageId = messageId;
@@ -508,6 +565,7 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
             senderRole: 'assistant',
             role: 'assistant',
             content,
+            ...(outboundEvent ? { metadata: { outboundEvent } } : {}),
             messageId
           });
         } catch {}
@@ -527,12 +585,13 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
           allowAcceptedInbound
         });
         if (ackRes?.ok) {
-          recordSentMessage(ackRes.text || screeningAck, ackRes.messageId || null);
+          recordSentMessage(ackRes.text || screeningAck, ackRes.messageId || null, ackRes.outboundEvent || null);
           initialSent.push({
             kind: 'ack',
             text: ackRes.text || screeningAck,
             ...(ackRes.messageId ? { messageId: ackRes.messageId } : {}),
-            ...(ackRes.quotedMessageId ? { quotedMessageId: ackRes.quotedMessageId } : {})
+            ...(ackRes.quotedMessageId ? { quotedMessageId: ackRes.quotedMessageId } : {}),
+            ...(ackRes.outboundEvent ? { outboundEvent: ackRes.outboundEvent } : {})
           });
         } else deliveryFailed = true;
       }
@@ -556,13 +615,19 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
         autoTaskAck: shouldAutoAck,
         initialSent,
         isTagged: Boolean(selection.isTagged),
+        inboundMessageEvent,
         screeningContext: selection.actionIntent
           ? {
               ...selection.actionIntent,
               acceptedInbound: allowAcceptedInbound,
+              inboundMessageEvent,
               ...(repliedToSelf ? { inboundQuotedSelf: true, quotedSelfText: String(effectiveQuotedText).slice(0, 300) } : {})
             }
-          : { acceptedInbound: allowAcceptedInbound, ...(repliedToSelf ? { inboundQuotedSelf: true, quotedSelfText: String(effectiveQuotedText).slice(0, 300) } : {}) },
+          : {
+              acceptedInbound: allowAcceptedInbound,
+              inboundMessageEvent,
+              ...(repliedToSelf ? { inboundQuotedSelf: true, quotedSelfText: String(effectiveQuotedText).slice(0, 300) } : {})
+            },
         onOutboundAction: (targetJid, actionResult) => {
           if (targetJid) selector.noteReplySent(targetJid);
           if (targetJid === message.chatId) {
@@ -671,7 +736,7 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
             voiceFallback = Boolean(voiceRes?.fallbackText);
             if (voiceSent) {
               agent.clearVoiceDeliveryFeedback?.(message.chatId);
-              recordSentMessage(current.result, voiceRes.messageId || null);
+              recordSentMessage(current.result, voiceRes.messageId || null, voiceRes.outboundEvent || null);
             } else if (voiceFallback) agent.recordVoiceDeliveryFailure?.(message.chatId, voiceRes.failureCode);
             else if (!voiceFallback && !voiceRes?.duplicate) deliveryFailed = true;
           }
@@ -687,7 +752,7 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
               allowOwnerPolicyChange,
               allowAcceptedInbound
             });
-            if (primaryRes?.ok) recordSentMessage(current.result, primaryRes.messageId || null);
+            if (primaryRes?.ok) recordSentMessage(current.result, primaryRes.messageId || null, primaryRes.outboundEvent || null);
             else deliveryFailed = true;
           }
         }
@@ -705,7 +770,7 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
             allowAcceptedInbound
           });
           if (extraRes?.ok) {
-            recordSentMessage(extra.text, extraRes.messageId || null);
+            recordSentMessage(extra.text, extraRes.messageId || null, extraRes.outboundEvent || null);
           } else deliveryFailed = true;
         }
           selector.noteReplySent(message.chatId);
@@ -1165,11 +1230,13 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
       }
       if (isApi && req.method === 'GET' && url.pathname === '/api/whatsapp/events') {
         const eventFilter = url.searchParams.get('event') || null;
+        const rawDirection = String(url.searchParams.get('direction') || '').trim().toLowerCase();
+        const directionFilter = rawDirection === 'inbound' || rawDirection === 'outbound' ? rawDirection : null;
         const chatFilter = url.searchParams.get('chatId') || null;
         const actionableOnly = ['1', 'true'].includes(String(url.searchParams.get('actionableOnly') || url.searchParams.get('actionable') || '').toLowerCase());
         const rawLimit = Number.parseInt(url.searchParams.get('limit') || '30', 10);
         const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(100, rawLimit)) : 30;
-        return send(res, 200, { events: store.listWhatsAppEvents({ event: eventFilter, conversationId: chatFilter, actionableOnly, limit }) });
+        return send(res, 200, { events: store.listWhatsAppEvents({ event: eventFilter, direction: directionFilter, conversationId: chatFilter, actionableOnly, limit }) });
       }
       if (isApi && req.method === 'GET' && url.pathname === '/api/whatsapp/sessions') {
         const sessions = await pairing.listSessions();

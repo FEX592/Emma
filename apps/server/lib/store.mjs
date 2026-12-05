@@ -253,12 +253,17 @@ export class Store {
       CREATE TABLE IF NOT EXISTS whatsapp_events (
         id TEXT PRIMARY KEY,
         event_type TEXT NOT NULL,
+        direction TEXT NOT NULL DEFAULT 'inbound',
+        socket_event TEXT,
+        protocol_type TEXT,
+        operation TEXT,
         conversation_id TEXT,
         actor_jid TEXT,
         actor_name TEXT,
         action TEXT,
         subject TEXT,
         summary TEXT NOT NULL,
+        message_id TEXT,
         participants_json TEXT NOT NULL DEFAULT '[]',
         data_json TEXT NOT NULL DEFAULT '{}',
         actionable INTEGER NOT NULL DEFAULT 0,
@@ -278,6 +283,14 @@ export class Store {
       CREATE INDEX IF NOT EXISTS whatsapp_events_conv_created ON whatsapp_events(conversation_id, created_at DESC);
       CREATE INDEX IF NOT EXISTS whatsapp_events_type_created ON whatsapp_events(event_type, created_at DESC);
     `);
+    this.ensureColumns('whatsapp_events', {
+      direction: "TEXT NOT NULL DEFAULT 'inbound'",
+      socket_event: 'TEXT',
+      protocol_type: 'TEXT',
+      operation: 'TEXT',
+      message_id: 'TEXT'
+    });
+    this.db.exec('CREATE INDEX IF NOT EXISTS whatsapp_events_dir_created ON whatsapp_events(direction, created_at DESC);');
   }
 
   getSetting(key) {
@@ -977,12 +990,17 @@ export class Store {
   recordWhatsAppEvent({
     eventId = null,
     event,
+    direction = null,
+    socketEvent = null,
+    protocolType = null,
+    operation = null,
     chatId = null,
     actorJid = null,
     actorName = '',
     action = '',
     subject = '',
     summary = '',
+    messageId = null,
     participants = [],
     data = {},
     actionable = false,
@@ -995,17 +1013,29 @@ export class Store {
     const createdAt = typeof timestamp === 'string' && timestamp ? timestamp : new Date().toISOString();
     const safeParticipants = JSON.stringify(redactMetadata(Array.isArray(participants) ? participants.slice(0, 50) : []));
     const safeData = JSON.stringify(redactMetadata(data && typeof data === 'object' ? data : {})).slice(0, 12_000);
+    const cleanEvent = redact(event.trim().slice(0, 80));
+    const cleanDirection = direction === 'outbound' || cleanEvent.startsWith('outbound.') ? 'outbound' : 'inbound';
+    const cleanSocketEvent = socketEvent ? redact(String(socketEvent).trim().slice(0, 80)) : cleanEvent;
+    const cleanProtocolType = protocolType ? redact(String(protocolType).trim().slice(0, 120)) : '';
+    const cleanOperation = operation ? redact(String(operation).trim().slice(0, 80)) : '';
+    const rawMsgId = messageId || (typeof data?.messageId === 'string' ? data.messageId : null);
+    const cleanMessageId = rawMsgId ? String(rawMsgId).trim().slice(0, 180) : null;
     this.db.prepare(`
-      INSERT INTO whatsapp_events(id, event_type, conversation_id, actor_jid, actor_name, action, subject, summary, participants_json, data_json, actionable, from_self, handled, created_at)
-      VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+      INSERT INTO whatsapp_events(id, event_type, direction, socket_event, protocol_type, operation, conversation_id, actor_jid, actor_name, action, subject, summary, message_id, participants_json, data_json, actionable, from_self, handled, created_at)
+      VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
       ON CONFLICT(id) DO UPDATE SET
         event_type=excluded.event_type,
+        direction=excluded.direction,
+        socket_event=COALESCE(NULLIF(excluded.socket_event, ''), whatsapp_events.socket_event),
+        protocol_type=CASE WHEN excluded.protocol_type <> '' THEN excluded.protocol_type ELSE whatsapp_events.protocol_type END,
+        operation=CASE WHEN excluded.operation <> '' THEN excluded.operation ELSE whatsapp_events.operation END,
         conversation_id=COALESCE(excluded.conversation_id, whatsapp_events.conversation_id),
         actor_jid=COALESCE(excluded.actor_jid, whatsapp_events.actor_jid),
         actor_name=CASE WHEN excluded.actor_name <> '' THEN excluded.actor_name ELSE whatsapp_events.actor_name END,
         action=COALESCE(excluded.action, whatsapp_events.action),
         subject=CASE WHEN excluded.subject <> '' THEN excluded.subject ELSE whatsapp_events.subject END,
         summary=excluded.summary,
+        message_id=COALESCE(excluded.message_id, whatsapp_events.message_id),
         participants_json=excluded.participants_json,
         data_json=excluded.data_json,
         actionable=MAX(whatsapp_events.actionable, excluded.actionable),
@@ -1013,13 +1043,18 @@ export class Store {
         handled=MAX(whatsapp_events.handled, excluded.handled)
     `).run(
       id,
-      redact(event.trim().slice(0, 80)),
+      cleanEvent,
+      cleanDirection,
+      cleanSocketEvent,
+      cleanProtocolType,
+      cleanOperation,
       chatId ? String(chatId).slice(0, 200) : null,
       actorJid ? String(actorJid).slice(0, 160) : null,
       actorName ? redact(String(actorName).slice(0, 100)) : '',
       action ? redact(String(action).slice(0, 80)) : '',
       subject ? redact(String(subject).slice(0, 200)) : '',
       redact(String(summary || event).slice(0, 400)),
+      cleanMessageId,
       safeParticipants,
       safeData,
       actionable ? 1 : 0,
@@ -1028,7 +1063,20 @@ export class Store {
       createdAt
     );
     this.db.prepare('DELETE FROM whatsapp_events WHERE id NOT IN (SELECT id FROM whatsapp_events ORDER BY created_at DESC LIMIT 1000)').run();
-    return this.listWhatsAppEvents({ limit: 1 }).find(item => item.eventId === id) || { eventId: id, event, chatId, summary, actionable: Boolean(actionable), handled: Boolean(handled), createdAt };
+    return this.listWhatsAppEvents({ limit: 1 }).find(item => item.eventId === id) || {
+      eventId: id,
+      event: cleanEvent,
+      direction: cleanDirection,
+      socketEvent: cleanSocketEvent,
+      protocolType: cleanProtocolType,
+      operation: cleanOperation,
+      chatId,
+      messageId: cleanMessageId,
+      summary,
+      actionable: Boolean(actionable),
+      handled: Boolean(handled),
+      createdAt
+    };
   }
 
   markWhatsAppEventHandled(eventId, handled = true) {
@@ -1036,7 +1084,7 @@ export class Store {
     return this.db.prepare('UPDATE whatsapp_events SET handled=? WHERE id=?').run(handled ? 1 : 0, String(eventId).slice(0, 180)).changes > 0;
   }
 
-  listWhatsAppEvents({ event = null, conversationId = null, actionableOnly = false, limit = 30 } = {}) {
+  listWhatsAppEvents({ event = null, direction = null, conversationId = null, actionableOnly = false, limit = 30 } = {}) {
     if (!this.db) return [];
     const cap = Math.max(1, Math.min(100, Number.isInteger(limit) ? limit : 30));
     const where = [];
@@ -1044,6 +1092,10 @@ export class Store {
     if (event && typeof event === 'string' && event.trim()) {
       where.push('lower(event_type)=lower(?)');
       params.push(event.trim().slice(0, 80));
+    }
+    if (direction === 'inbound' || direction === 'outbound') {
+      where.push('direction=?');
+      params.push(direction);
     }
     if (conversationId && typeof conversationId === 'string' && conversationId.trim()) {
       where.push('conversation_id=?');
@@ -1053,9 +1105,10 @@ export class Store {
       where.push('actionable=1');
     }
     const rows = this.db.prepare(`
-      SELECT id AS eventId, event_type AS event, conversation_id AS chatId, actor_jid AS actorJid,
-             actor_name AS actorName, action, subject, summary, participants_json AS participantsJson,
-             data_json AS dataJson, actionable, from_self AS fromSelf, handled, created_at AS createdAt
+      SELECT id AS eventId, event_type AS event, direction, socket_event AS socketEvent, protocol_type AS protocolType,
+             operation, conversation_id AS chatId, actor_jid AS actorJid, actor_name AS actorName, action, subject,
+             summary, message_id AS messageId, participants_json AS participantsJson, data_json AS dataJson,
+             actionable, from_self AS fromSelf, handled, created_at AS createdAt
       FROM whatsapp_events
       ${where.length ? `WHERE ${where.join(' AND ')}` : ''}
       ORDER BY created_at DESC
@@ -1064,12 +1117,17 @@ export class Store {
     return rows.map(row => ({
       eventId: row.eventId,
       event: row.event,
+      direction: row.direction || 'inbound',
+      socketEvent: row.socketEvent || row.event,
+      protocolType: row.protocolType || '',
+      operation: row.operation || '',
       chatId: row.chatId,
       actorJid: row.actorJid,
       actorName: row.actorName,
       action: row.action,
       subject: row.subject,
       summary: row.summary,
+      messageId: row.messageId || null,
       participants: JSON.parse(row.participantsJson || '[]'),
       data: JSON.parse(row.dataJson || '{}'),
       actionable: Boolean(row.actionable),

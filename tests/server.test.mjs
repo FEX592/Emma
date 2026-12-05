@@ -1017,3 +1017,120 @@ test('server receives all WhatsApp inbound events, welcomes group joiners with @
   assert.equal(sent.some(m => m.text === 'Checked recent WhatsApp events.'), true);
 });
 
+test('model receives exact inbound and outbound WhatsApp event descriptors in screening, task prompts, and API filters', async t => {
+  const screeningPayloads = [];
+  const taskPrompts = [];
+  let reactToolResult = null;
+  let outboundListResult = null;
+  const owner = '15551234567';
+  const dmJid = `${owner}@s.whatsapp.net`;
+
+  const agentProvider = {
+    complete: async (messages, tools) => {
+      if (messages[0]?.content?.includes('## Inbound WhatsApp message screening')) {
+        const payload = JSON.parse(messages[1].content);
+        screeningPayloads.push(payload);
+        return { shouldReply: true, decision: 'engage', isTask: true };
+      }
+      taskPrompts.push(messages[1]?.content || '');
+      const last = messages[messages.length - 1]?.content || '';
+      if (last.startsWith('Tool whatsapp_operation result:')) {
+        if (!reactToolResult) {
+          reactToolResult = JSON.parse(last.replace('Tool whatsapp_operation result: ', ''));
+          return { type: 'tool_call', tool: 'whatsapp_operation', arguments: { operation: 'list_events', direction: 'outbound', limit: 10 } };
+        }
+        outboundListResult = JSON.parse(last.replace('Tool whatsapp_operation result: ', ''));
+        return { type: 'final', text: 'Done reacting and checking outbound events.' };
+      }
+      return { type: 'tool_call', tool: 'whatsapp_operation', arguments: { operation: 'react', jid: dmJid, messageId: 'in-ptt-msg-1', emoji: '🔥' } };
+    }
+  };
+
+  const home = await mkdtemp(join(tmpdir(), 'emma-exact-event-ctx-'));
+  const sent = [];
+  const adapter = new LiveAdapterFixture();
+  adapter.onEvent = null;
+  adapter.sendText = async (chatId, text, options = {}) => {
+    sent.push({ chatId, text, options });
+    return { messageId: `out-dm-${sent.length}`, accepted: true };
+  };
+
+  const app = await createApp({ home, host: '127.0.0.1', port: 0, adapter, agentProvider });
+  await new Promise(resolve => app.server.listen(0, '127.0.0.1', resolve));
+  const port = app.server.address().port;
+  const base = `http://127.0.0.1:${port}`;
+  const page = await fetch(base);
+  const cookie = page.headers.get('set-cookie').split(';')[0];
+  t.after(async () => { await app.close(); await rm(home, { recursive: true, force: true }); });
+  const call = (path, { method = 'GET', body } = {}) => fetch(`${base}${path}`, {
+    method,
+    headers: { cookie, origin: base, ...(body === undefined ? {} : { 'content-type': 'application/json' }) },
+    body: body === undefined ? undefined : JSON.stringify(body)
+  });
+
+  await call('/api/whatsapp/allowlist', { method: 'PUT', body: { numbers: [owner] } });
+
+  // Seed an inbound event for this DM chat so screening sees both recentWhatsAppEvents and exact receivingEvent
+  await adapter.onEvent({
+    eventId: 'in-receipt-seed-1',
+    direction: 'inbound',
+    event: 'message-receipt.update',
+    socketEvent: 'message-receipt.update',
+    protocolType: 'receipt.read',
+    chatId: dmJid,
+    isGroup: false,
+    action: 'read',
+    summary: 'message-receipt.update (read)',
+    timestamp: new Date().toISOString(),
+    actionable: false,
+    fromSelf: false
+  });
+
+  const inboundMsg = {
+    senderJid: dmJid,
+    chatId: dmJid,
+    text: '[voice note] check this',
+    messageId: 'in-ptt-msg-1',
+    rawType: 'notify'
+  };
+  Object.defineProperty(inboundMsg, 'meta', {
+    enumerable: false,
+    value: {
+      socketEvent: 'messages.upsert',
+      waMessageType: 'audioMessage',
+      wrapperTypes: ['ephemeralMessage'],
+      mediaKind: 'audio',
+      isVoiceNote: true
+    }
+  });
+  await adapter.receive(inboundMsg);
+
+  assert.equal(screeningPayloads.length, 1);
+  assert.equal(screeningPayloads[0].receivingEvent?.direction, 'inbound');
+  assert.equal(screeningPayloads[0].receivingEvent?.socketEvent, 'messages.upsert');
+  assert.equal(screeningPayloads[0].receivingEvent?.protocolType, 'audioMessage');
+  assert.equal(screeningPayloads[0].receivingEvent?.isVoiceNote, true);
+  assert.equal(screeningPayloads[0].recentWhatsAppEvents?.some(e => e.socketEvent === 'message-receipt.update' && e.protocolType === 'receipt.read' && e.direction === 'inbound'), true);
+
+  assert.equal(taskPrompts.length >= 1, true);
+  assert.match(taskPrompts[0], /Receiving WhatsApp event right now.*"socketEvent":"messages\.upsert".*"protocolType":"audioMessage".*"isVoiceNote":true/);
+  assert.match(taskPrompts[0], /Recent WhatsApp events in this chat.*"direction":"inbound".*"protocolType":"receipt\.read"/);
+  assert.match(taskPrompts[0], /Sending behavior & outbound WhatsApp events/);
+
+  // Tool result from mutating whatsapp_operation carries exact outboundEvent metadata
+  assert.equal(reactToolResult?.outboundEvent?.direction, 'outbound');
+  assert.equal(reactToolResult?.outboundEvent?.socketEvent, 'messages.reaction');
+  assert.equal(reactToolResult?.outboundEvent?.protocolType, 'reactionMessage');
+  assert.equal(reactToolResult?.outboundEvent?.action, 'react');
+
+  // Outbound text reply is persisted as an outbound event and queryable via API + list_events(direction="outbound")
+  const outApiRes = await call('/api/whatsapp/events?direction=outbound&limit=10');
+  assert.equal(outApiRes.status, 200);
+  const outApiData = await outApiRes.json();
+  assert.equal(outApiData.events.length >= 1, true);
+  assert.equal(outApiData.events.every(e => e.direction === 'outbound'), true);
+  assert.equal(outApiData.events.some(e => e.socketEvent === 'messages.upsert' && e.protocolType === 'conversation'), true);
+  assert.equal(outboundListResult?.direction, 'outbound');
+});
+
+

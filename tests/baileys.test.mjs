@@ -804,3 +804,124 @@ test('live adapter captures all WhatsApp inbound socket events, populates joiner
   await adapter.shutdown();
 });
 
+test('live adapter identifies exact inbound message/socket protocol types and emits outbound events for sends and mutations', async t => {
+  const { writeFile } = await import('node:fs/promises');
+  const capturedEvents = [];
+  const receivedMessages = [];
+  const home = await mkdtemp(join(tmpdir(), 'emma-baileys-exact-events-'));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const events = new Events();
+  const groupJid = '120363025246125486@g.us';
+  const dmJid = '15551234567@s.whatsapp.net';
+  let sendSeq = 0;
+
+  const adapter = new BaileysAdapter({
+    home,
+    onMessage: m => receivedMessages.push(m),
+    onEvent: e => capturedEvents.push(e),
+    mediaDownloader: async () => Buffer.from('ogg-voice-or-img'),
+    authStateLoader: async () => ({
+      state: { creds: { registered: true, me: { id: '15550000000:1@s.whatsapp.net', lid: '111111@lid' } }, keys: {} },
+      saveCreds: async () => {}
+    }),
+    socketFactory: () => ({
+      ev: events,
+      user: { id: '15550000000:1@s.whatsapp.net', lid: '111111@lid' },
+      groupMetadata: async jid => ({ id: jid, subject: 'Build Crew', participants: [] }),
+      sendMessage: async (jid, content) => {
+        sendSeq += 1;
+        return { key: { id: `out-exact-${sendSeq}`, remoteJid: jid, fromMe: true }, message: content };
+      },
+      readMessages: async () => {},
+      sendPresenceUpdate: async () => {},
+      groupParticipantsUpdate: async (jid, participants, action) => ({ jid, participants, action }),
+      groupUpdateSubject: async () => {},
+      updateBlockStatus: async () => {},
+      end() {}
+    })
+  });
+
+  await adapter.initialize();
+  adapter.status = 'paired';
+  await events.emit('connection.update', { connection: 'open' });
+
+  // Inbound text, voice note (ptt), and view-once image retain exact socket/protocol types without breaking enumerable keys
+  await adapter.handleMessages({
+    type: 'notify',
+    messages: [{ key: { remoteJid: dmJid, id: 'in-txt-1', fromMe: false }, message: { conversation: 'hi emma' }, messageTimestamp: 100 }]
+  });
+  await adapter.handleMessages({
+    type: 'notify',
+    messages: [{ key: { remoteJid: dmJid, id: 'in-ptt-1', fromMe: false }, message: { audioMessage: { mimetype: 'audio/ogg; codecs=opus', ptt: true, mediaKey: 'k' } }, messageTimestamp: 101 }]
+  });
+  await adapter.handleMessages({
+    type: 'notify',
+    messages: [{ key: { remoteJid: dmJid, id: 'in-vo-1', fromMe: false, isViewOnce: true }, message: { viewOnceMessageV2: { message: { imageMessage: { mimetype: 'image/jpeg', mediaKey: 'k2' } } } }, messageTimestamp: 102 }]
+  });
+
+  assert.deepEqual(Object.keys(receivedMessages[0]), ['messageId', 'chatId', 'senderJid', 'text', 'timestamp', 'rawType']);
+  assert.equal(receivedMessages[0].meta.waMessageType, 'conversation');
+  assert.equal(receivedMessages[1].meta.waMessageType, 'audioMessage');
+  assert.equal(receivedMessages[1].meta.isVoiceNote, true);
+  assert.equal(receivedMessages[2].meta.waMessageType, 'imageMessage');
+  assert.deepEqual(receivedMessages[2].meta.wrapperTypes, ['viewOnceMessageV2']);
+
+  await new Promise(resolveWait => setTimeout(resolveWait, 10));
+  const inboundTxtEv = capturedEvents.find(e => e.direction === 'inbound' && e.messageId === 'in-txt-1');
+  const inboundPttEv = capturedEvents.find(e => e.direction === 'inbound' && e.messageId === 'in-ptt-1');
+  const inboundVoEv = capturedEvents.find(e => e.direction === 'inbound' && e.messageId === 'in-vo-1');
+  assert.equal(inboundTxtEv?.socketEvent, 'messages.upsert');
+  assert.equal(inboundTxtEv?.protocolType, 'conversation');
+  assert.equal(inboundPttEv?.protocolType, 'audioMessage');
+  assert.equal(inboundPttEv?.data?.isVoiceNote, true);
+  assert.equal(inboundVoEv?.protocolType, 'imageMessage');
+  assert.equal(inboundVoEv?.data?.isViewOnce, true);
+
+  // Inbound messages.update, messages.delete, message-receipt.update, presence.update
+  await events.emit('messages.update', [{ key: { remoteJid: dmJid, id: 'in-txt-1', fromMe: false }, update: { message: { editedMessage: { message: { conversation: 'edited hi' } } } } }]);
+  await events.emit('messages.delete', { keys: [{ remoteJid: dmJid, id: 'in-txt-1', fromMe: false }] });
+  await events.emit('message-receipt.update', [{ key: { remoteJid: dmJid, id: 'out-1', fromMe: true }, receipt: { userJid: dmJid, readTimestamp: 12345 } }]);
+  await events.emit('presence.update', { id: dmJid, presences: { [dmJid]: { lastKnownPresence: 'composing' } } });
+
+  assert.equal(capturedEvents.some(e => e.socketEvent === 'messages.update' && e.protocolType === 'protocolMessage.MESSAGE_EDIT' && e.action === 'message_edit'), true);
+  assert.equal(capturedEvents.some(e => e.socketEvent === 'messages.delete' && e.protocolType === 'protocolMessage.REVOKE' && e.action === 'delete'), true);
+  assert.equal(capturedEvents.some(e => e.socketEvent === 'message-receipt.update' && e.protocolType === 'receipt.read' && e.action === 'read'), true);
+  assert.equal(capturedEvents.some(e => e.socketEvent === 'presence.update' && e.protocolType === 'presence.composing' && e.action === 'composing'), true);
+
+  // Outbound operations keep exact return contracts while emitting exact outbound events
+  const sendRes = await adapter.sendText(groupJid, 'Hey crew');
+  assert.deepEqual(sendRes, { messageId: 'out-exact-1', accepted: true });
+
+  const voiceFile = join(home, 'reply.ogg');
+  await writeFile(voiceFile, Buffer.from('OggS'));
+  const voiceRes = await adapter.executeOperation({ operation: 'send_media', jid: groupJid, mediaType: 'audio', ptt: true, path: voiceFile });
+  assert.deepEqual(voiceRes, { messageId: 'out-exact-2', accepted: true, mediaType: 'audio' });
+
+  await adapter.executeOperation({ operation: 'react', jid: groupJid, messageId: 'in-txt-1', emoji: '🔥' });
+  await adapter.executeOperation({ operation: 'edit_message', jid: groupJid, messageId: 'out-exact-1', text: 'Hey crew (edited)' });
+  await adapter.executeOperation({ operation: 'delete_message', jid: groupJid, messageId: 'out-exact-1' });
+  await adapter.executeOperation({ operation: 'mark_read', jid: groupJid, messageIds: ['in-txt-1'] });
+  await adapter.executeOperation({ operation: 'send_poll', jid: groupJid, question: 'Ship?', options: ['Yes', 'No'] });
+  await adapter.executeOperation({ operation: 'send_presence', jid: groupJid, state: 'recording' });
+  await adapter.executeOperation({ operation: 'group_participants', jid: groupJid, numbers: ['15559876543'], participantAction: 'add' });
+  await adapter.executeOperation({ operation: 'group_update', jid: groupJid, groupAction: 'subject', subject: 'Renamed Crew' });
+  await adapter.executeOperation({ operation: 'block_contact', jid: '15559990000@s.whatsapp.net' });
+
+  await new Promise(resolveWait => setTimeout(resolveWait, 10));
+  const outbound = capturedEvents.filter(e => e.direction === 'outbound');
+  assert.equal(outbound.some(e => e.event === 'outbound.message' && e.socketEvent === 'messages.upsert' && e.protocolType === 'conversation' && e.messageId === 'out-exact-1'), true);
+  assert.equal(outbound.some(e => e.event === 'outbound.voice_note' && e.socketEvent === 'messages.upsert' && e.protocolType === 'audioMessage (ptt)' && e.operation === 'send_media'), true);
+  assert.equal(outbound.some(e => e.event === 'outbound.reaction' && e.socketEvent === 'messages.reaction' && e.protocolType === 'reactionMessage' && e.action === 'react'), true);
+  assert.equal(outbound.some(e => e.event === 'outbound.message_edit' && e.socketEvent === 'messages.update' && e.protocolType === 'protocolMessage.MESSAGE_EDIT'), true);
+  assert.equal(outbound.some(e => e.event === 'outbound.message_delete' && e.socketEvent === 'messages.delete' && e.protocolType === 'protocolMessage.REVOKE'), true);
+  assert.equal(outbound.some(e => e.event === 'outbound.receipt' && e.socketEvent === 'message-receipt.update' && e.protocolType === 'receipt.read'), true);
+  assert.equal(outbound.some(e => e.event === 'outbound.poll' && e.socketEvent === 'messages.upsert' && e.protocolType === 'pollCreationMessage'), true);
+  assert.equal(outbound.some(e => e.event === 'outbound.presence' && e.socketEvent === 'presence.update' && e.protocolType === 'presence.recording'), true);
+  assert.equal(outbound.some(e => e.event === 'outbound.group_participants' && e.socketEvent === 'group-participants.update' && e.protocolType === 'group-participants.add'), true);
+  assert.equal(outbound.some(e => e.event === 'outbound.group_update' && e.socketEvent === 'groups.update' && e.protocolType === 'groups.update.subject'), true);
+  assert.equal(outbound.some(e => e.event === 'outbound.block' && e.socketEvent === 'blocklist.update' && e.protocolType === 'blocklist.block'), true);
+
+  await adapter.shutdown();
+});
+
+

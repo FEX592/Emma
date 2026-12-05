@@ -163,7 +163,7 @@ const FILE_TOOL_DEFINITIONS = [
   { name: 'run_command', description: 'Run any shell command directly as EMMA inside its existing dedicated Linux/proot environment. Use it to explore and operate that environment, manage packages/processes/services, run programs, and create or use scripts. No nested sandbox or command allowlist is applied. timeoutMs is optional; omit it for no timeout.', arguments: { type: 'object', required: ['command'], properties: { command: { type: 'string', minLength: 1 }, timeoutMs: { type: 'integer', minimum: 1 } } } },
   { name: 'run_python', description: 'Execute Python 3 code directly with the same EMMA environment, working directory, timeout, and output handling as run_command. Use for calculations, data processing, APIs, files, and automation scripts. The code runs with EMMA process permissions.', arguments: { type: 'object', required: ['code'], properties: { code: { type: 'string', minLength: 1, maxLength: 100000 }, timeoutMs: { type: 'integer', minimum: 1 } } } }
 ];
-const WHATSAPP_TOOL = { name: 'whatsapp_operation', description: 'Use the live WhatsApp gateway through its strict allowlisted capability interface. You have full free will to use ANY supported operation listed in operation.enum (bot store operations, gateway convenience operations, and allowlisted safe Baileys/plogme socket methods); NEVER attempt or invent any unsupported operation or internal socket method (such as logout, end, requestPairingCode, sendNode, query). Set operation to discover to inspect live callable methods on the connected socket. Supported convenience & store operations: list_events (inspect persisted inbound WhatsApp socket events such as group joins/leaves, join requests, calls, reactions, and group metadata updates; filters by event, jid, actionableOnly, limit), list_media (instantly list recent inbound media items without scanning folders manually; filters by jid, kind, query, limit), pull_media (instantly pull an inbound media file into active context & return its verified disk path—accepts messageId="latest"|"quoted"|"current"|<id>, mediaId, kind, or query), send_text (supports mentions array, @Name tags, and optional quotedMessageId), send_media / send_file (sends ANY file type from path—images, videos, audio/ptt voice notes, stickers, PDFs, archives, documents, code—auto-detecting mediaType, mimetype, and fileName when omitted; optional quotedMessageId), react (react to a messageId with emoji or "" to remove), edit_message (edit bot text messageId), delete_message (delete messageId), mark_read (mark messageIds read), read_chat_history (read stored recent/unread messages in a chat and mark them read), set_reading_priority (set a chat reading priority: high, normal, low, or muted with optional reason), get_reading_priorities (inspect stored chat reading priorities and unread counts), send_poll (question/options/selectableCount), send_location (latitude/longitude/name/address), send_presence (available|unavailable|composing|recording|paused), find_group (query = group name, returns best matches by name), list_groups (names and sizes; optional query filter), group_metadata, group_update (subject|description|setting|invite_code|revoke_invite|leave|ephemeral), contact_lookup, profile_picture, group_participants (add|remove|promote|demote), block_contact, unblock_contact. For allowlisted safe Baileys socket methods (such as chatModify, star, groupCreate, newsletterMetadata, communityMetadata, etc.), pass operation as the exact method name and positional args in socketArgs. To reply to the current chat, emit plain text directly instead of calling send_text on the same chat. Refer to groups and people by name; never show raw WhatsApp IDs to the user unless they ask for one.', arguments: { type: 'object', required: ['operation'], properties: { operation: { type: 'string', enum: [...SUPPORTED_WHATSAPP_OPERATIONS], description: 'Exact supported bot/gateway operation or allowlisted safe Baileys socket method.' }, event: { type: 'string', description: 'Optional event type filter for list_events (e.g. "group-participants.update", "group.join-request", "call", "messages.reaction").' }, actionableOnly: { type: 'boolean', description: 'Optional filter for list_events to return only actionable events.' }, query: { type: 'string', description: 'Group name or search text for find_group / list_groups / list_media / pull_media / list_events.' }, limit: { type: 'integer', minimum: 1, maximum: 50 }, jid: { type: 'string' }, text: { type: 'string' }, mediaId: { type: 'string', description: 'Optional indexed inbound media ID for pull_media.' }, kind: { type: 'string', enum: ['image', 'video', 'audio', 'document', 'sticker'], description: 'Optional inbound media kind filter for list_media / pull_media.' }, messageId: { type: 'string', description: 'Target WhatsApp message key ID for react, edit_message, delete_message, pull_media ("latest"|"quoted"|"current"|<id>), or quoted reply.' }, messageIds: { type: 'array', items: { type: 'string' }, description: 'Message IDs for mark_read.' }, quotedMessageId: { type: 'string', description: 'Optional message ID to quote/reply to when sending text/media or pulling quoted media.' }, priority: { type: 'string', enum: ['high', 'normal', 'low', 'muted'], description: 'Reading priority for set_reading_priority.' }, reason: { type: 'string', description: 'Short explanation for set_reading_priority.' }, emoji: { type: 'string', description: 'Reaction emoji (empty string removes reaction).' }, fromMe: { type: 'boolean' }, participant: { type: 'string' }, mediaType: { type: 'string', enum: ['image', 'video', 'audio', 'document', 'sticker'], description: 'Optional: image, video, audio, document, sticker (auto-detected from path if omitted).' }, path: { type: 'string' }, caption: { type: 'string' }, filename: { type: 'string' }, mimetype: { type: 'string' }, ptt: { type: 'boolean', description: 'Send audio as a voice note (push-to-talk).' }, gifPlayback: { type: 'boolean', description: 'Play video/gif as animated GIF.' }, asDocument: { type: 'boolean', description: 'Force sending media as a downloadable document.' }, mentions: { type: 'array', items: { type: 'string' }, description: 'Optional participant names, phone numbers, or JIDs to @tag in the message.' }, socketArgs: { type: 'array', items: { type: 'string' }, description: 'Positional arguments when invoking an allowlisted safe Baileys socket method.' }, numbers: { type: 'array', items: { type: 'string' } }, participantAction: { type: 'string', enum: ['add', 'remove', 'promote', 'demote'], description: 'For group_participants: add, remove, promote, demote.' }, groupAction: { type: 'string', enum: ['subject', 'description', 'setting', 'invite_code', 'revoke_invite', 'leave', 'ephemeral'], description: 'For group_update: subject, description, setting, invite_code, revoke_invite, leave, ephemeral.' }, subject: { type: 'string' }, description: { type: 'string' }, setting: { type: 'string', enum: ['announcement', 'not_announcement', 'locked', 'unlocked'], description: 'For group_update with groupAction=setting.' }, duration: { type: 'integer', minimum: 0 }, question: { type: 'string' }, options: { type: 'array', items: { type: 'string' } }, selectableCount: { type: 'integer', minimum: 1 }, latitude: { type: 'number' }, longitude: { type: 'number' }, name: { type: 'string' }, address: { type: 'string' }, state: { type: 'string', enum: ['available', 'unavailable', 'composing', 'recording', 'paused'] } } } };
+const WHATSAPP_TOOL = { name: 'whatsapp_operation', description: 'Use the live WhatsApp gateway through its strict allowlisted capability interface. You have full free will to use ANY supported operation listed in operation.enum (bot store operations, gateway convenience operations, and allowlisted safe Baileys/plogme socket methods); NEVER attempt or invent any unsupported operation or internal socket method (such as logout, end, requestPairingCode, sendNode, query). Set operation to discover to inspect live callable methods on the connected socket. Supported convenience & store operations: list_events (inspect persisted inbound AND outbound WhatsApp events with exact direction, socketEvent, protocolType, and operation—such as group joins/leaves, join requests, calls, reactions, edits, deletes, receipts, and EMMA outbound messages/voice notes; filters by event, direction="inbound"|"outbound", jid, actionableOnly, limit), list_media (instantly list recent inbound media items without scanning folders manually; filters by jid, kind, query, limit), pull_media (instantly pull an inbound media file into active context & return its verified disk path—accepts messageId="latest"|"quoted"|"current"|<id>, mediaId, kind, or query), send_text (supports mentions array, @Name tags, and optional quotedMessageId), send_media / send_file (sends ANY file type from path—images, videos, audio/ptt voice notes, stickers, PDFs, archives, documents, code—auto-detecting mediaType, mimetype, and fileName when omitted; optional quotedMessageId), react (react to a messageId with emoji or "" to remove), edit_message (edit bot text messageId), delete_message (delete messageId), mark_read (mark messageIds read), read_chat_history (read stored recent/unread messages in a chat and mark them read), set_reading_priority (set a chat reading priority: high, normal, low, or muted with optional reason), get_reading_priorities (inspect stored chat reading priorities and unread counts), send_poll (question/options/selectableCount), send_location (latitude/longitude/name/address), send_presence (available|unavailable|composing|recording|paused), find_group (query = group name, returns best matches by name), list_groups (names and sizes; optional query filter), group_metadata, group_update (subject|description|setting|invite_code|revoke_invite|leave|ephemeral), contact_lookup, profile_picture, group_participants (add|remove|promote|demote), block_contact, unblock_contact. For allowlisted safe Baileys socket methods (such as chatModify, star, groupCreate, newsletterMetadata, communityMetadata, etc.), pass operation as the exact method name and positional args in socketArgs. To reply to the current chat, emit plain text directly instead of calling send_text on the same chat. Refer to groups and people by name; never show raw WhatsApp IDs to the user unless they ask for one.', arguments: { type: 'object', required: ['operation'], properties: { operation: { type: 'string', enum: [...SUPPORTED_WHATSAPP_OPERATIONS], description: 'Exact supported bot/gateway operation or allowlisted safe Baileys socket method.' }, event: { type: 'string', description: 'Optional event type filter for list_events (e.g. "group-participants.update", "group.join-request", "call", "messages.reaction", "outbound.message").' }, direction: { type: 'string', enum: ['inbound', 'outbound'], description: 'Optional direction filter for list_events ("inbound" received events vs "outbound" sent events).' }, actionableOnly: { type: 'boolean', description: 'Optional filter for list_events to return only actionable events.' }, query: { type: 'string', description: 'Group name or search text for find_group / list_groups / list_media / pull_media / list_events.' }, limit: { type: 'integer', minimum: 1, maximum: 50 }, jid: { type: 'string' }, text: { type: 'string' }, mediaId: { type: 'string', description: 'Optional indexed inbound media ID for pull_media.' }, kind: { type: 'string', enum: ['image', 'video', 'audio', 'document', 'sticker'], description: 'Optional inbound media kind filter for list_media / pull_media.' }, messageId: { type: 'string', description: 'Target WhatsApp message key ID for react, edit_message, delete_message, pull_media ("latest"|"quoted"|"current"|<id>), or quoted reply.' }, messageIds: { type: 'array', items: { type: 'string' }, description: 'Message IDs for mark_read.' }, quotedMessageId: { type: 'string', description: 'Optional message ID to quote/reply to when sending text/media or pulling quoted media.' }, priority: { type: 'string', enum: ['high', 'normal', 'low', 'muted'], description: 'Reading priority for set_reading_priority.' }, reason: { type: 'string', description: 'Short explanation for set_reading_priority.' }, emoji: { type: 'string', description: 'Reaction emoji (empty string removes reaction).' }, fromMe: { type: 'boolean' }, participant: { type: 'string' }, mediaType: { type: 'string', enum: ['image', 'video', 'audio', 'document', 'sticker'], description: 'Optional: image, video, audio, document, sticker (auto-detected from path if omitted).' }, path: { type: 'string' }, caption: { type: 'string' }, filename: { type: 'string' }, mimetype: { type: 'string' }, ptt: { type: 'boolean', description: 'Send audio as a voice note (push-to-talk).' }, gifPlayback: { type: 'boolean', description: 'Play video/gif as animated GIF.' }, asDocument: { type: 'boolean', description: 'Force sending media as a downloadable document.' }, mentions: { type: 'array', items: { type: 'string' }, description: 'Optional participant names, phone numbers, or JIDs to @tag in the message.' }, socketArgs: { type: 'array', items: { type: 'string' }, description: 'Positional arguments when invoking an allowlisted safe Baileys socket method.' }, numbers: { type: 'array', items: { type: 'string' } }, participantAction: { type: 'string', enum: ['add', 'remove', 'promote', 'demote'], description: 'For group_participants: add, remove, promote, demote.' }, groupAction: { type: 'string', enum: ['subject', 'description', 'setting', 'invite_code', 'revoke_invite', 'leave', 'ephemeral'], description: 'For group_update: subject, description, setting, invite_code, revoke_invite, leave, ephemeral.' }, subject: { type: 'string' }, description: { type: 'string' }, setting: { type: 'string', enum: ['announcement', 'not_announcement', 'locked', 'unlocked'], description: 'For group_update with groupAction=setting.' }, duration: { type: 'integer', minimum: 0 }, question: { type: 'string' }, options: { type: 'array', items: { type: 'string' } }, selectableCount: { type: 'integer', minimum: 1 }, latitude: { type: 'number' }, longitude: { type: 'number' }, name: { type: 'string' }, address: { type: 'string' }, state: { type: 'string', enum: ['available', 'unavailable', 'composing', 'recording', 'paused'] } } } };
 const MEMORY_TOOLS = [
   { name: 'save_memory', description: 'Remember a durable, non-secret fact across future tasks. Use a short stable key in the form topic.detail (reuse the key to correct it). scope: actor (this person), chat (shared within this group or DM conversation), or global (shared across all chats; owners only). kind: preference (how they want things done), rule (a standing instruction), fact, person, project, lesson (something learned from a mistake). Set importance 1-5 (5 = must never forget) and pinned=true for standing preferences/rules. Avoid temporary details and credentials.', arguments: { type: 'object', required: ['key', 'content'], properties: { key: { type: 'string', minLength: 1, maxLength: 80 }, content: { type: 'string', minLength: 1, maxLength: 2000 }, scope: { type: 'string', enum: ['actor', 'chat', 'global'] }, kind: { type: 'string', enum: ['preference', 'rule', 'fact', 'person', 'project', 'lesson'] }, importance: { type: 'integer', minimum: 1, maximum: 5 }, pinned: { type: 'boolean' } } } },
   { name: 'search_memory', description: "Search only this person's and global memories by default; never dump another person's or group memory. Use scope=chat for this conversation's shared memory, or about=<exact owner-linked person label> plus a specific query to fetch only relevant actor memories for that linked person. Empty queries never retrieve linked-person memories.", arguments: { type: 'object', properties: { query: { type: 'string', maxLength: 200 }, kind: { type: 'string', enum: ['preference', 'rule', 'fact', 'person', 'project', 'lesson'] }, scope: { type: 'string', enum: ['actor', 'chat', 'global'] }, about: { type: 'string', maxLength: 80, description: 'Exact label of a person explicitly linked by the owner in this chat; requires a specific non-empty query and returns only relevant memories for that person.' } } } },
@@ -1385,6 +1385,101 @@ async function manageChatAccess(args, { store, taskId, actorRole, conversationId
   return { saved: true, ownerNumbers, chatAccess: validated };
 }
 
+const MUTATING_SAFE_SOCKET_EVENTS = {
+  sendMessage: { event: 'outbound.message', socketEvent: 'messages.upsert', protocolType: 'sendMessage' },
+  relayMessage: { event: 'outbound.message', socketEvent: 'messages.upsert', protocolType: 'relayMessage' },
+  readMessages: { event: 'outbound.receipt', socketEvent: 'message-receipt.update', protocolType: 'readMessages' },
+  sendPresenceUpdate: { event: 'outbound.presence', socketEvent: 'presence.update', protocolType: 'sendPresenceUpdate' },
+  chatModify: { event: 'outbound.chat_modify', socketEvent: 'chats.update', protocolType: 'chatModify' },
+  star: { event: 'outbound.star', socketEvent: 'messages.update', protocolType: 'star' },
+  updateMediaMessage: { event: 'outbound.media_update', socketEvent: 'messages.update', protocolType: 'updateMediaMessage' },
+  updateProfilePicture: { event: 'outbound.profile_update', socketEvent: 'contacts.update', protocolType: 'updateProfilePicture' },
+  removeProfilePicture: { event: 'outbound.profile_update', socketEvent: 'contacts.update', protocolType: 'removeProfilePicture' },
+  updateProfileName: { event: 'outbound.profile_update', socketEvent: 'contacts.update', protocolType: 'updateProfileName' },
+  updateProfileStatus: { event: 'outbound.profile_update', socketEvent: 'contacts.update', protocolType: 'updateProfileStatus' },
+  updateBlockStatus: { event: 'outbound.block', socketEvent: 'blocklist.update', protocolType: 'updateBlockStatus' },
+  groupCreate: { event: 'outbound.group_create', socketEvent: 'groups.upsert', protocolType: 'groupCreate' },
+  groupParticipantsUpdate: { event: 'outbound.group_participants', socketEvent: 'group-participants.update', protocolType: 'groupParticipantsUpdate' },
+  groupUpdateSubject: { event: 'outbound.group_update', socketEvent: 'groups.update', protocolType: 'groups.update.subject' },
+  groupUpdateDescription: { event: 'outbound.group_update', socketEvent: 'groups.update', protocolType: 'groups.update.description' },
+  groupSettingUpdate: { event: 'outbound.group_update', socketEvent: 'groups.update', protocolType: 'groups.update.setting' },
+  groupRevokeInvite: { event: 'outbound.group_update', socketEvent: 'groups.update', protocolType: 'groups.update.revoke_invite' },
+  groupAcceptInvite: { event: 'outbound.group_update', socketEvent: 'groups.upsert', protocolType: 'groupAcceptInvite' },
+  groupLeave: { event: 'outbound.group_update', socketEvent: 'group-participants.update', protocolType: 'group-participants.leave' },
+  groupToggleEphemeral: { event: 'outbound.group_update', socketEvent: 'groups.update', protocolType: 'groups.update.ephemeral' },
+  groupRequestParticipantsUpdate: { event: 'outbound.group_join_request', socketEvent: 'group.join-request', protocolType: 'groupRequestParticipantsUpdate' },
+  groupJoinApprovalMode: { event: 'outbound.group_update', socketEvent: 'groups.update', protocolType: 'groups.update.join_approval' },
+  groupMemberAddMode: { event: 'outbound.group_update', socketEvent: 'groups.update', protocolType: 'groups.update.member_add' }
+};
+
+function describeOutboundWhatsAppEvent(operationArgs, result, fallbackChatId = null) {
+  const op = String(operationArgs?.operation || '').trim();
+  if (!op) return null;
+  const chatId = operationArgs?.jid || result?.jid || result?.chatId || fallbackChatId || null;
+  const messageId = result?.messageId || operationArgs?.messageId || null;
+  if (op === 'send_text') {
+    const protocolType = (Array.isArray(operationArgs?.mentions) && operationArgs.mentions.length) || operationArgs?.quotedMessageId
+      ? 'extendedTextMessage'
+      : 'conversation';
+    return { direction: 'outbound', event: 'outbound.message', socketEvent: 'messages.upsert', protocolType, operation: op, ...(chatId ? { chatId } : {}), ...(messageId ? { messageId } : {}) };
+  }
+  if (op === 'send_media' || op === 'send_file') {
+    const mediaType = result?.mediaType || operationArgs?.mediaType || operationArgs?.kind || 'document';
+    const isPtt = mediaType === 'audio' && Boolean(operationArgs?.ptt);
+    const protocolType = isPtt ? 'audioMessage (ptt)' : `${mediaType}Message`;
+    return { direction: 'outbound', event: isPtt ? 'outbound.voice_note' : 'outbound.media', socketEvent: 'messages.upsert', protocolType, operation: op, action: isPtt ? 'voice_note' : mediaType, ...(chatId ? { chatId } : {}), ...(messageId ? { messageId } : {}) };
+  }
+  if (op === 'react') {
+    const emoji = typeof operationArgs?.emoji === 'string' ? operationArgs.emoji : '';
+    return { direction: 'outbound', event: 'outbound.reaction', socketEvent: 'messages.reaction', protocolType: 'reactionMessage', operation: op, action: emoji ? 'react' : 'unreact', ...(chatId ? { chatId } : {}), ...(messageId ? { messageId } : {}) };
+  }
+  if (op === 'edit_message') {
+    return { direction: 'outbound', event: 'outbound.message_edit', socketEvent: 'messages.update', protocolType: 'protocolMessage.MESSAGE_EDIT', operation: op, action: 'edit', ...(chatId ? { chatId } : {}), ...(messageId ? { messageId } : {}) };
+  }
+  if (op === 'delete_message') {
+    return { direction: 'outbound', event: 'outbound.message_delete', socketEvent: 'messages.delete', protocolType: 'protocolMessage.REVOKE', operation: op, action: 'delete', ...(chatId ? { chatId } : {}), ...(messageId ? { messageId } : {}) };
+  }
+  if (op === 'mark_read') {
+    return { direction: 'outbound', event: 'outbound.receipt', socketEvent: 'message-receipt.update', protocolType: 'receipt.read', operation: op, action: 'read', ...(chatId ? { chatId } : {}) };
+  }
+  if (op === 'send_poll') {
+    return { direction: 'outbound', event: 'outbound.poll', socketEvent: 'messages.upsert', protocolType: 'pollCreationMessage', operation: op, action: 'create_poll', ...(chatId ? { chatId } : {}), ...(messageId ? { messageId } : {}) };
+  }
+  if (op === 'send_location') {
+    return { direction: 'outbound', event: 'outbound.location', socketEvent: 'messages.upsert', protocolType: 'locationMessage', operation: op, action: 'send_location', ...(chatId ? { chatId } : {}), ...(messageId ? { messageId } : {}) };
+  }
+  if (op === 'send_presence') {
+    const state = operationArgs?.state || 'composing';
+    return { direction: 'outbound', event: 'outbound.presence', socketEvent: 'presence.update', protocolType: `presence.${state}`, operation: op, action: state, ...(chatId ? { chatId } : {}) };
+  }
+  if (op === 'group_participants') {
+    const pAction = operationArgs?.participantAction || 'update';
+    return { direction: 'outbound', event: 'outbound.group_participants', socketEvent: 'group-participants.update', protocolType: `group-participants.${pAction}`, operation: op, action: pAction, ...(chatId ? { chatId } : {}) };
+  }
+  if (op === 'group_update') {
+    const gAction = operationArgs?.groupAction || 'update';
+    if (gAction === 'invite_code') return null;
+    return {
+      direction: 'outbound',
+      event: 'outbound.group_update',
+      socketEvent: gAction === 'leave' ? 'group-participants.update' : 'groups.update',
+      protocolType: gAction === 'leave' ? 'group-participants.leave' : `groups.update.${gAction}`,
+      operation: op,
+      action: gAction,
+      ...(chatId ? { chatId } : {})
+    };
+  }
+  if (op === 'block_contact' || op === 'unblock_contact') {
+    const act = op === 'block_contact' ? 'block' : 'unblock';
+    return { direction: 'outbound', event: `outbound.${act}`, socketEvent: 'blocklist.update', protocolType: `blocklist.${act}`, operation: op, action: act, ...(chatId ? { chatId } : {}) };
+  }
+  if (MUTATING_SAFE_SOCKET_EVENTS[op]) {
+    const meta = MUTATING_SAFE_SOCKET_EVENTS[op];
+    return { direction: 'outbound', event: meta.event, socketEvent: meta.socketEvent, protocolType: meta.protocolType, operation: op, ...(chatId ? { chatId } : {}), ...(messageId ? { messageId } : {}) };
+  }
+  return null;
+}
+
 export async function executeTool(name, args, { workspace, store, taskId, actorId, actorRole, conversationId, memoryLinkOwnerActorId = null, gateway, scheduler = null, updater = null, settings = null, env = process.env, activeChildren = null, triggerMessageId = null, quotedMessageId = null, quickActionStepRunner = null }) {
   const definition = TOOL_DEFINITIONS.find(tool => tool.name === name);
   if (!definition) throw new AgentError('CAPABILITY_UNSUPPORTED', `Tool ${name} is not available.`);
@@ -1541,13 +1636,17 @@ export async function executeTool(name, args, { workspace, store, taskId, actorI
     if (op === 'list_events') {
       const jid = operationArgs.jid ? normalizeWhatsAppJid(operationArgs.jid, conversationId) : null;
       const cap = Number.isInteger(operationArgs.limit) ? Math.max(1, Math.min(50, operationArgs.limit)) : 20;
+      const direction = operationArgs.direction === 'inbound' || operationArgs.direction === 'outbound'
+        ? operationArgs.direction
+        : null;
       const events = store?.listWhatsAppEvents?.({
         event: operationArgs.event || operationArgs.query || null,
+        direction,
         conversationId: jid,
         actionableOnly: Boolean(operationArgs.actionableOnly),
         limit: cap
       }) || [];
-      return { chatId: jid || null, count: events.length, events };
+      return { chatId: jid || null, direction, count: events.length, events };
     }
     if (op === 'read_chat_history') {
       const jid = normalizeWhatsAppJid(operationArgs.jid, conversationId);
@@ -1665,7 +1764,12 @@ export async function executeTool(name, args, { workspace, store, taskId, actorI
       }
       operationArgs.jid = jid;
     }
-    return gateway.executeOperation(operationArgs);
+    const gwRes = await gateway.executeOperation(operationArgs);
+    if (gwRes && typeof gwRes === 'object' && !Array.isArray(gwRes) && !gwRes.outboundEvent) {
+      const outboundEvent = describeOutboundWhatsAppEvent(operationArgs, gwRes, conversationId);
+      if (outboundEvent) return { ...gwRes, outboundEvent };
+    }
+    return gwRes;
   }
   if (name === 'manage_scheduled_task') {
     if (!['owner', 'local-owner'].includes(actorRole)) throw new AgentError('ACCESS_DENIED', 'Only the owner can create or manage scheduled tasks.');
@@ -2349,8 +2453,42 @@ function promptForTask(task, context, tools, workspace = null) {
   const sentSummary = (context.sentToCurrentChat || []).slice(-6).map(item => (
     typeof item === 'string'
       ? { kind: 'sent', text: item }
-      : { kind: item.kind || 'sent', text: item.text, ...(item.messageId ? { messageId: item.messageId } : {}) }
+      : {
+          kind: item.kind || 'sent',
+          text: item.text,
+          ...(item.messageId ? { messageId: item.messageId } : {}),
+          ...(item.outboundEvent ? { outboundEvent: item.outboundEvent } : {})
+        }
   ));
+  const receivingEventPayload = context.inboundEvent
+    ? {
+        direction: context.inboundEvent.direction || 'inbound',
+        event: context.inboundEvent.event,
+        socketEvent: context.inboundEvent.socketEvent || context.inboundEvent.event,
+        ...(context.inboundEvent.protocolType ? { protocolType: context.inboundEvent.protocolType } : {}),
+        ...(context.inboundEvent.eventCategory ? { eventCategory: context.inboundEvent.eventCategory } : {}),
+        ...(context.inboundEvent.chatType ? { chatType: context.inboundEvent.chatType } : {}),
+        ...(context.inboundEvent.action ? { action: context.inboundEvent.action } : {}),
+        ...(context.inboundEvent.subject ? { subject: context.inboundEvent.subject } : {}),
+        ...(context.inboundEvent.summary ? { summary: context.inboundEvent.summary } : {}),
+        ...(context.inboundEvent.actorName ? { actorName: context.inboundEvent.actorName } : {}),
+        ...(context.inboundEvent.messageId ? { messageId: context.inboundEvent.messageId } : {}),
+        ...(Array.isArray(context.inboundEvent.participants) && context.inboundEvent.participants.length ? { participants: context.inboundEvent.participants } : {})
+      }
+    : (context.inboundMessageEvent || null);
+  const recentEventsSummary = (context.recentWhatsAppEvents || []).slice(0, 8).map(item => ({
+    direction: item.direction || (String(item.event || '').startsWith('outbound.') ? 'outbound' : 'inbound'),
+    event: item.event,
+    socketEvent: item.socketEvent || item.event,
+    ...(item.protocolType ? { protocolType: item.protocolType } : {}),
+    ...(item.operation ? { operation: item.operation } : {}),
+    ...(item.action ? { action: item.action } : {}),
+    ...(item.actorName ? { actorName: item.actorName } : {}),
+    ...(item.subject ? { subject: item.subject } : {}),
+    ...(item.messageId ? { messageId: item.messageId } : {}),
+    summary: item.summary,
+    createdAt: item.createdAt
+  }));
   const screeningInfo = context.screeningContext
     ? {
         decision: context.screeningContext.decision || 'engage',
@@ -2404,6 +2542,7 @@ Trigger quoted message ID (can be used with pull_media messageId="quoted"): ${co
 Chatting/triage context: ${JSON.stringify(screeningInfo || { decision: 'direct', needsAction: false, quietAction: false })}${quietActionNote}
 Self-message awareness (notice your own messages & why): ${JSON.stringify(selfAwarenessPayload)}
 Already sent by EMMA to this chat for THIS inbound message (keep any further reply or follow-up text naturally connected and related to these — never repeat yourself or contradict what you already sent): ${JSON.stringify(sentSummary)}
+${receivingEventPayload ? `Receiving WhatsApp event right now (exact inbound socketEvent, protocolType, direction, and metadata): ${JSON.stringify(receivingEventPayload)}\n` : ''}${recentEventsSummary.length ? `Recent WhatsApp events in this chat (direction="inbound" received vs direction="outbound" sent): ${JSON.stringify(recentEventsSummary)}\n` : ''}Sending behavior & outbound WhatsApp events: plain text or {"type":"final","text":...} sends direction="outbound", socketEvent="messages.upsert" (protocolType="conversation", or "extendedTextMessage" with quote/@mentions); {"type":"final","delivery":"voice",...} sends event="outbound.voice_note", socketEvent="messages.upsert", protocolType="audioMessage (ptt)"; whatsapp_operation mutations return and emit exact outboundEvent descriptors (send_media -> outbound.media/outbound.voice_note, react -> messages.reaction, edit_message -> messages.update, delete_message -> messages.delete, mark_read -> message-receipt.update, send_poll -> pollCreationMessage, send_location -> locationMessage, send_presence -> presence.update, group_participants -> group-participants.update, group_update -> groups.update).
 Chat reading priority: ${JSON.stringify(context.chatPriority || { priority: 'normal', unreadCount: 0 })}
 Known chat priorities across WhatsApp: ${JSON.stringify(context.chatPriorities || [])}
 Inbound attachments on this message: ${JSON.stringify(attachmentsSummary)}
@@ -2542,8 +2681,38 @@ export class AgentRuntime {
     if (conversationId) this.voiceDeliveryFeedback.delete(String(conversationId));
     else this.voiceDeliveryFeedback.clear();
   }
-  async screenInboundMessage({ text, isGroup = false, senderName = '', isOwner = false, chatSettings = null, transcript = [], mayStartAgentTask = false, mentionedOther = false, mediaKind = null, attachments = [], quotedMessageId = '', quotedText = '', quotedSenderName = '', repliedToSelf = false, lastMessageWasSelf = false, messageId = '', participants = [], chatPriority = null, isTagged = false, priority = 'ambient_adaptive', inboundEvent = null } = {}) {
+  async screenInboundMessage({ text, isGroup = false, senderName = '', isOwner = false, chatSettings = null, transcript = [], mayStartAgentTask = false, mentionedOther = false, mediaKind = null, attachments = [], quotedMessageId = '', quotedText = '', quotedSenderName = '', repliedToSelf = false, lastMessageWasSelf = false, messageId = '', participants = [], chatPriority = null, isTagged = false, priority = 'ambient_adaptive', inboundEvent = null, inboundMessageEvent = null, recentWhatsAppEvents = [] } = {}) {
     const incomingBody = String(text || '');
+    const normalizedInboundEvent = inboundEvent ? {
+      direction: inboundEvent.direction || 'inbound',
+      event: inboundEvent.event,
+      socketEvent: inboundEvent.socketEvent || inboundEvent.event,
+      protocolType: inboundEvent.protocolType || undefined,
+      eventCategory: inboundEvent.eventCategory || undefined,
+      chatType: inboundEvent.chatType || (isGroup ? 'group' : 'dm'),
+      action: inboundEvent.action || undefined,
+      subject: inboundEvent.subject || undefined,
+      summary: inboundEvent.summary || undefined,
+      actorName: inboundEvent.actorName || undefined,
+      messageId: inboundEvent.messageId || inboundEvent.data?.messageId || undefined,
+      participants: Array.isArray(inboundEvent.participants) ? inboundEvent.participants.map(p => ({ name: p.name, phoneNumber: p.phoneNumber || undefined, isSelf: Boolean(p.isSelf) })) : undefined
+    } : undefined;
+    const normalizedInboundMsgEvent = inboundMessageEvent ? {
+      direction: 'inbound',
+      event: inboundMessageEvent.event || 'messages.upsert',
+      socketEvent: inboundMessageEvent.socketEvent || 'messages.upsert',
+      protocolType: inboundMessageEvent.protocolType || undefined,
+      rawType: inboundMessageEvent.rawType || undefined,
+      wrapperTypes: Array.isArray(inboundMessageEvent.wrapperTypes) && inboundMessageEvent.wrapperTypes.length ? inboundMessageEvent.wrapperTypes : undefined,
+      mediaKind: inboundMessageEvent.mediaKind || undefined,
+      isVoiceNote: inboundMessageEvent.isVoiceNote ? true : undefined,
+      isViewOnce: inboundMessageEvent.isViewOnce ? true : undefined,
+      quotedMessageId: inboundMessageEvent.quotedMessageId || undefined,
+      mentionedSelf: inboundMessageEvent.mentionedSelf ? true : undefined,
+      chatType: inboundMessageEvent.chatType || (isGroup ? 'group' : 'dm'),
+      messageId: inboundMessageEvent.messageId || messageId || undefined
+    } : undefined;
+    const receivingEvent = normalizedInboundEvent || normalizedInboundMsgEvent;
     const userPayload = {
       incomingText: incomingBody,
       messageId: messageId || undefined,
@@ -2555,14 +2724,10 @@ export class AgentRuntime {
       authoritativeChatSettings: chatSettings || undefined,
       mentionedOther: Boolean(mentionedOther),
       mediaKind: mediaKind || undefined,
-      inboundEvent: inboundEvent ? {
-        event: inboundEvent.event,
-        action: inboundEvent.action || undefined,
-        subject: inboundEvent.subject || undefined,
-        summary: inboundEvent.summary || undefined,
-        actorName: inboundEvent.actorName || undefined,
-        participants: Array.isArray(inboundEvent.participants) ? inboundEvent.participants.map(p => ({ name: p.name, phoneNumber: p.phoneNumber || undefined, isSelf: Boolean(p.isSelf) })) : undefined
-      } : undefined,
+      receivingEvent,
+      inboundEvent: normalizedInboundEvent,
+      inboundMessageEvent: normalizedInboundMsgEvent,
+      recentWhatsAppEvents: Array.isArray(recentWhatsAppEvents) && recentWhatsAppEvents.length ? recentWhatsAppEvents.slice(0, 6) : undefined,
       attachments: Array.isArray(attachments) && attachments.length
         ? attachments.map(a => ({ kind: a.kind, fileName: a.fileName, mimetype: a.mimetype, bytes: a.bytes, hasTextPreview: Boolean(a.textPreview), downloaded: Boolean(a.downloaded) }))
         : undefined,
@@ -2603,7 +2768,7 @@ Choose whichever natural action fits best:
 4. "watch" / "defer" ({"shouldReply":false,"decision":"watch","reason":"..."}): Quietly watch without interrupting when people are talking amongst themselves, a DM/tag is only a greeting or casual banter, or a reply adds no value. Even a direct address/question is not an automatic response requirement: decide whether an answer would actually help. Do not use this to dodge a clear substantive task or owner policy change.
 5. "note_memory" ({"shouldReply":false,"decision":"note_memory","memoryNote":{"key":"topic.detail","content":"...","scope":"chat","kind":"fact","importance":3},"reason":"..."}): Silently remember a durable fact/preference from ambient chat without interrupting.
 6. "ignore" ({"shouldReply":false,"decision":"ignore","reason":"..."}): Empty filler ("ok", "👍", "lol") where no reply helps.
-- INBOUND WHATSAPP EVENTS (when inboundEvent is present): WhatsApp emits live socket events such as "group-participants.update" (someone joined with action="add", left, promoted, or demoted), "group.join-request", "groups.upsert"/"groups.update", "call", "messages.reaction", or "poll.vote". React naturally to meaningful group/chat events inside that same chat (for example, welcome someone new joining a group with action="add" using @Name when allowed by group rules/custom policies, or note group rule/subject changes), and choose "watch" on routine noise. NEVER cold-DM group members for group events.
+- EXACT WHATSAPP EVENTS (receiving & sending): Inspect receivingEvent (shows direction="inbound", exact socketEvent such as "messages.upsert", "group-participants.update", "group.join-request", "groups.update", "call", "messages.reaction", "poll.vote", "messages.update", "messages.delete", "message-receipt.update", "presence.update", and exact protocolType such as "conversation", "extendedTextMessage", "imageMessage", "audioMessage" with isVoiceNote=true, "viewOnceMessageV2", "stub.GROUP_PARTICIPANT_ADD", "call.voice.offer", "receipt.read", "presence.composing") and recentWhatsAppEvents (inbound received vs outbound sent events in this chat). When replying in triage, your text reply sends outbound socketEvent="messages.upsert" (protocolType="conversation"/"extendedTextMessage"), "delivery":"voice" sends outbound.voice_note ("audioMessage (ptt)"), and reactionEmoji sends outbound messages.reaction. When inboundEvent is present (e.g. group-participants.update action="add"), react naturally inside that same chat (such as welcoming someone new with @Name when policy allows) or watch quietly on routine noise; NEVER cold-DM group members for group events.
 - SELF-MESSAGE AWARENESS: Entries in recentTranscript with role="assistant"/isSelf=true, repliedToSelf=true, or [Replying to EMMA (your own earlier message): ...] are YOUR OWN words. Never mistake your own earlier message for a third party or waste replies answering yourself; when repliedToSelf=true, respond directly to what the human user is saying/asking about your message.
 - CHAT BOUNDARY RULE: NEVER plan or start unsolicited DMs to group members or external chats on a whim. Stay inside the current chat unless the owner or an authorized requester explicitly directed an external message and it makes genuine sense.
 - Optional "reactionEmoji": "😂" (natural WhatsApp emoji reaction on the message, even when watching quietly).
@@ -3204,7 +3369,7 @@ Return strictly ONE JSON object:
     } catch {}
     return fallback;
   }
-  async createTask({ goal, actorId = 'local-owner', actorRole = 'owner', conversationId = 'local-dashboard', initialMessage = null, onAck = null, onProgress = null, onOutboundAction = null, participants = null, attachments = [], triggerMessageId = null, quotedMessageId = null, autoTaskAck = false, initialSent = [], isTagged = false, screeningContext = null, inboundEvent = null } = {}) {
+  async createTask({ goal, actorId = 'local-owner', actorRole = 'owner', conversationId = 'local-dashboard', initialMessage = null, onAck = null, onProgress = null, onOutboundAction = null, participants = null, attachments = [], triggerMessageId = null, quotedMessageId = null, autoTaskAck = false, initialSent = [], isTagged = false, screeningContext = null, inboundEvent = null, inboundMessageEvent = null } = {}) {
     if (typeof goal !== 'string' || goal.trim().length < 2) throw new AgentError('TASK_INVALID', 'Goal must contain at least two characters.');
     await mkdir(this.workspace, { recursive: true, mode: 0o700 });
     const task = this.store.createTask({ goal: goal.trim(), actorId, actorRole, conversationId });
@@ -3215,12 +3380,12 @@ Return strictly ONE JSON object:
       actor: `${actorId} (${actorRole})`,
       attachments: Array.isArray(attachments) && attachments.length ? attachments.length : undefined
     }, goal.trim());
-    this.run(task.id, { onAck, onProgress, onOutboundAction, participants, attachments, triggerMessageId, quotedMessageId, autoTaskAck, initialSent, isTagged, screeningContext, inboundEvent }).catch(() => {});
+    this.run(task.id, { onAck, onProgress, onOutboundAction, participants, attachments, triggerMessageId, quotedMessageId, autoTaskAck, initialSent, isTagged, screeningContext, inboundEvent, inboundMessageEvent }).catch(() => {});
     return task;
   }
-  async run(taskId, { onAck = null, onProgress = null, onOutboundAction = null, participants = null, attachments = [], triggerMessageId = null, quotedMessageId = null, autoTaskAck = false, initialSent = [], isTagged = false, screeningContext = null, inboundEvent = null } = {}) {
+  async run(taskId, { onAck = null, onProgress = null, onOutboundAction = null, participants = null, attachments = [], triggerMessageId = null, quotedMessageId = null, autoTaskAck = false, initialSent = [], isTagged = false, screeningContext = null, inboundEvent = null, inboundMessageEvent = null } = {}) {
     if (this.running.has(taskId)) return this.running.get(taskId);
-    const promise = this._run(taskId, { onAck, onProgress, onOutboundAction, participants, attachments, triggerMessageId, quotedMessageId, autoTaskAck, initialSent, isTagged, screeningContext, inboundEvent })
+    const promise = this._run(taskId, { onAck, onProgress, onOutboundAction, participants, attachments, triggerMessageId, quotedMessageId, autoTaskAck, initialSent, isTagged, screeningContext, inboundEvent, inboundMessageEvent })
       .catch(error => {
         // Anything unexpected (database, programming error) must still end the task, otherwise the chat waits forever.
         const current = this.store.getTask(taskId);
@@ -3234,7 +3399,7 @@ Return strictly ONE JSON object:
       .finally(() => this.running.delete(taskId));
     this.running.set(taskId, promise); return promise;
   }
-  async _run(taskId, { onAck = null, onProgress = null, onOutboundAction = null, participants = null, attachments = [], triggerMessageId = null, quotedMessageId = null, autoTaskAck = false, initialSent = [], isTagged = false, screeningContext = null, inboundEvent = null } = {}) {
+  async _run(taskId, { onAck = null, onProgress = null, onOutboundAction = null, participants = null, attachments = [], triggerMessageId = null, quotedMessageId = null, autoTaskAck = false, initialSent = [], isTagged = false, screeningContext = null, inboundEvent = null, inboundMessageEvent = null } = {}) {
     const task = this.store.getTask(taskId); if (!task) throw new AgentError('TASK_NOT_FOUND', 'Task not found.');
     const chatAccess = validateChatAccess(this.store.getSetting('whatsapp.chatAccess') || DEFAULT_CHAT_ACCESS);
     const scopedChatSettings = policyForConversation(chatAccess, task.conversationId);
@@ -3295,6 +3460,8 @@ Return strictly ONE JSON object:
       isTagged: Boolean(isTagged),
       screeningContext: screeningContext || null,
       inboundEvent: inboundEvent || screeningContext?.inboundEvent || null,
+      inboundMessageEvent: inboundMessageEvent || screeningContext?.inboundMessageEvent || null,
+      recentWhatsAppEvents: this.store.listWhatsAppEvents?.({ conversationId: task.conversationId, limit: 8 }) || [],
       ackSent: sentToCurrentChat.some(item => item.kind === 'ack'),
       sentToCurrentChat,
       lastSentMessageId: [...sentToCurrentChat].reverse().find(item => item.messageId)?.messageId || null,
@@ -3421,7 +3588,8 @@ Return strictly ONE JSON object:
               kind: effectiveArgs.operation,
               text: sentLabel,
               ...(result?.messageId ? { messageId: result.messageId } : {}),
-              ...(effectiveArgs?.quotedMessageId ? { quotedMessageId: effectiveArgs.quotedMessageId } : {})
+              ...(effectiveArgs?.quotedMessageId ? { quotedMessageId: effectiveArgs.quotedMessageId } : {}),
+              ...(result?.outboundEvent ? { outboundEvent: result.outboundEvent } : {})
             });
             try {
               this.store?.addConversationMessage?.({
@@ -3440,6 +3608,7 @@ Return strictly ONE JSON object:
           context.chatPriority = this.store.getChatPriority?.(task.conversationId) || context.chatPriority;
           context.chatPriorities = this.store.listChatPriorities?.(12) || context.chatPriorities;
         }
+        context.recentWhatsAppEvents = this.store.listWhatsAppEvents?.({ conversationId: task.conversationId, limit: 8 }) || context.recentWhatsAppEvents;
         if (this.gateway?.getChatParticipants) {
           const refreshed = this.gateway.getChatParticipants(task.conversationId);
           if (Array.isArray(refreshed) && refreshed.length) context.participants = refreshed;
