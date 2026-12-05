@@ -130,6 +130,19 @@ test('final proposal keeps speech-only text/emotion separate and outbound text s
   assert.doesNotMatch(guarded.text, /happy|emotion|sad/i);
 });
 
+test('outbound guard removes standalone roleplay action lines without deleting the actual reply', () => {
+  const guarded = guardOutboundText(`@FEX *snorts, rolling eyes with a grin*
+
+**I know what GOAT means, you menace.**
+
+*waves hand dismissively*
+
+Greatest Of All Time.`);
+  assert.equal(guarded.ok, true);
+  assert.equal(guarded.text, '@FEX\n**I know what GOAT means, you menace.**\nGreatest Of All Time.');
+  assert.doesNotMatch(guarded.text, /snorts|rolling eyes|waves hand/i);
+});
+
 test('NVIDIA NIM clears OpenAI alloy default, auto-detects NVCF URLs, polls 202 Accepted, and surfaces HTTP/network error details', async () => {
   const defaulted = validateSettings({ ...DEFAULT_SETTINGS, ttsProvider: 'nvidia-nim', ttsEndpoint: 'https://abc.invocation.api.nvcf.nvidia.com/v1/audio/synthesize' });
   assert.equal(defaulted.ttsVoice, '');

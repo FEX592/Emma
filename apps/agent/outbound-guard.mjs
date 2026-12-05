@@ -547,7 +547,11 @@ export function detectLeakedInternalOutput(text) {
 }
 
 export function guardOutboundText(rawText) {
-  const stripped = stripPrivateReasoning(rawText).replace(SPEECH_STYLE_MARKERS_RE, '').replace(/[ \t]{2,}/g, ' ').trim();
+  const actionCue = /\b(?:snorts?|snickers?|scoffs?|sighs?|chuckles?|giggles?|winks?|waves?|shrugs?|leans?|smirks?|grins?|grumbles?|gasps?|roll(?:s|ed|ing)?\s+eyes?|tap(?:s|ped|ping)?\s+(?:my\s+)?chin|flip(?:s|ped|ping)?\s+(?:my\s+)?hair)\b/i;
+  const withoutStageDirections = String(rawText || '').split('\n').map(line => line
+    .replace(/(?:\*[^*\r\n]{1,240}\*|\([^()\r\n]{1,240}\)|\[[^\][\r\n]{1,240}\])/g, cue => actionCue.test(cue) ? '' : cue)
+    .trim()).filter(line => line).join('\n');
+  const stripped = stripPrivateReasoning(withoutStageDirections).replace(SPEECH_STYLE_MARKERS_RE, '').replace(/[ \t]{2,}/g, ' ').trim();
   if (!stripped) return { ok: false, text: '', reason: 'empty_after_strip' };
   const leak = detectLeakedInternalOutput(stripped);
   if (leak.leaked) {
