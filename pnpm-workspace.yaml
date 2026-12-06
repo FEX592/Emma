@@ -1,0 +1,3 @@
+allowBuilds:
+  plogme: true
+  protobufjs: true
