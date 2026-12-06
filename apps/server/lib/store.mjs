@@ -261,8 +261,25 @@ export class Store {
         started_at TEXT NOT NULL,
         finished_at TEXT,
         duration_ms INTEGER,
-        error_code TEXT
+        error_code TEXT,
+        failure_step TEXT,
+        repair_suggestion TEXT
       );
+      CREATE TABLE IF NOT EXISTS workflow_candidates (
+        id TEXT PRIMARY KEY,
+        task_id TEXT NOT NULL UNIQUE REFERENCES tasks(id) ON DELETE CASCADE,
+        actor_id TEXT NOT NULL,
+        conversation_id TEXT,
+        goal TEXT NOT NULL,
+        workflow_json TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'pending',
+        failure_count INTEGER NOT NULL DEFAULT 0,
+        last_error_code TEXT,
+        repair_suggestion TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS workflow_candidates_status_updated ON workflow_candidates(status, updated_at DESC);
       CREATE INDEX IF NOT EXISTS quick_action_runs_status_started ON quick_action_runs(status, started_at);
       CREATE TABLE IF NOT EXISTS whatsapp_events (
         id TEXT PRIMARY KEY,
@@ -297,6 +314,10 @@ export class Store {
       CREATE INDEX IF NOT EXISTS whatsapp_events_conv_created ON whatsapp_events(conversation_id, created_at DESC);
       CREATE INDEX IF NOT EXISTS whatsapp_events_type_created ON whatsapp_events(event_type, created_at DESC);
     `);
+    this.ensureColumns('quick_action_runs', {
+      failure_step: 'TEXT',
+      repair_suggestion: 'TEXT'
+    });
     this.ensureColumns('whatsapp_events', {
       direction: "TEXT NOT NULL DEFAULT 'inbound'",
       socket_event: 'TEXT',
@@ -445,6 +466,40 @@ export class Store {
   listTaskMessages(taskId) { return this.db.prepare(`SELECT role,content,created_at AS createdAt FROM task_messages WHERE task_id=? ORDER BY created_at ASC LIMIT 100`).all(taskId); }
   addTaskTrace({ taskId, stepId = null, event, details = {} }) { this.db.prepare(`INSERT INTO task_traces(id,task_id,step_id,event,details_json,created_at) VALUES(?,?,?,?,?,?)`).run(crypto.randomUUID(), taskId, stepId, event, JSON.stringify(Object.fromEntries(Object.entries(details).map(([k, v]) => [redact(k), redact(v)]))), new Date().toISOString()); }
   listTaskTraces(taskId) { return this.db.prepare(`SELECT id,step_id AS stepId,event,details_json AS detailsJson,created_at AS createdAt FROM task_traces WHERE task_id=? ORDER BY created_at ASC LIMIT 200`).all(taskId).map(row => ({ ...row, details: JSON.parse(row.detailsJson), detailsJson: undefined })); }
+
+  recordWorkflowCandidate({ taskId, actorId, conversationId = null, goal, workflow, status = 'pending' }) {
+    if (!taskId || !actorId || !goal || !workflow || typeof workflow !== 'object') return null;
+    const now = new Date().toISOString();
+    this.db.prepare(`INSERT INTO workflow_candidates(id,task_id,actor_id,conversation_id,goal,workflow_json,status,created_at,updated_at)
+      VALUES(?,?,?,?,?,?,?,?,?)
+      ON CONFLICT(task_id) DO UPDATE SET actor_id=excluded.actor_id,conversation_id=excluded.conversation_id,goal=excluded.goal,workflow_json=excluded.workflow_json,status=excluded.status,updated_at=excluded.updated_at`)
+      // Candidates are pending owner-review artifacts: retain exact paths so the
+      // successful process can be inspected and repaired before promotion. They
+      // are never executable until an owner explicitly promotes/parameterizes it.
+      .run(crypto.randomUUID(), String(taskId), String(actorId).slice(0, 160), conversationId, redact(goal), JSON.stringify(workflow), status, now, now);
+    return this.getWorkflowCandidate(taskId);
+  }
+
+  getWorkflowCandidate(taskId) {
+    const row = this.db.prepare(`SELECT id,task_id AS taskId,actor_id AS actorId,conversation_id AS conversationId,goal,workflow_json AS workflowJson,status,failure_count AS failureCount,last_error_code AS lastErrorCode,repair_suggestion AS repairSuggestion,created_at AS createdAt,updated_at AS updatedAt FROM workflow_candidates WHERE task_id=?`).get(String(taskId));
+    if (!row) return null;
+    row.workflow = JSON.parse(row.workflowJson); delete row.workflowJson;
+    return row;
+  }
+
+  listWorkflowCandidates({ status = null, limit = 20 } = {}) {
+    const cap = Math.max(1, Math.min(100, Number(limit) || 20));
+    const rows = status
+      ? this.db.prepare(`SELECT task_id AS taskId,actor_id AS actorId,conversation_id AS conversationId,goal,workflow_json AS workflowJson,status,failure_count AS failureCount,last_error_code AS lastErrorCode,repair_suggestion AS repairSuggestion,created_at AS createdAt,updated_at AS updatedAt FROM workflow_candidates WHERE status=? ORDER BY updated_at DESC LIMIT ?`).all(String(status), cap)
+      : this.db.prepare(`SELECT task_id AS taskId,actor_id AS actorId,conversation_id AS conversationId,goal,workflow_json AS workflowJson,status,failure_count AS failureCount,last_error_code AS lastErrorCode,repair_suggestion AS repairSuggestion,created_at AS createdAt,updated_at AS updatedAt FROM workflow_candidates ORDER BY updated_at DESC LIMIT ?`).all(cap);
+    return rows.map(row => { row.workflow = JSON.parse(row.workflowJson); delete row.workflowJson; return row; });
+  }
+
+  recordWorkflowCandidateFailure(taskId, { errorCode = 'WORKFLOW_REPLAY_FAILED', repairSuggestion = null } = {}) {
+    this.db.prepare(`UPDATE workflow_candidates SET failure_count=failure_count+1,last_error_code=?,repair_suggestion=?,updated_at=? WHERE task_id=?`)
+      .run(String(errorCode).slice(0, 80), repairSuggestion ? String(repairSuggestion).slice(0, 500) : null, new Date().toISOString(), String(taskId));
+    return this.getWorkflowCandidate(taskId);
+  }
 
   resolveMemoryTarget(actorId, { scope = 'actor', conversationId = null } = {}) {
     if (scope === 'global') return GLOBAL_ACTOR;
@@ -1049,17 +1104,18 @@ export class Store {
     }
   }
 
-  finishQuickActionRun({ runId, status, durationMs = 0, errorCode = null } = {}) {
+  finishQuickActionRun({ runId, status, durationMs = 0, errorCode = null, failureStep = null, repairSuggestion = null } = {}) {
     if (!runId || !['succeeded', 'failed'].includes(status)) return null;
     this.db.prepare(`
       UPDATE quick_action_runs
-      SET status=?, finished_at=?, duration_ms=?, error_code=?
+      SET status=?, finished_at=?, duration_ms=?, error_code=?, failure_step=?, repair_suggestion=?
       WHERE run_id=? AND status='running'
-    `).run(status, new Date().toISOString(), Math.max(0, Math.round(Number(durationMs) || 0)), errorCode ? String(errorCode).slice(0, 80) : null, String(runId));
+    `).run(status, new Date().toISOString(), Math.max(0, Math.round(Number(durationMs) || 0)), errorCode ? String(errorCode).slice(0, 80) : null, failureStep ? String(failureStep).slice(0, 80) : null, repairSuggestion ? String(repairSuggestion).slice(0, 500) : null, String(runId));
     return this.db.prepare(`
       SELECT run_id AS runId, idempotency_key AS idempotencyKey, slug, status, actor_id AS actorId,
              conversation_id AS conversationId, task_id AS taskId, started_at AS startedAt,
-             finished_at AS finishedAt, duration_ms AS durationMs, error_code AS errorCode
+             finished_at AS finishedAt, duration_ms AS durationMs, error_code AS errorCode,
+             failure_step AS failureStep, repair_suggestion AS repairSuggestion
       FROM quick_action_runs WHERE run_id=?
     `).get(String(runId)) || null;
   }
@@ -1067,8 +1123,8 @@ export class Store {
   listQuickActionRuns({ slug = null, limit = 20 } = {}) {
     const cap = Math.max(1, Math.min(100, Number(limit) || 20));
     return slug
-      ? this.db.prepare(`SELECT run_id AS runId, slug, status, actor_id AS actorId, conversation_id AS conversationId, task_id AS taskId, started_at AS startedAt, finished_at AS finishedAt, duration_ms AS durationMs, error_code AS errorCode FROM quick_action_runs WHERE slug=? ORDER BY started_at DESC LIMIT ?`).all(String(slug), cap)
-      : this.db.prepare(`SELECT run_id AS runId, slug, status, actor_id AS actorId, conversation_id AS conversationId, task_id AS taskId, started_at AS startedAt, finished_at AS finishedAt, duration_ms AS durationMs, error_code AS errorCode FROM quick_action_runs ORDER BY started_at DESC LIMIT ?`).all(cap);
+      ? this.db.prepare(`SELECT run_id AS runId, slug, status, actor_id AS actorId, conversation_id AS conversationId, task_id AS taskId, started_at AS startedAt, finished_at AS finishedAt, duration_ms AS durationMs, error_code AS errorCode, failure_step AS failureStep, repair_suggestion AS repairSuggestion FROM quick_action_runs WHERE slug=? ORDER BY started_at DESC LIMIT ?`).all(String(slug), cap)
+      : this.db.prepare(`SELECT run_id AS runId, slug, status, actor_id AS actorId, conversation_id AS conversationId, task_id AS taskId, started_at AS startedAt, finished_at AS finishedAt, duration_ms AS durationMs, error_code AS errorCode, failure_step AS failureStep, repair_suggestion AS repairSuggestion FROM quick_action_runs ORDER BY started_at DESC LIMIT ?`).all(cap);
   }
 
   recordWhatsAppEvent({

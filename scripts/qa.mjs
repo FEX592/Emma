@@ -120,7 +120,11 @@ async function main() {
       alias: step.alias,
       tool: step.tool,
       optional: Boolean(step.optional),
-      arguments: resolveStepTemplates(step.arguments || {}, resolvedParams, {}, { shellSafe: step.tool === 'run_command' })
+      arguments: resolveStepTemplates(step.arguments || {}, resolvedParams, {}, {
+        shellSafe: step.tool === 'run_command',
+        optionalVars: new Set((definition.parameters || []).filter(param => !param.required && (param.default === undefined || param.default === '')).map(param => param.name)),
+        allowUnresolved: true
+      })
     }));
     console.log(JSON.stringify({
       dryRun: true,

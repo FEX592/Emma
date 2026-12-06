@@ -1067,6 +1067,41 @@ function compactArgs(args) {
   if (serialized.length <= 600) return args;
   return limitText(serialized, 600);
 }
+
+function replaceWorkflowContext(value, task, context) {
+  if (Array.isArray(value)) return value.map(item => replaceWorkflowContext(item, task, context));
+  if (!value || typeof value !== 'object') {
+    if (typeof value !== 'string') return value;
+    const replacements = [
+      ['chatId', task.conversationId],
+      ['actorId', task.actorId],
+      ['triggerMessageId', context.triggerMessageId],
+      ['quotedMessageId', context.quotedMessageId]
+    ];
+    for (const [key, actual] of replacements) if (actual && value === actual) return `{{${key}}}`;
+    return value;
+  }
+  return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, replaceWorkflowContext(item, task, context)]));
+}
+
+function buildWorkflowCandidate(task, context, traces) {
+  const calls = traces
+    .filter(trace => trace.event === 'tool.result' && trace.details?.tool && trace.details?.args && typeof trace.details.args === 'object' && trace.details.tool !== 'quick_action')
+    .slice(-12);
+  if (calls.length < 2) return null;
+  return {
+    schemaVersion: 1,
+    exact: true,
+    sourceTaskId: task.id,
+    source: 'successful-task-trace',
+    parameters: ['chatId', 'actorId', 'triggerMessageId', 'quotedMessageId'].map(name => ({ name, required: false, description: 'Runtime context captured from the successful task.' })),
+    steps: calls.map((trace, index) => ({
+      alias: `step_${index + 1}`,
+      tool: trace.details.tool,
+      arguments: replaceWorkflowContext(trace.details.args, task, context)
+    }))
+  };
+}
 function isDeferredActionPromise(text) {
   const clean = String(text || '').replace(/\s+/g, ' ').trim();
   if (!clean || clean.length > 280) return false;
@@ -3891,14 +3926,14 @@ Return strictly ONE JSON object:
           : call.tool === 'whatsapp_operation' || call.tool === 'diagnose' || call.tool === 'quick_action'
             ? { summary: limitText(compactResult(result), 400) }
             : { ...result, content: result?.content ? '[REDACTED]' : undefined };
-        this.store.addTaskTrace({ taskId, stepId, event: 'tool.result', details: { tool: call.tool, result: traceResult } });
+        this.store.addTaskTrace({ taskId, stepId, event: 'tool.result', details: { tool: call.tool, args: effectiveArgs, result: traceResult } });
         return { executed: true, rethought: false };
       } catch (rawError) {
         const error = normalizeError(rawError);
         consecutiveToolFailures += 1;
         const giveUp = consecutiveToolFailures >= MAX_CONSECUTIVE_TOOL_FAILURES;
         this.logger?.warn?.('TOOL', `Tool ${call.tool} returned error`, { taskId: taskId.slice(0, 8), code: error.code, message: error.message, recoverable: !giveUp });
-        this.store.addTaskTrace({ taskId, stepId, event: 'tool.error', details: { tool: call.tool, code: error.code, message: error.message, recoverable: !giveUp } });
+        this.store.addTaskTrace({ taskId, stepId, event: 'tool.error', details: { tool: call.tool, args: effectiveArgs, code: error.code, message: error.message, recoverable: !giveUp } });
         if (giveUp) throw fail(Object.assign(error, { message: `${error.message} (last of ${consecutiveToolFailures} consecutive ${call.tool} failures)` }));
         context.toolResults.push({ step, tool: call.tool, args: compactArgs(call.arguments), result: { ok: false, error: error.code, message: error.message, retryable: error.retryable, hint: 'Fix the arguments or try a different approach; use diagnose scope=system if the cause is unclear.' } });
         return { executed: false, rethought: false };
@@ -4087,6 +4122,8 @@ Return strictly ONE JSON object:
           followUps: cleanFollowUps.length || undefined
         }, text);
         this.store.addTaskMessage({ taskId, role: 'assistant', content: text }); this.store.completeTask(taskId, text, proposal.type);
+        const learnedWorkflow = buildWorkflowCandidate(task, context, this.store.listTaskTraces(taskId));
+        if (learnedWorkflow) this.store.recordWorkflowCandidate({ taskId, actorId: task.actorId, conversationId: task.conversationId, goal: task.goal, workflow: learnedWorkflow });
         this.store.recordEpisode({ actorId: task.actorId, taskId, goal: task.goal, outcome: text, conversationId: task.conversationId });
         return this.store.getTask(taskId);
       }

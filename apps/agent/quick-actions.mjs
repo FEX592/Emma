@@ -415,9 +415,10 @@ Quick actions turn repeated multi-step tasks (combining \`skills/\`, \`sockets/\
 ${rows}
 
 ## Maintaining Quick Actions
-1. When you complete a multi-step workflow that is likely to repeat across future tasks, generalize it (using \`{{param}}\` placeholders and \`{{steps.alias.field}}\` chaining) and save it via \`quick_action(action="save", ...)\`.
-2. This \`quick-actions/index.md\` table updates automatically whenever quick actions are saved or deleted via the \`quick_action\` tool.
-3. Run any quick action in one shot via \`quick_action(action="run", name="...", params={...})\` or \`quick_action(action="run", command="/slug key=val ...")\`, or directly from CLI with \`pnpm run qa -- /slug ...\`.
+1. Successful multi-step tasks are automatically recorded as exact, pending workflow candidates from the real tool trace. Review and parameterize a candidate before promoting it; never promote one-off paths, fixed JIDs, or secrets.
+2. When you intentionally create a reusable action, generalize it with \`{{param}}\` placeholders and \`{{steps.alias.field}}\` chaining, then save it via \`quick_action(action="save", ...)\`.
+3. This \`quick-actions/index.md\` table updates automatically whenever quick actions are saved or deleted via the \`quick_action\` tool.
+4. Run any quick action in one shot via \`quick_action(action="run", name="...", params={...})\` or \`quick_action(action="run", command="/slug key=val ...")\`, or directly from CLI with \`pnpm run qa -- /slug ...\`.
 `;
 
     const indexPath = join(dirPath, 'index.md');
@@ -601,7 +602,7 @@ export function resolveQuickActionParams(definition, rawParams = {}, runtimeCont
 const TEMPLATE_WHOLE_RE = /^\{\{([A-Za-z0-9_.-]+)(?:\|([^}]*))?\}\}$/;
 const TEMPLATE_INLINE_RE = /\{\{([A-Za-z0-9_.-]+)(?:\|([^}]*))?\}\}/g;
 
-export function resolveStepTemplates(value, vars, stepResults, { shellSafe = false } = {}) {
+export function resolveStepTemplates(value, vars, stepResults, { shellSafe = false, optionalVars = new Set(), allowUnresolved = false } = {}) {
   const lookup = (expr, hasDefault, defaultVal) => {
     let val;
     if (expr.startsWith('steps.')) {
@@ -611,7 +612,13 @@ export function resolveStepTemplates(value, vars, stepResults, { shellSafe = fal
     }
     if (val === undefined || val === null || val === '') {
       if (hasDefault) return defaultVal;
-      return undefined;
+      if (optionalVars.has(expr)) return undefined;
+      if (allowUnresolved) return `{{${expr}}}`;
+      throw new QuickActionError(
+        'QUICK_ACTION_TEMPLATE_UNRESOLVED',
+        `Template "{{${expr}}}" could not be resolved. Provide the parameter or ensure the preceding step returns it.`,
+        { expression: expr }
+      );
     }
     if (shellSafe) {
       const str = String(val);
@@ -638,13 +645,13 @@ export function resolveStepTemplates(value, vars, stepResults, { shellSafe = fal
   }
   if (Array.isArray(value)) {
     return value
-      .map(item => resolveStepTemplates(item, vars, stepResults, { shellSafe }))
+      .map(item => resolveStepTemplates(item, vars, stepResults, { shellSafe, optionalVars, allowUnresolved }))
       .filter(item => item !== undefined);
   }
   if (value && typeof value === 'object') {
     const out = {};
     for (const [k, v] of Object.entries(value)) {
-      const resolved = resolveStepTemplates(v, vars, stepResults, { shellSafe });
+      const resolved = resolveStepTemplates(v, vars, stepResults, { shellSafe, optionalVars, allowUnresolved });
       if (resolved !== undefined && resolved !== '') {
         out[k] = resolved;
       }
@@ -714,16 +721,24 @@ export async function runQuickAction({
   const stepResults = {};
   const stepsLog = [];
   let lastResult = null;
+  let failedStep = null;
 
   try {
     for (let i = 0; i < definition.steps.length; i += 1) {
       const step = definition.steps[i];
-      const stepArgs = resolveStepTemplates(
-        step.arguments || {},
-        resolvedParams,
-        stepResults,
-        { shellSafe: step.tool === 'run_command' }
-      );
+      const optionalVars = new Set((definition.parameters || [])
+        .filter(param => !param.required && (param.default === undefined || param.default === ''))
+        .map(param => param.name));
+      let stepArgs;
+      try {
+        stepArgs = resolveStepTemplates(step.arguments || {}, resolvedParams, stepResults, {
+          shellSafe: step.tool === 'run_command',
+          optionalVars
+        });
+      } catch (stepError) {
+        failedStep = { stepIndex: i, alias: step.alias, tool: step.tool, code: stepError?.code || 'QUICK_ACTION_TEMPLATE_UNRESOLVED', message: stepError?.message || 'Step template could not be resolved.' };
+        throw Object.assign(stepError, { details: { ...(stepError.details || {}), stepIndex: i, alias: step.alias, tool: step.tool } });
+      }
       const stepEnv = ['run_command', 'run_python'].includes(step.tool)
         ? buildQuickActionProcessEnv(resolvedParams, stepResults)
         : undefined;
@@ -743,6 +758,7 @@ export async function runQuickAction({
           stepsLog.push({ alias: step.alias, tool: step.tool, ok: false, skipped: true, error: stepError?.message || 'failed' });
           continue;
         }
+        failedStep = { stepIndex: i, alias: step.alias, tool: step.tool, code: stepError?.code || 'QUICK_ACTION_STEP_FAILED', message: stepError?.message || 'Step failed.' };
         throw stepError;
       }
     }
@@ -770,7 +786,15 @@ export async function runQuickAction({
       durationMs,
       errorCode: error?.code || 'QUICK_ACTION_FAILED'
     });
-    store?.finishQuickActionRun?.({ runId: executionId, status: 'failed', durationMs, errorCode: error?.code || 'QUICK_ACTION_FAILED' });
+    const details = {
+      ...(error?.details || {}),
+      ...(failedStep || {}),
+      repairSuggestion: failedStep
+        ? `Inspect step "${failedStep.alias}" (${failedStep.tool}) and repair its arguments or preceding output before retrying.`
+        : 'Inspect the first failed tool result and update the action before retrying.'
+    };
+    if (error && typeof error === 'object') error.details = details;
+    store?.finishQuickActionRun?.({ runId: executionId, status: 'failed', durationMs, errorCode: error?.code || 'QUICK_ACTION_FAILED', failureStep: failedStep?.alias || null, repairSuggestion: details.repairSuggestion });
     throw error;
   }
 }

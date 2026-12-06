@@ -728,3 +728,41 @@ test('quick-action discovery reports malformed files and concurrent runs have on
   assert.equal(store.listQuickActionRuns({ slug: 'slow-check' })[0].status, 'succeeded');
   assert.equal(store.listQuickActionRuns({ slug: 'slow-check' })[0].actorId, 'whatsapp:15550001111');
 });
+
+
+test('quick-action replay fails loudly on unresolved templates and records the first repairable step', async t => {
+  const { dir, store } = await makeTempEnv(t);
+  await saveQuickAction({
+    slug: 'strict-replay',
+    description: 'A replay with an intentionally missing required value.',
+    parameters: [{ name: 'requiredValue', required: true }],
+    steps: [{ alias: 'send', tool: 'run_python', arguments: { code: 'print("{{requiredValue}}")' } }]
+  }, { workspace: dir });
+
+  await assert.rejects(runQuickAction({
+    nameOrCommand: '/strict-replay', workspace: dir, store,
+    executeStep: async () => ({ ok: true })
+  }), error => error.code === 'QUICK_ACTION_PARAM_REQUIRED');
+
+  await assert.rejects(runQuickAction({
+    nameOrCommand: '/strict-replay requiredValue=ok', workspace: dir, store,
+    executeStep: async () => { throw Object.assign(new Error('runner failed'), { code: 'RUNNER_FAILED' }); }
+  }), error => error.code === 'RUNNER_FAILED' && error.details.alias === 'send');
+  const run = store.listQuickActionRuns({ slug: 'strict-replay' })[0];
+  assert.equal(run.failureStep, 'send');
+  assert.match(run.repairSuggestion, /send/);
+});
+
+test('workflow candidates retain exact successful arguments and remain pending for owner review', async t => {
+  const { store } = await makeTempEnv(t);
+  const task = store.createTask({ actorId: 'owner', actorRole: 'owner', conversationId: 'chat-1', goal: 'Do two exact steps.' });
+  const workflow = { schemaVersion: 1, exact: true, steps: [{ alias: 'one', tool: 'read_file', arguments: { path: '/tmp/exact-file.txt' } }, { alias: 'two', tool: 'run_python', arguments: { code: 'print("done")' } }] };
+  const saved = store.recordWorkflowCandidate({ taskId: task.id, actorId: 'owner', conversationId: 'chat-1', goal: task.goal, workflow });
+  assert.equal(saved.status, 'pending');
+  assert.equal(saved.workflow.steps[0].arguments.path, '/tmp/exact-file.txt');
+  store.recordWorkflowCandidateFailure(task.id, { errorCode: 'STEP_BROKE', repairSuggestion: 'Repair step one.' });
+  const updated = store.getWorkflowCandidate(task.id);
+  assert.equal(updated.failureCount, 1);
+  assert.equal(updated.lastErrorCode, 'STEP_BROKE');
+  assert.equal(updated.repairSuggestion, 'Repair step one.');
+});
