@@ -236,8 +236,11 @@ export class AgentError extends Error {
   constructor(code, message, retryable = false, details = {}) { super(message); this.name = 'AgentError'; this.code = code; this.retryable = retryable; this.details = details; }
 }
 
-export function toolsFor(role, { nonOwnerTools = 'chat' } = {}) {
-  if (role === 'owner' || role === 'local-owner') return TOOL_DEFINITIONS;
+export function toolsFor(role, { nonOwnerTools = 'chat', capabilities = [] } = {}) {
+  const capabilityTools = (role === 'owner' || role === 'local-owner') && Array.isArray(capabilities)
+    ? capabilities.map(({ name, description, arguments: toolArguments }) => ({ name, description, arguments: toolArguments }))
+    : [];
+  if (role === 'owner' || role === 'local-owner') return [...TOOL_DEFINITIONS, ...capabilityTools];
   if (nonOwnerTools === 'full') return STANDARD_AGENT_TOOLS;
   return WORKSPACE_AGENT_TOOLS;
 }
@@ -1507,16 +1510,22 @@ function describeOutboundWhatsAppEvent(operationArgs, result, fallbackChatId = n
   return null;
 }
 
-export async function executeTool(name, args, { workspace, store, taskId, actorId, actorRole, conversationId, memoryLinkOwnerActorId = null, gateway, scheduler = null, updater = null, settings = null, env = process.env, activeChildren = null, triggerMessageId = null, quotedMessageId = null, quickActionStepRunner = null }) {
-  const definition = TOOL_DEFINITIONS.find(tool => tool.name === name);
+export async function executeTool(name, args, { workspace, store, taskId, actorId, actorRole, conversationId, memoryLinkOwnerActorId = null, gateway, scheduler = null, updater = null, settings = null, env = process.env, activeChildren = null, triggerMessageId = null, quotedMessageId = null, quickActionStepRunner = null, capabilities = [] }) {
+  const customCapability = Array.isArray(capabilities) ? capabilities.find(tool => tool.name === name) : null;
+  const definition = customCapability || TOOL_DEFINITIONS.find(tool => tool.name === name);
   if (!definition) throw new AgentError('CAPABILITY_UNSUPPORTED', `Tool ${name} is not available.`);
   if (name === 'manage_chat_access') return manageChatAccess(args, { store, taskId, actorRole, conversationId, gateway });
   if (actorRole !== undefined) {
     const chatAccess = validateChatAccess(store?.getSetting?.('whatsapp.chatAccess') || DEFAULT_CHAT_ACCESS);
-    const allowedForRole = toolsFor(actorRole, { nonOwnerTools: chatAccess.nonOwnerTools });
+    const allowedForRole = toolsFor(actorRole, { nonOwnerTools: chatAccess.nonOwnerTools, capabilities });
     if (!allowedForRole.some(tool => tool.name === name)) {
       throw new AgentError('ACCESS_DENIED', `Tool "${name}" is not allowed for role ${actorRole}.`, false, { tool: name, actorRole });
     }
+  }
+  if (customCapability) {
+    if (!['owner', 'local-owner'].includes(actorRole)) throw new AgentError('ACCESS_DENIED', `Capability tool "${name}" is owner-only.`);
+    const capabilityEnv = { ...(env || process.env), EMMA_CAPABILITY_ARGS_JSON: JSON.stringify(args || {}) };
+    return runCommand({ command: customCapability.command }, { workspace, store, taskId, activeChildren, env: capabilityEnv });
   }
   const liveWhatsappCapabilities = (
     name === 'whatsapp_operation'
@@ -2728,7 +2737,7 @@ async function completeWithRecoveryRetry(provider, messages, tools, { logger = n
 }
 
 export class AgentRuntime {
-  constructor({ store, settings, workspace, provider = null, gateway = null, scheduler = null, updater = null, reviewResponses = false, rethinkActions = !provider, logger = null } = {}) {
+  constructor({ store, settings, workspace, provider = null, gateway = null, scheduler = null, updater = null, capabilities = [], reviewResponses = false, rethinkActions = !provider, logger = null } = {}) {
     this.store = store;
     this.settings = settings;
     this.workspace = resolve(workspace);
@@ -2736,6 +2745,7 @@ export class AgentRuntime {
     this.gateway = gateway;
     this.scheduler = scheduler;
     this.updater = updater;
+    this.capabilities = Array.isArray(capabilities) ? capabilities : [];
     this.reviewResponses = Boolean(reviewResponses);
     this.rethinkActions = Boolean(rethinkActions);
     this.logger = logger;
@@ -3529,7 +3539,7 @@ Return strictly ONE JSON object:
     const voiceRequested = !inboundEvent && explicitlyRequestsVoiceReply(task.goal);
     const voiceReplyForced = voiceRequested;
     // Voice changes final delivery, not task capabilities: source inspection and requested actions still need tools.
-    const tools = toolsFor(task.actorRole, { nonOwnerTools: chatAccess.nonOwnerTools });
+    const tools = toolsFor(task.actorRole, { nonOwnerTools: chatAccess.nonOwnerTools, capabilities: this.capabilities });
     this.logger?.info?.('AGENT', 'Available tools for task', {
       taskId: taskId.slice(0, 8),
       actorRole: task.actorRole,
@@ -3830,6 +3840,7 @@ Return strictly ONE JSON object:
         activeChildren: this.activeChildren,
         triggerMessageId: context.triggerMessageId,
         quotedMessageId: context.quotedMessageId
+        ,capabilities: this.capabilities
       };
       const quickActionStepRunner = async (stepTool, stepArgs, stepMeta = {}) => {
         enforceCurrentGroupPolicy();

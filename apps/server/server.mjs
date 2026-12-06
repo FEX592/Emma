@@ -16,6 +16,7 @@ import { guardOutboundText } from '../agent/outbound-guard.mjs';
 import { ChatSelector, describeInboundMessageEvent, evaluateChatAccess, isGroupJid, phoneNumberFromJid } from '../agent/chat-selector.mjs';
 import { ScheduledTaskService } from './lib/scheduler.mjs';
 import { SystemUpdater } from './lib/updater.mjs';
+import { activateCapabilities } from './lib/capabilities.mjs';
 
 const TYPES = { '.html':'text/html; charset=utf-8','.css':'text/css; charset=utf-8','.js':'text/javascript; charset=utf-8','.json':'application/json; charset=utf-8','.svg':'image/svg+xml' };
 const MAX_BODY = 16 * 1024;
@@ -1187,6 +1188,8 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
   // A crash or restart leaves tasks 'running' forever; close them honestly before accepting new work.
   const interruptedTasks = store.sweepStuckTasks();
   if (interruptedTasks) store.diagnostic({ level: 'warn', code: 'TASK_INTERRUPTED', summary: `${interruptedTasks} task(s) were reconciled after restart: claims with no completed tools are retryable; tasks that may have side effects are preserved for review.` });
+  const capabilityActivation = await activateCapabilities({ repoRoot, home: actualHome, logger: appLogger });
+  if (!capabilityActivation.ok) store.diagnostic({ level: 'warn', code: 'CAPABILITY_OVERLAY_REJECTED', summary: 'The Emma capabilities branch was not activated; the previous validated capability set remains active.' });
   const pendingRestart = store.getSetting('system.pendingUpdateRestart');
   if (pendingRestart && typeof pendingRestart === 'object') {
     store.setSetting('system.pendingUpdateRestart', null);
@@ -1215,7 +1218,7 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
       pendingWhatsAppRestartNotice = pendingRestart;
     }
   }
-  agent = new AgentRuntime({ store, settings, workspace: actualAgentRoot, provider: agentProvider, gateway: selectedAdapter, updater, reviewResponses, logger: appLogger });
+  agent = new AgentRuntime({ store, settings, workspace: actualAgentRoot, provider: agentProvider, gateway: selectedAdapter, updater, capabilities: capabilityActivation.tools, reviewResponses, logger: appLogger });
   agent.recordGatewayConnectionState?.(selectedAdapter.state?.().state);
   const scheduler = new ScheduledTaskService({
     store,
