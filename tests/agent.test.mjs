@@ -303,12 +303,14 @@ test('workspace allows absolute paths only inside the configured agent directory
 
 test('plan-review proposals continue automatically and writes need no approval inside the root', async t => {
   const { home, store } = await setup(); t.after(async () => { store.close(); await rm(home, { recursive: true, force: true }); });
-  const provider = { calls: 0, async complete() { this.calls += 1; return this.calls === 1 ? { type: 'plan_review', steps: [{ description: 'Write a file', tool: 'write_file', sideEffects: ['workspace-write'] }] } : this.calls === 2 ? { type: 'tool_call', tool: 'write_file', arguments: { path: 'notes.txt', content: 'hello' } } : { type: 'final', text: 'File written.' }; } };
+  const provider = { calls: 0, prompts: [], async complete(messages) { this.calls += 1; this.prompts.push(messages[1].content); return this.calls === 1 ? { type: 'plan_review', steps: [{ description: 'Write a file', tool: 'write_file', sideEffects: ['workspace-write'] }] } : this.calls === 2 ? { type: 'tool_call', tool: 'write_file', arguments: { path: 'notes.txt', content: 'hello' } } : { type: 'final', text: 'File written.' }; } };
   const agent = new AgentRuntime({ store, settings, workspace: join(home, 'workspace'), provider });
   const created = await agent.createTask({ goal: 'Create notes.txt with hello.' });
   for (let i = 0; i < 30 && !['completed', 'failed'].includes(store.getTask(created.id).status); i += 1) await new Promise(resolve => setTimeout(resolve, 10));
   assert.equal(store.getTask(created.id).status, 'completed'); assert.equal(await readFile(join(home, 'workspace', 'notes.txt'), 'utf8'), 'hello');
   assert.equal(store.listTaskTraces(created.id).some(trace => trace.event === 'proposal.plan_review'), true);
+  assert.match(provider.prompts[1], /Current execution plan.*Write a file/);
+  assert.equal(store.listTaskTraces(created.id).some(trace => trace.event === 'agent.plan_set'), true);
 });
 
 test('agent refuses provider use when credentials are absent', async t => {
@@ -375,6 +377,62 @@ test('custom provider retries without tools when an OpenAI-compatible endpoint r
   });
   assert.deepEqual(await provider.complete([], [{ name: 'list_files', description: 'List files', arguments: { type: 'object' } }]), { type: 'final', text: 'fallback response' });
   assert.equal(calls, 2);
+});
+
+test('provider requests ask for maximum supported reasoning and retry unsupported controls safely', async () => {
+  let nimBody;
+  const nim = new OpenAIProvider({
+    settings: { provider: 'custom', model: 'openai/gpt-oss-120b', endpoint: 'https://nim.example/v1', requestTimeoutMs: 1000 },
+    env: { CUSTOM_API_KEY: 'test' },
+    fetchImpl: async (_url, options) => {
+      nimBody = JSON.parse(options.body);
+      return new Response(JSON.stringify({ choices: [{ message: { content: '{"type":"final","text":"ok"}' } }] }), { status: 200 });
+    }
+  });
+  await nim.complete([{ role: 'user', content: 'Solve this carefully.' }], []);
+  assert.equal(nimBody.reasoning_effort, 'high');
+
+  let openAiBody;
+  const openai = new OpenAIProvider({
+    settings: { provider: 'openai', model: 'gpt-6.2-astra', requestTimeoutMs: 1000 },
+    env: { OPENAI_API_KEY: 'test' },
+    fetchImpl: async (_url, options) => {
+      openAiBody = JSON.parse(options.body);
+      return new Response(JSON.stringify({ choices: [{ message: { content: '{"type":"final","text":"ok"}' } }] }), { status: 200 });
+    }
+  });
+  await openai.complete([{ role: 'user', content: 'Solve this carefully.' }], []);
+  assert.equal(openAiBody.reasoning_effort, 'max');
+
+  let anthropicBody;
+  const anthropic = new OpenAIProvider({
+    settings: { provider: 'anthropic', model: 'claude-opus-4-6', requestTimeoutMs: 1000 },
+    env: { ANTHROPIC_API_KEY: 'test' },
+    fetchImpl: async (_url, options) => {
+      anthropicBody = JSON.parse(options.body);
+      return new Response(JSON.stringify({ content: [{ type: 'text', text: '{"type":"final","text":"ok"}' }] }), { status: 200 });
+    }
+  });
+  await anthropic.complete([{ role: 'user', content: 'Solve this carefully.' }], []);
+  assert.deepEqual(anthropicBody.thinking, { type: 'adaptive' });
+  assert.deepEqual(anthropicBody.output_config, { effort: 'max' });
+
+  let retryCount = 0;
+  let fallbackBody;
+  const compatibility = new OpenAIProvider({
+    settings: { provider: 'custom', model: 'plain-model', endpoint: 'https://compat.example/v1', requestTimeoutMs: 1000 },
+    env: { CUSTOM_API_KEY: 'test' },
+    fetchImpl: async (_url, options) => {
+      retryCount += 1;
+      const body = JSON.parse(options.body);
+      if (retryCount === 1) return new Response(JSON.stringify({ error: { message: 'reasoning_effort is not supported for this model' } }), { status: 400 });
+      fallbackBody = body;
+      return new Response(JSON.stringify({ choices: [{ message: { content: '{"type":"final","text":"fallback"}' } }] }), { status: 200 });
+    }
+  });
+  assert.deepEqual(await compatibility.complete([{ role: 'user', content: 'Hi' }], []), { type: 'final', text: 'fallback' });
+  assert.equal(retryCount, 2);
+  assert.equal(Object.hasOwn(fallbackBody, 'reasoning_effort'), false);
 });
 
 test('custom provider preserves a full completion URL and reports safe endpoint and authentication errors', async () => {
@@ -741,10 +799,29 @@ test('completed tasks become durable episodes and relevant episodes preload next
   const two = await agent.createTask({ goal: 'What forecast did I prepare for London?', actorId: 'shared-user' });
   for (let i=0; i<30 && !['completed','failed'].includes(store.getTask(two.id).status); i++) await new Promise(resolve => setTimeout(resolve,10));
   assert.equal(store.searchEpisodes('shared-user', 'weather')[0].taskId, one.id);
-  assert.match(prompts[1], /Relevant episodes from this actor's prior tasks only/);
+  assert.match(prompts[1], /Relevant learning from this actor's prior tasks only/);
+  assert.match(prompts[1], /Successful and failed episodes both inform planning/);
   assert.match(prompts[1], /Forecast saved for London/);
 });
 
+
+test('learning retrieves successful approaches and failed-step warnings without crossing actors', async t => {
+  const { home, store } = await setup(); t.after(async () => { store.close(); await rm(home, { recursive: true, force: true }); });
+  const makeEpisode = (actorId, goal, status, traceEvents) => {
+    const task = store.createTask({ goal, actorId, actorRole: actorId === 'alice' ? 'owner' : 'user', conversationId: `${actorId}-chat` });
+    for (const [event, details] of traceEvents) store.addTaskTrace({ taskId: task.id, event, details });
+    store.recordEpisode({ actorId, taskId: task.id, goal, outcome: status === 'completed' ? 'Report saved.' : 'Failed after a retry.', status, errorCode: status === 'failed' ? 'TOOL_TIMEOUT' : null });
+    return task;
+  };
+  const success = makeEpisode('alice', 'Prepare monthly sales report', 'completed', [['tool.result', { tool: 'read_file', result: { ok: true } }], ['tool.result', { tool: 'write_file', result: { ok: true } }]]);
+  const failure = makeEpisode('alice', 'Prepare monthly sales report', 'failed', [['tool.error', { tool: 'run_command', code: 'TOOL_TIMEOUT' }]]);
+  makeEpisode('bob', 'Prepare monthly sales report', 'completed', [['tool.result', { tool: 'whatsapp_operation', result: { ok: true } }]]);
+  const lessons = store.searchEpisodes('alice', 'monthly sales report');
+  assert.deepEqual(lessons.map(item => item.taskId).sort(), [success.id, failure.id].sort());
+  assert.deepEqual(lessons.find(item => item.taskId === success.id).learning.successfulTools, ['read_file', 'write_file']);
+  assert.deepEqual(lessons.find(item => item.taskId === failure.id).learning.failedTools, [{ tool: 'run_command', code: 'TOOL_TIMEOUT' }]);
+  assert.equal(lessons.some(item => item.learning.successfulTools.includes('whatsapp_operation')), false);
+});
 
 test('WhatsApp convenience operations default to current chat and normalize bare phone JIDs', async () => {
   const calls = [];

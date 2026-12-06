@@ -62,7 +62,7 @@ Fetch a WhatsApp profile picture for any phone number (with country code) and se
         "operation": "send_media",
         "jid": "{{chatId}}",
         "path": "{{steps.profilePic.path}}",
-        "caption": "{{caption|Here's the profile pic for {{number}} 💅}}"
+        "caption": "{{caption|Here's the profile pic for}} {{number}} 💅"
       }
     }
   ]

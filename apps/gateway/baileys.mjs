@@ -653,18 +653,26 @@ export class BaileysAdapter {
     await mkdir(this.authDir, { recursive: true, mode: 0o700 }); await chmod(this.authDir, 0o700).catch(() => {});
     const auth = await this.authStateLoader(this.authDir); this.authState = auth.state; this.saveCreds = auth.saveCreds;
     if (this.socketFactory === makeWASocket && this.versionFetcher && process.env.EMMA_WA_UPDATE_ON_BOOT !== '0') {
-      try {
-        const latest = await Promise.race([
-          Promise.resolve().then(() => this.versionFetcher()),
-          new Promise((_, reject) => setTimeout(() => reject(Object.assign(new Error('Baileys version check timed out.'), { code: 'BAILEYS_VERSION_CHECK_TIMEOUT' })), 8_000))
-        ]);
-        if (Array.isArray(latest?.version) && latest.version.length >= 3) {
-          this.waVersion = latest.version;
-          this.appLogger?.gateway?.('Baileys protocol version refreshed on boot', { version: latest.version.join('.') });
+      this.versionRefreshPromise = (async () => {
+        let timeout;
+        try {
+          const latest = await Promise.race([
+            Promise.resolve().then(() => this.versionFetcher()),
+            new Promise((_, reject) => {
+              timeout = setTimeout(() => reject(Object.assign(new Error('Baileys version check timed out.'), { code: 'BAILEYS_VERSION_CHECK_TIMEOUT' })), 8_000);
+              timeout.unref?.();
+            })
+          ]);
+          if (!this.stopped && Array.isArray(latest?.version) && latest.version.length >= 3) {
+            this.waVersion = latest.version;
+            this.appLogger?.gateway?.('Baileys protocol version refreshed on boot', { version: latest.version.join('.') });
+          }
+        } catch (error) {
+          this.logger?.warn?.({ errorCode: error?.code || 'BAILEYS_VERSION_CHECK_FAILED' }, 'Baileys latest-version check failed; using the pinned compatibility default');
+        } finally {
+          if (timeout) clearTimeout(timeout);
         }
-      } catch (error) {
-        this.logger?.warn?.({ errorCode: error?.code || 'BAILEYS_VERSION_CHECK_FAILED' }, 'Baileys latest-version check failed; using the pinned compatibility default');
-      }
+      })();
     }
     if (this.authState.creds.registered) await this.connect(); else this.status = 'unpaired'; this.onState?.(this.state());
     return this.state();

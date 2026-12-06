@@ -247,7 +247,7 @@ test('DMs check worth-replying directly, ambient group chatter is sampled random
   assert.equal(screened.length, 2);
   assert.equal(screened[1].payload.priority, 'direct_dm');
   assert.equal(taskTools[0].includes('save_memory'), true);
-  assert.equal(taskTools[0].includes('run_command'), false, 'non-owner defaults to chat/memory tools only');
+  assert.equal(taskTools[0].includes('run_command'), true, 'non-owners retain configured workspace autonomy');
 
   // 3. Ambient group message 1: skipped by random selector (no continuous screening call, still saved to transcript!)
   await adapter.receive({ senderJid: `${contact}@s.whatsapp.net`, chatId: modernGroup, text: 'We are deploying build 42 tonight', meta: { pushName: 'Sam' } });
@@ -329,7 +329,7 @@ test('owner access policies gate DMs, blocked numbers, muted groups, and non-own
   await adapter.receive({ senderJid: `${owner}@s.whatsapp.net`, chatId: group, text: 'EMMA unmute this group' });
 
   assert.equal(adapter.sent.length, 2);
-  assert.deepEqual(offeredByActor[0].sort(), ['delete_memory', 'list_files', 'read_file', 'save_memory', 'search_episodes', 'search_memory']);
+  assert.deepEqual(offeredByActor[0].sort(), ['delete_memory', 'list_files', 'read_file', 'run_command', 'run_python', 'save_memory', 'search_episodes', 'search_memory', 'write_file']);
   assert.equal(offeredByActor[1].includes('manage_chat_access'), true);
 });
 
@@ -447,7 +447,7 @@ test('exhausted tool failures are explained by the model without exposing intern
   let rewriteTools;
   const agentProvider = { complete: async (messages, tools) => {
     calls += 1;
-    if (calls <= 4) return { type: 'tool_call', tool: 'read_file', arguments: { path: `definitely-missing-${calls}` } };
+    if (calls <= 8) return { type: 'tool_call', tool: 'read_file', arguments: { path: `definitely-missing-${calls}` } };
     rewriteMessages = messages;
     rewriteTools = tools;
     return { type: 'final', text: 'I could not finish because the file does not exist. Please check the path and try again.' };
@@ -456,7 +456,7 @@ test('exhausted tool failures are explained by the model without exposing intern
   const number = '15551234567';
   await call('/api/whatsapp/allowlist', { method: 'PUT', body: { numbers: [number] } });
   await adapter.receive({ senderJid: `${number}@s.whatsapp.net`, chatId: `${number}@s.whatsapp.net`, text: 'Please answer' });
-  assert.equal(calls, 5);
+  assert.equal(calls, 9);
   assert.deepEqual(rewriteTools, []);
   assert.equal(rewriteMessages[0].role, 'system');
   assert.match(rewriteMessages[0].content, /## Preloaded skills and capability references/);
@@ -470,7 +470,7 @@ test('a vague model failure rewrite is replaced by a safe status update', async 
   let calls = 0;
   const agentProvider = { complete: async () => {
     calls += 1;
-    if (calls <= 4) return { type: 'tool_call', tool: 'read_file', arguments: { path: `/definitely/missing-${calls}` } };
+    if (calls <= 8) return { type: 'tool_call', tool: 'read_file', arguments: { path: `/definitely/missing-${calls}` } };
     return { type: 'final', text: 'Something went wrong, sorry.' };
   } };
   const { call, adapter } = await serve(t, { agentProvider });

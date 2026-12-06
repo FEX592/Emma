@@ -628,7 +628,14 @@ export class Store {
     const terms = searchTerms(query);
     return rows.map(row => ({ row, score: relevance(`${row.goal} ${row.outcome}`, terms) + (shared && row.conversationId === conversationId ? 0.5 : 0), time: Date.parse(row.completedAt) || 0 }))
       .filter(item => !terms.length || item.score > 0).sort((a, b) => b.score - a.score || b.time - a.time)
-      .slice(0, Math.max(1, Math.min(20, limit))).map(item => item.row);
+      .slice(0, Math.max(1, Math.min(20, limit))).map(({ row }) => {
+        const traces = this.listTaskTraces(row.taskId);
+        const successfulTools = [...new Set(traces.filter(trace => trace.event === 'tool.result' && trace.details?.tool).map(trace => String(trace.details.tool).slice(0, 80)))].slice(0, 12);
+        const failedTools = [...new Map(traces.filter(trace => trace.event === 'tool.error' && trace.details?.tool).map(trace => [String(trace.details.tool).slice(0, 80), String(trace.details.code || 'TOOL_ERROR').slice(0, 80)])).entries()]
+          .slice(0, 12).map(([tool, code]) => ({ tool, code }));
+        const plannedTools = [...new Set(traces.filter(trace => trace.event === 'agent.plan_set').flatMap(trace => Array.isArray(trace.details?.steps) ? trace.details.steps : []).map(step => String(step?.tool || '').slice(0, 80)).filter(Boolean))].slice(0, 12);
+        return { ...row, learning: { successfulTools, failedTools, plannedTools } };
+      });
   }
 
   addConversationMessage({ conversationId, senderId, senderName = null, senderRole = 'user', role = 'user', content, messageType = 'text', metadata = null, attachments = [], messageId = null }) {

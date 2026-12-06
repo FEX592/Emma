@@ -33,6 +33,26 @@ const baseSettings = {
   maxRetries: 0
 };
 
+test('latest /getpp Quick Action replays fetched media with a fully interpolated fallback caption', async () => {
+  const calls = [];
+  const result = await runQuickAction({
+    nameOrCommand: '/getpp',
+    params: { number: '15551234567' },
+    runtimeContext: { chatId: '15550001111@s.whatsapp.net' },
+    executeStep: async (tool, args) => {
+      calls.push({ tool, args });
+      if (args.operation === 'profile_picture') return { ok: true, path: '/tmp/profile.jpg' };
+      return { ok: true, messageId: 'sent-profile' };
+    }
+  });
+
+  assert.equal(result.status, 'succeeded');
+  assert.equal(calls.length, 2);
+  assert.equal(calls[1].args.path, '/tmp/profile.jpg');
+  assert.equal(calls[1].args.jid, '15550001111@s.whatsapp.net');
+  assert.equal(calls[1].args.caption, "Here's the profile pic for 15551234567 💅");
+});
+
 async function makeTempEnv(t) {
   const dir = await mkdtemp(join(tmpdir(), 'emma-qa-'));
   const store = await new Store(join(dir, 'data', 'emma.sqlite')).open();
