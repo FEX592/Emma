@@ -66,8 +66,24 @@ export const RESTART_SUPERVISOR_SCRIPT = [
   '  i=0',
   '  while kill -0 "$WAIT_PID" 2>/dev/null; do',
   '    i=$((i + 1))',
-  '    if [ "$i" -ge 80 ]; then',
-  '      printf "[%s] Timeout waiting for previous EMMA process %s; proceeding\\n" "$(date -Is 2>/dev/null || date)" "$WAIT_PID"',
+  '    if [ "$i" -ge 60 ]; then',
+  '      printf "[%s] Previous EMMA process %s still alive after 15s; sending SIGTERM\\n" "$(date -Is 2>/dev/null || date)" "$WAIT_PID"',
+  '      kill -TERM "$WAIT_PID" 2>/dev/null || true',
+  '      j=0',
+  '      while kill -0 "$WAIT_PID" 2>/dev/null; do',
+  '        j=$((j + 1))',
+  '        if [ "$j" -ge 20 ]; then',
+  '          printf "[%s] Process %s did not exit after SIGTERM; sending SIGKILL\\n" "$(date -Is 2>/dev/null || date)" "$WAIT_PID"',
+  '          kill -KILL "$WAIT_PID" 2>/dev/null || true',
+  '          k=0',
+  '          while kill -0 "$WAIT_PID" 2>/dev/null && [ "$k" -lt 8 ]; do',
+  '            k=$((k + 1))',
+  '            sleep 0.25',
+  '          done',
+  '          break',
+  '        fi',
+  '        sleep 0.25',
+  '      done',
   '      break',
   '    fi',
   '    sleep 0.25',
@@ -75,8 +91,8 @@ export const RESTART_SUPERVISOR_SCRIPT = [
   'fi',
   'sleep 0.2',
   'cd "$REPO_ROOT" || exit 1',
-  'printf "[%s] Running: pnpm install && ./run.sh\\n" "$(date -Is 2>/dev/null || date)"',
-  'pnpm install && exec ./run.sh'
+  'printf "[%s] Running: ./run.sh\\n" "$(date -Is 2>/dev/null || date)"',
+  'exec ./run.sh'
 ].join('\n');
 
 export function buildRestartSupervisorInvocation({ repoRoot, waitPid, logFile, extraPath = '' }) {
@@ -172,7 +188,7 @@ export class SystemUpdater {
   }
 
   async #git(args, timeout = 30_000) {
-    return this.#runCmd('git', args, { timeout });
+    return this.#runCmd('git', args, { timeout, env: { ...process.env, GIT_TERMINAL_PROMPT: '0' } });
   }
 
   async #isGitRepo() {
@@ -240,7 +256,7 @@ export class SystemUpdater {
       isGitRepo,
       pnpmAvailable: pnpmInfo.available,
       pnpmVersion: pnpmInfo.version,
-      restartAvailable: Boolean(runScriptPresent && pnpmInfo.available && typeof this.onShutdownRequested === 'function'),
+      restartAvailable: Boolean(runScriptPresent && typeof this.onShutdownRequested === 'function'),
       inProgress: this.inProgress,
       branch: null,
       commit: null,
@@ -379,9 +395,6 @@ export class SystemUpdater {
       throw new UpdateError('RUN_SCRIPT_NOT_FOUND', 'run.sh was not found in the EMMA repository root.');
     }
     const pnpmInfo = await this.#resolvePnpm();
-    if (!pnpmInfo.available) {
-      throw new UpdateError('PNPM_NOT_FOUND', 'pnpm is not installed or not on PATH.');
-    }
 
     const logDir = dirname(this.logFilePath);
     await mkdir(logDir, { recursive: true, mode: 0o700 });
@@ -410,7 +423,7 @@ export class SystemUpdater {
         throw new Error('spawn did not return a child process.');
       }
       child.unref();
-      return { spawned: true, supervisorPid: child.pid || null, logFile: this.logFilePath, command: 'pnpm install && ./run.sh' };
+      return { spawned: true, supervisorPid: child.pid || null, logFile: this.logFilePath, command: './run.sh' };
     } catch (error) {
       throw new UpdateError('RESTART_SPAWN_FAILED', `Could not launch detached restart runner: ${formatExecError(error)}`);
     } finally {
@@ -436,7 +449,6 @@ export class SystemUpdater {
 
       if (!status.gitAvailable) throw new UpdateError('GIT_NOT_FOUND', 'git is not installed in this environment.');
       if (!status.isGitRepo) throw new UpdateError('NOT_GIT_REPO', 'This installation directory is not a git repository; cannot pull updates.');
-      if (!status.pnpmAvailable) throw new UpdateError('PNPM_NOT_FOUND', 'pnpm is required to install dependencies after updating.');
       if (shouldRestart && !status.runScriptPresent) {
         throw new UpdateError('RUN_SCRIPT_NOT_FOUND', 'run.sh was not found in the EMMA repository root.');
       }
@@ -492,21 +504,6 @@ export class SystemUpdater {
           });
       }
 
-      try {
-        await this.#runCmd('pnpm', ['install'], { timeout: 180_000 });
-      } catch (error) {
-        const detail = formatExecError(error);
-        this.store?.diagnostic?.({
-          level: 'error',
-          code: 'SYSTEM_UPDATE_PNPM_FAILED',
-          summary: `pnpm install failed after pull; EMMA aborted restart and stayed online. ${detail}`
-        });
-        throw new UpdateError('PNPM_INSTALL_FAILED', `pnpm install failed (aborted restart so EMMA stayed online): ${detail}`, {
-          previousCommit: beforeCommit,
-          currentCommit: afterCommit
-        });
-      }
-
       const updateMeta = {
         updatedAt: new Date().toISOString(),
         previousCommit: beforeCommit,
@@ -549,10 +546,9 @@ export class SystemUpdater {
           remote: updateMeta.remote,
           pullOutput: pullStdout,
           commitsSummary,
-          pnpmInstalled: true,
           message: updated
-            ? `Updated from ${beforeCommit?.slice(0, 7)} to ${afterCommit?.slice(0, 7)} and ran pnpm install (restart skipped).`
-            : 'Already up to date; verified pnpm install (restart skipped).'
+            ? `Pulled updates from ${beforeCommit?.slice(0, 7)} to ${afterCommit?.slice(0, 7)} (restart skipped).`
+            : 'Already up to date (restart skipped).'
         };
       }
 
@@ -593,12 +589,11 @@ export class SystemUpdater {
         remote: updateMeta.remote,
         pullOutput: pullStdout,
         commitsSummary,
-        pnpmInstalled: true,
         command: supervisor.command,
         logFile: supervisor.logFile,
         message: updated
-          ? `Pulled ${commitsSummary.length || 'new'} update(s) (${beforeCommit?.slice(0, 7)} -> ${afterCommit?.slice(0, 7)}), ran pnpm install, and scheduled detached restart via pnpm install && ./run.sh.`
-          : 'Already on the latest commit; ran pnpm install and scheduled detached restart via pnpm install && ./run.sh.'
+          ? `Pulled ${commitsSummary.length || 'new'} update(s) (${beforeCommit?.slice(0, 7)} -> ${afterCommit?.slice(0, 7)}); performing complete shutdown and restarting via ./run.sh.`
+          : 'Already on the latest commit; performing complete shutdown and restarting via ./run.sh.'
       };
     });
   }
@@ -607,10 +602,6 @@ export class SystemUpdater {
     return this.#withLock(async () => {
       if (!(await this.#hasRunScript())) {
         throw new UpdateError('RUN_SCRIPT_NOT_FOUND', 'run.sh was not found in the EMMA repository root.');
-      }
-      const pnpmInfo = await this.#resolvePnpm();
-      if (!pnpmInfo.available) {
-        throw new UpdateError('PNPM_NOT_FOUND', 'pnpm is required to run pnpm install && ./run.sh.');
       }
       if (typeof this.onShutdownRequested !== 'function') {
         throw new UpdateError('RESTART_UNAVAILABLE', 'Process restart handler is not wired into this runtime instance.');
@@ -643,7 +634,7 @@ export class SystemUpdater {
         throw error;
       }
 
-      this.logger?.info?.('SYSTEM', 'Scheduling EMMA shutdown for detached restart', {
+      this.logger?.info?.('SYSTEM', 'Scheduling complete EMMA shutdown before ./run.sh restart', {
         logFile: supervisor.logFile
       });
       this.onShutdownRequested({ reason: 'SELF_RESTART', delayMs: this.restartDelayMs });
@@ -654,7 +645,7 @@ export class SystemUpdater {
         command: supervisor.command,
         logFile: supervisor.logFile,
         commit: currentHead,
-        message: 'Detached restart launched; EMMA is shutting down now so pnpm install && ./run.sh can start cleanly.'
+        message: 'Detached restart launched; EMMA is shutting down completely so ./run.sh can start cleanly.'
       };
     });
   }

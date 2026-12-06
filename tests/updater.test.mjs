@@ -121,10 +121,13 @@ test('pure updater validation, credential redaction, and detached restart superv
   assert.equal(invocation.args[5], '/tmp/emma/logs/update-restart.log');
   assert.equal(invocation.args[6], '/usr/local/bin');
   assert.match(RESTART_SUPERVISOR_SCRIPT, /kill -0 "\$WAIT_PID"/);
-  assert.match(RESTART_SUPERVISOR_SCRIPT, /pnpm install && exec \.\/run\.sh/);
+  assert.match(RESTART_SUPERVISOR_SCRIPT, /kill -TERM "\$WAIT_PID"/);
+  assert.match(RESTART_SUPERVISOR_SCRIPT, /kill -KILL "\$WAIT_PID"/);
+  assert.doesNotMatch(RESTART_SUPERVISOR_SCRIPT, /pnpm install/);
+  assert.match(RESTART_SUPERVISOR_SCRIPT, /exec \.\/run\.sh/);
 });
 
-test('SystemUpdater checks updates, guards dirty trees, aborts cleanly on pnpm failure, and spawns detached pnpm install && ./run.sh restart', async t => {
+test('SystemUpdater runs git pull, guards dirty trees, works without pnpm on PATH, and triggers complete shutdown before ./run.sh', async t => {
   const { localDir, home, store, pushRemoteCommit } = await createGitRepoFixture(t);
   const commands = [];
   const spawned = [];
@@ -136,7 +139,7 @@ test('SystemUpdater checks updates, guards dirty trees, aborts cleanly on pnpm f
     store,
     pid: 999999,
     restartDelayMs: 25,
-    execFileImpl: makeFakeExec({ commands }),
+    execFileImpl: makeFakeExec({ commands, pnpmFails: true }),
     spawnImpl: (cmd, args, opts) => {
       let unrefCalled = false;
       spawned.push({ cmd, args, opts, markUnref: () => { unrefCalled = true; }, get unrefCalled() { return unrefCalled; } });
@@ -149,7 +152,6 @@ test('SystemUpdater checks updates, guards dirty trees, aborts cleanly on pnpm f
   assert.equal(initial.isGitRepo, true);
   assert.equal(initial.branch, 'main');
   assert.equal(initial.dirty, false);
-  assert.equal(initial.pnpmAvailable, true);
   assert.equal(initial.restartAvailable, true);
 
   await pushRemoteCommit('feat: add auto update endpoint');
@@ -164,22 +166,15 @@ test('SystemUpdater checks updates, guards dirty trees, aborts cleanly on pnpm f
   assert.equal(spawned.length, 0);
   assert.equal(shutdownCalls.length, 0);
 
-  // Restore clean tree, but force pnpm install failure -> EMMA stays alive without restart
+  // Restore clean tree, and verify non-existent remote git pull failure keeps EMMA alive without shutdown
   await execFileAsync('git', ['checkout', '--', 'README.md'], { cwd: localDir });
-  const failingUpdater = new SystemUpdater({
-    repoRoot: localDir,
-    home,
-    store,
-    pid: 999999,
-    execFileImpl: makeFakeExec({ pnpmFails: true }),
-    spawnImpl: () => { throw new Error('must not spawn on pnpm failure'); },
-    onShutdownRequested: () => { throw new Error('must not shut down on pnpm failure'); }
-  });
-  await assert.rejects(failingUpdater.applyUpdate({ restart: true }), { code: 'PNPM_INSTALL_FAILED' });
+  await assert.rejects(updater.applyUpdate({ remote: 'missing-remote', restart: true }), { code: 'GIT_PULL_FAILED' });
   assert.equal(store.getSetting('system.pendingUpdateRestart') ?? null, null);
-  assert.equal(store.listDiagnostics().some(d => d.code === 'SYSTEM_UPDATE_PNPM_FAILED'), true);
+  assert.equal(store.listDiagnostics().some(d => d.code === 'SYSTEM_UPDATE_PULL_FAILED'), true);
+  assert.equal(spawned.length, 0);
+  assert.equal(shutdownCalls.length, 0);
 
-  // Now push a second commit and perform full update + detached restart
+  // Now push a second commit and perform git pull + complete shutdown + detached ./run.sh
   await pushRemoteCommit('fix: tighten restart flow');
   const result = await updater.applyUpdate({
     restart: true,
@@ -191,11 +186,11 @@ test('SystemUpdater checks updates, guards dirty trees, aborts cleanly on pnpm f
   assert.equal(result.ok, true);
   assert.equal(result.updated, true);
   assert.equal(result.restarting, true);
-  assert.equal(result.command, 'pnpm install && ./run.sh');
+  assert.equal(result.command, './run.sh');
   assert.notEqual(result.previousCommit, result.currentCommit);
 
   const pnpmInstallCalls = commands.filter(c => c.bin === 'pnpm' && c.args[0] === 'install');
-  assert.equal(pnpmInstallCalls.length >= 1, true);
+  assert.equal(pnpmInstallCalls.length, 0);
   assert.equal(spawned.length, 1);
   assert.equal(spawned[0].opts.detached, true);
   assert.equal(spawned[0].unrefCalled, true);

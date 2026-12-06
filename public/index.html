@@ -160,7 +160,7 @@
               </div>
               <dl class="detail-list compact update-summary-list">
                 <div><dt>Branch &amp; commit</dt><dd id="overview-update-ref" class="mono">—</dd></div>
-                <div><dt>Runtime command</dt><dd class="mono">pnpm install &amp;&amp; ./run.sh</dd></div>
+                <div><dt>Runtime command</dt><dd class="mono">./run.sh</dd></div>
                 <div><dt>Update status</dt><dd id="overview-update-status">Inspecting repository…</dd></div>
               </dl>
               <div class="summary-actions">
@@ -480,7 +480,7 @@
                 </div>
                 <span class="state-pill" id="update-state-pill">Checking…</span>
               </div>
-              <p class="panel-intro">Pull fast-forward repository updates from git, verify dependencies with <code>pnpm install</code>, and trigger a detached restart via <code>pnpm install &amp;&amp; ./run.sh</code>. Failures abort safely before stopping the active service.</p>
+              <p class="panel-intro">Run <code>git pull --ff-only</code>, perform a complete process shutdown, and start <code>./run.sh</code> cleanly. Failures abort safely before stopping the active service.</p>
 
               <div class="update-meta-grid">
                 <div class="update-meta-item">
@@ -518,7 +518,7 @@
                 <div class="action-row">
                   <button class="button secondary" id="update-check-btn" type="button">Check for updates</button>
                   <button class="button primary" id="update-apply-btn" type="button">Pull updates &amp; restart</button>
-                  <button class="button secondary" id="restart-service-btn" type="button">Restart (pnpm install &amp;&amp; ./run.sh)</button>
+                  <button class="button secondary" id="restart-service-btn" type="button">Shutdown &amp; restart (./run.sh)</button>
                 </div>
               </div>
               <p id="update-message" class="inline-status" role="status"></p>

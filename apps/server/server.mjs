@@ -1162,8 +1162,8 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
       const shortBefore = notice.previousCommit ? notice.previousCommit.slice(0, 7) : null;
       const shortAfter = notice.targetCommit ? notice.targetCommit.slice(0, 7) : null;
       const text = notice.kind === 'update' && notice.updated && shortBefore && shortAfter
-        ? `I pulled the latest updates (${shortBefore} -> ${shortAfter}), ran pnpm install, and restarted cleanly—back online now!`
-        : 'Restarted cleanly via pnpm install && ./run.sh—I’m back online!';
+        ? `I pulled the latest updates (${shortBefore} -> ${shortAfter}), shut down cleanly, and restarted via ./run.sh—back online now!`
+        : 'Shut down completely and restarted cleanly via ./run.sh—I’m back online!';
       await sendSafeReply(notice.conversationId, text, `restart-${Date.now()}`, {
         dedupeKey: `system-restart-complete:${notice.requestedAt || 'latest'}`,
         kind: 'system_notice'
@@ -1224,8 +1224,8 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
       level: 'info',
       code: pendingRestart.kind === 'update' ? 'SYSTEM_UPDATE_RESTART_COMPLETED' : 'SYSTEM_RESTART_COMPLETED',
       summary: pendingRestart.kind === 'update' && pendingRestart.updated && shortBefore && shortAfter
-        ? `Update restart completed (${shortBefore} -> ${shortAfter}) via pnpm install && ./run.sh.`
-        : 'Service restart completed cleanly via pnpm install && ./run.sh.'
+        ? `Update restart completed (${shortBefore} -> ${shortAfter}) via git pull and ./run.sh.`
+        : 'Service restart completed cleanly via ./run.sh.'
     });
     store.audit({
       action: 'system.restart.completed',

@@ -1,13 +1,13 @@
 # Quick Action: `/update-restart`
 
-Pull the latest repository updates (`git pull --ff-only`), run `pnpm install`, and launch a clean detached restart running `pnpm install && ./run.sh` in one shot.
+Pull the latest repository updates (`git pull`), perform a proper complete shutdown, and start `./run.sh` in one shot.
 
 ```json quick-action
 {
   "slug": "update-restart",
   "command": "/update-restart",
-  "title": "Self-Update & Detached Restart (pnpm install && ./run.sh)",
-  "description": "Owner-only 1-shot self-update and clean detached restart running pnpm install && ./run.sh.",
+  "title": "Self-Update & Restart (git pull, shutdown, ./run.sh)",
+  "description": "Owner-only 1-shot self-update that runs git pull, performs a complete shutdown, and starts ./run.sh.",
   "combines": {
     "tools": ["manage_system_update"],
     "skills": ["skills/self-diagnostics-and-repair.md"],

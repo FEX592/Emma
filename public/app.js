@@ -182,10 +182,10 @@ function renderUpdateStatus() {
 
   if (state.restarting) {
     pillText = 'Restarting…';
-    summaryText = 'Detached restart running (pnpm install && ./run.sh)… reconnecting automatically.';
+    summaryText = 'Shutting down cleanly and starting ./run.sh… reconnecting automatically.';
   } else if (!info.isGitRepo) {
     pillText = 'Non-git install';
-    summaryText = 'No .git checkout found; restart via pnpm install && ./run.sh is available.';
+    summaryText = 'No .git checkout found; clean shutdown & restart via ./run.sh is available.';
   } else if (info.updateAvailable) {
     pillText = `${info.behindCount || 1} update${info.behindCount === 1 ? '' : 's'} ready`;
     pillClass = 'state-pill paired';
@@ -221,7 +221,7 @@ function renderUpdateStatus() {
   if ($('#update-commit')) $('#update-commit').textContent = info.shortCommit || '—';
   if ($('#update-commit-subject')) $('#update-commit-subject').textContent = info.commitSubject || (info.isGitRepo ? 'HEAD commit' : 'Non-git deployment');
   if ($('#update-dirty')) $('#update-dirty').textContent = info.isGitRepo ? (info.dirty ? `${info.dirtyFilesCount} modified` : 'Clean') : 'N/A';
-  if ($('#update-pnpm')) $('#update-pnpm').textContent = info.pnpmAvailable ? `pnpm ${info.pnpmVersion || ''} · run.sh ${info.runScriptPresent ? 'ready' : 'missing'}` : 'pnpm not detected on PATH';
+  if ($('#update-pnpm')) $('#update-pnpm').textContent = `run.sh ${info.runScriptPresent ? 'ready' : 'missing'}`;
   if ($('#update-last-check')) $('#update-last-check').textContent = info.lastCheckedAt ? new Date(info.lastCheckedAt).toLocaleString() : 'Never';
   if ($('#update-last-run')) {
     const completed = info.lastCompletedRestart;
@@ -241,7 +241,7 @@ function renderUpdateStatus() {
     }
   }
 
-  const canGitUpdate = Boolean(info.isGitRepo && info.gitAvailable && info.pnpmAvailable && !state.restarting);
+  const canGitUpdate = Boolean(info.isGitRepo && info.gitAvailable && !state.restarting);
   const canRestart = Boolean(info.restartAvailable && !state.restarting);
   if ($('#overview-update-check-btn')) $('#overview-update-check-btn').disabled = state.busy || !info.isGitRepo || !info.gitAvailable;
   if ($('#update-check-btn')) $('#update-check-btn').disabled = state.busy || !info.isGitRepo || !info.gitAvailable;
@@ -262,7 +262,7 @@ async function refreshUpdateStatus() {
 async function waitForRestartReconnect() {
   state.restarting = true;
   renderUpdateStatus();
-  if ($('#update-message')) $('#update-message').textContent = 'Restarting EMMA via pnpm install && ./run.sh… Waiting for server to reconnect.';
+  if ($('#update-message')) $('#update-message').textContent = 'Shutting down completely and restarting EMMA via ./run.sh… Waiting for server to reconnect.';
   say('Restart initiated; waiting for EMMA to come back online…');
   await new Promise(resolve => setTimeout(resolve, 1800));
   for (let attempt = 0; attempt < 25; attempt += 1) {
@@ -925,17 +925,17 @@ const handleApplyUpdates = async () => {
   const allowDirty = Boolean($('#update-allow-dirty')?.checked);
   const confirmed = await askConfirm({
     title: 'Pull updates and restart EMMA',
-    message: 'EMMA will run git pull --ff-only, run pnpm install, and launch a detached restart via pnpm install && ./run.sh. If git pull or pnpm install fails, EMMA aborts safely and stays online.',
+    message: 'EMMA will run git pull --ff-only, shut down completely, and launch ./run.sh. If git pull fails, EMMA aborts safely and stays online.',
     confirmLabel: 'Pull & restart'
   });
   if (!confirmed) return;
   await withAction(async () => {
-    if ($('#update-message')) $('#update-message').textContent = 'Pulling updates and running pnpm install…';
+    if ($('#update-message')) $('#update-message').textContent = 'Running git pull…';
     const res = await api('/api/system/update/apply', {
       method: 'POST',
       body: JSON.stringify({ allowDirty, restart: true })
     });
-    if ($('#update-message')) $('#update-message').textContent = res.message || 'Update pulled; restarting…';
+    if ($('#update-message')) $('#update-message').textContent = res.message || 'Update pulled; shutting down to restart…';
     if (res.restarting) {
       await waitForRestartReconnect();
     }
@@ -944,9 +944,9 @@ const handleApplyUpdates = async () => {
 
 const handleRestartService = async () => {
   const confirmed = await askConfirm({
-    title: 'Restart EMMA service',
-    message: 'Launch a clean detached restart running pnpm install && ./run.sh? Active connections will briefly drop while EMMA restarts.',
-    confirmLabel: 'Restart now'
+    title: 'Shutdown and restart EMMA',
+    message: 'Perform a complete shutdown and restart via ./run.sh? Active connections will briefly drop while EMMA restarts.',
+    confirmLabel: 'Shutdown & restart'
   });
   if (!confirmed) return;
   await withAction(async () => {
