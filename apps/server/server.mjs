@@ -131,7 +131,8 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
   const remote = !['127.0.0.1', '::1', 'localhost'].includes(host);
   if (remote && !allowRemote) throw new Error('Non-loopback bind refused. Set EMMA_ALLOW_REMOTE=1 only behind trusted authentication and TLS.');
   const actualHome = home || process.env.EMMA_HOME || resolve(process.env.HOME || '.', '.emma');
-  const actualAgentRoot = agentRoot ? resolveHomePath(agentRoot) : resolve('/');
+  const actualAgentRoot = resolveHomePath(agentRoot || process.env.EMMA_AGENT_ROOT || '~/emma');
+  await mkdir(actualAgentRoot, { recursive: true, mode: 0o700 });
   const appLogger = logger || createLogger();
   const store = providedStore || await new Store(resolve(actualHome, 'data', 'emma.sqlite')).open();
   const selector = chatSelector || new ChatSelector({ appLogger, store });

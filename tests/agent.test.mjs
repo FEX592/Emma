@@ -114,6 +114,33 @@ test('agent executes a read-only tool then returns a verified final response and
   assert.equal(modelLogs.some(([, title, fields]) => title === 'Agent step proposal' && fields.type === 'final'), true);
 });
 
+test('default non-owner tasks can navigate and read workspace files without write access', async t => {
+  const { home, store } = await setup(); t.after(async () => { store.close(); await rm(home, { recursive: true, force: true }); });
+  const workspace = join(home, 'workspace');
+  await mkdir(workspace, { recursive: true });
+  await writeFile(join(workspace, 'notes.txt'), 'workspace contents');
+  const offeredNames = [];
+  const provider = { calls: 0, async complete(_messages, tools) {
+    offeredNames.push(tools.map(tool => tool.name));
+    this.calls += 1;
+    if (this.calls === 1) return { type: 'tool_call', tool: 'list_files', arguments: { path: '.' } };
+    if (this.calls === 2) return { type: 'tool_call', tool: 'read_file', arguments: { path: 'notes.txt' } };
+    return { type: 'final', text: 'I found and read the workspace file.' };
+  } };
+  const agent = new AgentRuntime({ store, settings, workspace, provider });
+  const created = await agent.createTask({ goal: 'Find and read notes.txt.', actorId: 'whatsapp:15551234567', actorRole: 'participant' });
+  for (let i = 0; i < 100 && !['completed', 'failed'].includes(store.getTask(created.id).status); i += 1) await new Promise(resolve => setTimeout(resolve, 10));
+  assert.equal(store.getTask(created.id).status, 'completed');
+  assert.equal(store.getTask(created.id).result, 'I found and read the workspace file.');
+  assert.equal(offeredNames.length, 3);
+  for (const names of offeredNames) {
+    assert.equal(names.includes('list_files'), true);
+    assert.equal(names.includes('read_file'), true);
+    assert.equal(names.includes('write_file'), false);
+    assert.equal(names.includes('run_command'), false);
+  }
+});
+
 test('voice-delivery requests keep and log all role-authorized tools for required source reading', async t => {
   const { home, store } = await setup(); t.after(async () => { store.close(); await rm(home, { recursive: true, force: true }); });
   const workspace = join(home, 'workspace');
@@ -229,14 +256,18 @@ test('memory tools persist actor-scoped facts across tasks and reject credential
   assert.equal(store.searchEpisodes(context.actorId, 'weather report')[0].outcome, 'Saved forecast for London');
 });
 
-test('filesystem root grants access to absolute paths throughout the sandbox tree', async t => {
+test('workspace allows absolute paths only inside the configured agent directory', async t => {
   const { home, store } = await setup(); t.after(async () => { store.close(); await rm(home, { recursive: true, force: true }); });
-  const file = join(home, 'sandbox-root-access.txt');
-  const context = { workspace: '/', store, taskId: 'root-access-test', actorId: 'owner' };
-  await executeTool('write_file', { path: file, content: 'available from sandbox root' }, context);
-  assert.deepEqual(await executeTool('read_file', { path: file }, context), { path: file.slice(1), content: 'available from sandbox root' });
-  const listed = await executeTool('list_files', { path: home }, context);
+  const workspace = join(home, 'emma');
+  await mkdir(workspace, { recursive: true });
+  const file = join(workspace, 'sandbox-root-access.txt');
+  const context = { workspace, store, taskId: 'workspace-root-test', actorId: 'owner' };
+  await executeTool('write_file', { path: file, content: 'available from the configured workspace' }, context);
+  assert.deepEqual(await executeTool('read_file', { path: file }, context), { path: 'sandbox-root-access.txt', content: 'available from the configured workspace' });
+  const listed = await executeTool('list_files', { path: '.' }, context);
   assert.equal(listed.entries.some(entry => entry.name === 'sandbox-root-access.txt'), true);
+  await assert.rejects(executeTool('read_file', { path: join(home, 'outside.txt') }, context), { code: 'WORKSPACE_ACCESS_DENIED' });
+  await assert.rejects(executeTool('list_files', { path: home }, context), { code: 'WORKSPACE_ACCESS_DENIED' });
 });
 
 test('plan-review proposals continue automatically and writes need no approval inside the root', async t => {
@@ -445,7 +476,8 @@ test('store keeps the failure cause and details for diagnostics', async () => {
 
 test('owners receive full runtime tools including chat and memory-link management while non-owners remain scoped', async t => {
   const { home, store } = await setup(); t.after(async () => { store.close(); await rm(home, { recursive: true, force: true }); });
-  assert.deepEqual(toolsFor('unknown-user').map(tool => tool.name), ['save_memory', 'search_memory', 'delete_memory', 'search_episodes']);
+  assert.deepEqual(toolsFor('unknown-user').map(tool => tool.name), ['list_files', 'read_file', 'save_memory', 'search_memory', 'delete_memory', 'search_episodes']);
+  assert.equal(toolsFor('unknown-user').some(tool => tool.name === 'write_file'), false);
   assert.equal(toolsFor('unknown-user', { nonOwnerTools: 'full' }).some(tool => tool.name === 'write_file'), true);
   assert.equal(toolsFor('unknown-user', { nonOwnerTools: 'full' }).some(tool => tool.name === 'manage_chat_access'), false);
   assert.equal(toolsFor('owner').some(tool => tool.name === 'run_python'), true);
@@ -478,17 +510,18 @@ test('owners receive full runtime tools including chat and memory-link managemen
   assert.equal(calls, 2);
 });
 
-test('file tools follow symlinks and operate anywhere in the proot root', async t => {
+test('file tools reject symlink paths that could escape the configured workspace', async t => {
   const { home, store } = await setup(); t.after(async () => { store.close(); await rm(home, { recursive: true, force: true }); });
   const root = join(home, 'root');
   const outside = join(home, 'outside.txt');
   await mkdir(root, { recursive: true });
   await writeFile(outside, 'outside');
   await symlink(outside, join(root, 'linked.txt'));
-  assert.equal((await executeTool('read_file', { path: 'linked.txt' }, { workspace: root, store, taskId: 'symlink-file' })).content, 'outside');
+  await assert.rejects(executeTool('read_file', { path: 'linked.txt' }, { workspace: root, store, taskId: 'symlink-file' }), { code: 'WORKSPACE_SYMLINK_DENIED' });
+  await assert.rejects(executeTool('write_file', { path: 'linked.txt', content: 'changed' }, { workspace: root, store, taskId: 'symlink-write' }), { code: 'WORKSPACE_SYMLINK_DENIED' });
   const rootLink = join(home, 'root-link');
   await symlink(root, rootLink, 'dir');
-  assert.equal((await executeTool('list_files', { path: '.' }, { workspace: rootLink, store, taskId: 'symlink-root' })).entries.some(entry => entry.name === 'linked.txt'), true);
+  await assert.rejects(executeTool('list_files', { path: '.' }, { workspace: rootLink, store, taskId: 'symlink-root' }), { code: 'WORKSPACE_SYMLINK_DENIED' });
 });
 
 test('plain-text OpenAI provider responses do not throw ReferenceError and truncate safely', async () => {
@@ -981,9 +1014,13 @@ test('validateProposal routes WhatsApp sub-ops, prefixes, and action replies cle
       && error.details.tool === 'find_group'
       && error.details.availableTools.includes('save_memory')
   );
+  assert.deepEqual(
+    validateProposal({ type: 'tool_call', tool: 'read_file', arguments: { path: 'README.md' } }, 't', 's', participantTools),
+    { taskId: 't', stepId: 's', type: 'tool_call', intent: '', tool: 'read_file', arguments: { path: 'README.md' } }
+  );
   assert.throws(
-    () => validateProposal({ type: 'tool_call', tool: 'read_file', arguments: { path: 'README.md' } }, 't', 's', participantTools),
-    error => error.code === 'CAPABILITY_UNSUPPORTED' && error.details.tool === 'read_file'
+    () => validateProposal({ type: 'tool_call', tool: 'write_file', arguments: { path: 'README.md', content: 'no' } }, 't', 's', participantTools),
+    error => error.code === 'CAPABILITY_UNSUPPORTED' && error.details.tool === 'write_file'
   );
 });
 
@@ -1011,9 +1048,10 @@ test('AgentRuntime scopes active callable tools in prompts by actor role and kee
   const whatsappTool = seen[0].tools.find(tool => tool.name === 'whatsapp_operation');
   assert.equal(whatsappTool.arguments.properties.socketArgs.items.type, 'string');
 
-  assert.match(seen[1].system, /## Active callable tools for this task \(4\)/);
-  assert.match(seen[1].user, /Allowed tool names ONLY \(4\):/);
-  assert.match(seen[1].user, /Do NOT call file, shell, WhatsApp, diagnostic, or access-control tools/);
+  assert.match(seen[1].system, /## Active callable tools for this task \(6\)/);
+  assert.match(seen[1].user, /Allowed tool names ONLY \(6\):/);
+  assert.match(seen[1].user, /WORKSPACE LOOKUP: You may use list_files and read_file/);
+  assert.match(seen[1].user, /Do NOT call write_file, shell, WhatsApp, diagnostic, or access-control tools/);
 });
 
 test('owner agent can save a custom chat policy, read a file, and save memory in one task', async t => {

@@ -15,7 +15,7 @@ This file is the authoritative inventory of EMMA's supported tools and WhatsApp/
 |---|---|---|
 | `owner` / `local-owner` | any | All 17 tools (`STANDARD_AGENT_TOOLS` + owner-only management tools) |
 | `participant` / non-owner | `full` | 13 tools (`STANDARD_AGENT_TOOLS`, excluding owner-only management tools) |
-| `participant` / non-owner | `chat` (default) | 4 memory tools (`save_memory`, `search_memory`, `delete_memory`, `search_episodes`) |
+| `participant` / non-owner | `chat` (default) | 6 tools: read-only workspace navigation (`list_files`, `read_file`) plus 4 memory tools (`save_memory`, `search_memory`, `delete_memory`, `search_episodes`) |
 
 Voice delivery affects only the final reply format; it does not remove tools needed to inspect source material or complete another requested action. The runtime supplies the exact role-authorized tool list for every task and logs those tool names.
 
@@ -24,11 +24,11 @@ Voice delivery affects only the final reply format; it does not remove tools nee
 ## Supported Top-Level Tools (Exact Names Only)
 
 ### 1. Filesystem & Environment Execution
-- **`list_files`** — List files and directories under the configured agent root (`/` by default).
+- **`list_files`** — List files and directories under the configured agent workspace root. Available to all actor roles; it does not grant write, shell, or WhatsApp access.
   - Arguments: `{ path?: string, recursive?: boolean, maxEntries?: integer (1–500) }`
-- **`read_file`** — Read a UTF-8 text file under the configured agent root.
+- **`read_file`** — Read a UTF-8 text file under the configured agent workspace root. Available to all actor roles; paths must stay inside the workspace and symlink paths are rejected.
   - Arguments: `{ path: string (required), startLine?: integer (>=1), endLine?: integer (>=1) }`
-- **`write_file`** — Create or atomically replace a UTF-8 text file inside the configured agent root.
+- **`write_file`** — Create or atomically replace a UTF-8 text file inside the configured agent workspace root.
   - Arguments: `{ path: string (required), content: string (required) }`
 - **`run_command`** — Run any shell command directly as EMMA inside its Linux/proot environment (no nested sandbox or command allowlist).
   - Arguments: `{ command: string (required), timeoutMs?: integer (>=1) }`

@@ -45,6 +45,7 @@ class LiveAdapterFixture {
 
 async function serve(t, { agentProvider = null, agentRoot = null, chatSelector = null } = {}) {
   const home = await mkdtemp(join(tmpdir(), 'emma-api-'));
+  const workspace = agentRoot || join(home, 'emma');
   const adapter = new LiveAdapterFixture();
   const wrappedProvider = agentProvider ? { complete: async (messages, tools) => {
     if (messages[0]?.content?.includes('## Inbound WhatsApp message screening')) {
@@ -54,7 +55,7 @@ async function serve(t, { agentProvider = null, agentRoot = null, chatSelector =
     }
     return agentProvider.complete(messages, tools);
   } } : null;
-  const app = await createApp({ home, agentRoot, host: '127.0.0.1', port: 0, adapter, agentProvider: wrappedProvider, chatSelector });
+  const app = await createApp({ home, agentRoot: workspace, host: '127.0.0.1', port: 0, adapter, agentProvider: wrappedProvider, chatSelector });
   await new Promise(resolve => app.server.listen(0, '127.0.0.1', resolve));
   const port = app.server.address().port;
   const base = `http://127.0.0.1:${port}`;
@@ -68,6 +69,21 @@ async function serve(t, { agentProvider = null, agentRoot = null, chatSelector =
   });
   return { base, cookie, call, app, adapter };
 }
+
+test('createApp defaults the agent workspace to ~/emma', async t => {
+  const home = await mkdtemp(join(tmpdir(), 'emma-default-root-'));
+  const previousHome = process.env.HOME;
+  process.env.HOME = home;
+  let app;
+  t.after(async () => {
+    await app?.close();
+    if (previousHome === undefined) delete process.env.HOME;
+    else process.env.HOME = previousHome;
+    await rm(home, { recursive: true, force: true });
+  });
+  app = await createApp({ home: join(home, '.emma'), host: '127.0.0.1', port: 0, adapter: new LiveAdapterFixture() });
+  assert.equal(app.agentRoot, join(home, 'emma'));
+});
 
 test('startup migrates an unsupported saved provider to working defaults', async t => {
   const home = await mkdtemp(join(tmpdir(), 'emma-legacy-settings-'));
@@ -312,7 +328,7 @@ test('owner access policies gate DMs, blocked numbers, muted groups, and non-own
   await adapter.receive({ senderJid: `${owner}@s.whatsapp.net`, chatId: group, text: 'EMMA unmute this group' });
 
   assert.equal(adapter.sent.length, 2);
-  assert.deepEqual(offeredByActor[0].sort(), ['delete_memory', 'save_memory', 'search_episodes', 'search_memory']);
+  assert.deepEqual(offeredByActor[0].sort(), ['delete_memory', 'list_files', 'read_file', 'save_memory', 'search_episodes', 'search_memory']);
   assert.equal(offeredByActor[1].includes('manage_chat_access'), true);
 });
 
@@ -430,7 +446,7 @@ test('exhausted tool failures are explained by the model without exposing intern
   let rewriteTools;
   const agentProvider = { complete: async (messages, tools) => {
     calls += 1;
-    if (calls <= 4) return { type: 'tool_call', tool: 'read_file', arguments: { path: `/definitely/missing-${calls}` } };
+    if (calls <= 4) return { type: 'tool_call', tool: 'read_file', arguments: { path: `definitely-missing-${calls}` } };
     rewriteMessages = messages;
     rewriteTools = tools;
     return { type: 'final', text: 'I could not finish because the file does not exist. Please check the path and try again.' };
@@ -1055,7 +1071,7 @@ test('model receives exact inbound and outbound WhatsApp event descriptors in sc
     return { messageId: `out-dm-${sent.length}`, accepted: true };
   };
 
-  const app = await createApp({ home, host: '127.0.0.1', port: 0, adapter, agentProvider });
+  const app = await createApp({ home, agentRoot: join(home, 'emma'), host: '127.0.0.1', port: 0, adapter, agentProvider });
   await new Promise(resolve => app.server.listen(0, '127.0.0.1', resolve));
   const port = app.server.address().port;
   const base = `http://127.0.0.1:${port}`;
@@ -1132,5 +1148,3 @@ test('model receives exact inbound and outbound WhatsApp event descriptors in sc
   assert.equal(outApiData.events.some(e => e.socketEvent === 'messages.upsert' && e.protocolType === 'conversation'), true);
   assert.equal(outboundListResult?.direction, 'outbound');
 });
-
-

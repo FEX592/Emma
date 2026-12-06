@@ -119,7 +119,11 @@ if (shuttingDown) {
   if (shutdownPromise) await shutdownPromise;
   process.exit(0);
 }
-const agentRoot = resolve('/');
+const rawAgentRoot = process.env.EMMA_AGENT_ROOT
+  ? String(process.env.EMMA_AGENT_ROOT).replace(/^\$HOME(?=\/|$)/, homeDir).replace(/^~(?=\/|$)/, homeDir)
+  : resolve(homeDir, 'emma');
+const agentRoot = resolve(rawAgentRoot);
+await mkdir(agentRoot, { recursive: true, mode: 0o700 });
 const isManagedContainer = Boolean(process.env.APPLET_ID || process.env.K_SERVICE);
 const host = process.env.EMMA_HOST || (isManagedContainer ? '0.0.0.0' : '127.0.0.1');
 const port = Number(process.env.EMMA_PORT || (isManagedContainer ? process.env.PORT : undefined) || 3000);

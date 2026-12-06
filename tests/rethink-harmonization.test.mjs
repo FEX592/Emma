@@ -90,7 +90,7 @@ test('EMMA system prompt includes current WhatsApp status and observed offline-t
   assert.match(seenSystem, /came back online at 2026-12-04T20:02:00.000Z/);
 });
 
-test('any voice-related request uses EMMA voice delivery and exposes no tools to the model', async t => {
+test('any voice-related request uses EMMA voice delivery while preserving available workspace tools', async t => {
   const { dir, store } = await makeTempRuntimeEnv(t);
   let observedTools;
   let seenSystem = '';
@@ -109,7 +109,8 @@ test('any voice-related request uses EMMA voice delivery and exposes no tools to
   const task = await agent.createTask({ goal: 'How does your voice and speaking work?', conversationId: '15551234567@s.whatsapp.net' });
   await agent.running.get(task.id);
 
-  assert.deepEqual(observedTools, []);
+  assert.equal(observedTools.some(tool => tool.name === 'list_files'), true);
+  assert.equal(observedTools.some(tool => tool.name === 'read_file'), true);
   assert.match(seenSystem, /built into your reply system; not a callable tool/i);
   assert.match(seenSystem, /any user message related to voice, audio, speech, speaking, talking/i);
   assert.deepEqual(agent.getTaskReplyOptions(task.id), {
@@ -935,4 +936,3 @@ test('EMMA has unconditional right to choose voice whenever she wants across cha
     quotedMessageId: null
   });
 });
-

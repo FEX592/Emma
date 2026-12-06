@@ -157,9 +157,9 @@ async function hydratePulledMedia(filePath, meta = {}) {
 }
 
 const FILE_TOOL_DEFINITIONS = [
-  { name: 'list_files', description: 'List files under the configured agent root (the entire sandbox filesystem `/` by default). Set recursive=true to inspect subdirectories quickly in one call.', arguments: { type: 'object', properties: { path: { type: 'string' }, recursive: { type: 'boolean', description: 'Walk subdirectories recursively (skips .git and node_modules unless directly inspected).' }, maxEntries: { type: 'integer', minimum: 1, maximum: 500, description: 'Maximum entries to return when recursive is true (default 200).' } } } },
-  { name: 'read_file', description: 'Read a UTF-8 text file under the configured agent root (the entire sandbox filesystem `/` by default). For large files, pass optional 1-indexed startLine and endLine to read exact slices without truncation.', arguments: { type: 'object', required: ['path'], properties: { path: { type: 'string' }, startLine: { type: 'integer', minimum: 1 }, endLine: { type: 'integer', minimum: 1 } } } },
-  { name: 'write_file', description: 'Create or replace a UTF-8 text file anywhere inside the configured agent root (the entire sandbox filesystem `/` by default).', arguments: { type: 'object', required: ['path', 'content'], properties: { path: { type: 'string' }, content: { type: 'string' } } } },
+  { name: 'list_files', description: 'List files under the configured agent workspace root. Set recursive=true to inspect subdirectories quickly in one call.', arguments: { type: 'object', properties: { path: { type: 'string' }, recursive: { type: 'boolean', description: 'Walk subdirectories recursively (skips .git and node_modules unless directly inspected).' }, maxEntries: { type: 'integer', minimum: 1, maximum: 500, description: 'Maximum entries to return when recursive is true (default 200).' } } } },
+  { name: 'read_file', description: 'Read a UTF-8 text file under the configured agent workspace root. For large files, pass optional 1-indexed startLine and endLine to read exact slices without truncation.', arguments: { type: 'object', required: ['path'], properties: { path: { type: 'string' }, startLine: { type: 'integer', minimum: 1 }, endLine: { type: 'integer', minimum: 1 } } } },
+  { name: 'write_file', description: 'Create or replace a UTF-8 text file inside the configured agent workspace root.', arguments: { type: 'object', required: ['path', 'content'], properties: { path: { type: 'string' }, content: { type: 'string' } } } },
   { name: 'run_command', description: 'Run any shell command directly as EMMA inside its existing dedicated Linux/proot environment. Use it to explore and operate that environment, manage packages/processes/services, run programs, and create or use scripts. No nested sandbox or command allowlist is applied. timeoutMs is optional; omit it for no timeout.', arguments: { type: 'object', required: ['command'], properties: { command: { type: 'string', minLength: 1 }, timeoutMs: { type: 'integer', minimum: 1 } } } },
   { name: 'run_python', description: 'Execute Python 3 code directly with the same EMMA environment, working directory, timeout, and output handling as run_command. Use for calculations, data processing, APIs, files, and automation scripts. The code runs with EMMA process permissions.', arguments: { type: 'object', required: ['code'], properties: { code: { type: 'string', minLength: 1, maxLength: 100000 }, timeoutMs: { type: 'integer', minimum: 1 } } } }
 ];
@@ -218,6 +218,7 @@ const QUICK_ACTION_TOOL = {
     }
   }
 };
+const WORKSPACE_READ_TOOLS = FILE_TOOL_DEFINITIONS.slice(0, 2);
 const STANDARD_AGENT_TOOLS = [...FILE_TOOL_DEFINITIONS, ...MEMORY_TOOLS, ...DIAGNOSTIC_TOOLS, WHATSAPP_TOOL, QUICK_ACTION_TOOL];
 const MEMORY_LINK_TOOL = { name: 'manage_memory_links', description: 'Owner-only. Explicitly link/unlink a named person’s actor-scoped memories for the current chat, or list links. Linked people memory is never loaded automatically; search_memory must use the exact label and a specific query. Links are limited to the current conversation.', arguments: { type: 'object', required: ['action'], properties: { action: { type: 'string', enum: ['list', 'link', 'unlink'] }, personActorId: { type: 'string', maxLength: 160, description: 'Exact person actor ID, in whatsapp:<phone> form.' }, label: { type: 'string', maxLength: 80 } } } };
 const SCHEDULE_TOOL = { name: 'manage_scheduled_task', description: 'Owner-only durable scheduling. Create a one-time agent task with runAt as ISO-8601 including Z/UTC offset, or a recurring task with a standard five-field cronExpression and IANA timezone. The task runs through EMMA’s normal agent loop as the owner, with current actor memory, saved chat rules, tools, trace, and result delivery in the selected destination (defaults to this chat). Also list, pause, resume, or cancel schedules. Ask for clarification rather than guessing an ambiguous time or destination.', arguments: { type: 'object', required: ['action'], properties: { action: { type: 'string', enum: ['create', 'list', 'pause', 'resume', 'cancel'] }, id: { type: 'string' }, goal: { type: 'string', maxLength: 4000 }, runAt: { type: 'string', description: 'One-time execution time as ISO-8601 with explicit Z or UTC offset.' }, cronExpression: { type: 'string', description: 'Recurring cadence as a standard five-field cron expression.' }, timezone: { type: 'string', description: 'IANA time zone, e.g. Europe/London or America/New_York; defaults to UTC.' }, destination: { type: 'string', description: 'Optional WhatsApp phone number/JID or local-dashboard. Defaults to this conversation.' } } } };
@@ -231,7 +232,7 @@ export class AgentError extends Error {
 export function toolsFor(role, { nonOwnerTools = 'chat' } = {}) {
   if (role === 'owner' || role === 'local-owner') return TOOL_DEFINITIONS;
   if (nonOwnerTools === 'full') return STANDARD_AGENT_TOOLS;
-  return MEMORY_TOOLS;
+  return [...WORKSPACE_READ_TOOLS, ...MEMORY_TOOLS];
 }
 
 function safeJson(value) { try { return JSON.stringify(value); } catch { return '{}'; } }
@@ -1841,6 +1842,7 @@ export async function executeTool(name, args, { workspace, store, taskId, actorI
   if (name === 'run_command') return runCommand(args, { workspace, store, taskId, activeChildren, env });
   const location = workspacePath(workspace, args.path || '.');
   if (name === 'list_files') {
+    await assertNoSymlink(location.target, location.base);
     if (!args.recursive) {
       const entries = await readdir(location.target, { withFileTypes: true }).catch(() => { throw new AgentError('WORKSPACE_NOT_FOUND', 'Workspace directory was not found.'); });
       return { path: location.relative, entries: entries.map(entry => ({ name: entry.name, type: entry.isDirectory() ? 'directory' : entry.isFile() ? 'file' : 'other' })) };
@@ -1867,6 +1869,7 @@ export async function executeTool(name, args, { workspace, store, taskId, actorI
     return { path: location.relative, recursive: true, truncated, entries: collected };
   }
   if (name === 'read_file') {
+    await assertNoSymlink(location.target, location.base);
     const info = await stat(location.target).catch(() => null); if (!info?.isFile()) throw new AgentError('WORKSPACE_NOT_FOUND', 'Workspace file was not found.');
     const rawContent = await readFile(location.target, 'utf8');
     if (args.startLine === undefined && args.endLine === undefined) {
@@ -1881,6 +1884,7 @@ export async function executeTool(name, args, { workspace, store, taskId, actorI
     return { path: location.relative, startLine, endLine, totalLines, content: slice };
   }
   if (name === 'write_file') {
+    await assertNoSymlink(location.target, location.base);
     if (typeof args.content !== 'string') throw new AgentError('INPUT_INVALID', 'File content must be text.');
     await mkdir(resolve(location.target, '..'), { recursive: true, mode: 0o700 });
     const temp = `${location.target}.emma-${process.pid}-${randomUUID()}.tmp`;
@@ -2453,9 +2457,11 @@ function promptForTask(task, context, tools, workspace = null) {
     hasInlineMedia: Boolean(att.base64),
     error: att.error || undefined
   }));
-  const toolGuidance = toolSet.has('read_file') || toolSet.has('whatsapp_operation')
+  const toolGuidance = toolSet.has('whatsapp_operation')
     ? `- FREE WILL WITHIN STRICT SUPPORTED BOUNDARIES: You have full autonomy to freely choose and combine ANY supported tool in Allowed tool names ONLY (${allowedNames.join(', ')}) and ANY supported operation inside whatsapp_operation (${[...STORE_WHATSAPP_OPERATIONS, ...GATEWAY_CONVENIENCE_OPERATIONS].join(', ')}, plus allowlisted safe Baileys socket methods in whatsapp_operation.operation enum / discover). NEVER attempt, guess, or invoke any unsupported tool, unlisted whatsapp_operation, or internal socket method (such as logout, end, requestPairingCode, sendNode, query). Pass WhatsApp operations inside whatsapp_operation.arguments.operation—never as top-level tool names. Use tools iteratively and ground every claim in observed results.`
-    : `- IMPORTANT: For this sender/chat, ONLY these tools are enabled: ${allowedNames.join(', ')}. Do NOT call file, shell, WhatsApp, diagnostic, or access-control tools; if the request needs restricted system tools, explain the limitation in character or answer helpfully with plain reply text.`;
+    : toolSet.has('read_file')
+      ? `- WORKSPACE LOOKUP: You may use list_files and read_file to find and inspect files within the configured agent workspace only, plus the listed memory tools. The workspace capabilities are read-only; memory tools retain their normal functions. Do NOT call write_file, shell, WhatsApp, diagnostic, or access-control tools; if the request requires one, explain the limitation in character or answer helpfully with plain reply text.`
+      : `- IMPORTANT: For this sender/chat, ONLY these tools are enabled: ${allowedNames.join(', ')}. Do NOT call file, shell, WhatsApp, diagnostic, or access-control tools; if the request needs restricted system tools, explain the limitation in character or answer helpfully with plain reply text.`;
   const sentSummary = (context.sentToCurrentChat || []).slice(-6).map(item => (
     typeof item === 'string'
       ? { kind: 'sent', text: item }
