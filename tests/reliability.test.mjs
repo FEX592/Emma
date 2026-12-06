@@ -226,3 +226,215 @@ test('find_group matches by name and list_groups is cached and rate-limit tolera
   assert.equal((await adapter.executeOperation({ operation: 'find_group', query: 'nothing here' })).matches.length, 0);
   await assert.rejects(adapter.executeOperation({ operation: 'find_group' }), { code: 'WHATSAPP_QUERY_REQUIRED' });
 });
+
+test('loop monitor stops oscillating, interleaved-failing, unbounded progress, duplicate plan_review, and self-reentry loops', async t => {
+  const { home, store } = await setup(); t.after(async () => { store.close(); await rm(home, { recursive: true, force: true }); });
+  const workspace = join(home, 'w');
+  const { mkdir } = await import('node:fs/promises');
+  await mkdir(workspace, { recursive: true });
+
+  // 1. Alternating A <-> B oscillation nudges at cycle 2 and stops cleanly at cycle 3
+  let oscStep = 0;
+  let sawOscNudge = false;
+  const oscAgent = new AgentRuntime({
+    store,
+    settings,
+    workspace,
+    provider: {
+      async complete(messages) {
+        if (messages.some(m => typeof m.content === 'string' && m.content.includes('alternating between identical tool calls'))) {
+          sawOscNudge = true;
+        }
+        oscStep += 1;
+        return oscStep % 2 === 1
+          ? { type: 'tool_call', tool: 'list_files', arguments: { path: '.' } }
+          : { type: 'tool_call', tool: 'search_memory', arguments: { query: 'alpha' } };
+      }
+    }
+  });
+  const oscTask = await finished(store, (await oscAgent.createTask({ goal: 'oscillate' })).id);
+  assert.equal(oscTask.status, 'failed');
+  assert.equal(oscTask.errorCode, 'AGENT_LOOP_STUCK');
+  assert.equal(sawOscNudge, true);
+
+  // 2. Interleaved identical failing call (fail -> list_files -> fail -> list_files -> ...) breaks at 4
+  let errStep = 0;
+  const errAgent = new AgentRuntime({
+    store,
+    settings,
+    workspace,
+    provider: {
+      async complete() {
+        errStep += 1;
+        return errStep % 2 === 1
+          ? { type: 'tool_call', tool: 'read_file', arguments: { path: 'missing.txt' } }
+          : { type: 'tool_call', tool: 'search_memory', arguments: { query: `ok-${errStep}` } };
+      }
+    }
+  });
+  const errTask = await finished(store, (await errAgent.createTask({ goal: 'interleaved-errors' })).id);
+  assert.equal(errTask.status, 'failed');
+  assert.equal(errTask.errorCode, 'AGENT_LOOP_STUCK');
+  assert.equal(errStep, 7);
+
+  // 3. Unbounded consecutive progress proposals stop cleanly
+  const progAgent = new AgentRuntime({
+    store,
+    settings,
+    workspace,
+    provider: { async complete() { return { type: 'progress', text: 'Still checking...' }; } }
+  });
+  const progTask = await finished(store, (await progAgent.createTask({ goal: 'endless-progress' })).id);
+  assert.equal(progTask.status, 'failed');
+  assert.equal(progTask.errorCode, 'AGENT_LOOP_STUCK');
+
+  // 4. Repeated identical plan_review proposals stop cleanly
+  const planAgent = new AgentRuntime({
+    store,
+    settings,
+    workspace,
+    provider: {
+      async complete() {
+        return { type: 'plan_review', steps: ['Inspect', 'Finish'], intent: 'double checking' };
+      }
+    }
+  });
+  const planTask = await finished(store, (await planAgent.createTask({ goal: 'endless-plan' })).id);
+  assert.equal(planTask.status, 'failed');
+  assert.equal(planTask.errorCode, 'AGENT_LOOP_STUCK');
+
+  // 5. Interleaved deterministic rethink blocks (self-reentry alternated with list_files) cannot reset block limit forever
+  let blockStep = 0;
+  let createdId = '';
+  const selfAgent = new AgentRuntime({
+    store,
+    settings,
+    workspace,
+    provider: {
+      async complete() {
+        blockStep += 1;
+        return blockStep % 2 === 1
+          ? { type: 'tool_call', tool: 'manage_tasks', arguments: { action: 'resume', taskId: createdId, runNow: true } }
+          : { type: 'tool_call', tool: 'list_files', arguments: { path: `sub-${blockStep}` } };
+      }
+    }
+  });
+  const createdSelf = await selfAgent.createTask({ goal: 'self-reentry', actorId: 'owner', actorRole: 'owner' });
+  createdId = createdSelf.id;
+  const selfDone = await finished(store, createdSelf.id);
+  assert.equal(selfDone.status, 'failed');
+  assert.equal(selfDone.errorCode, 'TASK_SELF_REENTRY');
+});
+
+test('persistent task manager supports lifecycle control, subtasks, checkpoints, cooperative pause/cancel, and actor isolation', async t => {
+  const { home, store } = await setup(); t.after(async () => { try { store.close(); } catch {} await rm(home, { recursive: true, force: true }); });
+  const workspace = join(home, 'w');
+  const { mkdir } = await import('node:fs/promises');
+  await mkdir(workspace, { recursive: true });
+
+  // Cooperative pause mid-loop preserves checkpoint & restarts cleanly across store reopen
+  let firstPassCalls = 0;
+  const controller = new AgentRuntime({
+    store,
+    settings,
+    workspace,
+    provider: {
+      async complete(messages) {
+        firstPassCalls += 1;
+        if (firstPassCalls === 1) {
+          return {
+            type: 'tool_call',
+            tool: 'manage_tasks',
+            arguments: { action: 'checkpoint', progressPct: 50, note: 'halfway', checkpoint: { cursor: 'page-2' } }
+          };
+        }
+        // Pause ourselves on step 2 to simulate mid-run cooperative pause
+        if (firstPassCalls === 2) {
+          await executeTool('manage_tasks', { action: 'pause', note: 'waiting on approval' }, {
+            workspace, store, taskId: parent.id, actorId: 'whatsapp:owner1', actorRole: 'owner', conversationId: 'owner1@s.whatsapp.net'
+          });
+          return { type: 'tool_call', tool: 'list_files', arguments: { path: '.' } };
+        }
+        assert.match(messages[1].content, /Resuming paused task/);
+        return { type: 'final', text: 'Resumed and finished cleanly.' };
+      }
+    }
+  });
+
+  const parent = await controller.createTask({
+    goal: 'Multi-phase audit',
+    title: 'Multi-phase audit',
+    priority: 'high',
+    tags: ['audit', 'ops'],
+    actorId: 'whatsapp:owner1',
+    actorRole: 'owner',
+    conversationId: 'owner1@s.whatsapp.net'
+  });
+  for (let i = 0; i < 200 && store.getTask(parent.id).status !== 'paused'; i += 1) {
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
+  const pausedRow = store.getTask(parent.id);
+  assert.equal(pausedRow.status, 'paused');
+  assert.equal(pausedRow.priority, 'high');
+  assert.equal(pausedRow.progressPct, 50);
+  assert.equal(pausedRow.checkpoint.cursor, 'page-2');
+
+  // Create subtasks up to depth 3; reject depth > 3
+  const child1 = await executeTool('manage_tasks', { action: 'create', parentTaskId: parent.id, goal: 'Subtask 1', priority: 'urgent', tags: ['sub'] }, {
+    workspace, store, taskId: parent.id, actorId: 'whatsapp:owner1', actorRole: 'owner', conversationId: 'owner1@s.whatsapp.net'
+  });
+  const child2 = await executeTool('manage_tasks', { action: 'create', parentTaskId: child1.task.id, goal: 'Subtask 2' }, {
+    workspace, store, taskId: parent.id, actorId: 'whatsapp:owner1', actorRole: 'owner', conversationId: 'owner1@s.whatsapp.net'
+  });
+  const child3 = await executeTool('manage_tasks', { action: 'create', parentTaskId: child2.task.id, goal: 'Subtask 3' }, {
+    workspace, store, taskId: parent.id, actorId: 'whatsapp:owner1', actorRole: 'owner', conversationId: 'owner1@s.whatsapp.net'
+  });
+  await assert.rejects(
+    executeTool('manage_tasks', { action: 'create', parentTaskId: child3.task.id, goal: 'Too deep' }, {
+      workspace, store, taskId: parent.id, actorId: 'whatsapp:owner1', actorRole: 'owner', conversationId: 'owner1@s.whatsapp.net'
+    }),
+    { code: 'TASK_DEPTH_EXCEEDED' }
+  );
+
+  // Non-owner cannot inspect owner task or query scope='all'
+  const guestCtx = { workspace, store, taskId: 'guest-t', actorId: 'whatsapp:guest1', actorRole: 'participant', conversationId: 'guest1@s.whatsapp.net' };
+  await assert.rejects(executeTool('manage_tasks', { action: 'get', taskId: parent.id }, guestCtx), { code: 'ACCESS_DENIED' });
+  await assert.rejects(executeTool('manage_tasks', { action: 'list', scope: 'all' }, guestCtx), { code: 'ACCESS_DENIED' });
+
+  // Paused and cancelled tasks must survive sweepStuckTasks across store restarts
+  await executeTool('manage_tasks', { action: 'cancel', taskId: child3.task.id, note: 'no longer needed' }, {
+    workspace, store, actorId: 'whatsapp:owner1', actorRole: 'owner', conversationId: 'owner1@s.whatsapp.net'
+  });
+  const dbPath = join(home, 'data', 'emma.sqlite');
+  store.close();
+  const reopened = await new Store(dbPath).open();
+  t.after(() => reopened.close());
+  // Only the two queued subtasks (child1, child2) should be swept; paused parent and cancelled child3 remain intact
+  assert.equal(reopened.sweepStuckTasks(), 2);
+  assert.equal(reopened.getTask(parent.id).status, 'paused');
+  assert.equal(reopened.getTask(child3.task.id).status, 'cancelled');
+  assert.equal(reopened.getTask(child1.task.id).errorCode, 'TASK_INTERRUPTED');
+
+  // Resume with runNow launches background execution and completes
+  const resumedController = new AgentRuntime({
+    store: reopened,
+    settings,
+    workspace,
+    provider: {
+      async complete(messages) {
+        assert.equal(messages.some(m => typeof m.content === 'string' && m.content.includes('Task resumed from persisted checkpoint')), true);
+        return { type: 'final', text: 'Finished after restart.' };
+      }
+    }
+  });
+  await resumedController.run; // noop safety check
+  const resumed = await executeTool('manage_tasks', { action: 'resume', taskId: parent.id, runNow: true }, {
+    workspace, store: reopened, actorId: 'whatsapp:guest-launch', actorRole: 'owner', conversationId: 'owner1@s.whatsapp.net',
+    launchTask: (id, opts) => resumedController.run(id, opts),
+    runtimeDepth: 0
+  });
+  assert.equal(resumed.launched, true);
+  const completedParent = await finished(reopened, parent.id);
+  assert.equal(completedParent.status, 'completed');
+  assert.equal(completedParent.progressPct, 100);
+});

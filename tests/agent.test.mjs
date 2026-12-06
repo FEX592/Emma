@@ -183,7 +183,7 @@ test('voice-delivery requests keep and log all role-authorized tools for require
   assert.match(requests[1].user, /The project brief says the launch is Friday/);
   const toolsLog = logs.find(([, title]) => title === 'Available tools for task');
   assert.equal(toolsLog[2].voiceDeliveryRequested, true);
-  assert.equal(toolsLog[2].toolCount, 18);
+  assert.equal(toolsLog[2].toolCount, 19);
   assert.ok(toolsLog[2].tools.includes('whatsapp_operation'));
 });
 
@@ -567,7 +567,7 @@ test('store keeps the failure cause and details for diagnostics', async () => {
 
 test('owners receive full runtime tools while non-owners receive full workspace autonomy without chat controls', async t => {
   const { home, store } = await setup(); t.after(async () => { store.close(); await rm(home, { recursive: true, force: true }); });
-  assert.deepEqual(toolsFor('unknown-user').map(tool => tool.name), ['list_files', 'read_file', 'write_file', 'run_command', 'run_python', 'save_memory', 'search_memory', 'delete_memory', 'search_episodes']);
+  assert.deepEqual(toolsFor('unknown-user').map(tool => tool.name), ['list_files', 'read_file', 'write_file', 'run_command', 'run_python', 'save_memory', 'search_memory', 'delete_memory', 'search_episodes', 'manage_tasks']);
   assert.equal(toolsFor('unknown-user').some(tool => tool.name === 'write_file'), true);
   assert.equal(toolsFor('unknown-user').some(tool => tool.name === 'whatsapp_operation'), false);
   assert.equal(toolsFor('unknown-user', { nonOwnerTools: 'full' }).some(tool => tool.name === 'write_file'), true);
@@ -591,7 +591,7 @@ test('owners receive full runtime tools while non-owners receive full workspace 
   const created = await agent.createTask({ goal: 'Create notes.txt', actorId, actorRole: 'owner' });
   for (let i = 0; i < 20 && store.getTask(created.id).status !== 'completed'; i += 1) await new Promise(resolve => setTimeout(resolve, 10));
   assert.equal(store.getTask(created.id).status, 'completed');
-  assert.deepEqual(offered.sort(), ['delete_memory', 'diagnose', 'list_files', 'manage_capabilities', 'manage_chat_access', 'manage_memory_links', 'manage_scheduled_task', 'manage_system_update', 'quick_action', 'read_file', 'repair', 'run_command', 'run_python', 'save_memory', 'search_episodes', 'search_memory', 'whatsapp_operation', 'write_file']);
+  assert.deepEqual(offered.sort(), ['delete_memory', 'diagnose', 'list_files', 'manage_capabilities', 'manage_chat_access', 'manage_memory_links', 'manage_scheduled_task', 'manage_system_update', 'manage_tasks', 'quick_action', 'read_file', 'repair', 'run_command', 'run_python', 'save_memory', 'search_episodes', 'search_memory', 'whatsapp_operation', 'write_file']);
   assert.match(prompt, /Use tools iteratively/);
   assert.match(prompt, /Authoritative saved chat settings for this task/);
   assert.match(systemPrompt, new RegExp(join(home, 'workspace').replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
@@ -1171,13 +1171,13 @@ test('AgentRuntime scopes active callable tools in prompts by actor role and kee
   for (let i = 0; i < 30 && !['completed', 'failed'].includes(store.getTask(guestTask.id).status); i += 1) await new Promise(resolve => setTimeout(resolve, 10));
 
   assert.equal(seen.length, 2);
-  assert.match(seen[0].system, /## Active callable tools for this task \(18\)/);
-  assert.match(seen[0].user, /Allowed tool names ONLY \(18\):/);
+  assert.match(seen[0].system, /## Active callable tools for this task \(19\)/);
+  assert.match(seen[0].user, /Allowed tool names ONLY \(19\):/);
   const whatsappTool = seen[0].tools.find(tool => tool.name === 'whatsapp_operation');
   assert.equal(whatsappTool.arguments.properties.socketArgs.items.type, 'string');
 
-  assert.match(seen[1].system, /## Active callable tools for this task \(9\)/);
-  assert.match(seen[1].user, /Allowed tool names ONLY \(9\):/);
+  assert.match(seen[1].system, /## Active callable tools for this task \(10\)/);
+  assert.match(seen[1].user, /Allowed tool names ONLY \(10\):/);
   assert.match(seen[1].user, /WORKSPACE AUTONOMY: You have full autonomy inside the configured agent workspace/);
   assert.doesNotMatch(seen[1].user, /workspace capabilities are read-only/);
 });

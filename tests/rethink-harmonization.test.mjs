@@ -936,3 +936,136 @@ test('EMMA has unconditional right to choose voice whenever she wants across cha
     quotedMessageId: null
   });
 });
+
+test('adaptive learning records recovery & guardrail lessons, updates confidence online, isolates actors, and harmonizes triage/rethink/review', async t => {
+  const { dir, store } = await makeTempRuntimeEnv(t);
+  const { mkdir, writeFile } = await import('node:fs/promises');
+  await mkdir(dir, { recursive: true });
+  await writeFile(join(dir, 'notes.txt'), 'Verified real path content');
+
+  // 1. First task hits ENOENT on missing-notes.txt, recovers with notes.txt, and gets response-review guardrail feedback
+  let task1Phase = 0;
+  let task1ReviewCalls = 0;
+  const agent1 = new AgentRuntime({
+    store,
+    settings: baseSettings,
+    workspace: dir,
+    rethinkActions: true,
+    reviewResponses: true,
+    provider: {
+      async complete(messages) {
+        const sys = messages[0].content;
+        if (sys.includes('## Pre-action rethink check')) {
+          return { action: 'proceed', reason: 'safe workspace read' };
+        }
+        if (sys.includes('## Pre-send response review guardrail')) {
+          task1ReviewCalls += 1;
+          const payload = JSON.parse(messages[1].content);
+          assert.ok(payload.guardrailState);
+          assert.ok(payload.taskManager);
+          if (task1ReviewCalls === 1) {
+            return { action: 'rethink', feedback: 'Mention the exact verified fact without extra filler.' };
+          }
+          return { action: 'send', text: 'Verified: real path content.' };
+        }
+        task1Phase += 1;
+        if (task1Phase === 1) return { type: 'tool_call', tool: 'read_file', arguments: { path: 'missing-notes.txt' } };
+        if (task1Phase === 2) return { type: 'tool_call', tool: 'read_file', arguments: { path: 'notes.txt' } };
+        if (task1Phase === 3) return { type: 'final', text: 'Let me tell you all about it...' };
+        return { type: 'final', text: 'Verified: real path content.' };
+      }
+    }
+  });
+
+  const actorA = 'whatsapp:15550001111';
+  const convA = '15550001111@s.whatsapp.net';
+  const t1 = await agent1.createTask({ goal: 'Read notes file accurately', actorId: actorA, actorRole: 'owner', conversationId: convA });
+  await agent1.running.get(t1.id);
+  assert.equal(store.getTask(t1.id).status, 'completed');
+
+  const actorALessons = store.searchAdaptiveLessons({ actorId: actorA, conversationId: convA, limit: 10 });
+  assert.equal(actorALessons.some(l => l.source === 'auto_recovery' && l.toolName === 'read_file'), true);
+  assert.equal(actorALessons.some(l => l.domain === 'guardrails' && l.errorCode === 'GUARDRAIL_RETHINK'), true);
+
+  // Actor isolation: actorB does not see actorA's private lessons
+  const actorBLessons = store.searchAdaptiveLessons({ actorId: 'whatsapp:15559998888', conversationId: '15559998888@s.whatsapp.net', limit: 10 });
+  assert.equal(actorBLessons.some(l => l.actorId === actorA), false);
+
+  // Create a paused task for actorA so triage & subsequent task both see openTasksSummary + adaptiveLessons online
+  const paused = store.createTask({
+    goal: 'Follow up on weekly summary',
+    title: 'Weekly summary',
+    priority: 'high',
+    actorId: actorA,
+    actorRole: 'owner',
+    conversationId: convA
+  });
+  store.updateTask(paused.id, { status: 'paused', progressPct: 40 });
+
+  let seenScreenPayload = null;
+  let seenTask2PromptPayload = null;
+  let seenErrorHint = '';
+  let seenRethinkPayload = null;
+  let task2Calls = 0;
+
+  const agent2 = new AgentRuntime({
+    store,
+    settings: baseSettings,
+    workspace: dir,
+    rethinkActions: true,
+    reviewResponses: true,
+    provider: {
+      async complete(messages) {
+        const sys = messages[0].content;
+        if (sys.includes('## Inbound WhatsApp message screening')) {
+          seenScreenPayload = JSON.parse(messages[1].content);
+          return { shouldReply: true, decision: 'act', isTask: true, needsAction: true };
+        }
+        if (sys.includes('## Pre-action rethink check')) {
+          seenRethinkPayload = JSON.parse(messages[1].content);
+          return { action: 'proceed', reason: 'harmonized proceed' };
+        }
+        if (sys.includes('## Pre-send response review guardrail')) {
+          return { action: 'send', text: 'Done reading notes cleanly.' };
+        }
+        task2Calls += 1;
+        if (task2Calls === 1) {
+          seenTask2PromptPayload = messages[1].content;
+          return { type: 'tool_call', tool: 'read_file', arguments: { path: 'also-missing.txt' } };
+        }
+        if (task2Calls === 2) {
+          seenErrorHint = messages[1].content;
+          return { type: 'tool_call', tool: 'write_file', arguments: { path: 'summary.txt', content: 'Verified summary' } };
+        }
+        return { type: 'final', text: 'Done reading notes cleanly.' };
+      }
+    }
+  });
+
+  await agent2.screenInboundMessage({
+    chatId: convA,
+    actorId: actorA,
+    senderId: '15550001111',
+    text: 'Check my read_file notes and tasks'
+  });
+  assert.ok(seenScreenPayload.openTasksSummary);
+  assert.equal(seenScreenPayload.openTasksSummary.counts.paused, 1);
+  assert.equal(Array.isArray(seenScreenPayload.adaptiveHints), true);
+  assert.equal(seenScreenPayload.adaptiveHints.length > 0, true);
+
+  const beforeLesson = store.searchAdaptiveLessons({ actorId: actorA, conversationId: convA, toolName: 'read_file', limit: 1 })[0];
+  const t2 = await agent2.createTask({ goal: 'Read the notes file again', actorId: actorA, actorRole: 'owner', conversationId: convA });
+  await agent2.running.get(t2.id);
+  assert.equal(store.getTask(t2.id).status, 'completed');
+  assert.match(seenTask2PromptPayload, /Task manager state \(/);
+  assert.match(seenTask2PromptPayload, /Adaptive lessons learned/);
+  assert.match(seenErrorHint, /Known recovery from prior tasks:/);
+  assert.ok(seenRethinkPayload.guardrailState);
+  assert.ok(seenRethinkPayload.taskManager);
+  assert.equal(Array.isArray(seenRethinkPayload.adaptiveLessons), true);
+
+  const afterLesson = store.searchAdaptiveLessons({ actorId: actorA, conversationId: convA, toolName: 'read_file', limit: 1 })[0];
+  assert.ok(afterLesson.successCount > beforeLesson.successCount);
+  assert.ok(afterLesson.confidence >= beforeLesson.confidence);
+});
+

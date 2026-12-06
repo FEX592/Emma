@@ -13,9 +13,9 @@ This file is the authoritative inventory of EMMA's supported tools and WhatsApp/
 
 | Actor Role | Policy (`nonOwnerTools`) | Available Tools |
 |---|---|---|
-| `owner` / `local-owner` | any | All 17 tools (`STANDARD_AGENT_TOOLS` + owner-only management tools) |
-| `participant` / non-owner | `full` | 13 tools (`STANDARD_AGENT_TOOLS`, excluding owner-only management tools) |
-| `participant` / non-owner | `chat` (default) | 6 tools: read-only workspace navigation (`list_files`, `read_file`) plus 4 memory tools (`save_memory`, `search_memory`, `delete_memory`, `search_episodes`) |
+| `owner` / `local-owner` | any | All 19 built-in tools (`STANDARD_AGENT_TOOLS` + owner-only management tools, plus any staged capability tools) |
+| `participant` / non-owner | `full` | 14 tools (`STANDARD_AGENT_TOOLS`, excluding owner-only management tools) |
+| `participant` / non-owner | `chat` (default) | 10 tools: workspace navigation & execution (`list_files`, `read_file`, `write_file`, `run_command`, `run_python`), 4 memory tools (`save_memory`, `search_memory`, `delete_memory`, `search_episodes`), and `manage_tasks` |
 
 Voice delivery affects only the final reply format; it does not remove tools needed to inspect source material or complete another requested action. The runtime supplies the exact role-authorized tool list for every task and logs those tool names.
 
@@ -46,6 +46,12 @@ Voice delivery affects only the final reply format; it does not remove tools nee
   - Arguments: `{ key: string (required), scope?: "actor"|"chat"|"global" }`
 - **`search_episodes`** — Search durable episodic records of prior completed and failed tasks.
   - Arguments: `{ query?: string }`
+
+### 2b. Persistent Task Manager & Online Adaptation
+- **`manage_tasks`** — Full SQLite-backed task lifecycle & organization tool available to all actor roles (non-owners are automatically scoped to their own tasks and blocked from `scope: "all"`).
+  - Arguments: `{ action: "list"|"get"|"summary"|"create"|"update"|"checkpoint"|"pause"|"resume"|"retry"|"cancel"|"complete"|"add_note" (required), taskId?: string, parentTaskId?: string, title?: string, goal?: string, priority?: "urgent"|"high"|"normal"|"low", status?: "queued"|"running"|"paused"|"completed"|"failed"|"cancelled", progressPct?: integer (0–100), note?: string, dueAt?: ISO-8601 string, tags?: string[], checkpoint?: object, scope?: "current_chat"|"actor"|"all", query?: string, includeCompleted?: boolean, runNow?: boolean, limit?: integer (1–50) }`
+  - Rules: Use `checkpoint` / `update` / `add_note` on long or multi-step work so progress survives restarts and pauses; `pause` and `cancel` signal cooperative stops cleanly; `create` with `parentTaskId` supports subtasks up to depth 3; `runNow: true` launches queued/resumed/retried tasks when depth allows without self-reentering the current running task.
+- *Automatic adaptive lessons*: EMMA automatically extracts persistent error-recovery, guardrail-feedback, workflow, and failure lessons into SQLite (`agent_lessons`), reinforces or decays their confidence from subsequent task outcomes, and shares them live across inbound triage, task prompts, tool error hints, `rethink`, and `reviewResponse`.
 
 ### 3. Self-Diagnostics & Repair
 - **`diagnose`** — Inspect EMMA's internal health and failure records.

@@ -212,7 +212,20 @@ export class Store {
       use_count: 'INTEGER NOT NULL DEFAULT 0'
     });
     this.db.exec("UPDATE agent_memory SET created_at = updated_at WHERE created_at IS NULL");
-    this.ensureColumns('tasks', { result_type: "TEXT DEFAULT 'final'" });
+    this.ensureColumns('tasks', {
+      result_type: "TEXT DEFAULT 'final'",
+      title: 'TEXT',
+      priority: "TEXT NOT NULL DEFAULT 'normal'",
+      parent_task_id: 'TEXT',
+      progress_pct: 'INTEGER NOT NULL DEFAULT 0',
+      progress_note: 'TEXT',
+      tags_json: "TEXT NOT NULL DEFAULT '[]'",
+      notes_json: "TEXT NOT NULL DEFAULT '[]'",
+      control_signal: "TEXT NOT NULL DEFAULT 'none'",
+      due_at: 'TEXT',
+      started_at: 'TEXT',
+      completed_at: 'TEXT'
+    });
     this.ensureColumns('agent_episodes', { status: "TEXT NOT NULL DEFAULT 'completed'", error_code: 'TEXT', conversation_id: 'TEXT' });
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS chat_reading_priorities (
@@ -306,7 +319,31 @@ export class Store {
       CREATE INDEX IF NOT EXISTS agent_episodes_conv_completed ON agent_episodes(conversation_id, completed_at DESC);
       CREATE INDEX IF NOT EXISTS tasks_conversation_created ON tasks(conversation_id, created_at DESC);
       CREATE INDEX IF NOT EXISTS tasks_status ON tasks(status);
+      CREATE INDEX IF NOT EXISTS tasks_actor_status ON tasks(actor_id, status, updated_at DESC);
+      CREATE INDEX IF NOT EXISTS tasks_parent ON tasks(parent_task_id);
       CREATE INDEX IF NOT EXISTS task_traces_task_created ON task_traces(task_id, created_at);
+      CREATE TABLE IF NOT EXISTS agent_lessons (
+        id TEXT PRIMARY KEY,
+        actor_id TEXT NOT NULL,
+        conversation_id TEXT,
+        scope TEXT NOT NULL DEFAULT 'actor',
+        domain TEXT NOT NULL DEFAULT 'general',
+        trigger_pattern TEXT NOT NULL,
+        error_code TEXT,
+        tool_name TEXT,
+        lesson TEXT NOT NULL,
+        resolution TEXT NOT NULL,
+        confidence REAL NOT NULL DEFAULT 0.65,
+        success_count INTEGER NOT NULL DEFAULT 1,
+        failure_count INTEGER NOT NULL DEFAULT 0,
+        source TEXT NOT NULL DEFAULT 'auto_recovery',
+        last_applied_at TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS agent_lessons_actor_conf ON agent_lessons(actor_id, confidence DESC, updated_at DESC);
+      CREATE INDEX IF NOT EXISTS agent_lessons_code_tool ON agent_lessons(error_code, tool_name);
+      CREATE INDEX IF NOT EXISTS agent_lessons_conv_conf ON agent_lessons(conversation_id, confidence DESC, updated_at DESC);
       CREATE INDEX IF NOT EXISTS chat_reading_priorities_rank ON chat_reading_priorities(priority, unread_count DESC, updated_at DESC);
       CREATE INDEX IF NOT EXISTS inbound_media_conv_created ON inbound_media(conversation_id, created_at DESC);
       CREATE INDEX IF NOT EXISTS inbound_media_msg_id ON inbound_media(message_id);
@@ -373,21 +410,162 @@ export class Store {
         JSON.stringify(Object.fromEntries(Object.entries(details).map(([k, v]) => [redact(k), redact(v)]))));
   }
 
-  createTask({ goal, actorId, actorRole, conversationId }) {
-    const id = crypto.randomUUID(); const now = new Date().toISOString();
-    this.db.prepare(`INSERT INTO tasks(id,conversation_id,actor_id,actor_role,goal,status,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)`)
-      .run(id, conversationId, actorId, actorRole, goal, 'queued', now, now);
-    this.audit({ action: 'agent.task.create', correlationId: id, details: { actorId, actorRole, goalLength: goal.length } });
+  deriveTaskTitle(goal, explicitTitle = null) {
+    if (typeof explicitTitle === 'string' && explicitTitle.trim()) return redact(explicitTitle.trim()).slice(0, 140);
+    const cleaned = String(goal || '').replace(/^\[[^\]]+\]:\s*/, '').replace(/\s+/g, ' ').trim();
+    return redact(cleaned).slice(0, 120) || 'Untitled task';
+  }
+
+  normalizeTaskPriority(priority) {
+    const p = String(priority || 'normal').trim().toLowerCase();
+    return ['low', 'normal', 'high', 'urgent'].includes(p) ? p : 'normal';
+  }
+
+  normalizeTaskTags(tags) {
+    if (!Array.isArray(tags)) return [];
+    return [...new Set(tags.map(t => String(t || '').trim().toLowerCase().slice(0, 40)).filter(Boolean))].slice(0, 12);
+  }
+
+  formatTaskRow(row, { includeCheckpoint = true } = {}) {
+    if (!row) return null;
+    const out = {
+      id: row.id,
+      ref: String(row.id).slice(0, 8),
+      conversationId: row.conversationId,
+      actorId: row.actorId,
+      actorRole: row.actorRole,
+      title: row.title || this.deriveTaskTitle(row.goal),
+      goal: row.goal,
+      status: row.status,
+      priority: row.priority || 'normal',
+      parentTaskId: row.parentTaskId || null,
+      progressPct: Number.isFinite(Number(row.progressPct)) ? Math.max(0, Math.min(100, Number(row.progressPct))) : 0,
+      progressNote: row.progressNote || null,
+      tags: row.tagsJson ? JSON.parse(row.tagsJson) : [],
+      notes: row.notesJson ? JSON.parse(row.notesJson) : [],
+      controlSignal: row.controlSignal || 'none',
+      dueAt: row.dueAt || null,
+      startedAt: row.startedAt || null,
+      completedAt: row.completedAt || null,
+      approvedPlanHash: row.approvedPlanHash || null,
+      result: row.result ?? null,
+      resultType: row.resultType || 'final',
+      errorCode: row.errorCode || null,
+      createdAt: row.createdAt,
+      updatedAt: row.updatedAt
+    };
+    if (includeCheckpoint) {
+      out.checkpoint = row.checkpointJson ? JSON.parse(row.checkpointJson) : null;
+    }
+    return out;
+  }
+
+  createTask({ goal, actorId, actorRole, conversationId, title = null, priority = 'normal', parentTaskId = null, tags = [], checkpoint = null, dueAt = null, status = 'queued' }) {
+    const id = crypto.randomUUID();
+    const now = new Date().toISOString();
+    const safeTitle = this.deriveTaskTitle(goal, title);
+    const safePriority = this.normalizeTaskPriority(priority);
+    const safeTags = this.normalizeTaskTags(tags);
+    const safeStatus = ['queued', 'paused'].includes(status) ? status : 'queued';
+    let resolvedParent = null;
+    if (parentTaskId) {
+      resolvedParent = this.findTask(parentTaskId) || (this.getTask(parentTaskId)?.id || null);
+    }
+    this.db.prepare(`
+      INSERT INTO tasks(id,conversation_id,actor_id,actor_role,goal,status,title,priority,parent_task_id,progress_pct,tags_json,notes_json,control_signal,due_at,checkpoint_json,created_at,updated_at)
+      VALUES(?,?,?,?,?,?,?,?,?,?,?,'[]','none',?,?,?,?)
+    `).run(
+      id, conversationId, actorId, actorRole, goal, safeStatus, safeTitle, safePriority,
+      resolvedParent, 0, JSON.stringify(safeTags), dueAt ? String(dueAt).slice(0, 64) : null,
+      checkpoint && typeof checkpoint === 'object' ? JSON.stringify(checkpoint) : null, now, now
+    );
+    this.audit({ action: 'agent.task.create', correlationId: id, details: { actorId, actorRole, priority: safePriority, status: safeStatus, parentTaskId: resolvedParent || undefined, goalLength: goal.length } });
     return this.getTask(id);
   }
 
   getTask(id) {
-    const row = this.db.prepare(`SELECT id,conversation_id AS conversationId,actor_id AS actorId,actor_role AS actorRole,goal,status,checkpoint_json AS checkpointJson,approved_plan_hash AS approvedPlanHash,result,result_type AS resultType,error_code AS errorCode,created_at AS createdAt,updated_at AS updatedAt FROM tasks WHERE id=?`).get(id);
-    if (!row) return null; row.checkpoint = row.checkpointJson ? JSON.parse(row.checkpointJson) : null; delete row.checkpointJson; return row;
+    const row = this.db.prepare(`
+      SELECT id,conversation_id AS conversationId,actor_id AS actorId,actor_role AS actorRole,goal,status,
+             title,priority,parent_task_id AS parentTaskId,progress_pct AS progressPct,progress_note AS progressNote,
+             tags_json AS tagsJson,notes_json AS notesJson,control_signal AS controlSignal,due_at AS dueAt,
+             started_at AS startedAt,completed_at AS completedAt,checkpoint_json AS checkpointJson,
+             approved_plan_hash AS approvedPlanHash,result,result_type AS resultType,error_code AS errorCode,
+             created_at AS createdAt,updated_at AS updatedAt
+      FROM tasks WHERE id=?
+    `).get(id);
+    return this.formatTaskRow(row, { includeCheckpoint: true });
   }
 
-  listTasks(limit = 50) {
-    return this.db.prepare(`SELECT id,conversation_id AS conversationId,actor_id AS actorId,actor_role AS actorRole,goal,status,result,result_type AS resultType,error_code AS errorCode,created_at AS createdAt,updated_at AS updatedAt FROM tasks ORDER BY updated_at DESC LIMIT ?`).all(Math.max(1, Math.min(100, limit)));
+  getTaskDepth(id) {
+    let depth = 0;
+    let current = this.getTask(id);
+    const seen = new Set();
+    while (current?.parentTaskId && !seen.has(current.parentTaskId) && depth < 10) {
+      seen.add(current.parentTaskId);
+      depth += 1;
+      current = this.getTask(current.parentTaskId);
+    }
+    return depth;
+  }
+
+  listTasks(limitOrOpts = 50) {
+    const opts = typeof limitOrOpts === 'number'
+      ? { limit: limitOrOpts, legacyOrder: true }
+      : (limitOrOpts && typeof limitOrOpts === 'object' ? limitOrOpts : { limit: 50, legacyOrder: true });
+    const cap = Math.max(1, Math.min(100, Number(opts.limit) || 50));
+    const where = [];
+    const params = [];
+    if (opts.status && typeof opts.status === 'string') {
+      where.push('status=?');
+      params.push(opts.status.trim().toLowerCase());
+    } else if (Array.isArray(opts.statuses) && opts.statuses.length) {
+      const list = opts.statuses.map(s => String(s || '').trim().toLowerCase()).filter(Boolean).slice(0, 6);
+      if (list.length) {
+        where.push(`status IN (${list.map(() => '?').join(',')})`);
+        params.push(...list);
+      }
+    } else if (opts.includeCompleted === false) {
+      where.push("status IN ('queued','running','paused')");
+    }
+    if (opts.actorId) {
+      where.push('actor_id=?');
+      params.push(String(opts.actorId).slice(0, 160));
+    }
+    if (opts.conversationId) {
+      where.push('conversation_id=?');
+      params.push(String(opts.conversationId).slice(0, 200));
+    }
+    if (opts.parentTaskId) {
+      where.push('parent_task_id=?');
+      params.push(String(opts.parentTaskId).slice(0, 80));
+    }
+    if (opts.priority) {
+      where.push('priority=?');
+      params.push(this.normalizeTaskPriority(opts.priority));
+    }
+    if (opts.query && String(opts.query).trim()) {
+      const needle = `%${String(opts.query).trim().toLowerCase().slice(0, 120)}%`;
+      where.push("(lower(goal) LIKE ? OR lower(COALESCE(title,'')) LIKE ? OR lower(COALESCE(progress_note,'')) LIKE ?)");
+      params.push(needle, needle, needle);
+    }
+    const orderSql = opts.legacyOrder
+      ? 'ORDER BY updated_at DESC'
+      : `ORDER BY CASE status WHEN 'running' THEN 0 WHEN 'queued' THEN 1 WHEN 'paused' THEN 2 WHEN 'failed' THEN 3 WHEN 'completed' THEN 4 ELSE 5 END,
+                  CASE priority WHEN 'urgent' THEN 0 WHEN 'high' THEN 1 WHEN 'normal' THEN 2 ELSE 3 END,
+                  updated_at DESC`;
+    const rows = this.db.prepare(`
+      SELECT id,conversation_id AS conversationId,actor_id AS actorId,actor_role AS actorRole,goal,status,
+             title,priority,parent_task_id AS parentTaskId,progress_pct AS progressPct,progress_note AS progressNote,
+             tags_json AS tagsJson,notes_json AS notesJson,control_signal AS controlSignal,due_at AS dueAt,
+             started_at AS startedAt,completed_at AS completedAt,checkpoint_json AS checkpointJson,
+             approved_plan_hash AS approvedPlanHash,result,result_type AS resultType,error_code AS errorCode,
+             created_at AS createdAt,updated_at AS updatedAt
+      FROM tasks
+      ${where.length ? `WHERE ${where.join(' AND ')}` : ''}
+      ${orderSql}
+      LIMIT ?
+    `).all(...params, cap);
+    return rows.map(row => this.formatTaskRow(row, { includeCheckpoint: Boolean(opts.includeCheckpoint) }));
   }
 
   createScheduledTask({ ownerActorId, conversationId, goal, cronExpression = null, timezone = 'UTC', nextRunAt }) {
@@ -441,15 +619,263 @@ export class Store {
 
   updateTask(id, patch) {
     const fields = []; const values = [];
-    const map = { status: 'status', checkpoint: 'checkpoint_json', approvedPlanHash: 'approved_plan_hash', result: 'result', resultType: 'result_type', errorCode: 'error_code' };
-    for (const [key, column] of Object.entries(map)) if (Object.hasOwn(patch, key)) { fields.push(`${column}=?`); values.push(key === 'checkpoint' ? JSON.stringify(patch[key]) : patch[key]); }
-    if (!fields.length) return this.getTask(id); fields.push('updated_at=?'); values.push(new Date().toISOString()); values.push(id);
-    this.db.prepare(`UPDATE tasks SET ${fields.join(',')} WHERE id=?`).run(...values); return this.getTask(id);
+    const now = new Date().toISOString();
+    const map = {
+      status: 'status',
+      checkpoint: 'checkpoint_json',
+      approvedPlanHash: 'approved_plan_hash',
+      result: 'result',
+      resultType: 'result_type',
+      errorCode: 'error_code',
+      title: 'title',
+      priority: 'priority',
+      parentTaskId: 'parent_task_id',
+      progressPct: 'progress_pct',
+      progressNote: 'progress_note',
+      tags: 'tags_json',
+      notes: 'notes_json',
+      controlSignal: 'control_signal',
+      dueAt: 'due_at',
+      startedAt: 'started_at',
+      completedAt: 'completed_at',
+      goal: 'goal'
+    };
+    const nextPatch = { ...patch };
+    if (nextPatch.status === 'running' && !Object.hasOwn(nextPatch, 'startedAt')) {
+      const existing = this.db.prepare('SELECT started_at AS startedAt FROM tasks WHERE id=?').get(id);
+      if (existing && !existing.startedAt) nextPatch.startedAt = now;
+    }
+    if (['completed', 'failed', 'cancelled'].includes(nextPatch.status) && !Object.hasOwn(nextPatch, 'completedAt')) {
+      nextPatch.completedAt = now;
+      if (!Object.hasOwn(nextPatch, 'controlSignal')) nextPatch.controlSignal = 'none';
+    }
+    if (Object.hasOwn(nextPatch, 'priority')) nextPatch.priority = this.normalizeTaskPriority(nextPatch.priority);
+    if (Object.hasOwn(nextPatch, 'progressPct')) {
+      const num = Number(nextPatch.progressPct);
+      nextPatch.progressPct = Number.isFinite(num) ? Math.max(0, Math.min(100, Math.round(num))) : 0;
+    }
+    if (Object.hasOwn(nextPatch, 'title') && typeof nextPatch.title === 'string') nextPatch.title = redact(nextPatch.title.trim()).slice(0, 140);
+    if (Object.hasOwn(nextPatch, 'progressNote')) nextPatch.progressNote = nextPatch.progressNote ? redact(String(nextPatch.progressNote)).slice(0, 500) : null;
+    if (Object.hasOwn(nextPatch, 'tags')) nextPatch.tags = this.normalizeTaskTags(nextPatch.tags);
+    for (const [key, column] of Object.entries(map)) {
+      if (!Object.hasOwn(nextPatch, key)) continue;
+      fields.push(`${column}=?`);
+      if (key === 'checkpoint' || key === 'tags' || key === 'notes') values.push(nextPatch[key] === null ? null : JSON.stringify(nextPatch[key]));
+      else values.push(nextPatch[key]);
+    }
+    if (!fields.length) return this.getTask(id);
+    fields.push('updated_at=?'); values.push(now, id);
+    this.db.prepare(`UPDATE tasks SET ${fields.join(',')} WHERE id=?`).run(...values);
+    return this.getTask(id);
   }
 
-  completeTask(id, result, resultType = 'final') { return this.updateTask(id, { status: 'completed', result: String(result), resultType, errorCode: null }); }
+  checkpointTask(id, checkpointPatch = {}, { progressPct = undefined, note = undefined, trace = false } = {}) {
+    const task = this.getTask(id);
+    if (!task) return null;
+    const prev = task.checkpoint && typeof task.checkpoint === 'object' ? task.checkpoint : {};
+    const merged = {
+      ...prev,
+      ...(checkpointPatch && typeof checkpointPatch === 'object' ? checkpointPatch : {}),
+      updatedAt: new Date().toISOString()
+    };
+    const patch = { checkpoint: merged };
+    if (progressPct !== undefined) patch.progressPct = progressPct;
+    if (note !== undefined) patch.progressNote = note;
+    const updated = this.updateTask(id, patch);
+    if (trace) {
+      this.addTaskTrace({ taskId: id, event: 'task.checkpoint', details: { progressPct: updated.progressPct, note: note || merged.summary || undefined, step: merged.step } });
+    }
+    return updated;
+  }
+
+  controlTask(idOrRef, { action, actorId = null, isOwner = false, title, goal, priority, progressPct, note, dueAt, tags, checkpoint } = {}) {
+    const resolvedId = this.findTask(idOrRef) || idOrRef;
+    const task = resolvedId ? this.getTask(resolvedId) : null;
+    if (!task) throw Object.assign(new Error(`Task "${idOrRef}" was not found.`), { code: 'TASK_NOT_FOUND' });
+    if (!isOwner && actorId && task.actorId !== actorId) {
+      throw Object.assign(new Error('You can only inspect or control your own tasks.'), { code: 'ACCESS_DENIED' });
+    }
+    const act = String(action || '').trim().toLowerCase();
+    const now = new Date().toISOString();
+    if (act === 'pause') {
+      if (['completed', 'failed', 'cancelled'].includes(task.status)) {
+        throw Object.assign(new Error(`Cannot pause a task that is already ${task.status}.`), { code: 'TASK_INVALID_STATE' });
+      }
+      if (task.status === 'paused') return { changed: false, cooperative: false, task };
+      if (task.status === 'running') {
+        const updated = this.updateTask(task.id, {
+          controlSignal: 'pause',
+          ...(note !== undefined ? { progressNote: note } : { progressNote: 'Pause requested; saving checkpoint at next safe boundary.' })
+        });
+        this.addTaskTrace({ taskId: task.id, event: 'task.pause_requested', details: { by: actorId || 'agent' } });
+        return { changed: true, cooperative: true, task: updated };
+      }
+      const updated = this.updateTask(task.id, {
+        status: 'paused',
+        controlSignal: 'none',
+        ...(note !== undefined ? { progressNote: note } : {})
+      });
+      this.addTaskTrace({ taskId: task.id, event: 'task.paused', details: { by: actorId || 'agent' } });
+      return { changed: true, cooperative: false, task: updated };
+    }
+    if (act === 'resume' || act === 'retry') {
+      if (task.status === 'running') return { changed: false, alreadyRunning: true, task };
+      if (act === 'resume' && task.status === 'completed') {
+        throw Object.assign(new Error('This task is already completed.'), { code: 'TASK_INVALID_STATE' });
+      }
+      const updated = this.updateTask(task.id, {
+        status: 'queued',
+        controlSignal: 'none',
+        errorCode: null,
+        completedAt: null,
+        ...(note !== undefined ? { progressNote: note } : { progressNote: `${act === 'retry' ? 'Retried' : 'Resumed'} at ${now}` })
+      });
+      this.addTaskTrace({ taskId: task.id, event: act === 'retry' ? 'task.retried' : 'task.resumed', details: { by: actorId || 'agent', previousStatus: task.status } });
+      return { changed: true, readyToRun: true, task: updated };
+    }
+    if (act === 'cancel') {
+      if (task.status === 'completed') {
+        throw Object.assign(new Error('Completed tasks cannot be cancelled.'), { code: 'TASK_INVALID_STATE' });
+      }
+      if (task.status === 'cancelled') return { changed: false, task };
+      if (task.status === 'running') {
+        const updated = this.updateTask(task.id, {
+          controlSignal: 'cancel',
+          ...(note !== undefined ? { progressNote: note } : { progressNote: 'Cancellation requested.' })
+        });
+        this.addTaskTrace({ taskId: task.id, event: 'task.cancel_requested', details: { by: actorId || 'agent' } });
+        return { changed: true, cooperative: true, task: updated };
+      }
+      const updated = this.updateTask(task.id, {
+        status: 'cancelled',
+        controlSignal: 'none',
+        ...(note !== undefined ? { progressNote: note } : { progressNote: 'Cancelled by task manager.' })
+      });
+      this.addTaskTrace({ taskId: task.id, event: 'task.cancelled', details: { by: actorId || 'agent' } });
+      return { changed: true, cooperative: false, task: updated };
+    }
+    if (act === 'complete') {
+      const updated = this.updateTask(task.id, {
+        status: 'completed',
+        controlSignal: 'none',
+        progressPct: 100,
+        errorCode: null,
+        result: note ? redact(String(note)) : (task.result || 'Marked complete via task manager.'),
+        resultType: task.resultType || 'final'
+      });
+      this.addTaskTrace({ taskId: task.id, event: 'task.completed_manually', details: { by: actorId || 'agent' } });
+      return { changed: true, task: updated };
+    }
+    if (act === 'add_note') {
+      if (!note || !String(note).trim()) throw Object.assign(new Error('Provide non-empty note text.'), { code: 'TASK_INVALID' });
+      const existingNotes = Array.isArray(task.notes) ? task.notes : [];
+      const nextNotes = [...existingNotes, { at: now, by: actorId || 'agent', text: redact(String(note).trim()).slice(0, 500) }].slice(-30);
+      const updated = this.updateTask(task.id, { notes: nextNotes, progressNote: String(note).trim() });
+      return { changed: true, task: updated };
+    }
+    if (act === 'checkpoint') {
+      const updated = this.checkpointTask(task.id, checkpoint || { note: note || '' }, {
+        ...(progressPct !== undefined ? { progressPct } : {}),
+        ...(note !== undefined ? { note } : {}),
+        trace: true
+      });
+      return { changed: true, task: updated };
+    }
+    if (act === 'update') {
+      const patch = {};
+      if (title !== undefined) patch.title = title;
+      if (goal !== undefined && typeof goal === 'string' && goal.trim().length >= 2) patch.goal = goal.trim();
+      if (priority !== undefined) patch.priority = priority;
+      if (progressPct !== undefined) patch.progressPct = progressPct;
+      if (note !== undefined) patch.progressNote = note;
+      if (dueAt !== undefined) patch.dueAt = dueAt ? String(dueAt).slice(0, 64) : null;
+      if (tags !== undefined) patch.tags = tags;
+      if (checkpoint !== undefined) patch.checkpoint = { ...(task.checkpoint || {}), ...checkpoint, updatedAt: now };
+      const updated = this.updateTask(task.id, patch);
+      return { changed: true, task: updated };
+    }
+    throw Object.assign(new Error(`Unsupported manage_tasks action "${action}".`), { code: 'TASK_INVALID' });
+  }
+
+  getTaskSummary({ actorId = null, conversationId = null, excludeTaskId = null, limit = 8 } = {}) {
+    const where = [];
+    const params = [];
+    if (actorId && conversationId) {
+      where.push('(actor_id=? OR conversation_id=?)');
+      params.push(String(actorId).slice(0, 160), String(conversationId).slice(0, 200));
+    } else if (actorId) {
+      where.push('actor_id=?');
+      params.push(String(actorId).slice(0, 160));
+    } else if (conversationId) {
+      where.push('conversation_id=?');
+      params.push(String(conversationId).slice(0, 200));
+    }
+    const whereSql = where.length ? `WHERE ${where.join(' AND ')}` : '';
+    const countRows = this.db.prepare(`SELECT status, COUNT(*) AS cnt FROM tasks ${whereSql} GROUP BY status`).all(...params);
+    const counts = { queued: 0, running: 0, paused: 0, completed: 0, failed: 0, cancelled: 0 };
+    for (const row of countRows) {
+      if (Object.hasOwn(counts, row.status)) counts[row.status] = Number(row.cnt || 0);
+    }
+    const openWhere = [...where, "status IN ('running','queued','paused','failed')"];
+    const openParams = [...params];
+    if (excludeTaskId) {
+      openWhere.push('id<>?');
+      openParams.push(String(excludeTaskId));
+    }
+    const cap = Math.max(1, Math.min(20, Number(limit) || 8));
+    const activeRows = this.db.prepare(`
+      SELECT id,conversation_id AS conversationId,actor_id AS actorId,actor_role AS actorRole,goal,status,
+             title,priority,parent_task_id AS parentTaskId,progress_pct AS progressPct,progress_note AS progressNote,
+             tags_json AS tagsJson,notes_json AS notesJson,control_signal AS controlSignal,due_at AS dueAt,
+             started_at AS startedAt,completed_at AS completedAt,checkpoint_json AS checkpointJson,
+             approved_plan_hash AS approvedPlanHash,result,result_type AS resultType,error_code AS errorCode,
+             created_at AS createdAt,updated_at AS updatedAt
+      FROM tasks
+      WHERE ${openWhere.join(' AND ')}
+      ORDER BY CASE status WHEN 'paused' THEN 0 WHEN 'running' THEN 1 WHEN 'queued' THEN 2 WHEN 'failed' THEN 3 ELSE 4 END,
+               CASE priority WHEN 'urgent' THEN 0 WHEN 'high' THEN 1 WHEN 'normal' THEN 2 ELSE 3 END,
+               updated_at DESC
+      LIMIT ?
+    `).all(...openParams, cap);
+    const activeTasks = activeRows.map(row => {
+      const formatted = this.formatTaskRow(row, { includeCheckpoint: true });
+      return {
+        ref: formatted.ref,
+        id: formatted.id,
+        title: formatted.title,
+        status: formatted.status,
+        priority: formatted.priority,
+        progressPct: formatted.progressPct,
+        ...(formatted.progressNote ? { progressNote: formatted.progressNote } : {}),
+        ...(formatted.parentTaskId ? { parentTaskRef: String(formatted.parentTaskId).slice(0, 8) } : {}),
+        ...(formatted.dueAt ? { dueAt: formatted.dueAt } : {}),
+        ...(formatted.errorCode ? { errorCode: formatted.errorCode } : {}),
+        ...(formatted.checkpoint?.step ? { lastStep: formatted.checkpoint.step } : {}),
+        ...(formatted.checkpoint?.lastTool ? { lastTool: formatted.checkpoint.lastTool } : {}),
+        updatedAt: formatted.updatedAt
+      };
+    });
+    return { counts, activeTasks };
+  }
+
+  completeTask(id, result, resultType = 'final') {
+    return this.updateTask(id, {
+      status: 'completed',
+      result: String(result),
+      resultType,
+      errorCode: null,
+      progressPct: 100,
+      controlSignal: 'none'
+    });
+  }
+
   failTask(id, error) {
-    const task = this.updateTask(id, { status: 'failed', errorCode: error.code || 'TASK_FAILED', result: null });
+    const task = this.updateTask(id, {
+      status: 'failed',
+      errorCode: error.code || 'TASK_FAILED',
+      result: null,
+      controlSignal: 'none'
+    });
     // Keep the human-readable cause and structured facts (status, endpoint, model...) for diagnostics; values are redacted by addTaskTrace.
     this.addTaskTrace({ taskId: id, event: 'task.failed', details: { code: error.code || 'TASK_FAILED', message: error.message || '', ...(error.details || {}) } });
     return task;
@@ -693,6 +1119,266 @@ export class Store {
       });
   }
 
+  recordAdaptiveLesson({
+    actorId = 'local-owner',
+    conversationId = null,
+    scope = 'actor',
+    domain = 'general',
+    triggerPattern = '',
+    errorCode = null,
+    toolName = null,
+    lesson,
+    resolution,
+    confidence = 0.65,
+    source = 'auto_recovery'
+  } = {}) {
+    if (!this.db || !lesson || !resolution) return null;
+    const safeScope = ['actor', 'chat', 'global'].includes(scope) ? scope : 'actor';
+    const targetActor = safeScope === 'global'
+      ? GLOBAL_ACTOR
+      : String(actorId || 'local-owner').slice(0, 160);
+    const cleanConv = conversationId ? String(conversationId).slice(0, 200) : null;
+    const cleanDomain = String(domain || 'general').trim().toLowerCase().slice(0, 40) || 'general';
+    const cleanTrigger = redact(String(triggerPattern || lesson).trim()).slice(0, 240);
+    const cleanCode = errorCode ? String(errorCode).trim().slice(0, 80) : null;
+    const cleanTool = toolName ? String(toolName).trim().slice(0, 80) : null;
+    const cleanLesson = redact(String(lesson).trim()).slice(0, 400);
+    const cleanResolution = redact(String(resolution).trim()).slice(0, 500);
+    if (!cleanLesson || !cleanResolution) return null;
+    const safeConfidence = Math.max(0.1, Math.min(0.99, Number(confidence) || 0.65));
+    const now = new Date().toISOString();
+
+    const existingRows = this.db.prepare(`
+      SELECT id, lesson, resolution, trigger_pattern AS triggerPattern, error_code AS errorCode,
+             tool_name AS toolName, confidence, success_count AS successCount, failure_count AS failureCount
+      FROM agent_lessons
+      WHERE actor_id=? AND scope=?
+      ORDER BY updated_at DESC LIMIT 80
+    `).all(targetActor, safeScope);
+
+    const normTrigger = normalizeText(cleanTrigger);
+    const normLesson = normalizeText(cleanLesson);
+    const duplicate = existingRows.find(row =>
+      (cleanCode && row.errorCode === cleanCode && (!cleanTool || row.toolName === cleanTool))
+      || (normTrigger && normalizeText(row.triggerPattern) === normTrigger && (!cleanTool || row.toolName === cleanTool))
+      || (normLesson && normalizeText(row.lesson) === normLesson)
+    );
+
+    if (duplicate) {
+      const boosted = Math.max(duplicate.confidence || 0.5, Math.min(0.99, Number(duplicate.confidence || 0.5) + 0.08));
+      const nextResolution = cleanResolution.length >= String(duplicate.resolution || '').length ? cleanResolution : duplicate.resolution;
+      this.db.prepare(`
+        UPDATE agent_lessons
+        SET resolution=?, confidence=?, success_count=success_count+1, updated_at=?, conversation_id=COALESCE(?,conversation_id)
+        WHERE id=?
+      `).run(nextResolution, Number(boosted.toFixed(3)), now, cleanConv, duplicate.id);
+      return this.db.prepare('SELECT id,actor_id AS actorId,scope,domain,trigger_pattern AS triggerPattern,error_code AS errorCode,tool_name AS toolName,lesson,resolution,confidence,success_count AS successCount,failure_count AS failureCount,source,updated_at AS updatedAt FROM agent_lessons WHERE id=?').get(duplicate.id);
+    }
+
+    const id = crypto.randomUUID();
+    this.db.prepare(`
+      INSERT INTO agent_lessons(id,actor_id,conversation_id,scope,domain,trigger_pattern,error_code,tool_name,lesson,resolution,confidence,success_count,failure_count,source,created_at,updated_at)
+      VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+    `).run(id, targetActor, cleanConv, safeScope, cleanDomain, cleanTrigger, cleanCode, cleanTool, cleanLesson, cleanResolution, Number(safeConfidence.toFixed(3)), 1, 0, String(source || 'auto_recovery').slice(0, 40), now, now);
+    this.pruneAdaptiveLessons(targetActor);
+    return this.db.prepare('SELECT id,actor_id AS actorId,scope,domain,trigger_pattern AS triggerPattern,error_code AS errorCode,tool_name AS toolName,lesson,resolution,confidence,success_count AS successCount,failure_count AS failureCount,source,updated_at AS updatedAt FROM agent_lessons WHERE id=?').get(id);
+  }
+
+  reinforceAdaptiveLesson(id, { worked = true } = {}) {
+    if (!this.db || !id) return null;
+    const row = this.db.prepare('SELECT id,confidence,success_count AS successCount,failure_count AS failureCount FROM agent_lessons WHERE id=?').get(String(id));
+    if (!row) return null;
+    const now = new Date().toISOString();
+    const nextConfidence = worked
+      ? Math.min(0.99, Number(row.confidence || 0.6) + 0.07)
+      : Math.max(0.08, Number(row.confidence || 0.6) - 0.14);
+    this.db.prepare(`
+      UPDATE agent_lessons
+      SET confidence=?, success_count=success_count+?, failure_count=failure_count+?, last_applied_at=?, updated_at=?
+      WHERE id=?
+    `).run(Number(nextConfidence.toFixed(3)), worked ? 1 : 0, worked ? 0 : 1, now, now, row.id);
+    return this.db.prepare('SELECT id,actor_id AS actorId,scope,domain,trigger_pattern AS triggerPattern,error_code AS errorCode,tool_name AS toolName,lesson,resolution,confidence,success_count AS successCount,failure_count AS failureCount,source,updated_at AS updatedAt FROM agent_lessons WHERE id=?').get(row.id);
+  }
+
+  pruneAdaptiveLessons(targetActor, { maxPerActor = 120 } = {}) {
+    if (!this.db || !targetActor) return 0;
+    const rows = this.db.prepare(`
+      SELECT id FROM agent_lessons
+      WHERE actor_id=?
+      ORDER BY confidence DESC, (success_count - failure_count) DESC, updated_at DESC
+    `).all(String(targetActor));
+    if (rows.length <= maxPerActor) return 0;
+    const remove = rows.slice(maxPerActor);
+    const del = this.db.prepare('DELETE FROM agent_lessons WHERE id=?');
+    for (const item of remove) del.run(item.id);
+    return remove.length;
+  }
+
+  searchAdaptiveLessons({ actorId = 'local-owner', conversationId = null, query = '', toolName = null, errorCode = null, scope = 'actor', limit = 6, touch = false } = {}) {
+    if (!this.db) return [];
+    const actor = String(actorId || 'local-owner').slice(0, 160);
+    let rows;
+    if (scope === 'chat' && conversationId) {
+      rows = this.db.prepare(`
+        SELECT id,actor_id AS actorId,conversation_id AS conversationId,scope,domain,trigger_pattern AS triggerPattern,
+               error_code AS errorCode,tool_name AS toolName,lesson,resolution,confidence,success_count AS successCount,
+               failure_count AS failureCount,source,last_applied_at AS lastAppliedAt,updated_at AS updatedAt
+        FROM agent_lessons
+        WHERE conversation_id=? AND scope='chat'
+      `).all(String(conversationId).slice(0, 200));
+    } else if (scope === 'global') {
+      rows = this.db.prepare(`
+        SELECT id,actor_id AS actorId,conversation_id AS conversationId,scope,domain,trigger_pattern AS triggerPattern,
+               error_code AS errorCode,tool_name AS toolName,lesson,resolution,confidence,success_count AS successCount,
+               failure_count AS failureCount,source,last_applied_at AS lastAppliedAt,updated_at AS updatedAt
+        FROM agent_lessons
+        WHERE actor_id=? AND scope='global'
+      `).all(GLOBAL_ACTOR);
+    } else {
+      rows = this.db.prepare(`
+        SELECT id,actor_id AS actorId,conversation_id AS conversationId,scope,domain,trigger_pattern AS triggerPattern,
+               error_code AS errorCode,tool_name AS toolName,lesson,resolution,confidence,success_count AS successCount,
+               failure_count AS failureCount,source,last_applied_at AS lastAppliedAt,updated_at AS updatedAt
+        FROM agent_lessons
+        WHERE (actor_id=? AND scope='actor') OR (actor_id=? AND scope='global')
+      `).all(actor, GLOBAL_ACTOR);
+    }
+    const terms = searchTerms(query);
+    const cleanTool = toolName ? String(toolName).trim() : null;
+    const cleanCode = errorCode ? String(errorCode).trim() : null;
+    const ranked = rows
+      .filter(row => row.confidence >= 0.2 || (cleanCode && row.errorCode === cleanCode))
+      .map(row => {
+        const text = `${row.triggerPattern} ${row.lesson} ${row.resolution} ${row.toolName || ''} ${row.errorCode || ''} ${row.domain || ''}`;
+        const match = relevance(text, terms);
+        const toolBoost = cleanTool && row.toolName === cleanTool ? 2.5 : 0;
+        const codeBoost = cleanCode && row.errorCode === cleanCode ? 4.0 : 0;
+        const netBonus = Math.min(2, Math.max(-1, (row.successCount - row.failureCount) * 0.25));
+        const score = (row.confidence * 3) + (terms.length ? match * 1.5 : 0) + toolBoost + codeBoost + netBonus + recencyBonus(row.updatedAt);
+        return { row, match, score };
+      })
+      .filter(item => {
+        if (cleanCode && item.row.errorCode === cleanCode) return true;
+        if (cleanTool && item.row.toolName === cleanTool) return true;
+        if (!terms.length) return item.row.confidence >= 0.55;
+        return item.match > 0 || item.row.confidence >= 0.8;
+      })
+      .sort((a, b) => b.score - a.score)
+      .slice(0, Math.max(1, Math.min(20, Number(limit) || 6)))
+      .map(item => item.row);
+    if (touch && ranked.length) {
+      const now = new Date().toISOString();
+      const stmt = this.db.prepare('UPDATE agent_lessons SET last_applied_at=? WHERE id=?');
+      for (const row of ranked) stmt.run(now, row.id);
+    }
+    return ranked;
+  }
+
+  learnFromTaskOutcome(taskId, { appliedLessonIds = [] } = {}) {
+    const task = this.getTask(taskId);
+    if (!task) return [];
+    const traces = this.listTaskTraces(taskId);
+    const recorded = [];
+
+    if (task.status === 'completed') {
+      for (const lessonId of appliedLessonIds) {
+        this.reinforceAdaptiveLesson(lessonId, { worked: true });
+      }
+      const errorsSeen = [];
+      const guardrailHints = [];
+      for (const tr of traces) {
+        if (tr.event === 'tool.error' || tr.event === 'tool.rethink_blocked' || tr.event === 'proposal.repair') {
+          errorsSeen.push(tr);
+        } else if (tr.event === 'guardrail.rethink') {
+          guardrailHints.push(tr);
+        } else if (tr.event === 'tool.result' && tr.details?.tool && errorsSeen.length > 0) {
+          const priorErr = errorsSeen.pop();
+          const errTool = String(priorErr.details?.tool || '').slice(0, 80) || null;
+          const errCode = String(priorErr.details?.code || priorErr.details?.reason || 'RECOVERY').slice(0, 80);
+          const errMsg = String(priorErr.details?.message || priorErr.details?.reason || errCode).slice(0, 180);
+          const fixTool = String(tr.details.tool).slice(0, 80);
+          const lessonItem = this.recordAdaptiveLesson({
+            actorId: task.actorId,
+            conversationId: task.conversationId,
+            scope: 'actor',
+            domain: fixTool === 'whatsapp_operation' ? 'whatsapp' : 'tools',
+            triggerPattern: `${errTool || fixTool} ${errCode} ${task.goal.slice(0, 80)}`,
+            errorCode: errCode,
+            toolName: errTool || fixTool,
+            lesson: `${errTool || 'Tool'} hit ${errCode}: ${errMsg}`,
+            resolution: `Recovered cleanly using ${fixTool}${fixTool === 'whatsapp_operation' && tr.details?.args?.operation ? ` (${tr.details.args.operation})` : ''} after adapting inputs/approach.`,
+            confidence: 0.72,
+            source: priorErr.event === 'tool.rethink_blocked' ? 'guardrail_feedback' : 'auto_recovery'
+          });
+          if (lessonItem) recorded.push(lessonItem);
+        }
+      }
+      for (const hint of guardrailHints.slice(0, 2)) {
+        const reason = String(hint.details?.reason || '').trim();
+        if (!reason || reason.length < 6) continue;
+        const lessonItem = this.recordAdaptiveLesson({
+          actorId: task.actorId,
+          conversationId: task.conversationId,
+          scope: 'actor',
+          domain: 'guardrails',
+          triggerPattern: `review feedback ${task.goal.slice(0, 80)}`,
+          errorCode: 'GUARDRAIL_RETHINK',
+          toolName: null,
+          lesson: `Response review flagged: ${reason.slice(0, 200)}`,
+          resolution: 'Verify tool evidence, self-message boundaries, and direct concise phrasing before sending the final reply.',
+          confidence: 0.68,
+          source: 'guardrail_feedback'
+        });
+        if (lessonItem) recorded.push(lessonItem);
+      }
+      // Record successful multi-tool pattern so EMMA learns proven tool sequences too.
+      const usedTools = [...new Set(traces.filter(t => t.event === 'tool.result' && t.details?.tool).map(t => t.details.tool))];
+      if (usedTools.length >= 2 && recorded.length === 0) {
+        const lessonItem = this.recordAdaptiveLesson({
+          actorId: task.actorId,
+          conversationId: task.conversationId,
+          scope: 'actor',
+          domain: 'workflow',
+          triggerPattern: task.goal.slice(0, 140),
+          errorCode: null,
+          toolName: usedTools[0],
+          lesson: `Completed workflow for "${this.deriveTaskTitle(task.goal).slice(0, 80)}"`,
+          resolution: `Proven tool sequence: ${usedTools.join(' -> ')}.`,
+          confidence: 0.62,
+          source: 'task_outcome'
+        });
+        if (lessonItem) recorded.push(lessonItem);
+      }
+    } else if (task.status === 'failed') {
+      const transient = ['PROVIDER_TRANSIENT', 'PROVIDER_TIMEOUT', 'PROVIDER_UNREACHABLE', 'TASK_INTERRUPTED'].includes(task.errorCode);
+      if (!transient) {
+        for (const lessonId of appliedLessonIds) {
+          this.reinforceAdaptiveLesson(lessonId, { worked: false });
+        }
+        const failure = this.getTaskFailure(taskId);
+        const lastErrTrace = [...traces].reverse().find(t => t.event === 'tool.error' || t.event === 'tool.rethink_blocked');
+        const errTool = lastErrTrace?.details?.tool || null;
+        const lessonItem = this.recordAdaptiveLesson({
+          actorId: task.actorId,
+          conversationId: task.conversationId,
+          scope: 'actor',
+          domain: task.errorCode === 'AGENT_LOOP_STUCK' ? 'loop_avoidance' : 'tools',
+          triggerPattern: `${task.errorCode || 'FAILED'} ${errTool || ''} ${task.goal.slice(0, 80)}`,
+          errorCode: task.errorCode || 'TASK_FAILED',
+          toolName: errTool ? String(errTool).slice(0, 80) : null,
+          lesson: `Task failed with ${task.errorCode || 'TASK_FAILED'}: ${String(failure?.message || '').slice(0, 180)}`,
+          resolution: task.errorCode === 'AGENT_LOOP_STUCK'
+            ? 'Avoid repeating the same tool call or oscillating; switch strategy early or check diagnose/read outputs carefully.'
+            : 'Verify preconditions, paths, or supported parameters before retrying this failing pattern.',
+          confidence: 0.6,
+          source: 'task_outcome'
+        });
+        if (lessonItem) recorded.push(lessonItem);
+      }
+    }
+    return recorded;
+  }
+
   addConversationMessage({ conversationId, senderId, senderName = null, senderRole = 'user', role = 'user', content, messageType = 'text', metadata = null, attachments = [], messageId = null }) {
     if (!conversationId || typeof content !== 'string' || !content.trim()) return null;
     const id = crypto.randomUUID();
@@ -871,7 +1557,8 @@ export class Store {
     return { ref: id.slice(0, 8), goal: task.goal, status: task.status, errorCode: task.errorCode, failure: this.getTaskFailure(id), result: task.result ? String(task.result).slice(0, 500) : null, traces };
   }
 
-  // Tasks left queued/running by a crash cannot resume safely in-place. Return claims with no completed tool action to redelivery; quarantine possibly side-effecting tasks instead.
+  // Tasks left queued/running by a crash cannot resume safely in-place. Paused/cancelled tasks remain preserved!
+  // Return claims with no completed tool action to redelivery; quarantine possibly side-effecting tasks instead.
   sweepStuckTasks() {
     const stuck = this.db.prepare(`SELECT id FROM tasks WHERE status IN ('queued','running')`).all();
     this.db.exec('BEGIN IMMEDIATE');
@@ -881,6 +1568,15 @@ export class Store {
         const reason = mayHaveSideEffects
           ? 'Interrupted after a tool completed; preserved for review to prevent repeating possible side effects.'
           : 'Interrupted before any tool completed; safe to retry from the original inbound event.';
+        const lastPlan = this.db.prepare("SELECT details_json AS d FROM task_traces WHERE task_id=? AND event='agent.plan_set' ORDER BY created_at DESC LIMIT 1").get(id);
+        const lastTool = this.db.prepare("SELECT details_json AS d FROM task_traces WHERE task_id=? AND event='tool.result' ORDER BY created_at DESC LIMIT 1").get(id);
+        this.checkpointTask(id, {
+          interruptedAt: new Date().toISOString(),
+          recovery: mayHaveSideEffects ? 'needs_attention' : 'retryable',
+          reason,
+          ...(lastTool?.d ? { lastCompletedTool: JSON.parse(lastTool.d)?.tool || null } : {}),
+          ...(lastPlan?.d ? { lastPlanSteps: JSON.parse(lastPlan.d)?.steps?.length || 0 } : {})
+        });
         this.failTask(id, Object.assign(new Error('EMMA restarted or crashed before this task finished.'), { code: 'TASK_INTERRUPTED', details: { recovery: mayHaveSideEffects ? 'needs_attention' : 'retryable' } }));
         this.db.prepare("UPDATE inbound_messages SET status=?,last_error=?,updated_at=? WHERE task_id=? AND status IN ('processing','task_created')")
           .run(mayHaveSideEffects ? 'needs_attention' : 'retryable', reason, new Date().toISOString(), id);

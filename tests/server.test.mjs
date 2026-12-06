@@ -329,7 +329,7 @@ test('owner access policies gate DMs, blocked numbers, muted groups, and non-own
   await adapter.receive({ senderJid: `${owner}@s.whatsapp.net`, chatId: group, text: 'EMMA unmute this group' });
 
   assert.equal(adapter.sent.length, 2);
-  assert.deepEqual(offeredByActor[0].sort(), ['delete_memory', 'list_files', 'read_file', 'run_command', 'run_python', 'save_memory', 'search_episodes', 'search_memory', 'write_file']);
+  assert.deepEqual(offeredByActor[0].sort(), ['delete_memory', 'list_files', 'manage_tasks', 'read_file', 'run_command', 'run_python', 'save_memory', 'search_episodes', 'search_memory', 'write_file']);
   assert.equal(offeredByActor[1].includes('manage_chat_access'), true);
 });
 
