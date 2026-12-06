@@ -2707,7 +2707,7 @@ export class BaileysAdapter {
     };
   }
 
-  async executeOperation({ operation, jid, text, mediaType, kind, path, caption = '', filename, fileName, mimetype, ptt = false, gifPlayback = false, asDocument = false, mentions = [], numbers, participantAction, socketArgs = [], query, limit, messageId, messageIds, quotedMessageId, emoji, fromMe = false, participant, groupAction, subject, description, setting, groupStatusVersion, duration, question, options, values, selectableCount, latitude, longitude, name, address, state, download = false } = {}) {
+  async executeOperation({ operation, jid, text, mediaType, kind, path, caption = '', filename, fileName, mimetype, ptt = false, gifPlayback = false, asDocument = false, mentions = [], numbers, participantAction, socketArgs = [], query, limit, messageId, messageIds, quotedMessageId, emoji, fromMe = false, participant, groupAction, subject, description, setting, duration, question, options, values, selectableCount, latitude, longitude, name, address, state, download = false } = {}) {
     if (!this.sock || this.status !== 'paired') throw Object.assign(new Error('Baileys session is not connected.'), { code: 'SESSION_NOT_PAIRED' });
     const op = typeof operation === 'string' ? operation.trim() : '';
     const requireJid = () => { if (typeof jid !== 'string' || !jid.includes('@')) throw Object.assign(new Error('A WhatsApp JID is required.'), { code: 'WHATSAPP_JID_INVALID' }); return jid; };
@@ -3090,83 +3090,6 @@ export class BaileysAdapter {
         return { jid, action: 'ephemeral', duration: seconds, accepted: true };
       }
       throw Object.assign(new Error('Unsupported group_update action.'), { code: 'WHATSAPP_GROUP_ACTION_INVALID' });
-    }
-    if (op === 'group_status') {
-      const gJid = requireJid();
-      const action = String(setting || (path || text ? 'send' : 'view')).trim().toLowerCase();
-      if (action === 'delete') {
-        if (!messageId && !quotedMessageId) throw Object.assign(new Error('A messageId or quotedMessageId is required to delete a group status.'), { code: 'WHATSAPP_MESSAGE_ID_REQUIRED' });
-        const record = this.resolveMessageRecord({ jid: gJid, messageId: messageId || quotedMessageId, fromMe: true });
-        await this.sock.deleteGroupStatus(gJid, record.key);
-        return { jid: gJid, action: 'delete_group_status', accepted: true };
-      }
-      if (action === 'like') {
-        if (!messageId && !quotedMessageId) throw Object.assign(new Error('A messageId or quotedMessageId is required to like a group status.'), { code: 'WHATSAPP_MESSAGE_ID_REQUIRED' });
-        const record = this.resolveMessageRecord({ jid: gJid, messageId: messageId || quotedMessageId, fromMe: false });
-        await this.sock.likeGroupStatus(record, emoji || '❤️');
-        return { jid: gJid, action: 'like_group_status', accepted: true };
-      }
-      if (action === 'view') {
-        if (!messageId && !quotedMessageId) throw Object.assign(new Error('A messageId or quotedMessageId is required to view a group status.'), { code: 'WHATSAPP_MESSAGE_ID_REQUIRED' });
-        const record = this.resolveMessageRecord({ jid: gJid, messageId: messageId || quotedMessageId, fromMe: false });
-        await this.sock.viewGroupStatus(record);
-        return { jid: gJid, action: 'view_group_status', accepted: true };
-      }
-
-      const ver = groupStatusVersion === 'legacy' ? 'legacy' : 'v2';
-      let content = { groupStatus: true, ...(ver === 'legacy' ? { groupStatusVersion: 'legacy' } : {}) };
-      if (path && typeof path === 'string' && path.trim()) {
-        let resolvedPath = path;
-        if (/^https:\/\//i.test(path)) {
-          resolvedPath = await cacheWhatsAppImage(path, this.mediaDir);
-        } else {
-          const info = await stat(path).catch(() => null);
-          if (!info?.isFile()) throw Object.assign(new Error(`File not found at path: ${path}`), { code: 'WHATSAPP_MEDIA_PATH_INVALID' });
-        }
-        const descriptor = inferMediaDescriptor(resolvedPath, mediaType, Boolean(asDocument));
-        const effectiveType = descriptor.mediaType;
-        const data = await readFile(resolvedPath);
-        content[effectiveType] = data;
-        const captionText = text || caption;
-        if (captionText) {
-          const guardedCaption = guardOutboundText(scrubRawWhatsAppIds(String(captionText)));
-          if (!guardedCaption.ok) throw Object.assign(new Error(`Blocked outbound internal/leaked caption (${guardedCaption.reason}).`), { code: 'OUTBOUND_LEAK_BLOCKED' });
-          content.caption = guardedCaption.text;
-        }
-        if (effectiveType === 'document') {
-          content.fileName = filename || fileName || descriptor.fileName;
-          content.mimetype = mimetype || descriptor.mimetype;
-        } else if (mimetype || descriptor.mimetype) {
-          content.mimetype = mimetype || descriptor.mimetype;
-        }
-        if (effectiveType === 'audio') content.ptt = Boolean(ptt);
-        if (effectiveType === 'video' && (gifPlayback || descriptor.isGif)) content.gifPlayback = true;
-      } else {
-        const bodyText = text || caption || '';
-        const guarded = guardOutboundText(scrubRawWhatsAppIds(String(bodyText)));
-        if (!guarded.ok) throw Object.assign(new Error(`Blocked outbound internal/leaked text (${guarded.reason}).`), { code: 'OUTBOUND_LEAK_BLOCKED' });
-        content.text = guarded.text;
-      }
-      if (Array.isArray(mentions) && mentions.length) {
-        const resolved = this.resolveMentions(gJid, content.text || content.caption || '', mentions);
-        if (content.text) content.text = resolved.wireText;
-        if (content.caption) content.caption = resolved.wireText;
-        if (resolved.mentions.length) content.mentions = resolved.mentions;
-      }
-      const result = await this.antiBan.schedule({ chatId: gJid, kind: 'message' }, async () => this.sock.sendMessage(gJid, content));
-      if (result?.key?.id) this.rememberMessageKey({ ...result.key, fromMe: true }, result, gJid);
-      this.emitOutboundEvent({
-        event: 'outbound.group_status',
-        socketEvent: 'messages.upsert',
-        protocolType: 'groupStatusMessageV2',
-        operation: 'group_status',
-        action: 'send',
-        chatId: gJid,
-        messageId: result?.key?.id || null,
-        summary: 'Posted group status / story',
-        data: { hasMedia: Boolean(path) }
-      });
-      return { messageId: result?.key?.id || null, accepted: true, action: 'send_group_status' };
     }
     if (op === 'block_contact' || op === 'unblock_contact') {
       requireJid();

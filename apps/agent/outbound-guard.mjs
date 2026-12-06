@@ -129,7 +129,6 @@ export const GATEWAY_CONVENIENCE_OPERATIONS = new Set([
   'group_metadata',
   'group_participants',
   'group_update',
-  'group_status',
   'contact_lookup',
   'profile_picture',
   'block_contact',
