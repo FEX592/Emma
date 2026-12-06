@@ -7,6 +7,7 @@ import { join } from 'node:path';
 import { Store } from '../apps/server/lib/store.mjs';
 import { AgentRuntime, AgentError, OpenAIProvider, validateProposal, toolsFor, executeTool, normalizeWhatsAppJid } from '../apps/agent/engine.mjs';
 import { ScheduledTaskService } from '../apps/server/lib/scheduler.mjs';
+import { DEFAULT_CHAT_ACCESS } from '../apps/server/lib/settings.mjs';
 
 async function setup() {
   const home = await mkdtemp(join(tmpdir(), 'emma-agent-'));
@@ -1341,3 +1342,46 @@ test('provider extracts tool-keyed JSON, XML invoke, and tool aliases while bloc
   assert.equal(await readFile(join(workspace, 'landing.html'), 'utf8'), '<h1>Landing</h1>');
   assert.deepEqual(updates, []);
 });
+
+test('AgentRuntime.screenInboundMessage filters messages failing chat or custom policies before calling the model', async t => {
+  const { home, store } = await setup(); t.after(async () => { store.close(); await rm(home, { recursive: true, force: true }); });
+  const workspace = join(home, 'workspace');
+  let modelCalls = 0;
+  const provider = {
+    async complete() {
+      modelCalls += 1;
+      return { type: 'final', text: JSON.stringify({ shouldReply: true, decision: 'engage', isTask: false, reply: 'Allowed through!' }) };
+    }
+  };
+  const agent = new AgentRuntime({ store, settings, workspace, provider });
+  const group = '120363025246125486@g.us';
+
+  const blocked = await agent.screenInboundMessage({
+    text: 'Just sharing a status update here.',
+    isGroup: true,
+    chatId: group,
+    senderNumber: '15557654321',
+    chatSettings: {
+      ...DEFAULT_CHAT_ACCESS,
+      customPolicies: { global: 'Keep replies sharp.', chat: 'Answer only direct questions.' }
+    }
+  });
+  assert.equal(blocked.shouldReply, false);
+  assert.equal(blocked.filteredByPolicy, true);
+  assert.equal(blocked.reason, 'custom_policy_questions_only');
+  assert.equal(modelCalls, 0);
+
+  const allowed = await agent.screenInboundMessage({
+    text: 'What build are we testing?',
+    isGroup: true,
+    chatId: group,
+    senderNumber: '15557654321',
+    chatSettings: {
+      ...DEFAULT_CHAT_ACCESS,
+      customPolicies: { global: 'Keep replies sharp.', chat: 'Answer only direct questions.' }
+    }
+  });
+  assert.equal(allowed.shouldReply, true);
+  assert.equal(modelCalls, 1);
+});
+

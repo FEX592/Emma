@@ -1,6 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { ChatSelector, evaluateChatAccess, isAccessPolicyRequest, isDirectGroupTag, isOwnerChatPolicyInstruction } from '../apps/agent/chat-selector.mjs';
+import {
+  ChatSelector,
+  evaluateChatAccess,
+  evaluateInboundChatPolicy,
+  isAccessPolicyRequest,
+  isDirectGroupTag,
+  isOwnerChatPolicyInstruction,
+  parseCustomChatPolicies
+} from '../apps/agent/chat-selector.mjs';
 import { DEFAULT_CHAT_ACCESS } from '../apps/server/lib/settings.mjs';
 
 test('evaluateChatAccess enforces owner allowlist, muted groups, and DM/group policies first', () => {
@@ -191,3 +199,178 @@ test('muted chats skip screening, but clear owner chat-policy instructions still
   assert.equal(ownerMessage.screening.reason, 'owner_chat_policy_instruction');
   assert.equal(ownerMessage.actionIntent.needsAction, true);
 });
+
+test('custom chat policies filter non-matching messages and events before reaching the model while preserving style-only rules', async () => {
+  const group = '120363025246125486@g.us';
+  const dm = '15557654321@s.whatsapp.net';
+  const owner = '15551234567';
+  const other = '15557654321';
+  const screened = [];
+  const agent = {
+    async screenInboundMessage(payload) {
+      screened.push(payload);
+      return { shouldReply: true, decision: 'engage', reply: 'Passed filter!' };
+    }
+  };
+  const selector = new ChatSelector();
+
+  // 1. Style-only custom rules never block normal messages
+  const styleOnly = parseCustomChatPolicies({
+    globalPolicy: 'Keep replies concise.',
+    chatPolicy: 'Use a warmer tone and use no filler when describing images.'
+  });
+  assert.equal(styleOnly.hasGatingRules, false);
+  assert.equal(styleOnly.blockedMedia.size, 0);
+
+  const styleResult = await selector.select({
+    message: { messageId: 'style-1', chatId: group, senderJid: `${other}@s.whatsapp.net`, text: 'Hey everyone, lunch time!' },
+    transcriptContent: 'Hey everyone, lunch time!',
+    senderNumber: other,
+    senderName: 'Sam',
+    ownerNumbers: [owner],
+    policy: {
+      ...DEFAULT_CHAT_ACCESS,
+      customPolicies: { global: 'Keep replies concise.', chats: { [group]: 'Use a warmer tone here.' } }
+    },
+    agent
+  });
+  assert.equal(styleResult.engage, true);
+  assert.equal(screened.length, 1);
+
+  // 2. Natural-language custom policy filters untagged, links, voice notes, stickers, and non-questions BEFORE the model
+  const nlPolicy = {
+    ...DEFAULT_CHAT_ACCESS,
+    customPolicies: {
+      global: 'Ignore links. Ignore voice notes and stickers.',
+      chats: {
+        [group]: 'Only reply when tagged. Answer only direct questions. Ignore messages containing spam, promo.'
+      }
+    }
+  };
+  for (const [id, msg] of [
+    ['nl-untagged', { chatId: group, senderJid: `${other}@s.whatsapp.net`, text: 'What is the ETA?' }],
+    ['nl-non-question', { chatId: group, senderJid: `${other}@s.whatsapp.net`, text: '@EMMA just letting you know.', meta: { mentionedSelf: true } }],
+    ['nl-blocked-kw', { chatId: group, senderJid: `${other}@s.whatsapp.net`, text: '@EMMA is this promo live?', meta: { mentionedSelf: true } }],
+    ['nl-link', { chatId: group, senderJid: `${other}@s.whatsapp.net`, text: '@EMMA check https://example.com ?', meta: { mentionedSelf: true } }],
+    ['nl-voice', { chatId: group, senderJid: `${other}@s.whatsapp.net`, text: '@EMMA listen?', meta: { mentionedSelf: true, mediaKind: 'audio', isVoiceNote: true } }],
+    ['nl-sticker', { chatId: group, senderJid: `${other}@s.whatsapp.net`, text: '@EMMA ?', meta: { mentionedSelf: true, mediaKind: 'sticker' } }]
+  ]) {
+    const res = await selector.select({
+      message: { messageId: id, ...msg },
+      transcriptContent: msg.text,
+      senderNumber: other,
+      senderName: 'Sam',
+      ownerNumbers: [owner],
+      policy: nlPolicy,
+      agent
+    });
+    assert.equal(res.engage, false, `${id} should be filtered`);
+    assert.equal(res.filteredByPolicy, true, `${id} should mark filteredByPolicy`);
+  }
+  assert.equal(screened.length, 1, 'none of the filtered messages may reach the model');
+
+  // Matching question + tag passes through to model
+  const matching = await selector.select({
+    message: { messageId: 'nl-pass', chatId: group, senderJid: `${other}@s.whatsapp.net`, text: '@EMMA can you help with deploy?', meta: { mentionedSelf: true } },
+    transcriptContent: '@EMMA can you help with deploy?',
+    senderNumber: other,
+    senderName: 'Sam',
+    ownerNumbers: [owner],
+    policy: nlPolicy,
+    agent
+  });
+  assert.equal(matching.engage, true);
+  assert.equal(screened.length, 2);
+
+  // 3. Per-chat custom policy overrides global mute + supports key:value & JSON directives
+  const overridePolicy = {
+    ...DEFAULT_CHAT_ACCESS,
+    customPolicies: {
+      global: 'Mute this chat. require_prefix: !',
+      chats: {
+        [dm]: 'unmute; {"ignoreRegex":"/test/i","minLength":5}'
+      }
+    }
+  };
+  const blockedPrefix = await selector.select({
+    message: { messageId: 'kv-1', chatId: dm, senderJid: `${other}@s.whatsapp.net`, text: 'hello there' },
+    transcriptContent: 'hello there',
+    senderNumber: other,
+    senderName: 'Sam',
+    ownerNumbers: [owner],
+    policy: overridePolicy,
+    agent
+  });
+  assert.equal(blockedPrefix.engage, false);
+  assert.equal(blockedPrefix.reason, 'custom_policy_prefix_mismatch');
+
+  const blockedShort = await selector.select({
+    message: { messageId: 'kv-2', chatId: dm, senderJid: `${other}@s.whatsapp.net`, text: '!hi' },
+    transcriptContent: '!hi',
+    senderNumber: other,
+    senderName: 'Sam',
+    ownerNumbers: [owner],
+    policy: overridePolicy,
+    agent
+  });
+  assert.equal(blockedShort.engage, false);
+  assert.equal(blockedShort.reason, 'custom_policy_length_filtered');
+
+  const allowedKv = await selector.select({
+    message: { messageId: 'kv-3', chatId: dm, senderJid: `${other}@s.whatsapp.net`, text: '!status check' },
+    transcriptContent: '!status check',
+    senderNumber: other,
+    senderName: 'Sam',
+    ownerNumbers: [owner],
+    policy: overridePolicy,
+    agent
+  });
+  assert.equal(allowedKv.engage, true);
+  assert.equal(screened.length, 3);
+
+  // 4. Custom & tagged_only policies also filter WhatsApp events before screening
+  const ignoredEvent = await selector.selectEvent({
+    event: {
+      eventId: 'ev-join-1',
+      event: 'group-participants.update',
+      action: 'add',
+      chatId: group,
+      summary: 'Zara joined',
+      actionable: true,
+      fromSelf: false,
+      participants: [{ phoneNumber: '15559998888', name: 'Zara', isSelf: false }]
+    },
+    ownerNumbers: [owner],
+    policy: { ...DEFAULT_CHAT_ACCESS, customPolicies: { global: '', chats: { [group]: 'No welcome messages' } } },
+    agent
+  });
+  assert.equal(ignoredEvent.engage, false);
+  assert.equal(ignoredEvent.filteredByPolicy, true);
+  assert.equal(ignoredEvent.reason, 'custom_policy_event_filtered');
+  assert.equal(screened.length, 3);
+
+  // 5. Formatted phone number blocklist & owners-only custom rule
+  const formattedCheck = evaluateInboundChatPolicy({
+    text: 'Hello',
+    senderNumber: '15557654321',
+    chatId: dm,
+    ownerNumbers: [owner],
+    policy: { ...DEFAULT_CHAT_ACCESS, customPolicies: { global: 'Do not reply to +1 555-765-4321', chats: {} } }
+  });
+  assert.equal(formattedCheck.filtered, true);
+  assert.equal(formattedCheck.reason, 'custom_policy_sender_blocked');
+
+  // 6. Owner policy instruction bypasses restrictive custom rules so owners can update them
+  const ownerOverride = await selector.select({
+    message: { messageId: 'owner-unlock', chatId: group, senderJid: `${owner}@s.whatsapp.net`, text: 'Unmute this chat and allow everyone here.' },
+    transcriptContent: 'Unmute this chat and allow everyone here.',
+    senderNumber: owner,
+    senderName: 'Owner',
+    ownerNumbers: [owner],
+    policy: { ...DEFAULT_CHAT_ACCESS, customPolicies: { global: 'Mute this chat.', chats: {} } },
+    agent
+  });
+  assert.equal(ownerOverride.engage, true);
+  assert.equal(screened.length, 4);
+});
+

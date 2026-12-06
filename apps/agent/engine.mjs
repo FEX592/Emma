@@ -35,6 +35,7 @@ import {
   runQuickAction,
   saveQuickAction
 } from './quick-actions.mjs';
+import { evaluateInboundChatPolicy, phoneNumberFromJid } from './chat-selector.mjs';
 
 const EMMA_SYSTEM_PROMPT = readFileSync(new URL('../../config/emma-system-prompt.md', import.meta.url), 'utf8');
 const PRELOADED_SKILLS = readFileSync(new URL('../../config/agent-skills.md', import.meta.url), 'utf8');
@@ -178,7 +179,7 @@ const DIAGNOSTIC_TOOLS = [
 ];
 const ACCESS_CONTROL_TOOL = {
   name: 'manage_chat_access',
-  description: 'Owner-only tool for flexible WhatsApp policy. action=get inspects settings; set_policy changes global DM/group access, groupReadMode, and group tagger policy; set_chat_policy/clear_chat_policy set or clear a specific group read-mode or tagger override. Tagger mode anyone permits any group member, owners_only permits configured owners, and allowlist permits configured owners plus exactly the phone numbers you supply in groupTaggerNumbers. Owners are always allowed. To only respond to approved tags, pair an allowlist/owners_only tagger mode with groupReadMode=tagged_only. set_custom_policy/clear_custom_policy store owner-written rules globally or per chat. allow_contact/block_contact/unblock_contact and allow_group/mute_group/unmute_group manage access. Custom rules cannot override code-enforced access, safety, or owner authority. Resolve names first with contact_lookup or find_group/list_groups; use exact phone numbers or JIDs.',
+  description: 'Owner-only tool for flexible WhatsApp policy. action=get inspects settings; set_policy changes global DM/group access, groupReadMode, and group tagger policy; set_chat_policy/clear_chat_policy set or clear a specific group read-mode or tagger override. Tagger mode anyone permits any group member, owners_only permits configured owners, and allowlist permits configured owners plus exactly the phone numbers you supply in groupTaggerNumbers. Owners are always allowed. To only respond to approved tags, pair an allowlist/owners_only tagger mode with groupReadMode=tagged_only. set_custom_policy/clear_custom_policy store owner-written rules globally or per chat (filtering rules like mute, owners-only, tagged-only, questions-only, keywords, prefixes, media/links/events, and blocked/allowed numbers are enforced deterministically in code before messages reach the model, while style/tone instructions guide replies). allow_contact/block_contact/unblock_contact and allow_group/mute_group/unmute_group manage access. Custom rules cannot override code-enforced access, safety, or owner authority. Resolve names first with contact_lookup or find_group/list_groups; use exact phone numbers or JIDs.',
   arguments: {
     type: 'object',
     required: ['action'],
@@ -3119,8 +3120,41 @@ export class AgentRuntime {
     if (conversationId) this.voiceDeliveryFeedback.delete(String(conversationId));
     else this.voiceDeliveryFeedback.clear();
   }
-  async screenInboundMessage({ text, isGroup = false, chatId = null, actorId = null, senderName = '', isOwner = false, chatSettings = null, transcript = [], mayStartAgentTask = false, mentionedOther = false, mediaKind = null, attachments = [], quotedMessageId = '', quotedText = '', quotedSenderName = '', repliedToSelf = false, lastMessageWasSelf = false, messageId = '', participants = [], chatPriority = null, isTagged = false, priority = 'ambient_adaptive', inboundEvent = null, inboundMessageEvent = null, recentWhatsAppEvents = [] } = {}) {
+  async screenInboundMessage({ text, isGroup = false, chatId = null, actorId = null, senderName = '', senderNumber = null, isOwner = false, chatSettings = null, transcript = [], mayStartAgentTask = false, mentionedOther = false, mediaKind = null, attachments = [], quotedMessageId = '', quotedText = '', quotedSenderName = '', repliedToSelf = false, lastMessageWasSelf = false, messageId = '', participants = [], chatPriority = null, isTagged = false, priority = 'ambient_adaptive', inboundEvent = null, inboundMessageEvent = null, recentWhatsAppEvents = [] } = {}) {
     const incomingBody = String(text || '');
+    if (chatSettings || chatPriority) {
+      const resolvedSenderNumber = senderNumber
+        || (typeof actorId === 'string' && actorId.startsWith('whatsapp:') ? phoneNumberFromJid(`${actorId.slice(9).split('@')[0]}@s.whatsapp.net`) : null);
+      const policyDecision = evaluateInboundChatPolicy({
+        event: inboundEvent,
+        text: incomingBody,
+        senderNumber: resolvedSenderNumber,
+        chatId: chatId || '',
+        isGroup,
+        chatSettings,
+        chatPriority,
+        isTagged,
+        isOwner,
+        mediaKind,
+        isVoiceNote: Boolean(inboundMessageEvent?.isVoiceNote),
+        isMediaOnly: Boolean(!incomingBody.trim() && mediaKind),
+        mentionedOther
+      });
+      if (policyDecision.filtered) {
+        this.logger?.info?.('ROUTE', 'Inbound filtered by chat policy before model screening', {
+          channel: isGroup ? 'group' : 'dm',
+          source: policyDecision.source,
+          reason: policyDecision.reason
+        });
+        return {
+          shouldReply: false,
+          decision: 'ignore',
+          reason: policyDecision.reason,
+          filteredByPolicy: true,
+          policySource: policyDecision.source
+        };
+      }
+    }
     const normalizedInboundEvent = inboundEvent ? {
       direction: inboundEvent.direction || 'inbound',
       event: inboundEvent.event,

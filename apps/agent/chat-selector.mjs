@@ -73,6 +73,667 @@ export function isDirectGroupTag({ message, text = '', isOwner = false } = {}) {
   );
 }
 
+function stripQuotedPrefix(text = '') {
+  const value = String(text || '');
+  const multiLineMatch = value.match(/^\[Replying to [\s\S]{1,450}?\](?:\r?\n)+/i);
+  if (multiLineMatch) return value.slice(multiLineMatch[0].length).trim();
+  return value.replace(/^\[Replying to [^\]]+\]\s*/i, '').trim();
+}
+
+function splitCustomPolicyClauses(text = '') {
+  const raw = String(text || '').trim();
+  if (!raw) return [];
+  const lines = raw.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
+  const clauses = [];
+  for (const line of lines) {
+    if (line.startsWith('{') && line.endsWith('}')) {
+      clauses.push(line);
+      continue;
+    }
+    const semiParts = line.split(/\s*;\s*/).map(p => p.trim()).filter(Boolean);
+    for (const part of semiParts) {
+      if (part.startsWith('{') && part.endsWith('}')) {
+        clauses.push(part);
+        continue;
+      }
+      const sentences = part
+        .split(/(?<!\d)(?<!\.(?:s|g|whatsapp|net|us|com|org|io|js|mjs|ts|py|md|txt|json))\.(?:\s+|$)(?=(?:[^"'`]*["'`][^"'`]*["'`])*[^"'`]*$)/i)
+        .map(s => s.trim())
+        .filter(Boolean);
+      clauses.push(...sentences);
+    }
+  }
+  return clauses;
+}
+
+function parseQuotedOrDelimitedList(raw = '') {
+  const value = String(raw || '').trim().replace(/[.!?]+$/, '').trim();
+  if (!value) return [];
+  const quoted = [...value.matchAll(/["'`]([^"'`]{1,120})["'`]/g)].map(m => m[1].trim()).filter(Boolean);
+  if (quoted.length > 0) return [...new Set(quoted)];
+  return [...new Set(
+    value
+      .split(/\s*(?:,|\bor\b|\band\b)\s*/i)
+      .map(item => item.trim().replace(/^["'`]|["'`]$/g, '').trim())
+      .filter(item => item.length > 0 && item.length <= 120)
+  )];
+}
+
+function extractPhoneDigitsList(raw = '') {
+  const matches = String(raw || '').match(/\+?[1-9](?:[\d\s()-]{6,18}\d)/g) || [];
+  const out = [];
+  for (const rawMatch of matches) {
+    const digits = rawMatch.replace(/\D/g, '');
+    if (/^[1-9]\d{7,14}$/.test(digits)) out.push(digits);
+  }
+  return [...new Set(out)];
+}
+
+function compileSafeRegex(patternRaw) {
+  if (!patternRaw) return null;
+  const text = String(patternRaw).trim();
+  if (!text || text.length > 200) return null;
+  const slashMatch = text.match(/^\/(.+)\/([dgimsuvy]*)$/);
+  try {
+    if (slashMatch) {
+      const safeFlags = slashMatch[2].replace(/[gy]/g, '');
+      return new RegExp(slashMatch[1], safeFlags || 'i');
+    }
+    return new RegExp(text, 'i');
+  } catch {
+    return null;
+  }
+}
+
+function normalizeMediaFilterList(input) {
+  const rawList = Array.isArray(input) ? input : parseQuotedOrDelimitedList(String(input || ''));
+  const out = new Set();
+  for (const item of rawList) {
+    const lower = String(item || '').trim().toLowerCase();
+    if (!lower) continue;
+    if (['voice', 'voice_note', 'voice note', 'voicenote', 'audio', 'ptt'].includes(lower)) out.add('audio');
+    else if (['image', 'images', 'photo', 'photos', 'pic', 'pics', 'picture', 'pictures'].includes(lower)) out.add('image');
+    else if (['video', 'videos', 'clip', 'clips'].includes(lower)) out.add('video');
+    else if (['sticker', 'stickers'].includes(lower)) out.add('sticker');
+    else if (['document', 'documents', 'doc', 'docs', 'pdf', 'pdfs', 'file', 'files'].includes(lower)) out.add('document');
+    else if (['all', 'any', 'media'].includes(lower)) out.add('all');
+  }
+  return out;
+}
+
+function parseSingleCustomPolicyText(text = '') {
+  const state = {
+    muted: null,
+    groupsDisabled: null,
+    dmsDisabled: null,
+    ownersOnly: null,
+    readMode: null,
+    taggerMode: null,
+    questionsOnly: null,
+    blockMediaOnly: null,
+    blockedMedia: new Set(),
+    ignoreLinks: null,
+    requireLinks: null,
+    ignoreEvents: null,
+    blockedEventTypes: new Set(),
+    requirePrefixes: [],
+    requiredKeywords: [],
+    blockedKeywords: [],
+    allowedNumbers: [],
+    blockedNumbers: [],
+    minLength: null,
+    maxLength: null,
+    matchRegexes: [],
+    ignoreRegexes: [],
+    matchedClauses: []
+  };
+  const clauses = splitCustomPolicyClauses(text);
+  for (const clause of clauses) {
+    if (clause.startsWith('{') && clause.endsWith('}')) {
+      try {
+        const obj = JSON.parse(clause);
+        if (obj && typeof obj === 'object' && !Array.isArray(obj)) {
+          if (typeof (obj.muted ?? obj.silence ?? obj.silent) === 'boolean') state.muted = Boolean(obj.muted ?? obj.silence ?? obj.silent);
+          if (typeof (obj.groupsDisabled ?? obj.disableGroups ?? obj.no_groups) === 'boolean') state.groupsDisabled = Boolean(obj.groupsDisabled ?? obj.disableGroups ?? obj.no_groups);
+          if (typeof (obj.dmsDisabled ?? obj.disableDms ?? obj.no_dms) === 'boolean') state.dmsDisabled = Boolean(obj.dmsDisabled ?? obj.disableDms ?? obj.no_dms);
+          if (typeof (obj.ownersOnly ?? obj.owners_only) === 'boolean') state.ownersOnly = Boolean(obj.ownersOnly ?? obj.owners_only);
+          if (typeof (obj.questionsOnly ?? obj.questions_only) === 'boolean') state.questionsOnly = Boolean(obj.questionsOnly ?? obj.questions_only);
+          if (typeof (obj.blockMediaOnly ?? obj.textOnly ?? obj.text_only ?? obj.ignore_media_only) === 'boolean') {
+            state.blockMediaOnly = Boolean(obj.blockMediaOnly ?? obj.textOnly ?? obj.text_only ?? obj.ignore_media_only);
+          }
+          if (typeof (obj.ignoreLinks ?? obj.ignore_links ?? obj.no_links) === 'boolean') state.ignoreLinks = Boolean(obj.ignoreLinks ?? obj.ignore_links ?? obj.no_links);
+          if (typeof (obj.requireLinks ?? obj.require_links) === 'boolean') state.requireLinks = Boolean(obj.requireLinks ?? obj.require_links);
+          if (typeof (obj.ignoreEvents ?? obj.ignore_events) === 'boolean') state.ignoreEvents = Boolean(obj.ignoreEvents ?? obj.ignore_events);
+          const rm = String(obj.mode ?? obj.groupReadMode ?? obj.readMode ?? '').trim().toLowerCase();
+          if (['tagged_only', 'adaptive', 'continuous', 'random'].includes(rm)) state.readMode = rm;
+          const tm = String(obj.taggerMode ?? obj.groupTaggerMode ?? '').trim().toLowerCase();
+          if (['anyone', 'owners_only', 'allowlist'].includes(tm)) state.taggerMode = tm;
+          for (const m of normalizeMediaFilterList(obj.blockMedia ?? obj.ignoreMedia ?? obj.ignore_media ?? obj.block_media)) state.blockedMedia.add(m);
+          const prefixes = obj.requirePrefix ?? obj.require_prefix ?? obj.prefix;
+          if (typeof prefixes === 'string' && prefixes.trim()) state.requirePrefixes.push(prefixes.trim());
+          else if (Array.isArray(prefixes)) state.requirePrefixes.push(...prefixes.map(p => String(p || '').trim()).filter(Boolean));
+          const reqKw = obj.requireKeywords ?? obj.require_keywords ?? obj.allowKeywords;
+          if (reqKw) state.requiredKeywords.push(...(Array.isArray(reqKw) ? reqKw.map(String) : parseQuotedOrDelimitedList(String(reqKw))));
+          const blkKw = obj.blockKeywords ?? obj.block_keywords ?? obj.ignoreKeywords;
+          if (blkKw) state.blockedKeywords.push(...(Array.isArray(blkKw) ? blkKw.map(String) : parseQuotedOrDelimitedList(String(blkKw))));
+          const allowNums = obj.allowNumbers ?? obj.allow_numbers ?? obj.allowSenders;
+          if (allowNums) state.allowedNumbers.push(...extractPhoneDigitsList(Array.isArray(allowNums) ? allowNums.join(',') : String(allowNums)));
+          const blkNums = obj.blockNumbers ?? obj.block_numbers ?? obj.ignoreNumbers ?? obj.blockSenders;
+          if (blkNums) state.blockedNumbers.push(...extractPhoneDigitsList(Array.isArray(blkNums) ? blkNums.join(',') : String(blkNums)));
+          const minL = Number(obj.minLength ?? obj.min_length);
+          if (Number.isInteger(minL) && minL > 0) state.minLength = minL;
+          const maxL = Number(obj.maxLength ?? obj.max_length);
+          if (Number.isInteger(maxL) && maxL > 0) state.maxLength = maxL;
+          const mr = compileSafeRegex(obj.matchRegex ?? obj.match_regex);
+          if (mr) state.matchRegexes.push(mr);
+          const ir = compileSafeRegex(obj.ignoreRegex ?? obj.ignore_regex);
+          if (ir) state.ignoreRegexes.push(ir);
+          const blkEv = obj.blockEvents ?? obj.ignoreEventTypes ?? obj.block_events;
+          if (blkEv) {
+            for (const ev of (Array.isArray(blkEv) ? blkEv : parseQuotedOrDelimitedList(String(blkEv)))) {
+              if (String(ev || '').trim()) state.blockedEventTypes.add(String(ev).trim().toLowerCase());
+            }
+          }
+          state.matchedClauses.push(clause);
+          continue;
+        }
+      } catch {}
+    }
+
+    const kv = clause.match(/^([a-z_][a-z0-9_]{1,40})\s*[:=]\s*(.+)$/i);
+    if (kv) {
+      const k = kv[1].trim().toLowerCase();
+      const v = kv[2].trim();
+      const lowerV = v.toLowerCase();
+      if (['mode', 'read_mode', 'group_read_mode', 'groupreadmode'].includes(k) && ['tagged_only', 'adaptive', 'continuous', 'random'].includes(lowerV)) {
+        state.readMode = lowerV; state.matchedClauses.push(clause); continue;
+      }
+      if (['tagger_mode', 'grouptaggermode', 'taggers'].includes(k) && ['anyone', 'owners_only', 'allowlist'].includes(lowerV)) {
+        state.taggerMode = lowerV; state.matchedClauses.push(clause); continue;
+      }
+      if (['muted', 'silence', 'silent'].includes(k) && ['true', 'false', 'yes', 'no'].includes(lowerV)) {
+        state.muted = ['true', 'yes'].includes(lowerV); state.matchedClauses.push(clause); continue;
+      }
+      if (['owners_only', 'ownersonly'].includes(k) && ['true', 'false', 'yes', 'no'].includes(lowerV)) {
+        state.ownersOnly = ['true', 'yes'].includes(lowerV); state.matchedClauses.push(clause); continue;
+      }
+      if (['questions_only', 'questionsonly'].includes(k) && ['true', 'false', 'yes', 'no'].includes(lowerV)) {
+        state.questionsOnly = ['true', 'yes'].includes(lowerV); state.matchedClauses.push(clause); continue;
+      }
+      if (['text_only', 'textonly', 'ignore_media_only'].includes(k) && ['true', 'false', 'yes', 'no'].includes(lowerV)) {
+        state.blockMediaOnly = ['true', 'yes'].includes(lowerV); state.matchedClauses.push(clause); continue;
+      }
+      if (['ignore_links', 'nolinks', 'no_links'].includes(k) && ['true', 'false', 'yes', 'no'].includes(lowerV)) {
+        state.ignoreLinks = ['true', 'yes'].includes(lowerV); state.matchedClauses.push(clause); continue;
+      }
+      if (['require_links', 'requirelinks'].includes(k) && ['true', 'false', 'yes', 'no'].includes(lowerV)) {
+        state.requireLinks = ['true', 'yes'].includes(lowerV); state.matchedClauses.push(clause); continue;
+      }
+      if (['ignore_events', 'ignoreevents', 'no_events'].includes(k) && ['true', 'false', 'yes', 'no'].includes(lowerV)) {
+        state.ignoreEvents = ['true', 'yes'].includes(lowerV); state.matchedClauses.push(clause); continue;
+      }
+      if (['prefix', 'require_prefix', 'requireprefix'].includes(k)) {
+        const cleanP = v.replace(/^["'`]|["'`]$/g, '').trim();
+        if (cleanP) { state.requirePrefixes.push(cleanP); state.matchedClauses.push(clause); continue; }
+      }
+      if (['require_keywords', 'requirekeywords', 'allow_keywords'].includes(k)) {
+        state.requiredKeywords.push(...parseQuotedOrDelimitedList(v)); state.matchedClauses.push(clause); continue;
+      }
+      if (['block_keywords', 'blockkeywords', 'ignore_keywords'].includes(k)) {
+        state.blockedKeywords.push(...parseQuotedOrDelimitedList(v)); state.matchedClauses.push(clause); continue;
+      }
+      if (['block_media', 'ignore_media', 'ignoremedia'].includes(k)) {
+        for (const m of normalizeMediaFilterList(v)) state.blockedMedia.add(m);
+        state.matchedClauses.push(clause); continue;
+      }
+      if (['allow_numbers', 'allow_senders'].includes(k)) {
+        state.allowedNumbers.push(...extractPhoneDigitsList(v)); state.matchedClauses.push(clause); continue;
+      }
+      if (['block_numbers', 'ignore_numbers', 'block_senders'].includes(k)) {
+        state.blockedNumbers.push(...extractPhoneDigitsList(v)); state.matchedClauses.push(clause); continue;
+      }
+      if (['min_length', 'minlength'].includes(k) && /^\d+$/.test(v)) {
+        state.minLength = Number(v); state.matchedClauses.push(clause); continue;
+      }
+      if (['max_length', 'maxlength'].includes(k) && /^\d+$/.test(v)) {
+        state.maxLength = Number(v); state.matchedClauses.push(clause); continue;
+      }
+      if (['match_regex', 'matchregex'].includes(k)) {
+        const mr = compileSafeRegex(v);
+        if (mr) { state.matchRegexes.push(mr); state.matchedClauses.push(clause); continue; }
+      }
+      if (['ignore_regex', 'ignoreregex'].includes(k)) {
+        const ir = compileSafeRegex(v);
+        if (ir) { state.ignoreRegexes.push(ir); state.matchedClauses.push(clause); continue; }
+      }
+    }
+
+    let matched = false;
+    const hasConditionalException = /\b(?:unless|until|except)\b/i.test(clause);
+    if (!hasConditionalException && /\b(?:mute\s+(?:this\s+)?(?:chat|group|dm|channel)|silence\s+(?:this\s+)?(?:chat|group|dm)|(?:never|do\s+not|don't)\s+reply(?:\s+(?:here|in\s+this\s+(?:chat|group|dm)))?(?:\s+to\s+(?:anyone|everyone|messages))?(?:\s+at\s+all)?(?=\s*$|\s*[,;.]|\s+(?:and|so)\b)|ignore\s+all\s+messages(?:\s+(?:here|in\s+this\s+(?:chat|group|dm)))?|disable\s+(?:all\s+)?replies)\b/i.test(clause)) {
+      state.muted = true; matched = true;
+    } else if (/\b(?:unmute|enable\s+replies|allow\s+replies)\b/i.test(clause)) {
+      state.muted = false; matched = true;
+    }
+
+    if (!hasConditionalException && /\b(?:no\s+groups?|never\s+reply\s+in\s+groups?|(?:do\s+not|don't)\s+reply\s+in\s+groups?|ignore\s+(?:all\s+)?group\s+messages|disable\s+groups?)\b/i.test(clause)) {
+      state.groupsDisabled = true; matched = true;
+    } else if (/\b(?:allow\s+groups?|enable\s+groups?|reply\s+in\s+groups?)\b/i.test(clause)) {
+      state.groupsDisabled = false; matched = true;
+    }
+
+    if (!hasConditionalException && /\b(?:no\s+dms?|never\s+reply\s+(?:in|to)\s+dms?|(?:do\s+not|don't)\s+reply\s+(?:in|to)\s+dms?|ignore\s+(?:all\s+)?dms?|disable\s+dms?)\b/i.test(clause)) {
+      state.dmsDisabled = true; matched = true;
+    } else if (/\b(?:allow\s+dms?|enable\s+dms?)\b/i.test(clause)) {
+      state.dmsDisabled = false; matched = true;
+    }
+
+    if (/\b(?:owners?[\s_-]*only|only\s+(?:reply|respond|answer)\s+to\s+(?:the\s+)?owners?|ignore\s+non[- ]?owners?|never\s+reply\s+to\s+non[- ]?owners?|(?:do\s+not|don't)\s+reply\s+to\s+(?:non[- ]?owners?|guests?|strangers?)|only\s+allow\s+owners?)\b/i.test(clause)) {
+      state.ownersOnly = true; matched = true;
+    } else if (/\b(?:allow\s+(?:everyone|all\s+members|non[- ]?owners?)|reply\s+to\s+everyone)\b/i.test(clause)) {
+      state.ownersOnly = false; matched = true;
+    }
+
+    if (/\b(?:tagged[\s_-]*only|(?:only\s+(?:reply|respond|answer)|(?:reply|respond|answer)\s+only)\s+(?:when|if)\s+(?:(?:the|an)\s+owners?\s+|i\s+|you\s+are\s+|you're\s+|emma\s+is\s+|someone\s+)?(?:tag|tags|tagged|mention|mentions|mentioned)|only\s+(?:when|if)\s+(?:tagged|mentioned)|(?:do\s+not|don't|never)\s+(?:reply|respond)\s+unless\s+(?:(?:you|emma|i|someone|(?:the|an)\s+owners?)\s+(?:am|are|is)?\s*)?(?:tag|tags|tagged|mention|mentions|mentioned)|must\s+(?:tag|mention)\s+(?:me|emma|you)|ignore\s+untagged(?:\s+messages)?|only\s+owners?\s+(?:can\s+|may\s+)?(?:tag|mention)\b)/i.test(clause)) {
+      state.readMode = 'tagged_only';
+      if (/\b(?:(?:only\s+(?:(?:reply|respond|answer)\s+)?|(?:reply|respond|answer)\s+only\s+)(?:when|if)\s+(?:(?:the|an)\s+)?owners?\s+(?:tags?|mentions?)|only\s+owners?\s+(?:can\s+|may\s+)?(?:tag|mention)|owner\s+(?:tags?|mentions?)\s+only|unless\s+(?:the|an)?\s*owners?\s+(?:tags?|mentions?))\b/i.test(clause)) {
+        state.taggerMode = 'owners_only';
+      }
+      matched = true;
+    } else if (/\b(?:reply\s+without\s+tags?|(?:don't|do\s+not)\s+require\s+tags?|mode\s+continuous|mode\s+adaptive|respond\s+to\s+all\s+messages)\b/i.test(clause)) {
+      state.readMode = /\bcontinuous\b/i.test(clause) ? 'continuous' : 'adaptive';
+      matched = true;
+    }
+
+    if (/\b(?:(?:only\s+(?:reply|respond|answer)|(?:reply|respond|answer)\s+only)\s+(?:to\s+)?(?:direct\s+)?questions?|questions?\s+only|ignore\s+non[- ]?questions?)\b/i.test(clause)) {
+      state.questionsOnly = true; matched = true;
+    }
+
+    if (/\b(?:ignore\s+media[- ]?only|no\s+media[- ]?only|only\s+(?:reply|respond)\s+to\s+text|text\s+only|no\s+media|ignore\s+(?:all\s+)?media)\b/i.test(clause)) {
+      state.blockMediaOnly = true;
+      if (/\b(?:no\s+media\b(?!-)|ignore\s+(?:all\s+)?media\b(?!-))/i.test(clause)) state.blockedMedia.add('all');
+      matched = true;
+    }
+    if (/\b(?:(?:ignore|block|skip|(?:don't|do\s+not|never)\s+(?:reply|respond)(?:\s+to)?)\b[^.!;\n]{0,60}|\bno\s+)(?:voice\s*notes?|audio|ptt)\b/i.test(clause)) {
+      state.blockedMedia.add('audio'); matched = true;
+    }
+    if (/\b(?:(?:ignore|block|skip|(?:don't|do\s+not|never)\s+(?:reply|respond)(?:\s+to)?)\b[^.!;\n]{0,60}|\bno\s+)(?:stickers?)\b/i.test(clause)) {
+      state.blockedMedia.add('sticker'); matched = true;
+    }
+    if (/\b(?:(?:ignore|block|skip|(?:don't|do\s+not|never)\s+(?:reply|respond)(?:\s+to)?)\b[^.!;\n]{0,60}|\bno\s+)(?:images?|pics?|pictures?|photos?)\b/i.test(clause)) {
+      state.blockedMedia.add('image'); matched = true;
+    }
+    if (/\b(?:(?:ignore|block|skip|(?:don't|do\s+not|never)\s+(?:reply|respond)(?:\s+to)?)\b[^.!;\n]{0,60}|\bno\s+)(?:videos?|clips?)\b/i.test(clause)) {
+      state.blockedMedia.add('video'); matched = true;
+    }
+    if (/\b(?:(?:ignore|block|skip|(?:don't|do\s+not|never)\s+(?:reply|respond)(?:\s+to)?)\b[^.!;\n]{0,60}|\bno\s+)(?:documents?|docs?|pdfs?|files?)\b/i.test(clause)) {
+      state.blockedMedia.add('document'); matched = true;
+    }
+
+    if (/\b(?:(?:ignore|block|skip|(?:don't|do\s+not|never)\s+(?:reply|respond)(?:\s+to)?)\b[^.!;\n]{0,45}|\bno\s+)(?:links?|urls?|websites?)\b/i.test(clause)) {
+      state.ignoreLinks = true; matched = true;
+    } else if (/\bonly\s+(?:reply|respond)\s+(?:to\s+)?(?:messages?\s+(?:with|containing)\s+)?(?:links?|urls?)\b/i.test(clause)) {
+      state.requireLinks = true; matched = true;
+    }
+
+    if (/\b(?:(?:ignore|disable|mute|skip|(?:don't|do\s+not|never)\s+(?:reply|respond)(?:\s+to)?)\b[^.!;\n]{0,45}|\bno\s+)(?:(?:whatsapp|group)\s+)?events?\b/i.test(clause)) {
+      if (/\bjoin\s+events?\b/i.test(clause)) state.blockedEventTypes.add('join');
+      else if (/\bcall\s+events?\b/i.test(clause)) state.blockedEventTypes.add('call');
+      else if (/\breaction\s+events?\b/i.test(clause)) state.blockedEventTypes.add('reaction');
+      else state.ignoreEvents = true;
+      matched = true;
+    }
+    if (/\b(?:(?:don't|do\s+not|never)\s+welcome|no\s+welcome\s+messages?|ignore\s+group\s+joins?)\b/i.test(clause)) {
+      state.blockedEventTypes.add('join'); matched = true;
+    }
+    if (/\b(?:(?:ignore|skip|(?:don't|do\s+not|never)\s+(?:reply|respond)(?:\s+to)?)\b[^.!;\n]{0,35}|\bno\s+)(?:calls?|call\s+events?)\b/i.test(clause)) {
+      state.blockedEventTypes.add('call'); matched = true;
+    }
+
+    const prefixMatch = clause.match(/\b(?:only\s+(?:reply|respond)\s+(?:to\s+)?(?:messages?|commands?)\s+starting\s+with|must\s+start\s+with|require\s+prefix)\s+["'`]?([^\s"'`,;.]+)["'`]?/i);
+    if (prefixMatch?.[1]) {
+      state.requirePrefixes.push(prefixMatch[1].trim());
+      matched = true;
+    }
+
+    const blkNumMatch = clause.match(/\b(?:ignore|block|(?:do\s+not|don't|never)\s+(?:reply|respond)\s+to)\b[^.!;\n]*\+?([1-9][\d\s()-]{6,18}\d)/i);
+    if (blkNumMatch && extractPhoneDigitsList(clause).length > 0) {
+      state.blockedNumbers.push(...extractPhoneDigitsList(clause));
+      matched = true;
+    }
+    const allowNumMatch = clause.match(/\bonly\s+(?:reply|respond|allow)\b[^.!;\n]*\+?([1-9][\d\s()-]{6,18}\d)/i);
+    if (allowNumMatch && !blkNumMatch && extractPhoneDigitsList(clause).length > 0) {
+      state.allowedNumbers.push(...extractPhoneDigitsList(clause));
+      matched = true;
+    }
+
+    const nonKeywordNoun = /^(?:links?|urls?|websites?|media|text|voice\s*notes?|audio|ptt|stickers?|images?|pics?|pictures?|photos?|videos?|clips?|documents?|docs?|pdfs?|files?|events?)$/i;
+    const reqKwMatch = clause.match(/\b(?:only\s+(?:reply|respond|answer)\s+(?:when|if)\s+(?:a\s+|the\s+)?messages?\s+(?:contain|contains|include|includes|mention|mentions|match|matches)|only\s+(?:reply|respond)\s+to\s+messages?\s+(?:containing|including|with|about|mentioning))\s+(.+)$/i);
+    if (reqKwMatch?.[1]) {
+      const kws = parseQuotedOrDelimitedList(reqKwMatch[1]).filter(k => !nonKeywordNoun.test(k));
+      if (kws.length > 0) {
+        state.requiredKeywords.push(...kws);
+        matched = true;
+      }
+    }
+
+    const blkKwMatch = clause.match(/\b(?:ignore|skip|block|(?:do\s+not|don't|never)\s+(?:reply|respond)(?:\s+to)?)\s+(?:any\s+)?messages?\s+(?:containing|including|with|about|matching)\s+(.+)$/i);
+    if (blkKwMatch?.[1]) {
+      const kws = parseQuotedOrDelimitedList(blkKwMatch[1]).filter(k => !nonKeywordNoun.test(k));
+      if (kws.length > 0) {
+        state.blockedKeywords.push(...kws);
+        matched = true;
+      }
+    }
+
+    const minLenMatch = clause.match(/\b(?:ignore\s+messages?\s+(?:under|shorter\s+than)|min(?:imum)?\s+length(?:\s+is)?)\s+(\d+)/i);
+    if (minLenMatch) {
+      state.minLength = Number(minLenMatch[1]);
+      matched = true;
+    }
+    const maxLenMatch = clause.match(/\b(?:ignore\s+messages?\s+(?:over|longer\s+than)|max(?:imum)?\s+length(?:\s+is)?)\s+(\d+)/i);
+    if (maxLenMatch) {
+      state.maxLength = Number(maxLenMatch[1]);
+      matched = true;
+    }
+
+    if (matched) state.matchedClauses.push(clause);
+  }
+  return state;
+}
+
+export function parseCustomChatPolicies({ globalPolicy = '', chatPolicy = '' } = {}) {
+  const globalState = parseSingleCustomPolicyText(globalPolicy);
+  const chatState = parseSingleCustomPolicyText(chatPolicy);
+  const pick = (g, c) => (c !== null && c !== undefined ? c : g);
+  const blockedMedia = new Set([...globalState.blockedMedia, ...chatState.blockedMedia]);
+  const blockedEventTypes = new Set([...globalState.blockedEventTypes, ...chatState.blockedEventTypes]);
+  const ignoreLinks = pick(globalState.ignoreLinks, chatState.ignoreLinks) === true;
+  let requireLinks = pick(globalState.requireLinks, chatState.requireLinks) === true;
+  if (chatState.ignoreLinks === true && chatState.requireLinks !== true) requireLinks = false;
+  let effectiveIgnoreLinks = ignoreLinks;
+  if (chatState.requireLinks === true && chatState.ignoreLinks !== true) effectiveIgnoreLinks = false;
+  return {
+    muted: pick(globalState.muted, chatState.muted) === true,
+    groupsDisabled: pick(globalState.groupsDisabled, chatState.groupsDisabled) === true,
+    dmsDisabled: pick(globalState.dmsDisabled, chatState.dmsDisabled) === true,
+    ownersOnly: pick(globalState.ownersOnly, chatState.ownersOnly) === true,
+    readMode: pick(globalState.readMode, chatState.readMode),
+    taggerMode: pick(globalState.taggerMode, chatState.taggerMode),
+    questionsOnly: pick(globalState.questionsOnly, chatState.questionsOnly) === true,
+    blockMediaOnly: pick(globalState.blockMediaOnly, chatState.blockMediaOnly) === true,
+    blockedMedia,
+    ignoreLinks: effectiveIgnoreLinks,
+    requireLinks,
+    ignoreEvents: pick(globalState.ignoreEvents, chatState.ignoreEvents) === true,
+    blockedEventTypes,
+    requirePrefixes: [...new Set([...globalState.requirePrefixes, ...chatState.requirePrefixes])],
+    requiredKeywords: [...new Set([...globalState.requiredKeywords, ...chatState.requiredKeywords])],
+    blockedKeywords: [...new Set([...globalState.blockedKeywords, ...chatState.blockedKeywords])],
+    allowedNumbers: [...new Set([...globalState.allowedNumbers, ...chatState.allowedNumbers])],
+    blockedNumbers: [...new Set([...globalState.blockedNumbers, ...chatState.blockedNumbers])],
+    minLength: pick(globalState.minLength, chatState.minLength),
+    maxLength: pick(globalState.maxLength, chatState.maxLength),
+    matchRegexes: [...globalState.matchRegexes, ...chatState.matchRegexes],
+    ignoreRegexes: [...globalState.ignoreRegexes, ...chatState.ignoreRegexes],
+    hasGatingRules: globalState.matchedClauses.length > 0 || chatState.matchedClauses.length > 0
+  };
+}
+
+function isLikelyQuestion(text = '') {
+  const clean = stripQuotedPrefix(text).replace(/@[A-Za-z0-9_.-]+/g, '').trim();
+  if (!clean) return false;
+  if (clean.includes('?')) return true;
+  return /^(?:who|what|when|where|why|how|which|whose|whom|can|could|would|will|shall|should|may|might|do|does|did|is|are|am|was|were|have|has|had|pls|please|help|explain|tell\s+me)\b/i.test(clean);
+}
+
+export function evaluateInboundChatPolicy({
+  message = null,
+  event = null,
+  text = '',
+  senderNumber = null,
+  chatId = '',
+  ownerNumbers = null,
+  policy = null,
+  chatSettings: preResolvedChatSettings = null,
+  chatPriority = null,
+  isTagged: explicitIsTagged = null,
+  isOwner: explicitIsOwner = null,
+  mediaKind = null,
+  isVoiceNote = null,
+  isMediaOnly = null,
+  mentionedOther = null,
+  isGroup: explicitIsGroup = null
+} = {}) {
+  const isGroup = explicitIsGroup !== null ? Boolean(explicitIsGroup) : isGroupJid(chatId);
+  const rawText = String(text ?? message?.text ?? event?.summary ?? event?.event ?? '');
+  const cleanBody = stripQuotedPrefix(rawText);
+  const hasOwnerConfig = Array.isArray(ownerNumbers);
+  const chatSettings = preResolvedChatSettings || policyForConversation(policy || DEFAULT_CHAT_ACCESS, chatId);
+
+  let auth;
+  if (hasOwnerConfig) {
+    auth = evaluateChatAccess({
+      senderNumber,
+      chatId,
+      text: rawText,
+      ownerNumbers,
+      policy
+    });
+    if (!auth.allowed) {
+      return {
+        allowed: false,
+        filtered: true,
+        source: 'access',
+        reason: auth.reason,
+        isOwner: auth.isOwner,
+        isGroup,
+        isTagged: false,
+        priority: isGroup ? 'ambient_adaptive' : 'direct_dm',
+        chatSettings,
+        auth
+      };
+    }
+  } else {
+    const isOwner = Boolean(explicitIsOwner);
+    auth = { allowed: true, isOwner, role: isOwner ? 'owner' : 'participant', reason: isOwner ? 'owner' : 'assumed_allowed' };
+  }
+
+  const isOwner = Boolean(auth.isOwner);
+  const ownerPolicyInstruction = Boolean(isOwner && !event && isOwnerChatPolicyInstruction(rawText));
+
+  if (chatPriority?.priority === 'muted' && !ownerPolicyInstruction) {
+    return {
+      allowed: true,
+      filtered: true,
+      source: 'chat_priority',
+      reason: 'muted_chat',
+      isOwner,
+      isGroup,
+      isTagged: false,
+      priority: 'muted_chat',
+      chatSettings,
+      auth
+    };
+  }
+
+  const customRules = parseCustomChatPolicies({
+    globalPolicy: chatSettings?.customPolicies?.global || '',
+    chatPolicy: chatSettings?.customPolicies?.chat || ''
+  });
+
+  const taggerPolicy = customRules.taggerMode
+    ? { mode: customRules.taggerMode, numbers: chatSettings?.groupTagging?.numbers || [] }
+    : (chatSettings?.groupTagging || { mode: 'anyone', numbers: [] });
+  const rawIsTagged = explicitIsTagged !== null
+    ? Boolean(explicitIsTagged)
+    : (isGroup && isDirectGroupTag({ message, text: rawText, isOwner }));
+  const canTriggerByTag = isOwner
+    || taggerPolicy.mode === 'anyone'
+    || (taggerPolicy.mode === 'allowlist' && Boolean(senderNumber) && taggerPolicy.numbers.includes(senderNumber));
+  const isTagged = rawIsTagged && canTriggerByTag;
+
+  const baseReadMode = chatSettings?.groupReadMode || 'adaptive';
+  const effectiveReadMode = customRules.readMode || baseReadMode;
+  const priority = event
+    ? 'whatsapp_event'
+    : (!isGroup
+        ? 'direct_dm'
+        : isTagged
+          ? 'tagged_group'
+          : chatPriority?.priority === 'muted'
+            ? 'muted_chat'
+            : (effectiveReadMode === 'random' ? 'ambient_random' : 'ambient_adaptive'));
+
+  if (ownerPolicyInstruction) {
+    return {
+      allowed: true,
+      filtered: false,
+      source: 'policy_ok',
+      reason: 'owner_policy_instruction',
+      isOwner,
+      isGroup,
+      isTagged,
+      priority,
+      chatSettings,
+      customRules,
+      auth,
+      ownerPolicyInstruction: true
+    };
+  }
+
+  // Deterministic custom policy gating (global + per-chat)
+  if (customRules.muted) {
+    return { allowed: true, filtered: true, source: 'custom_policy', reason: 'custom_policy_muted', isOwner, isGroup, isTagged, priority, chatSettings, customRules, auth };
+  }
+  if (isGroup && customRules.groupsDisabled) {
+    return { allowed: true, filtered: true, source: 'custom_policy', reason: 'custom_policy_groups_disabled', isOwner, isGroup, isTagged, priority, chatSettings, customRules, auth };
+  }
+  if (!isGroup && customRules.dmsDisabled) {
+    return { allowed: true, filtered: true, source: 'custom_policy', reason: 'custom_policy_dms_disabled', isOwner, isGroup, isTagged, priority, chatSettings, customRules, auth };
+  }
+  if (customRules.ownersOnly && !isOwner) {
+    return { allowed: true, filtered: true, source: 'custom_policy', reason: 'custom_policy_owners_only', isOwner, isGroup, isTagged, priority, chatSettings, customRules, auth };
+  }
+  if (senderNumber && customRules.blockedNumbers.includes(senderNumber)) {
+    return { allowed: true, filtered: true, source: 'custom_policy', reason: 'custom_policy_sender_blocked', isOwner, isGroup, isTagged, priority, chatSettings, customRules, auth };
+  }
+  if (customRules.allowedNumbers.length > 0 && !isOwner && (!senderNumber || !customRules.allowedNumbers.includes(senderNumber))) {
+    return { allowed: true, filtered: true, source: 'custom_policy', reason: 'custom_policy_sender_not_allowed', isOwner, isGroup, isTagged, priority, chatSettings, customRules, auth };
+  }
+
+  // Event-specific custom & read-mode filtering
+  if (event) {
+    if (customRules.ignoreEvents) {
+      return { allowed: true, filtered: true, source: 'custom_policy', reason: 'custom_policy_events_ignored', isOwner, isGroup, isTagged: false, priority, chatSettings, customRules, auth };
+    }
+    const evName = String(event.event || '').toLowerCase();
+    const evAction = String(event.action || '').toLowerCase();
+    const isJoinEvent = evName === 'group-participants.update' && evAction === 'add';
+    const isCallEvent = evName === 'call';
+    const isReactionEvent = evName === 'messages.reaction';
+    if (
+      (customRules.blockedEventTypes.has('join') && isJoinEvent)
+      || (customRules.blockedEventTypes.has('call') && isCallEvent)
+      || (customRules.blockedEventTypes.has('reaction') && isReactionEvent)
+      || customRules.blockedEventTypes.has(evName)
+    ) {
+      return { allowed: true, filtered: true, source: 'custom_policy', reason: 'custom_policy_event_filtered', isOwner, isGroup, isTagged: false, priority, chatSettings, customRules, auth };
+    }
+    if (isGroup && effectiveReadMode === 'tagged_only') {
+      const taggedReason = customRules.readMode === 'tagged_only' && baseReadMode !== 'tagged_only'
+        ? 'custom_policy_tagged_only'
+        : 'event_tagged_only';
+      return { allowed: true, filtered: true, source: customRules.readMode === 'tagged_only' ? 'custom_policy' : 'read_mode', reason: taggedReason, isOwner, isGroup, isTagged: false, priority, chatSettings, customRules, auth };
+    }
+    return { allowed: true, filtered: false, source: 'policy_ok', reason: 'policy_ok', isOwner, isGroup, isTagged: false, priority, chatSettings, customRules, auth, ownerPolicyInstruction: false };
+  }
+
+  // Standard or custom tagged_only read mode for group messages
+  if (isGroup && !isTagged && effectiveReadMode === 'tagged_only') {
+    const fromCustom = customRules.readMode === 'tagged_only' && baseReadMode !== 'tagged_only';
+    return {
+      allowed: true,
+      filtered: true,
+      source: fromCustom ? 'custom_policy' : 'read_mode',
+      reason: fromCustom ? 'custom_policy_tagged_only' : 'ambient_tagged_only',
+      isOwner,
+      isGroup,
+      isTagged: false,
+      priority,
+      chatSettings,
+      customRules,
+      auth
+    };
+  }
+
+  // Media, link, prefix, keyword, regex, length, and question filtering from custom policies
+  const resolvedMediaKind = mediaKind ?? message?.meta?.mediaKind ?? null;
+  const resolvedVoice = Boolean(isVoiceNote ?? message?.meta?.isVoiceNote);
+  const resolvedMediaOnly = Boolean(isMediaOnly ?? ((message?.meta?.isMediaOnly || !cleanBody) && resolvedMediaKind));
+  const resolvedMentionedOther = Boolean(mentionedOther ?? message?.meta?.mentionedOther);
+
+  if (customRules.blockMediaOnly && resolvedMediaOnly) {
+    return { allowed: true, filtered: true, source: 'custom_policy', reason: 'custom_policy_media_only_blocked', isOwner, isGroup, isTagged, priority, chatSettings, customRules, auth };
+  }
+  if (customRules.blockedMedia.size > 0 && resolvedMediaKind) {
+    const normalizedKind = String(resolvedMediaKind).toLowerCase();
+    if (customRules.blockedMedia.has('all') || customRules.blockedMedia.has(normalizedKind) || (resolvedVoice && customRules.blockedMedia.has('audio'))) {
+      return { allowed: true, filtered: true, source: 'custom_policy', reason: 'custom_policy_media_filtered', isOwner, isGroup, isTagged, priority, chatSettings, customRules, auth };
+    }
+  }
+
+  const hasUrl = /\b(?:https?:\/\/|www\.)\S+/i.test(cleanBody);
+  if (customRules.ignoreLinks && hasUrl) {
+    return { allowed: true, filtered: true, source: 'custom_policy', reason: 'custom_policy_links_blocked', isOwner, isGroup, isTagged, priority, chatSettings, customRules, auth };
+  }
+  if (customRules.requireLinks && !hasUrl) {
+    return { allowed: true, filtered: true, source: 'custom_policy', reason: 'custom_policy_links_required', isOwner, isGroup, isTagged, priority, chatSettings, customRules, auth };
+  }
+
+  if (customRules.minLength !== null && cleanBody.length < customRules.minLength) {
+    return { allowed: true, filtered: true, source: 'custom_policy', reason: 'custom_policy_length_filtered', isOwner, isGroup, isTagged, priority, chatSettings, customRules, auth };
+  }
+  if (customRules.maxLength !== null && cleanBody.length > customRules.maxLength) {
+    return { allowed: true, filtered: true, source: 'custom_policy', reason: 'custom_policy_length_filtered', isOwner, isGroup, isTagged, priority, chatSettings, customRules, auth };
+  }
+
+  if (customRules.requirePrefixes.length > 0 && !customRules.requirePrefixes.some(p => cleanBody.startsWith(p))) {
+    return { allowed: true, filtered: true, source: 'custom_policy', reason: 'custom_policy_prefix_mismatch', isOwner, isGroup, isTagged, priority, chatSettings, customRules, auth };
+  }
+
+  const lowerBody = cleanBody.toLowerCase();
+  if (customRules.blockedKeywords.some(kw => lowerBody.includes(kw.toLowerCase())) || customRules.ignoreRegexes.some(rx => rx.test(cleanBody))) {
+    return { allowed: true, filtered: true, source: 'custom_policy', reason: 'custom_policy_keyword_blocked', isOwner, isGroup, isTagged, priority, chatSettings, customRules, auth };
+  }
+  if ((customRules.requiredKeywords.length > 0 && !customRules.requiredKeywords.some(kw => lowerBody.includes(kw.toLowerCase())))
+    || (customRules.matchRegexes.length > 0 && !customRules.matchRegexes.some(rx => rx.test(cleanBody)))) {
+    return { allowed: true, filtered: true, source: 'custom_policy', reason: 'custom_policy_keyword_missing', isOwner, isGroup, isTagged, priority, chatSettings, customRules, auth };
+  }
+
+  if (customRules.questionsOnly && !isLikelyQuestion(cleanBody)) {
+    return { allowed: true, filtered: true, source: 'custom_policy', reason: 'custom_policy_questions_only', isOwner, isGroup, isTagged, priority, chatSettings, customRules, auth };
+  }
+
+  return {
+    allowed: true,
+    filtered: false,
+    source: 'policy_ok',
+    reason: 'policy_ok',
+    isOwner,
+    isGroup,
+    isTagged,
+    effectiveReadMode,
+    resolvedMediaOnly,
+    resolvedMentionedOther,
+    priority,
+    chatSettings,
+    customRules,
+    auth,
+    ownerPolicyInstruction: false
+  };
+}
+
 function compactWhatsAppEvents(store, chatId, limit = 6) {
   if (!store?.listWhatsAppEvents || !chatId) return [];
   try {
@@ -217,60 +878,62 @@ export class ChatSelector {
       this.appLogger?.route?.('Skipped duplicate inbound message (reply loop guard)', { chat: chatId, messageId: msgId });
       return { engage: false, allowed: true, isGroup: isGroupJid(chatId), reason: 'duplicate_message_guard' };
     }
-    const isGroup = isGroupJid(chatId);
-    const isMediaOnly = Boolean(message?.meta?.isMediaOnly && message?.meta?.mediaKind);
-    const chatSettings = policyForConversation(policy || DEFAULT_CHAT_ACCESS, chatId);
-    const readMode = chatSettings.groupReadMode || 'adaptive';
-    const auth = evaluateChatAccess({
+    const chatPriorityRecord = store?.getChatPriority?.(chatId) || null;
+    const policyDecision = evaluateInboundChatPolicy({
+      message,
+      text: message?.text || '',
       senderNumber,
       chatId,
-      text: message?.text || '',
       ownerNumbers,
-      policy
+      policy,
+      chatPriority: chatPriorityRecord
     });
-    if (!auth.allowed) {
-      this.appLogger?.route?.('Inbound blocked by access policy', { chat: chatId, sender: senderName || senderNumber, reason: auth.reason });
-      return { engage: false, allowed: false, isGroup, auth, reason: auth.reason };
+
+    if (!policyDecision.allowed) {
+      this.appLogger?.route?.('Inbound blocked by access policy', { chat: chatId, sender: senderName || senderNumber, reason: policyDecision.reason });
+      return { engage: false, allowed: false, filteredByPolicy: true, policySource: policyDecision.source, isGroup: policyDecision.isGroup, auth: policyDecision.auth, reason: policyDecision.reason };
     }
 
-    const chatPriorityRecord = store?.getChatPriority?.(chatId) || null;
-    const ownerPolicyInstruction = Boolean(auth.isOwner && isOwnerChatPolicyInstruction(message?.text || ''));
-    if (chatPriorityRecord?.priority === 'muted' && !ownerPolicyInstruction) {
-      this.appLogger?.route?.('Inbound skipped because chat is muted', { chat: chatId, sender: senderName || senderNumber });
-      return { engage: false, allowed: true, isGroup, auth, priority: 'muted_chat', reason: 'muted_chat' };
+    if (policyDecision.filtered) {
+      this.appLogger?.route?.('Inbound filtered by chat policy before reaching model', {
+        chat: chatId,
+        sender: senderName || senderNumber,
+        source: policyDecision.source,
+        reason: policyDecision.reason
+      });
+      return {
+        engage: false,
+        allowed: true,
+        filteredByPolicy: true,
+        policySource: policyDecision.source,
+        isGroup: policyDecision.isGroup,
+        isTagged: policyDecision.isTagged,
+        priority: policyDecision.priority,
+        auth: policyDecision.auth,
+        reason: policyDecision.reason
+      };
+    }
+
+    const { isGroup, isTagged, priority, chatSettings, auth, effectiveReadMode, ownerPolicyInstruction } = policyDecision;
+    const isMediaOnly = policyDecision.resolvedMediaOnly;
+
+    // Random ambient group sampling also runs BEFORE touching the model or missing-model diagnostic.
+    if (priority === 'ambient_random') {
+      const sample = this.shouldSampleAmbientGroup(chatId, {
+        isMediaOnly,
+        mentionedOther: policyDecision.resolvedMentionedOther,
+        groupReadMode: effectiveReadMode
+      });
+      if (!sample.shouldCheck) {
+        this.appLogger?.route?.('Group message buffered unread by mode rule', { chat: chatId, mode: effectiveReadMode, reason: sample.reason });
+        return { engage: false, allowed: true, filteredByPolicy: true, policySource: 'read_mode', isGroup, isTagged: false, priority, auth, reason: sample.reason };
+      }
     }
 
     if (!hasModel) {
       onMissingModel?.();
       this.appLogger?.warn?.('ROUTE', 'Model missing — skipped inbound screening', { chat: chatId });
-      return { engage: false, allowed: true, isGroup, auth, reason: 'provider_not_configured' };
-    }
-
-    const rawIsTagged = isGroup && isDirectGroupTag({ message, text: message?.text || '', isOwner: auth.isOwner });
-    const taggerPolicy = chatSettings.groupTagging || { mode: 'anyone', numbers: [] };
-    const canTriggerByTag = auth.isOwner
-      || taggerPolicy.mode === 'anyone'
-      || (taggerPolicy.mode === 'allowlist' && taggerPolicy.numbers.includes(senderNumber));
-    const isTagged = rawIsTagged && canTriggerByTag;
-    const priority = !isGroup
-      ? 'direct_dm'
-      : isTagged
-        ? 'tagged_group'
-        : chatPriorityRecord?.priority === 'muted'
-          ? 'muted_chat'
-          : (readMode === 'random' ? 'ambient_random' : 'ambient_adaptive');
-
-    // Explicit 'random' and 'tagged_only' modes skip ambient messages; 'adaptive' and 'continuous' send every authorized message to the model.
-    if (priority === 'ambient_random' || (isGroup && !isTagged && readMode === 'tagged_only')) {
-      const sample = this.shouldSampleAmbientGroup(chatId, {
-        isMediaOnly,
-        mentionedOther: Boolean(message?.meta?.mentionedOther),
-        groupReadMode: readMode
-      });
-      if (!sample.shouldCheck) {
-        this.appLogger?.route?.('Group message buffered unread by mode rule', { chat: chatId, mode: readMode, reason: sample.reason });
-        return { engage: false, allowed: true, isGroup, isTagged: false, priority, auth, reason: sample.reason };
-      }
+      return { engage: false, allowed: true, missingModel: true, isGroup, isTagged, priority, auth, reason: 'provider_not_configured' };
     }
 
     const priorEntries = Array.isArray(transcript)
@@ -285,8 +948,10 @@ export class ChatSelector {
 
     let screening = await agent.screenInboundMessage({
       text: transcriptContent,
+      chatId,
       isGroup,
       senderName,
+      senderNumber,
       isOwner: auth.isOwner,
       chatSettings,
       mentionedOther: Boolean(message?.meta?.mentionedOther),
@@ -473,40 +1138,59 @@ export class ChatSelector {
       this.appLogger?.route?.('Skipped duplicate inbound WhatsApp event', { chat: chatId, event: event.event, eventId });
       return { engage: false, allowed: true, isGroup: isGroupJid(chatId), reason: 'duplicate_event_guard' };
     }
-    const isGroup = isGroupJid(chatId);
-    const chatSettings = policyForConversation(policy || DEFAULT_CHAT_ACCESS, chatId);
+
     const senderNumber = event.actorNumber || event.participants?.[0]?.phoneNumber || null;
     const senderName = event.actorName || event.participants?.[0]?.name || (senderNumber ? `+${senderNumber}` : 'WhatsApp');
-    const auth = evaluateChatAccess({
+    const chatPriorityRecord = store?.getChatPriority?.(chatId) || null;
+    const policyDecision = evaluateInboundChatPolicy({
+      event,
+      text: event.summary || event.event || '',
       senderNumber,
       chatId,
-      text: event.summary || event.event || '',
       ownerNumbers,
-      policy
+      policy,
+      chatPriority: chatPriorityRecord
     });
-    if (!auth.allowed) {
-      this.appLogger?.route?.('Inbound WhatsApp event blocked by access policy', { chat: chatId, event: event.event, reason: auth.reason });
-      return { engage: false, allowed: false, isGroup, auth, reason: auth.reason };
+
+    if (!policyDecision.allowed) {
+      this.appLogger?.route?.('Inbound WhatsApp event blocked by access policy', { chat: chatId, event: event.event, reason: policyDecision.reason });
+      return { engage: false, allowed: false, filteredByPolicy: true, policySource: policyDecision.source, isGroup: policyDecision.isGroup, auth: policyDecision.auth, reason: policyDecision.reason };
     }
 
-    const chatPriorityRecord = store?.getChatPriority?.(chatId) || null;
-    if (chatPriorityRecord?.priority === 'muted') {
-      this.appLogger?.route?.('Inbound WhatsApp event skipped because chat is muted', { chat: chatId, event: event.event });
-      return { engage: false, allowed: true, isGroup, auth, priority: 'muted_chat', reason: 'muted_chat' };
+    if (policyDecision.filtered) {
+      this.appLogger?.route?.('Inbound WhatsApp event filtered by chat policy before reaching model', {
+        chat: chatId,
+        event: event.event,
+        source: policyDecision.source,
+        reason: policyDecision.reason
+      });
+      return {
+        engage: false,
+        allowed: true,
+        filteredByPolicy: true,
+        policySource: policyDecision.source,
+        isGroup: policyDecision.isGroup,
+        auth: policyDecision.auth,
+        priority: policyDecision.priority,
+        reason: policyDecision.reason
+      };
     }
 
     if (!hasModel) {
       onMissingModel?.();
       this.appLogger?.warn?.('ROUTE', 'Model missing — skipped inbound event screening', { chat: chatId, event: event.event });
-      return { engage: false, allowed: true, isGroup, auth, reason: 'provider_not_configured' };
+      return { engage: false, allowed: true, missingModel: true, isGroup: policyDecision.isGroup, auth: policyDecision.auth, reason: 'provider_not_configured' };
     }
 
+    const { isGroup, chatSettings, auth } = policyDecision;
     const recentWhatsAppEvents = compactWhatsAppEvents(store, chatId, 6);
 
     const screening = await agent.screenInboundMessage({
       text: event.summary || `${event.event}${event.action ? ` (${event.action})` : ''}`,
+      chatId,
       isGroup,
       senderName,
+      senderNumber,
       isOwner: auth.isOwner,
       chatSettings,
       messageId: eventId || '',

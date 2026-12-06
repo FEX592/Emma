@@ -1182,3 +1182,99 @@ test('model receives exact inbound and outbound WhatsApp event descriptors in sc
   assert.equal(outApiData.events.some(e => e.socketEvent === 'messages.upsert' && e.protocolType === 'conversation'), true);
   assert.equal(outboundListResult?.direction, 'outbound');
 });
+
+test('server filters messages and events violating custom chat policies before reaching the model', async t => {
+  let screenCalls = 0;
+  let completeCalls = 0;
+  const agentProvider = {
+    async screenInbound(messages) {
+      screenCalls += 1;
+      const payload = JSON.parse(messages[1].content);
+      return { shouldReply: true, decision: 'engage', reply: `Allowed: ${payload.incomingText}` };
+    },
+    async complete() {
+      completeCalls += 1;
+      return { type: 'final', text: 'Handled allowed message.' };
+    }
+  };
+  const { call, app, adapter } = await serve(t, { agentProvider });
+  const owner = '15551234567';
+  const contact = '15557654321';
+  const group = '120363025246125486@g.us';
+
+  await call('/api/whatsapp/allowlist', { method: 'PUT', body: { numbers: [owner] } });
+  const accessRes = await call('/api/whatsapp/access', {
+    method: 'PUT',
+    body: {
+      customPolicies: {
+        global: 'Ignore links.',
+        chats: {
+          [group]: 'Only reply when tagged. Answer only direct questions. Ignore join events.'
+        }
+      }
+    }
+  });
+  assert.equal(accessRes.status, 200);
+
+  // Filtered before model: untagged group chatter, non-question tag, link in DM, and group join event
+  await adapter.receive({ messageId: 'srv-cp-1', senderJid: `${contact}@s.whatsapp.net`, chatId: group, text: 'Where is everyone?' });
+  await adapter.receive({ messageId: 'srv-cp-2', senderJid: `${contact}@s.whatsapp.net`, chatId: group, text: '@EMMA just checking in.', meta: { mentionedSelf: true } });
+  await adapter.receive({ messageId: 'srv-cp-3', senderJid: `${contact}@s.whatsapp.net`, chatId: `${contact}@s.whatsapp.net`, text: 'Look at https://example.com' });
+  await adapter.onEvent({
+    eventId: 'srv-cp-ev-1',
+    event: 'group-participants.update',
+    action: 'add',
+    chatId: group,
+    isGroup: true,
+    summary: 'Sam joined group',
+    actionable: true,
+    fromSelf: false,
+    participants: [{ phoneNumber: contact, name: 'Sam', isSelf: false }]
+  });
+  assert.equal(screenCalls, 0);
+  assert.equal(completeCalls, 0);
+  assert.equal(adapter.sent.length, 0);
+  // Authorized chat messages still remain available in the stored transcript for future context
+  assert.equal(app.store.listConversationMessages(group).length >= 2, true);
+  assert.equal(app.store.getInboundMessage(group, 'srv-cp-1').status, 'ignored');
+
+  // Matching tagged question reaches model and delivers reply
+  await adapter.receive({
+    messageId: 'srv-cp-4',
+    senderJid: `${contact}@s.whatsapp.net`,
+    chatId: group,
+    text: '@EMMA how do I restart the service?',
+    meta: { mentionedSelf: true }
+  });
+  assert.equal(screenCalls, 1);
+  assert.equal(completeCalls, 1);
+  assert.equal(adapter.sent.length, 1);
+});
+
+test('policy-filtered messages do not trigger PROVIDER_NOT_CONFIGURED diagnostics when no API key is set', async t => {
+  const previousKey = process.env.OPENAI_API_KEY;
+  delete process.env.OPENAI_API_KEY;
+  try {
+    const { call, app, adapter } = await serve(t);
+    const owner = '15551234567';
+    const group = '120363025246125486@g.us';
+    await call('/api/whatsapp/allowlist', { method: 'PUT', body: { numbers: [owner] } });
+    await call('/api/whatsapp/access', {
+      method: 'PUT',
+      body: { customPolicies: { chats: { [group]: 'Only reply when tagged.' } } }
+    });
+
+    await adapter.receive({ messageId: 'nokey-filtered-1', senderJid: `${owner}@s.whatsapp.net`, chatId: group, text: 'Casual chatter without tag' });
+    assert.equal(app.store.listDiagnostics().some(d => d.code === 'PROVIDER_NOT_CONFIGURED'), false);
+    assert.equal(app.store.getInboundMessage(group, 'nokey-filtered-1').status, 'ignored');
+
+    // Once a message DOES pass chat policy, missing API key still reports PROVIDER_NOT_CONFIGURED
+    await adapter.receive({ messageId: 'nokey-allowed-1', senderJid: `${owner}@s.whatsapp.net`, chatId: `${owner}@s.whatsapp.net`, text: 'Hi EMMA' });
+    assert.equal(app.store.listDiagnostics().some(d => d.code === 'PROVIDER_NOT_CONFIGURED'), true);
+    assert.equal(app.store.getInboundMessage(`${owner}@s.whatsapp.net`, 'nokey-allowed-1').status, 'retryable');
+  } finally {
+    if (previousKey === undefined) delete process.env.OPENAI_API_KEY;
+    else process.env.OPENAI_API_KEY = previousKey;
+  }
+});
+

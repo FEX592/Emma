@@ -464,20 +464,24 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
     }
     store.setChatPriority?.(message.chatId, { lastMessageAt: new Date().toISOString(), incrementUnread: true });
 
-    if (!agentProvider) {
-      if (!hasProviderCredential(settings)) {
+    const missingProviderReason = !agentProvider
+      ? (!hasProviderCredential(settings)
+          ? 'missing_key'
+          : (settings.provider === 'custom' && !settings.endpoint ? 'missing_endpoint' : null))
+      : null;
+    const hasModel = !missingProviderReason;
+    let missingModelError = null;
+    const onMissingModel = () => {
+      if (missingProviderReason === 'missing_key') {
         appLogger.warn('MODEL', 'Model provider API key missing — message not screened', { provider: settings.provider });
         store.diagnostic({ level: 'warn', code: 'PROVIDER_NOT_CONFIGURED', summary: 'No model provider API key is configured; inbound WhatsApp message was not processed.', correlationId: message?.messageId });
-        updateInbound('retryable', null, 'Model provider API key is not configured.');
-        return;
-      }
-      if (settings.provider === 'custom' && !settings.endpoint) {
+        missingModelError = 'Model provider API key is not configured.';
+      } else if (missingProviderReason === 'missing_endpoint') {
         appLogger.warn('MODEL', 'Custom provider endpoint missing — message not screened');
         store.diagnostic({ level: 'warn', code: 'PROVIDER_ENDPOINT_NOT_CONFIGURED', summary: 'Custom provider endpoint is missing; inbound WhatsApp message was not processed.', correlationId: message?.messageId });
-        updateInbound('retryable', null, 'Custom model provider endpoint is not configured.');
-        return;
+        missingModelError = 'Custom model provider endpoint is not configured.';
       }
-    }
+    };
 
     const participants = selectedAdapter.getChatParticipants?.(message.chatId) || [];
     for (const mentioned of message?.meta?.mentionedContacts || []) {
@@ -510,13 +514,18 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
         transcript: store.listConversationMessages(message.chatId, { limit: 8 }),
         agent,
         store,
-        hasModel: true,
+        hasModel,
+        onMissingModel,
         inboundMessageEvent
       });
     } catch (error) {
       appLogger.warn('ROUTE', 'Model screening failed', { chat: message.chatId, code: error.code || 'WHATSAPP_SCREENING_FAILED', error: error.message });
       store.diagnostic({ level: 'warn', code: error.code || 'WHATSAPP_SCREENING_FAILED', summary: 'The inbound WhatsApp message could not be screened by the model; no reply was sent.', correlationId: message?.messageId, details: { retryable: Boolean(error.retryable) } });
       updateInbound(error.retryable ? 'retryable' : 'ignored', null, error.message);
+      return;
+    }
+    if (selection?.missingModel) {
+      updateInbound('retryable', null, missingModelError || 'Model provider is not configured.');
       return;
     }
     if (!selection?.engage) { updateInbound('ignored'); return; }
@@ -932,18 +941,22 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
       });
     } catch {}
 
-    if (!agentProvider) {
-      if (!hasProviderCredential(settings)) {
+    const missingEventProviderReason = !agentProvider
+      ? (!hasProviderCredential(settings)
+          ? 'missing_key'
+          : (settings.provider === 'custom' && !settings.endpoint ? 'missing_endpoint' : null))
+      : null;
+    const hasEventModel = !missingEventProviderReason;
+    let missingEventModelError = null;
+    const onMissingEventModel = () => {
+      if (missingEventProviderReason === 'missing_key') {
         appLogger.warn('MODEL', 'Model provider API key missing — WhatsApp event not screened', { provider: settings.provider, event: event.event });
-        updateEventInbound('retryable', null, 'Model provider API key is not configured.');
-        return;
-      }
-      if (settings.provider === 'custom' && !settings.endpoint) {
+        missingEventModelError = 'Model provider API key is not configured.';
+      } else if (missingEventProviderReason === 'missing_endpoint') {
         appLogger.warn('MODEL', 'Custom provider endpoint missing — WhatsApp event not screened', { event: event.event });
-        updateEventInbound('retryable', null, 'Custom model provider endpoint is not configured.');
-        return;
+        missingEventModelError = 'Custom model provider endpoint is not configured.';
       }
-    }
+    };
 
     let selection;
     try {
@@ -955,11 +968,16 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
         transcript: priorTranscript,
         agent,
         store,
-        hasModel: true
+        hasModel: hasEventModel,
+        onMissingModel: onMissingEventModel
       });
     } catch (error) {
       appLogger.warn('ROUTE', 'Model screening failed for WhatsApp event', { chat: event.chatId, event: event.event, code: error.code || 'WHATSAPP_EVENT_SCREENING_FAILED', error: error.message });
       updateEventInbound(error.retryable ? 'retryable' : 'ignored', null, error.message);
+      return;
+    }
+    if (selection?.missingModel) {
+      updateEventInbound('retryable', null, missingEventModelError || 'Model provider is not configured.');
       return;
     }
     if (!selection?.engage) { updateEventInbound('ignored'); return; }
