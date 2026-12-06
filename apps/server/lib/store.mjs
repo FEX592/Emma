@@ -480,6 +480,9 @@ export class Store {
       checkpoint && typeof checkpoint === 'object' ? JSON.stringify(checkpoint) : null, now, now
     );
     this.audit({ action: 'agent.task.create', correlationId: id, details: { actorId, actorRole, priority: safePriority, status: safeStatus, parentTaskId: resolvedParent || undefined, goalLength: goal.length } });
+    try {
+      this.addTaskTrace({ taskId: id, event: 'task.created', details: { goal: String(goal).slice(0, 300), priority: safePriority, actorId, conversationId } });
+    } catch {}
     return this.getTask(id);
   }
 
@@ -738,20 +741,29 @@ export class Store {
         throw Object.assign(new Error('Completed tasks cannot be cancelled.'), { code: 'TASK_INVALID_STATE' });
       }
       if (task.status === 'cancelled') return { changed: false, task };
+      
+      const subtasks = this.db.prepare("SELECT id, status FROM tasks WHERE parent_task_id=? AND status NOT IN ('completed','failed','cancelled')").all(task.id);
+      for (const sub of subtasks) {
+        try {
+          this.controlTask(sub.id, { action: 'cancel', actorId, isOwner: true, note: 'Parent task cancelled.' });
+        } catch {}
+      }
+
       if (task.status === 'running') {
         const updated = this.updateTask(task.id, {
           controlSignal: 'cancel',
           ...(note !== undefined ? { progressNote: note } : { progressNote: 'Cancellation requested.' })
         });
-        this.addTaskTrace({ taskId: task.id, event: 'task.cancel_requested', details: { by: actorId || 'agent' } });
+        this.addTaskTrace({ taskId: task.id, event: 'task.cancel_requested', details: { by: actorId || 'agent', subtasksCancelled: subtasks.length } });
         return { changed: true, cooperative: true, task: updated };
       }
       const updated = this.updateTask(task.id, {
         status: 'cancelled',
         controlSignal: 'none',
+        completedAt: now,
         ...(note !== undefined ? { progressNote: note } : { progressNote: 'Cancelled by task manager.' })
       });
-      this.addTaskTrace({ taskId: task.id, event: 'task.cancelled', details: { by: actorId || 'agent' } });
+      this.addTaskTrace({ taskId: task.id, event: 'task.cancelled', details: { by: actorId || 'agent', subtasksCancelled: subtasks.length } });
       return { changed: true, cooperative: false, task: updated };
     }
     if (act === 'complete') {
