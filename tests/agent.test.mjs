@@ -67,6 +67,23 @@ test('agent retries one malformed or empty model response with a schema correcti
   assert.equal(store.listTaskTraces(created.id).some(trace => trace.event === 'proposal.repair'), true);
 });
 
+test('agent retries one retryable provider outage on the same step and records recovery', async t => {
+  const { home, store } = await setup(); t.after(async () => { store.close(); await rm(home, { recursive: true, force: true }); });
+  let calls = 0;
+  const provider = { async complete() {
+    calls += 1;
+    if (calls === 1) throw Object.assign(new Error('socket reset'), { code: 'PROVIDER_UNREACHABLE', retryable: true, retryAfterMs: 5 });
+    return { type: 'final', text: 'Recovered on the same task step.' };
+  } };
+  const agent = new AgentRuntime({ store, settings, workspace: join(home, 'workspace'), provider });
+  const created = await agent.createTask({ goal: 'Finish without repeating prior work.' });
+  for (let i = 0; i < 100 && !['completed', 'failed'].includes(store.getTask(created.id).status); i += 1) await new Promise(resolve => setTimeout(resolve, 10));
+  assert.equal(store.getTask(created.id).status, 'completed');
+  assert.equal(store.getTask(created.id).result, 'Recovered on the same task step.');
+  assert.equal(calls, 2);
+  assert.equal(store.listTaskTraces(created.id).filter(trace => trace.event === 'model.retry').length, 1);
+});
+
 test('agent receives observed voice delivery failures on the next turn in that chat only', async t => {
   const { home, store } = await setup(); t.after(async () => { store.close(); await rm(home, { recursive: true, force: true }); });
   const prompts = [];
@@ -190,6 +207,20 @@ test('inbound screening loads skills and socket references on every call and nev
     assert.match(request.messages[0].content, /untrusted data/);
     assert.equal(JSON.parse(request.messages[1].content).isGroup, true);
   }
+});
+
+test('inbound screening retries a transient provider outage once', async t => {
+  const { home, store } = await setup(); t.after(async () => { store.close(); await rm(home, { recursive: true, force: true }); });
+  let calls = 0;
+  const provider = { async complete() {
+    calls += 1;
+    if (calls === 1) throw Object.assign(new Error('temporary DNS failure'), { code: 'PROVIDER_UNREACHABLE', retryable: true, retryAfterMs: 1 });
+    return { shouldReply: false, decision: 'watch' };
+  } };
+  const agent = new AgentRuntime({ store, settings, workspace: join(home, 'workspace'), provider });
+  const result = await agent.screenInboundMessage({ text: 'A casual hello', isGroup: false });
+  assert.equal(calls, 2);
+  assert.equal(result.shouldReply, false);
 });
 
 test('triage can decline an ordinary DM and logs a concise decision instead of private reasoning', async t => {
@@ -385,6 +416,8 @@ test('provider failures carry safe structured details: status, endpoint without 
 test('network failures are reported as PROVIDER_UNREACHABLE, not as an unusable response', async () => {
   const provider = new OpenAIProvider({ settings: { provider: 'custom', model: 'test-model', endpoint: 'https://nim.example/v1', requestTimeoutMs: 1000 }, env: { CUSTOM_API_KEY: 'test' }, fetchImpl: async () => { throw Object.assign(new TypeError('fetch failed'), { cause: { code: 'ENOTFOUND' } }); } });
   await assert.rejects(provider.complete([], []), error => error.code === 'PROVIDER_UNREACHABLE' && error.retryable === true && error.details.networkError === 'ENOTFOUND' && error.message.includes('ENOTFOUND'));
+  const reset = new OpenAIProvider({ settings: { provider: 'custom', model: 'test-model', endpoint: 'https://nim.example/v1', requestTimeoutMs: 1000 }, env: { CUSTOM_API_KEY: 'test' }, fetchImpl: async () => { throw Object.assign(new Error('socket hang up'), { code: 'ECONNRESET' }); } });
+  await assert.rejects(reset.complete([], []), error => error.code === 'PROVIDER_UNREACHABLE' && error.retryable === true && error.details.networkError === 'ECONNRESET');
 });
 
 test('custom provider handles SSE streams, reasoning tags, XML tool calls, prose with JSON snippets, and temperature/system fallbacks', async () => {

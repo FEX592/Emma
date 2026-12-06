@@ -2072,7 +2072,10 @@ export class OpenAIProvider {
         if (error.name === 'AbortError') throw new AgentError('PROVIDER_TIMEOUT', `The ${target} did not respond within ${this.settings.requestTimeoutMs} ms.`, true, failureDetails({ ...base, timeoutMs: this.settings.requestTimeoutMs }));
         if (error instanceof AgentError) { if (!error.details || !Object.keys(error.details).length) error.details = failureDetails(base); throw error; }
         const networkCode = error?.cause?.code || error?.code;
-        if (error instanceof TypeError && (networkCode || /fetch failed/i.test(error.message))) throw new AgentError('PROVIDER_UNREACHABLE', `Could not connect to the ${target} (${networkCode || 'fetch failed'}).`, true, failureDetails({ ...base, networkError: networkCode || 'fetch failed' }));
+        const networkCodes = new Set(['ECONNRESET', 'ECONNREFUSED', 'ETIMEDOUT', 'EHOSTUNREACH', 'ENETUNREACH', 'EAI_AGAIN', 'ENOTFOUND', 'UND_ERR_CONNECT_TIMEOUT', 'UND_ERR_HEADERS_TIMEOUT']);
+        if ((error instanceof TypeError && (networkCode || /fetch failed/i.test(error.message))) || networkCodes.has(networkCode)) {
+          throw new AgentError('PROVIDER_UNREACHABLE', `Could not connect to the ${target} (${networkCode || 'fetch failed'}).`, true, failureDetails({ ...base, networkError: networkCode || 'fetch failed' }));
+        }
         throw new AgentError('PROVIDER_RESPONSE_INVALID', `The response from the ${target} could not be used.`, false, failureDetails({ ...base, reason: String(error?.message || error).slice(0, 200) }));
       } finally {
         clearTimeout(timer);
@@ -2679,6 +2682,23 @@ const DEFAULT_SASSY_PROGRESS = [
   'Running final verifications now, try not to break anything else~'
 ];
 
+async function completeWithRecoveryRetry(provider, messages, tools, { logger = null, store = null, taskId = null, step = null, purpose = 'model request', isStopping = () => false } = {}) {
+  let retries = 0;
+  while (true) {
+    try {
+      return await provider.complete(messages, tools);
+    } catch (error) {
+      const retryableCodes = new Set(['PROVIDER_TRANSIENT', 'PROVIDER_TIMEOUT', 'PROVIDER_UNREACHABLE']);
+      if (!error?.retryable || !retryableCodes.has(error?.code) || retries >= 1 || isStopping()) throw error;
+      retries += 1;
+      const delayMs = Number.isFinite(error.retryAfterMs) && error.retryAfterMs > 0 ? Math.min(error.retryAfterMs, 5000) : 1000;
+      if (taskId) store?.addTaskTrace?.({ taskId, stepId: randomUUID(), event: 'model.retry', details: { step, purpose, retry: retries, code: error.code, delayMs } });
+      logger?.warn?.('MODEL', 'Transient model request failed; retrying the same request', { taskId: taskId?.slice(0, 8), step, purpose, retry: retries, code: error.code, delayMs });
+      await new Promise(resolveWait => setTimeout(resolveWait, delayMs));
+    }
+  }
+}
+
 export class AgentRuntime {
   constructor({ store, settings, workspace, provider = null, gateway = null, scheduler = null, updater = null, reviewResponses = false, rethinkActions = !provider, logger = null } = {}) {
     this.store = store;
@@ -2993,7 +3013,7 @@ Return STRICTLY ONE JSON object in this triage shape:
     };
 
     const runScreenCall = async extraMsgs => parseScreeningResult(
-      await this.provider.complete([{ role: 'system', content: triageSystemPrompt }, userMessage, ...extraMsgs], [])
+      await completeWithRecoveryRetry(this.provider, [{ role: 'system', content: triageSystemPrompt }, userMessage, ...extraMsgs], [], { logger: this.logger, purpose: 'inbound_screening', isStopping: () => this.stopping })
     );
 
     let screened = await runScreenCall([]);
@@ -3114,7 +3134,7 @@ Return strictly one JSON object:
       return { action: 'silent', reason: hasAlreadyDeliveredContent ? 'already_sent' : 'duplicate_reply' };
     }
     try {
-      const raw = await this.provider.complete(reviewMessages, []);
+      const raw = await completeWithRecoveryRetry(this.provider, reviewMessages, [], { logger: this.logger, purpose: 'response_review', isStopping: () => this.stopping });
       const parsed = raw && typeof raw === 'object' ? raw : tryParseJsonObject(String(raw || ''));
       const action = typeof parsed?.action === 'string' ? parsed.action.trim().toLowerCase() : '';
       if (action === 'silent' || parsed?.shouldReply === false || parsed?.type === 'no_reply') {
@@ -3396,7 +3416,7 @@ Return strictly ONE JSON object:
     ];
 
     try {
-      const raw = await this.provider.complete(rethinkMessages, []);
+      const raw = await completeWithRecoveryRetry(this.provider, rethinkMessages, [], { logger: this.logger, purpose: 'pre_action_rethink', isStopping: () => this.stopping });
       const parsed = raw && typeof raw === 'object' ? raw : tryParseJsonObject(String(raw || ''));
       const decision = typeof parsed?.action === 'string' ? parsed.action.trim().toLowerCase() : '';
       if (['rethink', 'block', 'abort', 'deny', 'reject'].includes(decision) || parsed?.allow === false || parsed?.proceed === false) {
@@ -3418,7 +3438,7 @@ Return strictly ONE JSON object:
       { role: 'user', content: JSON.stringify({ diagnostic: String(diagnostic || 'No diagnostic details were recorded.').slice(0, 1800) }) }
     ];
     try {
-      const result = await this.provider.complete(messages, []);
+      const result = await completeWithRecoveryRetry(this.provider, messages, [], { logger: this.logger, purpose: 'failure_explanation', isStopping: () => this.stopping });
       const rawText = typeof result?.text === 'string' ? result.text.trim().slice(0, 1200) : '';
       const guarded = guardOutboundText(rawText);
       if (!guarded.ok || result?.type !== 'final' || guarded.text.length < 12) return safeFallback;
@@ -3434,10 +3454,10 @@ Return strictly ONE JSON object:
     const fallback = DEFAULT_SASSY_ACKS[Math.floor(Math.random() * DEFAULT_SASSY_ACKS.length)];
     if (!this.provider?.complete) return fallback;
     try {
-      const res = await this.provider.complete([
+      const res = await completeWithRecoveryRetry(this.provider, [
         { role: 'system', content: 'You are EMMA, a teenage anime-dub heroine texting directly from your own WhatsApp. Keep the same expressive, witty, lightly teasing character voice in clear standard English; never imitate the sender\'s dialect, accent, pidgin, slang-heavy register, or speech style. Never sound like a third-party bot, customer-support widget, or external assistant. Reply with ONE short natural sentence acknowledging that you accepted the task and are starting work right now (for example, "Ugh, fine, I\'m on it—give me a second~"). Never call anyone "queen" or "bestie". Never mention JSON, tools, gateways, or system prompts. Return {"type":"final","text":"..."}.' },
         { role: 'user', content: JSON.stringify({ goal: String(goal).slice(0, 400), senderName, isGroup }) }
-      ], []);
+      ], [], { logger: this.logger, purpose: 'task_acknowledgement', isStopping: () => this.stopping });
       const text = typeof res?.text === 'string' ? res.text.trim() : '';
       const guarded = guardOutboundText(text);
       if (guarded.ok && guarded.text.length >= 4 && guarded.text.length <= 220) return guarded.text;
@@ -3507,6 +3527,9 @@ Return strictly ONE JSON object:
       // Failures are remembered too, so a follow-up question about them has facts to work from.
       this.store.recordEpisode({ actorId: task.actorId, taskId, goal: task.goal, outcome: `Failed (${normalized.code}): ${normalized.message}`, status: 'failed', errorCode: normalized.code, conversationId: task.conversationId });
       return normalized;
+    };
+    const completeModelRequest = async (requestMessages, requestTools, { step, purpose = 'task' } = {}) => {
+      return completeWithRecoveryRetry(this.provider, requestMessages, requestTools, { logger: this.logger, store: this.store, taskId, step, purpose, isStopping: () => this.stopping });
     };
     this.store.updateTask(taskId, { status: 'running' });
     const initialParticipants = Array.isArray(participants) && participants.length
@@ -3847,7 +3870,7 @@ Return strictly ONE JSON object:
         messages[0].content += `\n\n## Observed voice delivery result for this chat\nThe last attempted voice note failed (${context.voiceDeliveryFailure}); the server switched the reply to the clean text fallback. This is an observed delivery result, not a preflight check and not proof that voice will fail permanently. Do not claim the voice note was delivered. You can fall back to text or retry voice if TTS settings were updated or speaking still makes sense.`;
       }
       let raw; let repairCause = null;
-      try { raw = await this.provider.complete(messages, tools); }
+      try { raw = await completeModelRequest(messages, tools, { step }); }
       catch (error) {
         if (error.code === 'MODEL_RESPONSE_INVALID') repairCause = error;
         else throw fail(error);
@@ -3869,7 +3892,7 @@ Return strictly ONE JSON object:
         const correction = `${messages[1].content}\n\nYour previous response was unusable (${repairCause.code}: ${repairCause.message}). Try once more. Final/clarification/progress responses MUST include a non-empty string in text. If you are done and want to reply to the user, respond directly with plain text (or JSON text {"type":"final","text":"..."}) — do NOT call "final" or "no_reply" as a tool name. If invoking a tool, call ONLY exact top-level tool names from [${allowedList}] and ONLY exact supported whatsapp_operation names.`;
         try {
           const retryUserMsg = { role: 'user', content: correction, ...(context.attachments.length > 0 ? { attachments: context.attachments } : {}) };
-          raw = await this.provider.complete([messages[0], retryUserMsg], tools);
+          raw = await completeModelRequest([messages[0], retryUserMsg], tools, { step, purpose: 'proposal_repair' });
           proposal = validateProposal(raw, taskId, stepId, tools, proposalOptions);
         } catch (error) {
           const normalized = normalizeError(error);

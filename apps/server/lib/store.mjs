@@ -649,9 +649,15 @@ export class Store {
     return { claimed: true, ...row };
   }
 
+  getInboundMessage(conversationId, messageId) {
+    if (!conversationId || !messageId) return null;
+    return this.db.prepare('SELECT conversation_id AS conversationId,message_id AS messageId,status,attempts,task_id AS taskId,last_error AS lastError,created_at AS createdAt,updated_at AS updatedAt FROM inbound_messages WHERE conversation_id=? AND message_id=?')
+      .get(String(conversationId).slice(0, 200), String(messageId).slice(0, 120)) || null;
+  }
+
   updateInboundMessage({ conversationId, messageId, status, taskId = null, error = null }) {
     if (!conversationId || !messageId) return null;
-    const valid = new Set(['processing', 'task_created', 'completed', 'ignored', 'retryable']);
+    const valid = new Set(['processing', 'task_created', 'completed', 'ignored', 'retryable', 'needs_attention']);
     const next = valid.has(status) ? status : 'retryable';
     return this.db.prepare(`UPDATE inbound_messages SET status=?,task_id=COALESCE(?,task_id),last_error=?,updated_at=? WHERE conversation_id=? AND message_id=?`)
       .run(next, taskId, error ? redact(String(error).slice(0, 300)) : null, new Date().toISOString(), String(conversationId).slice(0, 200), String(messageId).slice(0, 120));
@@ -789,10 +795,29 @@ export class Store {
     return { ref: id.slice(0, 8), goal: task.goal, status: task.status, errorCode: task.errorCode, failure: this.getTaskFailure(id), result: task.result ? String(task.result).slice(0, 500) : null, traces };
   }
 
-  // Tasks left queued/running by a crash or restart can never finish; close them honestly so they do not look alive.
+  // Tasks left queued/running by a crash cannot resume safely in-place. Return claims with no completed tool action to redelivery; quarantine possibly side-effecting tasks instead.
   sweepStuckTasks() {
     const stuck = this.db.prepare(`SELECT id FROM tasks WHERE status IN ('queued','running')`).all();
-    for (const { id } of stuck) this.failTask(id, Object.assign(new Error('EMMA restarted or crashed before this task finished.'), { code: 'TASK_INTERRUPTED' }));
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      for (const { id } of stuck) {
+        const mayHaveSideEffects = Boolean(this.db.prepare("SELECT 1 FROM task_traces WHERE task_id=? AND event='tool.result' LIMIT 1").get(id));
+        const reason = mayHaveSideEffects
+          ? 'Interrupted after a tool completed; preserved for review to prevent repeating possible side effects.'
+          : 'Interrupted before any tool completed; safe to retry from the original inbound event.';
+        this.failTask(id, Object.assign(new Error('EMMA restarted or crashed before this task finished.'), { code: 'TASK_INTERRUPTED', details: { recovery: mayHaveSideEffects ? 'needs_attention' : 'retryable' } }));
+        this.db.prepare("UPDATE inbound_messages SET status=?,last_error=?,updated_at=? WHERE task_id=? AND status IN ('processing','task_created')")
+          .run(mayHaveSideEffects ? 'needs_attention' : 'retryable', reason, new Date().toISOString(), id);
+        this.db.prepare('UPDATE whatsapp_events SET handled=? WHERE id IN (SELECT message_id FROM inbound_messages WHERE task_id=?)')
+          .run(mayHaveSideEffects ? 1 : 0, id);
+      }
+      this.db.prepare("UPDATE inbound_messages SET status='retryable',last_error='Processing was interrupted before the task could be linked.',updated_at=? WHERE status IN ('processing','task_created') AND task_id IS NULL")
+        .run(new Date().toISOString());
+      this.db.exec('COMMIT');
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
     return stuck.length;
   }
 

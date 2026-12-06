@@ -795,7 +795,10 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
           allowOwnerPolicyChange,
           allowAcceptedInbound
         });
-        updateInbound(failureRes?.ok ? 'completed' : 'retryable', task.id, failureRes?.ok ? null : 'Failure reply was not delivered.');
+        const toolCompleted = store.listTaskTraces?.(task.id)?.some(trace => trace.event === 'tool.result') || false;
+        const retryableProviderFailure = ['PROVIDER_TRANSIENT', 'PROVIDER_TIMEOUT', 'PROVIDER_UNREACHABLE'].includes(current.errorCode);
+        const recoveryStatus = retryableProviderFailure && !toolCompleted ? 'retryable' : (failureRes?.ok ? 'completed' : 'needs_attention');
+        updateInbound(recoveryStatus, task.id, recoveryStatus === 'retryable' ? 'Transient model failure; awaiting inbound redelivery.' : (failureRes?.ok ? null : 'Task may have caused side effects or failed outside a safe retry window.'));
       }
     } finally {
       if (typingKeepalive) clearInterval(typingKeepalive);
@@ -827,7 +830,12 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
         activeInboundCount += 1;
         let work;
         work = Promise.resolve().then(() => processInbound(message)).catch(error => {
-          if (message?.messageId) store.updateInboundMessage?.({ conversationId: message.chatId, messageId: message.messageId, status: 'retryable', error: error?.message || 'Unexpected inbound processing failure.' });
+          if (message?.messageId) {
+            const ledger = store.getInboundMessage?.(message.chatId, message.messageId);
+            const traces = ledger?.taskId ? store.listTaskTraces?.(ledger.taskId) || [] : [];
+            const status = traces.some(trace => trace.event === 'tool.result') ? 'needs_attention' : 'retryable';
+            store.updateInboundMessage?.({ conversationId: message.chatId, messageId: message.messageId, status, error: error?.message || 'Unexpected inbound processing failure.' });
+          }
           if (!shuttingDown) {
             store.diagnostic({ level: 'error', code: error?.code || 'WHATSAPP_INBOUND_FAILED', summary: 'Unexpected error handling inbound WhatsApp message.', correlationId: message?.messageId });
           }
@@ -852,6 +860,12 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
     } catch {}
     if (shuttingDown || !event.actionable || event.fromSelf || !event.chatId) return;
     if (!agent || !selectedAdapter?.sendText) return;
+    const updateEventInbound = (status, taskId = null, error = null) => {
+      if (!event.eventId) return;
+      store.updateInboundMessage?.({ conversationId: event.chatId, messageId: event.eventId, status, taskId, error });
+      if (status === 'retryable') store.markWhatsAppEventHandled?.(event.eventId, false);
+      else if (['completed', 'ignored', 'needs_attention'].includes(status)) store.markWhatsAppEventHandled?.(event.eventId, true);
+    };
 
     const ownerNumbers = store.getSetting('whatsapp.allowedNumbers') || [];
     const policy = chatAccessPolicy(store);
@@ -859,6 +873,7 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
     const auth = evaluateChatAccess({ senderNumber, chatId: event.chatId, text: event.summary || event.event || '', ownerNumbers, policy });
     if (!auth.allowed) {
       appLogger.route('Ignored unauthorized inbound WhatsApp event', { chat: event.chatId, event: event.event, reason: auth.reason });
+      store.markWhatsAppEventHandled?.(event.eventId, true);
       return;
     }
 
@@ -919,10 +934,12 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
     if (!agentProvider) {
       if (!hasProviderCredential(settings)) {
         appLogger.warn('MODEL', 'Model provider API key missing — WhatsApp event not screened', { provider: settings.provider, event: event.event });
+        updateEventInbound('retryable', null, 'Model provider API key is not configured.');
         return;
       }
       if (settings.provider === 'custom' && !settings.endpoint) {
         appLogger.warn('MODEL', 'Custom provider endpoint missing — WhatsApp event not screened', { event: event.event });
+        updateEventInbound('retryable', null, 'Custom model provider endpoint is not configured.');
         return;
       }
     }
@@ -941,14 +958,15 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
       });
     } catch (error) {
       appLogger.warn('ROUTE', 'Model screening failed for WhatsApp event', { chat: event.chatId, event: event.event, code: error.code || 'WHATSAPP_EVENT_SCREENING_FAILED', error: error.message });
+      updateEventInbound(error.retryable ? 'retryable' : 'ignored', null, error.message);
       return;
     }
-    if (!selection?.engage) return;
+    if (!selection?.engage) { updateEventInbound('ignored'); return; }
 
     const quietAction = Boolean(selection.actionIntent?.quietAction);
     const allowAcceptedInbound = Boolean(selection.allowed && selection.auth?.allowed);
     const taskDestination = currentGroupReplyAllowed(event.chatId);
-    if (!quietAction && !allowAcceptedInbound && !taskDestination.allowed) return;
+    if (!quietAction && !allowAcceptedInbound && !taskDestination.allowed) { updateEventInbound('ignored', null, `Destination denied: ${taskDestination.reason}`); return; }
 
     const participantsNote = Array.isArray(event.participants) && event.participants.length
       ? ` — Members: ${event.participants.map(p => p.name || (p.phoneNumber ? `+${p.phoneNumber}` : p.jid)).filter(Boolean).join(', ')}`
@@ -956,6 +974,7 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
     const goal = `[WhatsApp Event · ${event.event}${event.action ? ` (${event.action})` : ''}]: ${event.summary || event.event}${participantsNote}`;
     const sentTextsForEvent = [];
     let lastBotMessageId = null;
+    let eventDeliveryFailed = false;
     const recordSentEventMsg = (content, messageId = null) => {
       if (typeof content === 'string' && content.trim()) sentTextsForEvent.push(content.trim());
       if (messageId) lastBotMessageId = messageId;
@@ -997,12 +1016,13 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
       },
       initialMessage: { role: 'user', content: goal }
     });
+    updateEventInbound('task_created', task.id);
     const runPromise = agent.running.get(task.id);
     if (runPromise) await runPromise.catch(() => {});
     const current = store.getTask(task.id);
     if (current?.status === 'completed') {
       if (current.resultType === 'no_reply' || !String(current.result || '').trim()) {
-        store.markWhatsAppEventHandled?.(event.eventId, true);
+        updateEventInbound('completed', task.id);
         return;
       }
       const replyOpts = agent.getTaskReplyOptions?.(task.id) || { mentions: agent.getTaskMentions?.(task.id) || [], quotedMessageId: null };
@@ -1026,6 +1046,7 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
           voiceSent = Boolean(voiceRes?.ok);
           voiceFallback = Boolean(voiceRes?.fallbackText);
           if (voiceSent) recordSentEventMsg(current.result, voiceRes.messageId || null);
+          else if (!voiceFallback && !voiceRes?.duplicate) eventDeliveryFailed = true;
         }
         if (!voiceSent && (replyOpts.delivery !== 'voice' || voiceFallback)) {
           const primaryRes = await sendSafeReply(event.chatId, current.result, task.id, {
@@ -1036,6 +1057,7 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
             allowAcceptedInbound
           });
           if (primaryRes?.ok) recordSentEventMsg(current.result, primaryRes.messageId || null);
+          else if (!primaryRes?.duplicate) eventDeliveryFailed = true;
         }
       }
       for (const [idx, extra] of followUps.entries()) {
@@ -1049,9 +1071,17 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
           allowAcceptedInbound
         });
         if (extraRes?.ok) recordSentEventMsg(extra.text, extraRes.messageId || null);
+        else if (!extraRes?.duplicate) eventDeliveryFailed = true;
       }
       selector.noteReplySent(event.chatId);
-      store.markWhatsAppEventHandled?.(event.eventId, true);
+      if (eventDeliveryFailed) {
+        const toolCompleted = store.listTaskTraces?.(task.id)?.some(trace => trace.event === 'tool.result') || false;
+        updateEventInbound(toolCompleted ? 'needs_attention' : 'retryable', task.id, 'One or more event replies were not delivered.');
+      } else updateEventInbound('completed', task.id);
+    } else if (current?.status === 'failed') {
+      const toolCompleted = store.listTaskTraces?.(task.id)?.some(trace => trace.event === 'tool.result') || false;
+      const retryableProviderFailure = ['PROVIDER_TRANSIENT', 'PROVIDER_TIMEOUT', 'PROVIDER_UNREACHABLE'].includes(current.errorCode);
+      updateEventInbound(retryableProviderFailure && !toolCompleted ? 'retryable' : 'needs_attention', task.id, `Task failed (${current.errorCode || 'unknown'}).`);
     }
   };
   const handleInboundEvent = event => {
@@ -1072,6 +1102,13 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
         activeInboundCount += 1;
         let work;
         work = Promise.resolve().then(() => processInboundEvent(event)).catch(error => {
+          if (event?.eventId && event?.chatId) {
+            const ledger = store.getInboundMessage?.(event.chatId, event.eventId);
+            const traces = ledger?.taskId ? store.listTaskTraces?.(ledger.taskId) || [] : [];
+            const status = traces.some(trace => trace.event === 'tool.result') ? 'needs_attention' : 'retryable';
+            store.updateInboundMessage?.({ conversationId: event.chatId, messageId: event.eventId, status, taskId: ledger?.taskId || null, error: error?.message || 'Unexpected event-processing failure.' });
+            store.markWhatsAppEventHandled?.(event.eventId, status !== 'retryable');
+          }
           if (!shuttingDown) {
             store.diagnostic({ level: 'error', code: error?.code || 'WHATSAPP_EVENT_FAILED', summary: 'Unexpected error handling inbound WhatsApp socket event.', correlationId: event?.eventId });
           }
@@ -1149,7 +1186,7 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
   // an explicit owner-selected tagged_only mode must never be silently upgraded to adaptive.
   // A crash or restart leaves tasks 'running' forever; close them honestly before accepting new work.
   const interruptedTasks = store.sweepStuckTasks();
-  if (interruptedTasks) store.diagnostic({ level: 'warn', code: 'TASK_INTERRUPTED', summary: `${interruptedTasks} task(s) were interrupted by a restart and were marked failed.` });
+  if (interruptedTasks) store.diagnostic({ level: 'warn', code: 'TASK_INTERRUPTED', summary: `${interruptedTasks} task(s) were reconciled after restart: claims with no completed tools are retryable; tasks that may have side effects are preserved for review.` });
   const pendingRestart = store.getSetting('system.pendingUpdateRestart');
   if (pendingRestart && typeof pendingRestart === 'object') {
     store.setSetting('system.pendingUpdateRestart', null);

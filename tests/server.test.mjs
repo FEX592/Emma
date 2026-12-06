@@ -12,6 +12,7 @@ class LiveAdapterFixture {
   kind = 'baileys';
   liveIntegration = true;
   onMessage = null;
+  onEvent = null;
   sent = [];
   async initialize() { return { state: 'unpaired' }; }
   async startFreshPairing() { return { code: 'ABCD1234', expiresAt: new Date(Date.now() + 60_000).toISOString(), mode: this.kind }; }
@@ -930,6 +931,10 @@ test('server receives all WhatsApp inbound events, welcomes group joiners with @
   assert.equal(sent[0].chatId, groupJid);
   assert.equal(sent[0].text, 'Welcome to Build Crew, @Zara!');
   assert.deepEqual(sent[0].options.mentions, ['Zara']);
+  const eventClaim = app.store.getInboundMessage(groupJid, 'gp-join-zara-1');
+  assert.equal(eventClaim.status, 'completed');
+  assert.ok(eventClaim.taskId, 'actionable event claim is linked to its task');
+  assert.equal(app.store.getTask(eventClaim.taskId).status, 'completed');
 
   // Duplicate eventId is ignored without double welcoming
   await adapter.onEvent({
@@ -1033,6 +1038,28 @@ test('server receives all WhatsApp inbound events, welcomes group joiners with @
   assert.equal(sent.some(m => m.text === 'Checked recent WhatsApp events.'), true);
 });
 
+test('actionable WhatsApp events remain retryable after model request outages', async t => {
+  let calls = 0;
+  const provider = { async complete() {
+    calls += 1;
+    throw Object.assign(new Error('temporary socket reset'), { code: 'PROVIDER_UNREACHABLE', retryable: true, retryAfterMs: 1 });
+  } };
+  const { adapter, call, app } = await serve(t, { agentProvider: provider });
+  const owner = '15551234567';
+  const chatId = `${owner}@s.whatsapp.net`;
+  await call('/api/whatsapp/allowlist', { method: 'PUT', body: { numbers: [owner] } });
+  await adapter.onEvent({
+    eventId: 'model-outage-event', event: 'call', chatId, actorNumber: owner, actorJid: chatId,
+    action: 'offer', summary: 'voice call event', actionable: true, fromSelf: false, timestamp: new Date().toISOString()
+  });
+  const claim = app.store.getInboundMessage(chatId, 'model-outage-event');
+  assert.equal(calls, 2, 'the event task model request is retried once with the same context');
+  assert.equal(claim.status, 'retryable');
+  assert.ok(claim.taskId, 'the event remains associated with its failed task for diagnosis');
+  assert.equal(app.store.getTask(claim.taskId).errorCode, 'PROVIDER_UNREACHABLE');
+  assert.equal(app.store.listWhatsAppEvents({ limit: 10 }).find(event => event.eventId === 'model-outage-event').handled, false);
+});
+
 test('model receives exact inbound and outbound WhatsApp event descriptors in screening, task prompts, and API filters', async t => {
   const screeningPayloads = [];
   const taskPrompts = [];
@@ -1040,6 +1067,8 @@ test('model receives exact inbound and outbound WhatsApp event descriptors in sc
   let outboundListResult = null;
   const owner = '15551234567';
   const dmJid = `${owner}@s.whatsapp.net`;
+  let app = null;
+  let taskCallCount = 0;
 
   const agentProvider = {
     complete: async (messages, tools) => {
@@ -1049,16 +1078,15 @@ test('model receives exact inbound and outbound WhatsApp event descriptors in sc
         return { shouldReply: true, decision: 'engage', isTask: true };
       }
       taskPrompts.push(messages[1]?.content || '');
-      const last = messages[messages.length - 1]?.content || '';
-      if (last.startsWith('Tool whatsapp_operation result:')) {
-        if (!reactToolResult) {
-          reactToolResult = JSON.parse(last.replace('Tool whatsapp_operation result: ', ''));
-          return { type: 'tool_call', tool: 'whatsapp_operation', arguments: { operation: 'list_events', direction: 'outbound', limit: 10 } };
-        }
-        outboundListResult = JSON.parse(last.replace('Tool whatsapp_operation result: ', ''));
-        return { type: 'final', text: 'Done reacting and checking outbound events.' };
+      taskCallCount += 1;
+      if (taskCallCount === 1) return { type: 'tool_call', tool: 'whatsapp_operation', arguments: { operation: 'react', jid: dmJid, messageId: 'in-ptt-msg-1', emoji: '🔥' } };
+      if (taskCallCount === 2) {
+        const reaction = app.store.listWhatsAppEvents({ direction: 'outbound', limit: 10 }).find(event => event.socketEvent === 'messages.reaction');
+        reactToolResult = reaction ? { outboundEvent: reaction } : null;
+        return { type: 'tool_call', tool: 'whatsapp_operation', arguments: { operation: 'list_events', direction: 'outbound', limit: 10 } };
       }
-      return { type: 'tool_call', tool: 'whatsapp_operation', arguments: { operation: 'react', jid: dmJid, messageId: 'in-ptt-msg-1', emoji: '🔥' } };
+      outboundListResult = app.store.listWhatsAppEvents({ direction: 'outbound', limit: 10 })[0] || null;
+      return { type: 'final', text: 'Done reacting and checking outbound events.' };
     }
   };
 
@@ -1066,13 +1094,19 @@ test('model receives exact inbound and outbound WhatsApp event descriptors in sc
   const sent = [];
   const adapter = new LiveAdapterFixture();
   adapter.onEvent = null;
+  adapter.state = () => ({ state: 'paired' });
   adapter.sendText = async (chatId, text, options = {}) => {
     sent.push({ chatId, text, options });
     return { messageId: `out-dm-${sent.length}`, accepted: true };
   };
 
-  const app = await createApp({ home, agentRoot: join(home, 'emma'), host: '127.0.0.1', port: 0, adapter, agentProvider });
+  app = await createApp({ home, agentRoot: join(home, 'emma'), host: '127.0.0.1', port: 0, adapter, agentProvider });
   await new Promise(resolve => app.server.listen(0, '127.0.0.1', resolve));
+  adapter.executeOperation = async ({ operation, jid, messageId, emoji }) => {
+    const outboundEvent = { eventId: `fixture-${operation}-${Date.now()}`, event: 'outbound.reaction', direction: 'outbound', socketEvent: 'messages.reaction', protocolType: 'reactionMessage', operation, action: operation, chatId: jid, messageId, summary: `Sent reaction ${emoji}`, actionable: false, fromSelf: true, handled: true };
+    app.store.recordWhatsAppEvent(outboundEvent);
+    return { ok: true, outboundEvent };
+  };
   const port = app.server.address().port;
   const base = `http://127.0.0.1:${port}`;
   const page = await fetch(base);

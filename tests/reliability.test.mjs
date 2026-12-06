@@ -77,6 +77,28 @@ test('inbound claims recover after a crash without mixing actor episodes or stor
   assert.equal(JSON.stringify(message.metadata).includes('/private/media'), false);
 });
 
+test('startup sweep makes untouched inbound tasks retryable and quarantines tasks after tool effects', async t => {
+  const { home, store } = await setup(); t.after(async () => { store.close(); await rm(home, { recursive: true, force: true }); });
+  const safe = store.createTask({ actorId: 'u', actorRole: 'owner', conversationId: 'chat', goal: 'safe retry' });
+  const risky = store.createTask({ actorId: 'u', actorRole: 'owner', conversationId: 'chat', goal: 'possible side effect' });
+  store.updateTask(safe.id, { status: 'running' });
+  store.updateTask(risky.id, { status: 'running' });
+  for (const [messageId, taskId] of [['safe-message', safe.id], ['risky-message', risky.id]]) {
+    store.claimInboundMessage({ conversationId: 'chat', messageId });
+    store.updateInboundMessage({ conversationId: 'chat', messageId, status: 'task_created', taskId });
+  }
+  store.addTaskTrace({ taskId: risky.id, event: 'tool.result', details: { ok: true } });
+  assert.equal(store.sweepStuckTasks(), 2);
+  assert.equal(store.getTask(safe.id).errorCode, 'TASK_INTERRUPTED');
+  assert.equal(store.getInboundMessage('chat', 'safe-message').status, 'retryable');
+  assert.equal(store.getInboundMessage('chat', 'risky-message').status, 'needs_attention');
+  const redelivery = store.claimInboundMessage({ conversationId: 'chat', messageId: 'safe-message' });
+  assert.equal(redelivery.claimed, true);
+  const quarantined = store.claimInboundMessage({ conversationId: 'chat', messageId: 'risky-message' });
+  assert.equal(quarantined.claimed, false);
+  assert.match(quarantined.status, /needs_attention/);
+});
+
 test('a failing tool is fed back to the model and the task still completes', async t => {
   const { home, store } = await setup(); t.after(async () => { store.close(); await rm(home, { recursive: true, force: true }); });
   const seen = []; let calls = 0;
