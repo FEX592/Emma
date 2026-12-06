@@ -17,7 +17,7 @@ This file is the authoritative inventory of EMMA's supported tools and WhatsApp/
 | `participant` / non-owner | `full` | 14 tools (`STANDARD_AGENT_TOOLS`, excluding owner-only management tools) |
 | `participant` / non-owner | `chat` (default) | 10 tools: workspace navigation & execution (`list_files`, `read_file`, `write_file`, `run_command`, `run_python`), 4 memory tools (`save_memory`, `search_memory`, `delete_memory`, `search_episodes`), and `manage_tasks` |
 
-Voice delivery affects only the final reply format; it does not remove tools needed to inspect source material or complete another requested action. The runtime supplies the exact role-authorized tool list for every task and logs those tool names.
+Voice delivery is native to EMMA's final reply (`delivery: "voice"`), never a tool call: pure voice-note requests disable tools and respond directly just like spontaneous speech, while source-reading voice requests keep role-authorized tools solely for inspecting source material or completing non-voice actions (never for synthesizing or sending EMMA's own voice note).
 
 ---
 
@@ -83,7 +83,7 @@ Voice delivery affects only the final reply format; it does not remove tools nee
   - `discover` — Lists all currently supported & live-callable operations for the paired socket.
 - **Messaging & targeted replies**:
   - `send_text` — Send text to `jid` (supports `mentions` and `quotedMessageId`, including `"previous"` for EMMA's prior sent message or `"current"` for the trigger message). *Do not use on the current chat when emitting a `final` reply—return `final` directly (with optional `"messages":[...]` for connected follow-ups).*
-  - `send_media` / `send_file` — Send image, video, audio (`ptt: true` for voice note), sticker, or any document/archive/code file from `path` (auto-detects `mediaType`, `mimetype`, `fileName`; supports `caption`, `mentions`, `quotedMessageId`, `gifPlayback`, `asDocument`).
+  - `send_media` / `send_file` — Send an existing image, video, audio file (`ptt: true` strictly when forwarding an existing inbound/workspace audio file—**never** for EMMA's own spoken replies, which use `{"type":"final","delivery":"voice",...}` with zero tool calls), sticker, or document from `path` (auto-detects `mediaType`, `mimetype`, `fileName`; supports `caption`, `mentions`, `quotedMessageId`, `gifPlayback`, `asDocument`).
   - `react` — React to `messageId` with `emoji` (`""` removes reaction).
   - `edit_message` — Edit EMMA's own prior text message (`messageId`, `text`).
   - `delete_message` — Delete/revoke a message (`messageId`).
@@ -125,7 +125,7 @@ Use `operation: "<exactMethodName>"` with positional `socketArgs` (objects/array
 - **Communities & newsletters**: `communityMetadata`, `communityCreate`, `communityFetchAllParticipating`, `communityFetchLinkedGroups`, `communityInviteCode`, `communityGetInviteInfo`, `newsletterMetadata`, `newsletterFollow`, `newsletterUnfollow`, `newsletterMute`, `newsletterUnmute`, `newsletterFetchMessages`, `newsletterReactMessage`, `newsletterCreate`, `newsletterSubscribed`
 
 ### Strictly Unsupported & Blocked (Never Attempt)
-- Do **not** invent convenience operations not listed above (e.g., `get_messages`, `ban_user`, `create_group`—use `groupCreate` via `socketArgs` instead, or `send_voice`—use `send_media` with `ptt: true` instead).
+- Do **not** invent convenience operations not listed above (e.g., `get_messages`, `ban_user`, `create_group`—use `groupCreate` via `socketArgs` instead, or `send_voice`—never call tools to speak or send EMMA's own voice notes; return `{"type":"final","delivery":"voice",...}` directly).
 - Internal auth, transport, pairing, session-reset, payment, and experimental `plogme` methods (`logout`, `end`, `requestPairingCode`, `fetchQRCode`, `sendNode`, `sendRawMessage`, `query`, `assertSessions`, `uploadPreKeys`, `resyncAppState`, `removeCompanionDevice`, `setPassword`, `payments*`, `upi*`, `metaAi*`, etc.) are **strictly blocked** at both validation and gateway layers and must **never** be called.
 
 ## Usage & Safety Rules

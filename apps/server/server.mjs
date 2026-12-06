@@ -22,6 +22,11 @@ const TYPES = { '.html':'text/html; charset=utf-8','.css':'text/css; charset=utf
 const MAX_BODY = 16 * 1024;
 const MAX_ALLOWED_NUMBERS = 50;
 
+function limitText(value, max = 280) {
+  const clean = String(value ?? '').replace(/\s+/g, ' ').trim();
+  return clean.length > max ? `${clean.slice(0, Math.max(0, max - 1))}…` : clean;
+}
+
 function resolveHomePath(value) {
   const home = resolve(process.env.HOME || '.');
   return resolve(String(value).replace(/^\$HOME(?=\/|$)/, home).replace(/^~(?=\/|$)/, home));

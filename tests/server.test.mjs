@@ -1268,13 +1268,99 @@ test('policy-filtered messages do not trigger PROVIDER_NOT_CONFIGURED diagnostic
     assert.equal(app.store.listDiagnostics().some(d => d.code === 'PROVIDER_NOT_CONFIGURED'), false);
     assert.equal(app.store.getInboundMessage(group, 'nokey-filtered-1').status, 'ignored');
 
-    // Once a message DOES pass chat policy, missing API key still reports PROVIDER_NOT_CONFIGURED
-    await adapter.receive({ messageId: 'nokey-allowed-1', senderJid: `${owner}@s.whatsapp.net`, chatId: `${owner}@s.whatsapp.net`, text: 'Hi EMMA' });
-    assert.equal(app.store.listDiagnostics().some(d => d.code === 'PROVIDER_NOT_CONFIGURED'), true);
-    assert.equal(app.store.getInboundMessage(`${owner}@s.whatsapp.net`, 'nokey-allowed-1').status, 'retryable');
+  // Once a message DOES pass chat policy, missing API key still reports PROVIDER_NOT_CONFIGURED
+  await adapter.receive({ messageId: 'nokey-allowed-1', senderJid: `${owner}@s.whatsapp.net`, chatId: `${owner}@s.whatsapp.net`, text: 'Hi EMMA' });
+  assert.equal(app.store.listDiagnostics().some(d => d.code === 'PROVIDER_NOT_CONFIGURED'), true);
+  assert.equal(app.store.getInboundMessage(`${owner}@s.whatsapp.net`, 'nokey-allowed-1').status, 'retryable');
   } finally {
     if (previousKey === undefined) delete process.env.OPENAI_API_KEY;
     else process.env.OPENAI_API_KEY = previousKey;
   }
 });
+
+test('requested voice notes never tool-call or send acks and deliver identically to spontaneous voice replies', async t => {
+  const { createServer } = await import('node:http');
+  const pcm = Buffer.alloc(1600);
+  const wavHeader = Buffer.alloc(44);
+  wavHeader.write('RIFF', 0);
+  wavHeader.writeUInt32LE(36 + pcm.length, 4);
+  wavHeader.write('WAVEfmt ', 8);
+  wavHeader.writeUInt32LE(16, 16);
+  wavHeader.writeUInt16LE(1, 20);
+  wavHeader.writeUInt16LE(1, 22);
+  wavHeader.writeUInt32LE(16000, 24);
+  wavHeader.writeUInt32LE(32000, 28);
+  wavHeader.writeUInt16LE(2, 32);
+  wavHeader.writeUInt16LE(16, 34);
+  wavHeader.write('data', 36);
+  wavHeader.writeUInt32LE(pcm.length, 40);
+  const validWav = Buffer.concat([wavHeader, pcm]);
+
+  const ttsServer = createServer((req, res) => {
+    res.writeHead(200, { 'content-type': 'audio/wav' });
+    res.end(validWav);
+  });
+  await new Promise(resolve => ttsServer.listen(0, '127.0.0.1', resolve));
+  const ttsPort = ttsServer.address().port;
+  t.after(() => new Promise(resolve => ttsServer.close(resolve)));
+
+  const owner = '15551234567';
+  const dmJid = `${owner}@s.whatsapp.net`;
+  const offeredTaskTools = [];
+  const gatewayOps = [];
+
+  const agentProvider = {
+    screenInbound: async () => ({
+      shouldReply: true,
+      decision: 'act',
+      needsAction: true,
+      isTask: true,
+      ack: 'Hold on, recording a voice note...'
+    }),
+    complete: async (_messages, tools) => {
+      offeredTaskTools.push(tools.map(tool => tool.name));
+      return {
+        type: 'final',
+        delivery: 'voice',
+        text: 'There, you finally get to hear my real voice~',
+        speechText: 'There, you finally get to hear my real voice.'
+      };
+    }
+  };
+
+  const { call, adapter } = await serve(t, { agentProvider });
+  adapter.executeOperation = async args => {
+    gatewayOps.push(args);
+    return { messageId: `voice-out-${gatewayOps.length}`, accepted: true };
+  };
+
+  await call('/api/whatsapp/allowlist', { method: 'PUT', body: { numbers: [owner] } });
+  const currentSettings = await (await call('/api/settings')).json();
+  const putSettings = await call('/api/settings', {
+    method: 'PUT',
+    body: {
+      ...currentSettings,
+      ttsProvider: 'openai-compatible',
+      ttsEndpoint: `http://127.0.0.1:${ttsPort}/v1`,
+      ttsVoice: 'alloy'
+    }
+  });
+  assert.equal(putSettings.status, 200);
+
+  await adapter.receive({
+    messageId: 'voice-req-1',
+    senderJid: dmJid,
+    chatId: dmJid,
+    text: 'Use your voice and say hi to me'
+  });
+
+  assert.equal(offeredTaskTools.length, 1);
+  assert.deepEqual(offeredTaskTools[0], []);
+  assert.equal(adapter.sent.length, 0);
+  assert.equal(gatewayOps.length, 1);
+  assert.equal(gatewayOps[0].operation, 'send_media');
+  assert.equal(gatewayOps[0].mediaType, 'audio');
+  assert.equal(gatewayOps[0].ptt, true);
+});
+
 

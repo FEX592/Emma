@@ -5,7 +5,7 @@ import { existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Store } from '../apps/server/lib/store.mjs';
-import { AgentRuntime, AgentError, OpenAIProvider, validateProposal, toolsFor, executeTool, normalizeWhatsAppJid } from '../apps/agent/engine.mjs';
+import { AgentRuntime, AgentError, OpenAIProvider, validateProposal, toolsFor, executeTool, normalizeWhatsAppJid, explicitlyRequestsVoiceReply, isPureVoiceRequest } from '../apps/agent/engine.mjs';
 import { ScheduledTaskService } from '../apps/server/lib/scheduler.mjs';
 import { DEFAULT_CHAT_ACCESS } from '../apps/server/lib/settings.mjs';
 
@@ -184,8 +184,148 @@ test('voice-delivery requests keep and log all role-authorized tools for require
   assert.match(requests[1].user, /The project brief says the launch is Friday/);
   const toolsLog = logs.find(([, title]) => title === 'Available tools for task');
   assert.equal(toolsLog[2].voiceDeliveryRequested, true);
+  assert.equal(toolsLog[2].pureVoiceRequest, false);
   assert.equal(toolsLog[2].toolCount, 19);
   assert.ok(toolsLog[2].tools.includes('whatsapp_operation'));
+});
+
+test('pure voice-note requests strip tools, skip task acks, deliver natively like spontaneous speech, and block TTS/ptt tool workarounds', async t => {
+  const { home, store } = await setup(); t.after(async () => { store.close(); await rm(home, { recursive: true, force: true }); });
+  const workspace = join(home, 'workspace');
+  await mkdir(workspace, { recursive: true });
+  await writeFile(join(workspace, 'brief.txt'), 'Launch happens Tuesday morning.');
+
+  // 1. Classifier matrix: pure voice asks vs mixed source-tool asks vs non-voice messages
+  for (const purePrompt of [
+    'Use your voice',
+    'Send me a voice note',
+    'Reply with a voice note',
+    'Can you talk to me in a voice note?',
+    'Say hello aloud please',
+    'Sing me a quick tune',
+    '[Alex · owner]: Drop a quick voice note saying good morning',
+    '[Replying to EMMA (your own earlier message): hi]\nUse your voice this time'
+  ]) {
+    assert.equal(explicitlyRequestsVoiceReply(purePrompt), true, `expected voice request: ${purePrompt}`);
+    assert.equal(isPureVoiceRequest(purePrompt), true, `expected pure voice request: ${purePrompt}`);
+  }
+
+  for (const mixedPrompt of [
+    'Read the project brief aloud in a voice note.',
+    'Check the server logs and reply in a voice note',
+    'Send a voice note to Sam',
+    'Forward this audio file to the team',
+    'Remember I prefer voice notes'
+  ]) {
+    assert.equal(explicitlyRequestsVoiceReply(mixedPrompt), true, `expected voice delivery request: ${mixedPrompt}`);
+    assert.equal(isPureVoiceRequest(mixedPrompt), false, `expected tools kept for mixed prompt: ${mixedPrompt}`);
+  }
+
+  for (const nonVoicePrompt of [
+    'Do not use voice today',
+    'What did Sarah say yesterday?',
+    '[voice note] check this'
+  ]) {
+    assert.equal(explicitlyRequestsVoiceReply(nonVoicePrompt), false, `expected non-voice: ${nonVoicePrompt}`);
+    assert.equal(isPureVoiceRequest(nonVoicePrompt), false, `expected non-pure-voice: ${nonVoicePrompt}`);
+  }
+
+  // 2. Triage drops synthetic isTask/ack on pure voice requests
+  const screeningAgent = new AgentRuntime({
+    store,
+    settings,
+    workspace,
+    provider: {
+      async complete() {
+        return { shouldReply: true, decision: 'act', needsAction: true, isTask: true, ack: 'Recording now...', suggestedAction: 'Use send_media' };
+      }
+    }
+  });
+  const screened = await screeningAgent.screenInboundMessage({ text: 'Use your voice and tell me a joke', isOwner: true });
+  assert.equal(screened.shouldReply, true);
+  assert.equal(screened.decision, 'engage');
+  assert.equal(screened.isTask, false);
+  assert.equal(screened.needsAction, undefined);
+  assert.equal(screened.ack, undefined);
+
+  // 3. Pure voice task exposes 0 tools, never runs onAck, and defaults delivery='voice' even if the model omits delivery
+  const seenToolLists = [];
+  let ackCalled = 0;
+  let modelStep = 0;
+  const pureAgent = new AgentRuntime({
+    store,
+    settings,
+    workspace,
+    provider: {
+      async complete(_messages, tools) {
+        seenToolLists.push(tools.map(tool => tool.name));
+        modelStep += 1;
+        // Simulate a stubborn first-turn tool attempt if any, or clean reply without delivery field
+        if (modelStep === 1) {
+          return { type: 'tool_call', tool: 'whatsapp_operation', arguments: { operation: 'send_media', ptt: true, path: '/tmp/voice.ogg' } };
+        }
+        return { type: 'final', text: 'Ugh, fine—you wanted to hear my actual voice, so listen closely~' };
+      }
+    }
+  });
+  const pureTask = await pureAgent.createTask({
+    goal: 'Use your voice and say hi to me',
+    actorId: 'whatsapp:15551234567',
+    actorRole: 'owner',
+    conversationId: '15551234567@s.whatsapp.net',
+    autoTaskAck: true,
+    onAck: async () => { ackCalled += 1; return { ok: true }; }
+  });
+  await pureAgent.running.get(pureTask.id);
+  const completedPure = store.getTask(pureTask.id);
+  assert.equal(completedPure.status, 'completed');
+  assert.equal(ackCalled, 0);
+  assert.equal(seenToolLists.every(list => list.length === 0), true);
+  assert.deepEqual(pureAgent.getTaskReplyOptions(pureTask.id), {
+    mentions: [],
+    quotedMessageId: null,
+    delivery: 'voice',
+    speechText: 'Ugh, fine—you wanted to hear my actual voice, so listen closely~',
+    emotion: 'Neutral'
+  });
+
+  // 4. Mixed task ("Read brief.txt and answer in a voice note") keeps tools for read_file,
+  //    but deterministically blocks send_media(ptt=true) / espeak synthesis workarounds.
+  let gwExecuteCalls = 0;
+  let mixedStep = 0;
+  const mixedAgent = new AgentRuntime({
+    store,
+    settings,
+    workspace,
+    gateway: {
+      state: () => ({ state: 'paired' }),
+      capabilities: () => ['send_media', 'send_presence'],
+      async executeOperation() { gwExecuteCalls += 1; return { ok: true }; }
+    },
+    provider: {
+      async complete(_messages, tools) {
+        assert.equal(tools.length > 0, true);
+        mixedStep += 1;
+        if (mixedStep === 1) return { type: 'tool_call', tool: 'read_file', arguments: { path: 'brief.txt' } };
+        if (mixedStep === 2) return { type: 'tool_call', tool: 'run_command', arguments: { command: 'espeak "Launch Tuesday" -w /tmp/out.wav' } };
+        if (mixedStep === 3) return { type: 'tool_call', tool: 'whatsapp_operation', arguments: { operation: 'send_media', ptt: true, path: '/tmp/out.wav' } };
+        return { type: 'final', text: 'Launch happens Tuesday morning.', delivery: 'voice', speechText: 'Launch happens Tuesday morning.' };
+      }
+    }
+  });
+  const mixedTask = await mixedAgent.createTask({
+    goal: 'Read brief.txt and tell me in a voice note',
+    actorId: 'whatsapp:15551234567',
+    actorRole: 'owner',
+    conversationId: '15551234567@s.whatsapp.net'
+  });
+  await mixedAgent.running.get(mixedTask.id);
+  assert.equal(store.getTask(mixedTask.id).status, 'completed');
+  assert.equal(gwExecuteCalls, 0);
+  const traces = store.listTaskTraces(mixedTask.id);
+  assert.equal(traces.some(tr => tr.event === 'tool.rethink_blocked' && tr.details?.reason === 'voice_synthesis_must_not_use_tool'), true);
+  assert.equal(traces.some(tr => tr.event === 'tool.rethink_blocked' && tr.details?.reason === 'voice_reply_must_not_use_tool'), true);
+  assert.equal(mixedAgent.getTaskReplyOptions(mixedTask.id).delivery, 'voice');
 });
 
 test('inbound screening loads skills and socket references on every call and never receives tools', async t => {

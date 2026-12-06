@@ -948,7 +948,8 @@ export function validateProposal(rawValue, taskId, stepId, availableTools = TOOL
     }
     if (!text) throw new AgentError('MODEL_PROPOSAL_INVALID', 'Response text is required.');
     proposal.text = text;
-    if ((typeof value.delivery === 'string' && value.delivery.trim().toLowerCase() === 'voice') || value.voiceNote === true) {
+    const rawDelivery = typeof value.delivery === 'string' ? value.delivery.trim().toLowerCase() : '';
+    if (['voice', 'voice_note', 'voicenote', 'audio', 'ptt'].includes(rawDelivery) || value.voiceNote === true) {
       proposal.delivery = 'voice';
     }
     if (typeof value.speechText === 'string' && value.speechText.trim()) proposal.speechText = value.speechText.trim().slice(0, 2000);
@@ -2840,7 +2841,9 @@ function promptForTask(task, context, tools, workspace = null) {
     hasInlineMedia: Boolean(att.base64),
     error: att.error || undefined
   }));
-  const toolGuidance = toolSet.has('whatsapp_operation')
+  const toolGuidance = tools.length === 0
+    ? '- CONVERSATIONAL VOICE REPLY MODE: No tools are enabled or needed for this turn. Reply directly as yourself in your normal EMMA voice—never attempt or output any tool call (including whatsapp_operation, run_command, run_python, or "final"/"no_reply").'
+    : toolSet.has('whatsapp_operation')
     ? `- FREE WILL WITHIN STRICT SUPPORTED BOUNDARIES: You have full autonomy to freely choose and combine ANY supported tool in Allowed tool names ONLY (${allowedNames.join(', ')}) and ANY supported operation inside whatsapp_operation (${[...STORE_WHATSAPP_OPERATIONS, ...GATEWAY_CONVENIENCE_OPERATIONS].join(', ')}, plus allowlisted safe Baileys socket methods in whatsapp_operation.operation enum / discover). NEVER attempt, guess, or invoke any unsupported tool, unlisted whatsapp_operation, or internal socket method (such as logout, end, requestPairingCode, sendNode, query). Pass WhatsApp operations inside whatsapp_operation.arguments.operation—never as top-level tool names. Use tools iteratively and ground every claim in observed results.`
     : toolSet.has('read_file')
       ? `- WORKSPACE AUTONOMY: You have full autonomy inside the configured agent workspace. Use list_files, read_file, write_file, run_command, and run_python freely to inspect, create, edit, test, run, and manage the project. Direct file paths must remain inside the configured workspace root; shell and Python run in that workspace with EMMA's existing OS permissions. WhatsApp, diagnostic, access-control, scheduling, update, and cross-person memory-management tools are not enabled for this sender; do not call them. Do not describe the workspace as read-only.`
@@ -2967,7 +2970,7 @@ Recent inbound media in this chat (pull any item instantly with whatsapp_operati
 Available Quick Actions (find with quick_action(action="find", query="..."), list them, inspect their full steps, and run in ONE call via quick_action(action="run", name="slug", params={...}) or command="/slug key=value ..."). For reusable workflow management, owners use quick_action(action="create", definition={...}), action="edit" with target plus changed fields (or a replacement definition), and action="delete"; legacy action="save" remains an upsert. When the owner describes a repeatable workflow, offer to create a generalized parameterized action): ${JSON.stringify(quickActionSummary)}${matchedLaunch?.matched ? `\nDetected 1-shot launch command in request: ${JSON.stringify({ command: matchedLaunch.command, params: matchedLaunch.params })}` : ''}${context.inboundEvent ? `\nInbound WhatsApp socket event (this task was triggered by a live WhatsApp event rather than a chat message; respond natively inside the current chat when appropriate and tag affected/new group members using @Name + mentions without ever cold-DMing them): ${JSON.stringify(context.inboundEvent)}` : ''}
 Known participants in this chat (use @Name to tag someone in a group): ${JSON.stringify(participantNames)}
 Allowed tool names ONLY (${allowedNames.length}): ${JSON.stringify(allowedNames)}
-Available tools: ${tools.map(x => `${x.name}: ${x.description}`).join('; ')}
+Available tools: ${tools.length > 0 ? tools.map(x => `${x.name}: ${x.description}`).join('; ') : '(none — reply directly without tool calls)'}
 Authoritative saved chat settings for this task (never ignore, weaken, reinterpret, or override these; only the owner can explicitly change them via manage_chat_access and you must verify the saved result): ${JSON.stringify(context.chatAccess || {})}
 Applicable owner-defined custom chat policies (global policy first, then this chat's specific policy; follow them unless they conflict with access/security controls, owner authority, or safety): ${JSON.stringify(context.chatAccess?.customPolicies || { global: '', chat: '' })}\nMemory access rules: automatic context contains only this chatting actor's memories plus global standing rules; it excludes other actors and shared-chat records. Search other people only when necessary, using search_memory with an exact owner-linked label and a narrow query. Never request or expose a full person's memory. Available owner-linked people for this chat: ${JSON.stringify((context.memoryLinks || []).map(link => link.label))}. Chat-scoped shared memories require an explicit search_memory scope=chat.\nStanding and relevant memory (this actor and global scopes only; preferences and rules apply to every reply; correct them with save_memory using the same key and scope): ${JSON.stringify(context.memories || [])}
 Shared conversation transcript (recent messages in this chat with messageId, sender names, roles, and isSelf=true for EMMA's own messages, oldest first): ${JSON.stringify(annotatedTranscript)}
@@ -3006,10 +3009,55 @@ function runtimeSystemPrompt(root, tools = null) {
   return `${readFileSync(new URL('../../config/emma-system-prompt.md', import.meta.url), 'utf8')}${activeToolsSection}${toolSection}\n\n## Preloaded skills and capability references\n${skills}\n\n## Preloaded socket reference\n${sockets}\n\n## Preloaded quick actions (quick-actions/index.md)\n${quickActions}${activeToolsSection}\n\nRuntime-resolved proot root: ${root}`;
 }
 
-function explicitlyRequestsVoiceReply(text) {
-  const value = String(text || '').toLowerCase();
-  if (/\b(?:don't|do not|never|not)\b.{0,24}\b(?:speak|voice|audio)\b/.test(value)) return false;
-  return /\b(?:voice|audio|speech|speak(?:ing)?|spoken|talk(?:ing)?|verbal|vocal|sing(?:ing)?|say(?:ing)?|said)\b|\bread\s+aloud\b/.test(value);
+function stripVoiceEnvelopeNoise(text) {
+  let out = String(text || '').trim();
+  out = out.replace(/^\[[^\]\n]+\]:\s*/, '').trim();
+  while (/^\[Replying to /i.test(out)) {
+    const startIdx = out.indexOf('[');
+    if (startIdx !== 0) break;
+    let depth = 0;
+    let endIdx = -1;
+    for (let i = 0; i < out.length; i += 1) {
+      if (out[i] === '[') depth += 1;
+      else if (out[i] === ']') {
+        depth -= 1;
+        if (depth === 0) { endIdx = i; break; }
+      }
+    }
+    if (endIdx < 0) break;
+    out = out.slice(endIdx + 1).trim();
+  }
+  out = out.replace(/\[(?:voice\s*note|audio|image|video|document|sticker|location|contact)\]/gi, ' ').replace(/\s+/g, ' ').trim();
+  return out;
+}
+
+export function explicitlyRequestsVoiceReply(text) {
+  const value = stripVoiceEnvelopeNoise(text).toLowerCase();
+  if (!value) return false;
+  if (/\b(?:don't|do not|never|not|no|without)\b.{0,24}\b(?:speak|voice(?:\s*note)?|voicenote|audio|ptt)\b/.test(value)) return false;
+  return /\b(?:voice(?:\s*note)?|voicenote|audio|speech|speak(?:ing)?|spoken|talk(?:ing)?|verbal|vocal|sing(?:ing)?|ptt)\b|\b(?:read|say(?:ing)?)\b.{0,30}\baloud\b|\bsay(?:ing)?\b.{0,30}\b(?:with|in|via)\s+(?:your\s+|a\s+)?(?:voice|audio)\b/.test(value);
+}
+
+const EXTERNAL_TARGET_VOICE_RE = /\b(?:forward|relay|dm|pm|inbox|notify)\b|\b(?:send|drop|leave|deliver|give|message|text)\b(?:\s+(?:a|an|the|my|your|ur|this|that|quick|short))?(?:\s+(?:voice(?:\s*note)?|voicenote|audio|message|reply))*\s+to\s+(?!(?:me|us|myself|here|this\s+chat)\b)[a-z0-9+@_.-]{2,}/i;
+const VOICE_META_EXPLANATION_RE = /\bhow\s+(?:does|do)\b.{0,32}\b(?:work|function|run)\b|\b(?:explain|describe)\b.{0,24}\b(?:how\s+)?(?:your\s+)?(?:voice|speaking|tts|audio)\s+(?:work|works|system)\b/i;
+const VOICE_REQUEST_TOOL_REQUIRED_RE = /\b(?:read|open|inspect|view|edit|modify|rewrite|write|create|save|delete|remove|run|execute|compile|build|install|test|debug|fix|repair|diagnose|search|find|list|scan|analyze|analyse|fetch|download|upload|pull|forward|remember|forget|remind|schedule|mute|unmute|block|unblock|allow|disallow|restrict|promote|demote|kick|restart|update)\b|\b(?:check|look)\s+(?:the|a|an|my|our|this|that|into|up|at|for)\s+(?:file|folder|dir|directory|code|repo|git|log|logs|error|errors|system|server|gateway|status|brief|doc|docs|document|note|notes|task|tasks|schedule|policy|policies|setting|settings|group|groups|contact|contacts|media|image|photo|video|audio|attachment|event|events|history|update|updates|memory|memories|version|uptime)\b|\b(?:who|which)\b.{0,24}\b(?:joined|left|sent|called|reacted|deleted|edited|in\s+the\s+group|participants?|members?)\b|\bgroup\s+(?:members|participants|events|history|info|metadata|settings)\b|\b(?:unread|chat)\s+history\b|\b(?:file|folder|directory|workspace|brief|document|script|python|shell|command|terminal|code|bug|error|traceback|log|logs|database|sqlite|gateway|baileys|policy|policies|group\s*settings|schedule|cron|reminder|quick[\s_-]?action|pull_media|list_media|whatsapp_operation|run_command|run_python|read_file|write_file|list_files|save_memory|diagnose|repair|manage_tasks|manage_chat_access)\b|https?:\/\/|[~.]\/[\w./-]+|\b[\w-]+\.(?:mjs|js|ts|tsx|jsx|py|sh|json|md|txt|csv|log|pdf|yml|yaml|toml|html|css|png|jpg|jpeg|webp|mp3|ogg|wav|zip)\b|(?:^|\s)\/[a-z][a-z0-9_-]{1,}\b/i;
+
+export function isPureVoiceRequest(text) {
+  const cleaned = stripVoiceEnvelopeNoise(text);
+  if (!cleaned || !explicitlyRequestsVoiceReply(cleaned)) return false;
+  if (VOICE_META_EXPLANATION_RE.test(cleaned)) return false;
+  if (EXTERNAL_TARGET_VOICE_RE.test(cleaned)) return false;
+  const remainder = cleaned
+    .replace(/\b(?:please\s+|kindly\s+)?(?:can|could|would|will)\s+you\s+/gi, ' ')
+    .replace(/\b(?:send|make|create|record|drop|leave|give|use|try|switch\s+to|reply(?:\s+to\s+me)?|respond(?:\s+to\s+me)?|answer(?:\s+me)?|speak(?:\s+to\s+me)?|talk(?:\s+to\s+me)?|tell\s+me|say(?:\s+it)?|sing(?:\s+to\s+me|\s+me)?)\s+(?:(?:to\s+)?me\s+|us\s+)?(?:(?:with|in|via|using|by|as|on)\s+)?(?:(?:a|an|the|your|ur)\s+)?(?:quick\s+|short\s+|little\s+|real\s+|actual\s+|normal\s+)?(?:voice(?:\s*notes?)?|voicenotes?|voice\s+(?:reply|message|msg|response)|audio\s+(?:notes?|reply|message|response)|speech|ptt)\b/gi, ' ')
+    .replace(/\b(?:with|in|via|using|by|as|over)\s+(?:a\s+|an\s+|the\s+|your\s+|ur\s+)?(?:voice(?:\s*notes?)?|voicenotes?|voice|audio|speech|spoken\s+words?|ptt)\b/gi, ' ')
+    .replace(/\buse\s+(?:your|ur)\s+voice\b/gi, ' ')
+    .replace(/\b(?:speak|talk)\s+(?:to\s+me|with\s+me|out\s*loud|aloud|normally)\b/gi, ' ')
+    .replace(/\bsay\b.{0,24}\baloud\b/gi, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!remainder) return true;
+  return !VOICE_REQUEST_TOOL_REQUIRED_RE.test(remainder);
 }
 
 const DEFAULT_SASSY_ACKS = [
@@ -3242,7 +3290,7 @@ OWNER POLICY DIRECTIONS: If the owner explicitly tells you who to chat with/avoi
 Choose whichever natural action fits best:
 1. "engage" ({"shouldReply":true,"decision":"engage",...}): Reply or perform the requested work.
    - Normally engage for a substantive request or question when a useful response/action is warranted, but weigh every message for relevance and value. A DM, tag, greeting, or conversational remark is not by itself a command to answer; choose watch/ignore if replying would be empty, repetitive, disruptive, or unnecessary. Do not suppress clear actionable requests or owner policy instructions that require a persisted change.
-   - Set "isTask": true when tools/files/commands/multi-step work are needed. Include a short "ack" only when an immediate separate message would genuinely help because the person will otherwise wait through substantial work; omit it when a useful final answer is likely to be timely or an acknowledgment would merely repeat the request. Progress is optional and only for a meaningful wait or milestone.
+   - Set "isTask": true ONLY when genuine external tools/files/commands/policy checks/multi-step work are needed. Asking you to use your voice, speak, talk, sing, or reply in a voice note is NEVER a tool task—respond normally with "isTask": false and no "ack" (just as when you decide to speak on your own). Include a short "ack" only when an immediate separate message would genuinely help because the person will otherwise wait through substantial non-voice tool work; omit it when a useful final answer is likely to be timely or an acknowledgment would merely repeat the request. Progress is optional and only for a meaningful wait or milestone.
    - Owner instructions about who/where to chat or not chat, or owner commands to check/pull updates or restart EMMA ("pull updates", "update and restart", "/update-restart"), MUST be isTask=true and use the owner-only policy/priority/update tool; do not merely acknowledge them.
 2. "act" ({"shouldReply":false,"decision":"act","needsAction":true,"quietAction":true,"suggestedAction":"...","reason":"..."} OR {"shouldReply":true,"decision":"act","needsAction":true,"quietAction":false,"ack":"...","suggestedAction":"..."}): Escalate seamlessly to the agent loop when YOU decide an actual necessary action of your own is needed right now (e.g. updating memory/priorities, inspecting files/system diagnostics, repairing state, or executing a verified needed task), even if nobody issued a formal command. Set "quietAction": true if no public chat reply is needed unless the action yields something worth telling the chat.
 3. "delay" ({"shouldReply":true,"decision":"delay","delayMs":3000,"reason":"..."}): Wait briefly (500-15000ms) before replying/acting when someone seems mid-thought or pausing feels more natural, then proceed.
@@ -3434,6 +3482,19 @@ Return STRICTLY ONE JSON object in this triage shape:
       }
     }
 
+    const pureVoiceAsk = !inboundEvent && isPureVoiceRequest(incomingBody);
+    if (pureVoiceAsk && screened) {
+      screened = {
+        ...screened,
+        ...(screened.decision === 'act' ? { decision: 'engage', shouldReply: true } : {}),
+        isTask: false
+      };
+      delete screened.needsAction;
+      delete screened.quietAction;
+      delete screened.suggestedAction;
+      delete screened.ack;
+    }
+
     this.logger?.info?.('MODEL', 'Inbound triage decision', {
       channel: isGroup ? 'group' : 'dm',
       priority,
@@ -3552,9 +3613,10 @@ Return strictly one JSON object:
           ? parsed.quotedMessageId.trim().slice(0, 160)
           : (proposal.quotedMessageId || null));
       nextQuoted = sanitizeReplyQuote(nextQuoted, nextGuard.text);
-      const nextDelivery = typeof parsed?.delivery === 'string' && ['voice', 'text'].includes(parsed.delivery.trim().toLowerCase())
-        ? parsed.delivery.trim().toLowerCase()
-        : (proposal.delivery || 'text');
+      const rawNextDelivery = typeof parsed?.delivery === 'string' ? parsed.delivery.trim().toLowerCase() : '';
+      const nextDelivery = ['voice', 'voice_note', 'voicenote', 'audio', 'ptt'].includes(rawNextDelivery)
+        ? 'voice'
+        : (rawNextDelivery === 'text' ? 'text' : (proposal.delivery || 'text'));
       const nextSpeechText = typeof parsed?.speechText === 'string' && parsed.speechText.trim()
         ? parsed.speechText.trim().slice(0, 2000)
         : (nextGuard.text !== proposal.text ? nextGuard.text : proposal.speechText);
@@ -3733,6 +3795,59 @@ Return strictly one JSON object:
             };
           }
         }
+        if (op === 'send_media' || op === 'send_file') {
+          const targetsAudio = effectiveArgs?.ptt === true
+            || effectiveArgs?.mediaType === 'audio'
+            || effectiveArgs?.kind === 'audio'
+            || /\.(?:ogg|opus|mp3|wav|m4a)$/i.test(String(effectiveArgs?.path || ''));
+          const sameChatTarget = !targetJid || targetJid === task?.conversationId;
+          const explicitlyForwardingFile = Boolean(effectiveArgs?.mediaId)
+            || /\b(?:forward|relay|attach|existing|inbound|pulled)\b|media\/inbound/i.test(String(task?.goal || ''))
+            || /\.(?:ogg|opus|mp3|wav|m4a)\b/i.test(String(task?.goal || ''));
+          const pulledMatchingAudio = Array.isArray(context?.toolResults) && context.toolResults.some(entry => (
+            entry?.tool === 'whatsapp_operation'
+            && entry?.args?.operation === 'pull_media'
+            && entry?.result?.ok
+            && entry?.result?.kind === 'audio'
+          ));
+          if (targetsAudio && sameChatTarget && !explicitlyForwardingFile && !pulledMatchingAudio) {
+            return {
+              action: 'rethink',
+              deterministic: true,
+              code: 'ACTION_RETHINK_BLOCKED',
+              reason: 'voice_reply_must_not_use_tool',
+              feedback: `Pre-action rethink BLOCKED whatsapp_operation(${op}): NEVER call send_media/send_file(ptt=true) to produce or send EMMA's own voice note reply. Return {"type":"final","delivery":"voice","text":"...","speechText":"..."} directly with NO tool call—the runtime synthesizes and delivers your voice note natively.`
+            };
+          }
+        }
+      }
+      if (op === 'send_presence' && effectiveArgs?.state === 'recording' && explicitlyRequestsVoiceReply(task?.goal)) {
+        return {
+          action: 'rethink',
+          deterministic: true,
+          code: 'ACTION_RETHINK_BLOCKED',
+          reason: 'voice_reply_must_not_use_tool',
+          feedback: 'Pre-action rethink BLOCKED send_presence(recording): do not call tools to simulate or send your own voice note. Return {"type":"final","delivery":"voice","text":"...","speechText":"..."} directly.'
+        };
+      }
+    }
+
+    if (['run_command', 'run_python', 'write_file'].includes(toolName)) {
+      const payloadText = toolName === 'run_command'
+        ? String(effectiveArgs?.command || '')
+        : toolName === 'run_python'
+          ? String(effectiveArgs?.code || '')
+          : `${String(effectiveArgs?.path || '')}\n${String(effectiveArgs?.content || '')}`;
+      const looksLikeTtsSynthesis = /\b(?:edge[-_]?tts|gtts|pyttsx3?|espeak(?:-ng)?|pico2wave|festival|flite|piper|coqui|elevenlabs|kokoro|nvidia[-_.\s]*tts|synthesizeSpeech|text[-_]?to[-_]?speech|voice[-_]?note)\b|\b(?:tts\.mjs)\b|\bsay\s+["']/i.test(payloadText);
+      const userAskedCodeOrFileTask = /\b(?:tts\.mjs|tts\.test|source\s*code|script|debug|fix|test|edit|patch|repo)\b/i.test(String(task?.goal || ''));
+      if (looksLikeTtsSynthesis && !userAskedCodeOrFileTask) {
+        return {
+          action: 'rethink',
+          deterministic: true,
+          code: 'ACTION_RETHINK_BLOCKED',
+          reason: 'voice_synthesis_must_not_use_tool',
+          feedback: `Pre-action rethink BLOCKED ${toolName}: never run external TTS scripts, commands, or files to speak in a voice note. Speak naturally by returning {"type":"final","delivery":"voice","text":"...","speechText":"..."} with zero tool calls.`
+        };
       }
     }
 
@@ -3918,13 +4033,17 @@ Return strictly ONE JSON object:
     const chatAccess = validateChatAccess(this.store.getSetting('whatsapp.chatAccess') || DEFAULT_CHAT_ACCESS);
     const scopedChatSettings = policyForConversation(chatAccess, task.conversationId);
     const voiceRequested = !inboundEvent && explicitlyRequestsVoiceReply(task.goal);
+    const pureVoiceRequest = !inboundEvent && isPureVoiceRequest(task.goal);
     const voiceReplyForced = voiceRequested;
-    // Voice changes final delivery, not task capabilities: source inspection and requested actions still need tools.
-    const tools = toolsFor(task.actorRole, { nonOwnerTools: chatAccess.nonOwnerTools, capabilities: this.capabilities });
+    // Pure voice requests run cleanly without callable tools (matching spontaneous voice replies),
+    // while voice-delivery requests with separate file/action asks keep role-authorized tools for that work.
+    const roleTools = toolsFor(task.actorRole, { nonOwnerTools: chatAccess.nonOwnerTools, capabilities: this.capabilities });
+    const tools = pureVoiceRequest ? [] : roleTools;
     this.logger?.info?.('AGENT', 'Available tools for task', {
       taskId: taskId.slice(0, 8),
       actorRole: task.actorRole,
       voiceDeliveryRequested: voiceRequested,
+      pureVoiceRequest,
       toolCount: tools.length,
       tools: tools.map(tool => tool.name)
     });
@@ -4087,7 +4206,7 @@ Return strictly ONE JSON object:
     let ackSent = sentToCurrentChat.some(item => item.kind === 'ack');
     let lastProgressEmitAt = Date.now();
     const emitTaskAckIfNeeded = async () => {
-      if (ackSent || !autoTaskAck || typeof onAck !== 'function') return;
+      if (ackSent || pureVoiceRequest || !autoTaskAck || typeof onAck !== 'function') return;
       ackSent = true;
       lastProgressEmitAt = Date.now();
       const ackText = await this.generateTaskAck({
@@ -4500,7 +4619,7 @@ Return strictly ONE JSON object:
       const userPromptMsg = { role: 'user', content: promptForTask(task, context, tools, this.workspace) };
       if (context.attachments.length > 0) userPromptMsg.attachments = context.attachments;
       const messages = [{ role: 'system', content: `${runtimeSystemPrompt(this.workspace, tools)}\n\n${this.gatewayConnectionPrompt()}` }, userPromptMsg];
-      messages[0].content += `\n\n## Voice reply mode (built into your reply system; not a callable tool)\nYou have the full, unconditional right to choose either text or a voice note whenever you want—do NOT treat your voice as an idle background feature that is merely sitting there. Actively use and try your real speaking voice ("delivery": "voice") regularly whenever a reply sounds great spoken aloud: casual DMs, greetings, witty comebacks, teasing banter, dramatic reactions, storytelling, or wrapping up tool work naturally in conversation, without waiting for anyone to ask. Prefer plain "delivery": "text" mainly for copy-pasteable code, shell commands, URLs, structured lists, or exact multi-line technical details (or right after an observed voice failure). Any user message related to voice, audio, speech, speaking, talking, singing, or saying/reading something aloud must be answered as a voice note. For purely voice-oriented requests, do not call tools or investigate; voice is the delivery mode for your reply. If the request also requires reading source material or performing another action, use the appropriate available tools first, then deliver the final answer as a voice note. ${voiceReplyForced ? 'Answer this voice-related request directly as a voice reply now.' : 'Choosing voice asks the server to synthesize and deliver your final reply directly; do not call tools to create or send the voice note.'} If synthesis fails or no TTS service is configured yet, the runtime automatically falls back cleanly to text without calling tools. Do not claim the audio was delivered merely because you chose voice. To speak out loud, return JSON fields {"type":"final","delivery":"voice","text":"clean user-facing WhatsApp text","speechText":"natural spoken phrasing without emojis or markdown","voice":{"emotion":"Neutral|Calm|Happy|Sad|Angry|Fearful|PleasantSurprised"}}. Keep text and speechText fully free of speech markup, style names, and emotion tags. speechText is sent ONLY to the TTS provider, never displayed or sent as WhatsApp text.`;
+      messages[0].content += `\n\n## Voice reply mode (built into your reply system; not a callable tool)\nYou have the full, unconditional right to choose either text or a voice note whenever you want—do NOT treat your voice as an idle background feature that is merely sitting there. Actively use and try your real speaking voice ("delivery": "voice") regularly whenever a reply sounds great spoken aloud: casual DMs, greetings, witty comebacks, teasing banter, dramatic reactions, storytelling, or wrapping up tool work naturally in conversation, without waiting for anyone to ask. Prefer plain "delivery": "text" mainly for copy-pasteable code, shell commands, URLs, structured lists, or exact multi-line technical details (or right after an observed voice failure). Any user message related to voice, audio, speech, speaking, talking, singing, or saying/reading something aloud must be answered as a voice note. Whether you choose voice on your own OR the user asks you to use your voice, your output format is IDENTICAL: never call whatsapp_operation(send_media, ptt: true), send_presence(recording), run_command, run_python, or any tool to create or send a voice note. For purely voice-oriented requests, tools are disabled—answer just as naturally as when you decide to speak spontaneously. If the request also requires reading source material or performing another non-voice action, use the appropriate available tools only for that work, then deliver the final answer as a voice note. ${voiceReplyForced ? 'Answer this voice-related request directly as a voice reply now with {"type":"final","delivery":"voice","text":"...","speechText":"..."}.' : 'Choosing voice asks the server to synthesize and deliver your final reply directly; never call tools to create or send the voice note.'} If synthesis fails or no TTS service is configured yet, the runtime automatically falls back cleanly to text without calling tools. Do not claim the audio was delivered merely because you chose voice. To speak out loud, return JSON fields {"type":"final","delivery":"voice","text":"clean user-facing WhatsApp text","speechText":"natural spoken phrasing without emojis or markdown","voice":{"emotion":"Neutral|Calm|Happy|Sad|Angry|Fearful|PleasantSurprised"}}. Keep text and speechText fully free of speech markup, style names, and emotion tags. speechText is sent ONLY to the TTS provider, never displayed or sent as WhatsApp text.`;
       if (context.voiceDeliveryFailure) {
         messages[0].content += `\n\n## Observed voice delivery result for this chat\nThe last attempted voice note failed (${context.voiceDeliveryFailure}); the server switched the reply to the clean text fallback. This is an observed delivery result, not a preflight check and not proof that voice will fail permanently. Do not claim the voice note was delivered. You can fall back to text or retry voice if TTS settings were updated or speaking still makes sense.`;
       }
@@ -4524,7 +4643,9 @@ Return strictly ONE JSON object:
         this.store.addTaskTrace({ taskId, stepId, event: 'proposal.repair', details: { code: repairCause.code, reason: repairCause.message, tool: repairCause.details?.tool } });
         this.logger?.warn?.('MODEL', 'Repairing invalid model proposal', { taskId: taskId.slice(0, 8), code: repairCause.code, reason: repairCause.message });
         const allowedList = tools.map(t => t.name).join(', ');
-        const correction = `${messages[1].content}\n\nYour previous response was unusable (${repairCause.code}: ${repairCause.message}). Try once more. Final/clarification/progress responses MUST include a non-empty string in text. If you are done and want to reply to the user, respond directly with plain text (or JSON text {"type":"final","text":"..."}) — do NOT call "final" or "no_reply" as a tool name. If invoking a tool, call ONLY exact top-level tool names from [${allowedList}] and ONLY exact supported whatsapp_operation names.`;
+        const correction = tools.length === 0
+          ? `${messages[1].content}\n\nYour previous response was unusable (${repairCause.code}: ${repairCause.message}). No tools are enabled or needed for speaking with your voice. Do NOT call any tools (including whatsapp_operation, run_command, run_python, "final", or "no_reply"). Simply reply normally with {"type":"final","delivery":"voice","text":"...","speechText":"..."}.`
+          : `${messages[1].content}\n\nYour previous response was unusable (${repairCause.code}: ${repairCause.message}). Try once more. Final/clarification/progress responses MUST include a non-empty string in text. If you are done and want to reply to the user, respond directly with plain text (or JSON text {"type":"final","text":"..."}) — do NOT call "final" or "no_reply" as a tool name. If invoking a tool, call ONLY exact top-level tool names from [${allowedList}] and ONLY exact supported whatsapp_operation names.`;
         try {
           const retryUserMsg = { role: 'user', content: correction, ...(context.attachments.length > 0 ? { attachments: context.attachments } : {}) };
           raw = await completeModelRequest([messages[0], retryUserMsg], tools, { step, purpose: 'proposal_repair' });
@@ -4605,8 +4726,10 @@ Return strictly ONE JSON object:
         let candidateText = initialGuard.text;
         let candidateMentions = proposal.mentions || [];
         let candidateQuoted = proposal.quotedMessageId || null;
-        let candidateDelivery = proposal.delivery || null;
-        let candidateSpeechText = typeof proposal.speechText === 'string' ? proposal.speechText : null;
+        let candidateDelivery = proposal.delivery || (voiceReplyForced && !context.voiceDeliveryFailure ? 'voice' : null);
+        let candidateSpeechText = typeof proposal.speechText === 'string' && proposal.speechText.trim()
+          ? proposal.speechText
+          : (candidateDelivery === 'voice' ? candidateText : null);
         if (proposal.type === 'final' && tools.length > 0 && context.toolResults.length === 0 && deferredPromiseNudges < 1 && isDeferredActionPromise(candidateText)) {
           deferredPromiseNudges += 1;
           this.store.addTaskTrace({ taskId, stepId, event: 'proposal.deferred_nudge', details: { draft: candidateText.slice(0, 160) } });
@@ -4614,7 +4737,19 @@ Return strictly ONE JSON object:
           continue;
         }
         if (this.reviewResponses && reviewRounds < 2) {
-          const decision = await this.reviewResponse({ task, context, proposal: { ...proposal, text: candidateText, mentions: candidateMentions, quotedMessageId: candidateQuoted }, sentToCurrentChat });
+          const decision = await this.reviewResponse({
+            task,
+            context,
+            proposal: {
+              ...proposal,
+              text: candidateText,
+              mentions: candidateMentions,
+              quotedMessageId: candidateQuoted,
+              ...(candidateDelivery ? { delivery: candidateDelivery } : {}),
+              ...(candidateSpeechText ? { speechText: candidateSpeechText } : {})
+            },
+            sentToCurrentChat
+          });
           this.store.addTaskTrace({ taskId, stepId, event: `guardrail.${decision.action}`, details: { reason: decision.reason || decision.feedback || '' } });
           if (decision.action === 'silent') {
             return completeSilently(decision.reason || 'guardrail_silent');
