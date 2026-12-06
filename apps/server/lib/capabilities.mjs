@@ -1,5 +1,6 @@
 import { execFile as cbExecFile } from 'node:child_process';
-import { cp, mkdir, readFile, readdir, rename, rm, stat } from 'node:fs/promises';
+import { randomUUID } from 'node:crypto';
+import { mkdir, readFile, readdir, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { promisify } from 'node:util';
 
@@ -105,4 +106,26 @@ export async function capabilityStatus({ repoRoot, home } = {}) {
   const activeRoot = resolve(home, 'capabilities-active');
   const info = await stat(activeRoot).catch(() => null);
   return { branch: CAPABILITIES_BRANCH, activeRoot, active: Boolean(info?.isDirectory()), tools: await loadCapabilityTools(activeRoot).catch(() => []) };
+}
+
+export async function stageCapabilityTool({ repoRoot, home, manifest } = {}) {
+  const tool = validateCapabilityManifest(manifest, 'staged capability');
+  const worktree = resolve(home, `.capabilities-worktree-${process.pid}-${randomUUID().slice(0, 8)}`);
+  const target = join(worktree, 'capabilities', 'tools', `${tool.name}.json`);
+  let added = false;
+  try {
+    await git(resolve(repoRoot), ['worktree', 'add', '--force', worktree, CAPABILITIES_BRANCH]);
+    added = true;
+    await mkdir(join(worktree, 'capabilities', 'tools'), { recursive: true, mode: 0o700 });
+    await writeFile(target, `${JSON.stringify({ name: tool.name, description: tool.description, arguments: tool.arguments, command: tool.command }, null, 2)}\n`, { encoding: 'utf8', mode: 0o600, flag: 'wx' }).catch(async error => {
+      if (error.code !== 'EEXIST') throw error;
+      throw capabilityError(`Capability ${tool.name} already exists on the capabilities branch.`);
+    });
+    await git(resolve(repoRoot), ['add', '--', `capabilities/tools/${tool.name}.json`]);
+    await git(resolve(repoRoot), ['-c', 'user.name=Emma', '-c', 'user.email=emma@localhost', 'commit', '-m', `Add capability ${tool.name}`]);
+    return { ok: true, branch: CAPABILITIES_BRANCH, tool: tool.name, message: `Staged ${tool.name} on ${CAPABILITIES_BRANCH}; it will activate on the next fresh boot.` };
+  } finally {
+    if (added) await git(resolve(repoRoot), ['worktree', 'remove', '--force', worktree]).catch(() => {});
+    else await rm(worktree, { recursive: true, force: true }).catch(() => {});
+  }
 }

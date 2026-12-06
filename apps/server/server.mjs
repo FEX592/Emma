@@ -1218,7 +1218,7 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
       pendingWhatsAppRestartNotice = pendingRestart;
     }
   }
-  agent = new AgentRuntime({ store, settings, workspace: actualAgentRoot, provider: agentProvider, gateway: selectedAdapter, updater, capabilities: capabilityActivation.tools, reviewResponses, logger: appLogger });
+  agent = new AgentRuntime({ store, settings, workspace: actualAgentRoot, provider: agentProvider, gateway: selectedAdapter, updater, repoRoot, home: actualHome, capabilities: capabilityActivation.tools, reviewResponses, logger: appLogger });
   agent.recordGatewayConnectionState?.(selectedAdapter.state?.().state);
   const scheduler = new ScheduledTaskService({
     store,

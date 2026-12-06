@@ -5,6 +5,7 @@ import { spawn } from 'node:child_process';
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { DEFAULT_CHAT_ACCESS, normalizeGroupJid, policyForConversation, validateChatAccess } from '../server/lib/settings.mjs';
 import { UpdateError, coerceBool, isValidGitRef } from '../server/lib/updater.mjs';
+import { capabilityStatus, stageCapabilityTool } from '../server/lib/capabilities.mjs';
 import {
   EMMA_CORE_TOOLS,
   TOOL_ALIASES,
@@ -230,7 +231,8 @@ const STANDARD_AGENT_TOOLS = [...FILE_TOOL_DEFINITIONS, ...MEMORY_TOOLS, ...DIAG
 const MEMORY_LINK_TOOL = { name: 'manage_memory_links', description: 'Owner-only. Explicitly link/unlink a named person’s actor-scoped memories for the current chat, or list links. Linked people memory is never loaded automatically; search_memory must use the exact label and a specific query. Links are limited to the current conversation.', arguments: { type: 'object', required: ['action'], properties: { action: { type: 'string', enum: ['list', 'link', 'unlink'] }, personActorId: { type: 'string', maxLength: 160, description: 'Exact person actor ID, in whatsapp:<phone> form.' }, label: { type: 'string', maxLength: 80 } } } };
 const SCHEDULE_TOOL = { name: 'manage_scheduled_task', description: 'Owner-only durable scheduling. Create a one-time agent task with runAt as ISO-8601 including Z/UTC offset, or a recurring task with a standard five-field cronExpression and IANA timezone. The task runs through EMMA’s normal agent loop as the owner, with current actor memory, saved chat rules, tools, trace, and result delivery in the selected destination (defaults to this chat). Also list, pause, resume, or cancel schedules. Ask for clarification rather than guessing an ambiguous time or destination.', arguments: { type: 'object', required: ['action'], properties: { action: { type: 'string', enum: ['create', 'list', 'pause', 'resume', 'cancel'] }, id: { type: 'string' }, goal: { type: 'string', maxLength: 4000 }, runAt: { type: 'string', description: 'One-time execution time as ISO-8601 with explicit Z or UTC offset.' }, cronExpression: { type: 'string', description: 'Recurring cadence as a standard five-field cron expression.' }, timezone: { type: 'string', description: 'IANA time zone, e.g. Europe/London or America/New_York; defaults to UTC.' }, destination: { type: 'string', description: 'Optional WhatsApp phone number/JID or local-dashboard. Defaults to this conversation.' } } } };
 const SYSTEM_UPDATE_TOOL = { name: 'manage_system_update', description: 'Owner-only self-update and restart manager. action="status" checks git branch, commit, working tree, and pnpm readiness; action="check" fetches upstream updates without restarting; action="update" runs git pull --ff-only, pnpm install, and launches a detached restart running pnpm install && ./run.sh (set restart=false only when asked not to restart); action="restart" triggers a clean detached restart running pnpm install && ./run.sh. Failures abort safely before exiting so EMMA stays online.', arguments: { type: 'object', required: ['action'], properties: { action: { type: 'string', enum: ['status', 'check', 'update', 'restart'] }, remote: { type: 'string', maxLength: 64 }, branch: { type: 'string', maxLength: 128 }, allowDirty: { type: 'boolean' }, restart: { type: 'boolean', description: 'For action="update", launch detached pnpm install && ./run.sh restart afterward (default true).' } } } };
-const TOOL_DEFINITIONS = [...STANDARD_AGENT_TOOLS, ACCESS_CONTROL_TOOL, MEMORY_LINK_TOOL, SCHEDULE_TOOL, SYSTEM_UPDATE_TOOL];
+const CAPABILITY_TOOL = { name: 'manage_capabilities', description: 'Owner-only capability branch manager. action="status" inspects the validated active overlay; action="stage_tool" validates and commits a new declarative capability tool to the isolated emma-capabilities branch. The tool is not activated until a fresh boot validates and atomically merges the branch overlay.', arguments: { type: 'object', required: ['action'], properties: { action: { type: 'string', enum: ['status', 'stage_tool'] }, manifest: { type: 'object', description: 'For stage_tool: name cap_lower_snake_case, description, object JSON-schema arguments, and a single-line command using EMMA_CAPABILITY_ARGS_JSON.' } } } };
+const TOOL_DEFINITIONS = [...STANDARD_AGENT_TOOLS, ACCESS_CONTROL_TOOL, MEMORY_LINK_TOOL, SCHEDULE_TOOL, SYSTEM_UPDATE_TOOL, CAPABILITY_TOOL];
 
 export class AgentError extends Error {
   constructor(code, message, retryable = false, details = {}) { super(message); this.name = 'AgentError'; this.code = code; this.retryable = retryable; this.details = details; }
@@ -1510,7 +1512,7 @@ function describeOutboundWhatsAppEvent(operationArgs, result, fallbackChatId = n
   return null;
 }
 
-export async function executeTool(name, args, { workspace, store, taskId, actorId, actorRole, conversationId, memoryLinkOwnerActorId = null, gateway, scheduler = null, updater = null, settings = null, env = process.env, activeChildren = null, triggerMessageId = null, quotedMessageId = null, quickActionStepRunner = null, capabilities = [] }) {
+export async function executeTool(name, args, { workspace, store, taskId, actorId, actorRole, conversationId, memoryLinkOwnerActorId = null, gateway, scheduler = null, updater = null, settings = null, repoRoot = process.cwd(), home = null, env = process.env, activeChildren = null, triggerMessageId = null, quotedMessageId = null, quickActionStepRunner = null, capabilities = [] }) {
   const customCapability = Array.isArray(capabilities) ? capabilities.find(tool => tool.name === name) : null;
   const definition = customCapability || TOOL_DEFINITIONS.find(tool => tool.name === name);
   if (!definition) throw new AgentError('CAPABILITY_UNSUPPORTED', `Tool ${name} is not available.`);
@@ -1521,6 +1523,15 @@ export async function executeTool(name, args, { workspace, store, taskId, actorI
     if (!allowedForRole.some(tool => tool.name === name)) {
       throw new AgentError('ACCESS_DENIED', `Tool "${name}" is not allowed for role ${actorRole}.`, false, { tool: name, actorRole });
     }
+  }
+  if (name === 'manage_capabilities') {
+    if (!['owner', 'local-owner'].includes(actorRole)) throw new AgentError('ACCESS_DENIED', 'Only the owner can manage capability tools.');
+    if (args?.action === 'status') return capabilityStatus({ repoRoot, home: home || resolve(process.env.HOME || '.', '.emma') });
+    if (args?.action === 'stage_tool') {
+      if (!args.manifest || typeof args.manifest !== 'object') throw new AgentError('CAPABILITY_INVALID', 'Provide a capability manifest to stage.');
+      return stageCapabilityTool({ repoRoot, home: home || resolve(process.env.HOME || '.', '.emma'), manifest: args.manifest });
+    }
+    throw new AgentError('CAPABILITY_INVALID', 'Use action=status or action=stage_tool.');
   }
   if (customCapability) {
     if (!['owner', 'local-owner'].includes(actorRole)) throw new AgentError('ACCESS_DENIED', `Capability tool "${name}" is owner-only.`);
@@ -2737,7 +2748,7 @@ async function completeWithRecoveryRetry(provider, messages, tools, { logger = n
 }
 
 export class AgentRuntime {
-  constructor({ store, settings, workspace, provider = null, gateway = null, scheduler = null, updater = null, capabilities = [], reviewResponses = false, rethinkActions = !provider, logger = null } = {}) {
+  constructor({ store, settings, workspace, provider = null, gateway = null, scheduler = null, updater = null, repoRoot = process.cwd(), home = null, capabilities = [], reviewResponses = false, rethinkActions = !provider, logger = null } = {}) {
     this.store = store;
     this.settings = settings;
     this.workspace = resolve(workspace);
@@ -2745,6 +2756,8 @@ export class AgentRuntime {
     this.gateway = gateway;
     this.scheduler = scheduler;
     this.updater = updater;
+    this.repoRoot = resolve(repoRoot);
+    this.home = home ? resolve(home) : resolve(process.env.HOME || '.', '.emma');
     this.capabilities = Array.isArray(capabilities) ? capabilities : [];
     this.reviewResponses = Boolean(reviewResponses);
     this.rethinkActions = Boolean(rethinkActions);
@@ -3840,6 +3853,8 @@ Return strictly ONE JSON object:
         activeChildren: this.activeChildren,
         triggerMessageId: context.triggerMessageId,
         quotedMessageId: context.quotedMessageId
+        ,repoRoot: this.repoRoot
+        ,home: this.home
         ,capabilities: this.capabilities
       };
       const quickActionStepRunner = async (stepTool, stepArgs, stepMeta = {}) => {
