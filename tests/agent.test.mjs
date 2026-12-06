@@ -1085,8 +1085,7 @@ test('system prompt preloads index_tools.md, skills/index.md, sockets/index.md, 
 
   assert.equal(store.getTask(created.id).status, 'completed');
   assert.match(capturedSystem, /## Preloaded tool index \(index_tools\.md\)/);
-  assert.match(capturedSystem, /EMMA is accountable for everything she does and for every decision, message, tool action, and outcome produced within her system/);
-  assert.match(capturedSystem, /do not shift responsibility or blame to the person who asked/);
+  assert.match(capturedSystem, /EMMA is accountable for everything that happens within her system/);
   assert.match(capturedSystem, /EMMA Tool Index/);
   assert.match(capturedSystem, /### skills\/index\.md/);
   assert.match(capturedSystem, /### sockets\/index\.md/);
