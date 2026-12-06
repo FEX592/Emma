@@ -808,7 +808,7 @@ test('repeated unusable jids still fail the task after a bounded number of retri
   const created = await agent.createTask({ goal: 'Message nobody', conversationId: 'local-dashboard' });
   for (let i = 0; i < 50 && store.getTask(created.id).status !== 'failed'; i += 1) await new Promise(resolve => setTimeout(resolve, 10));
   assert.equal(store.getTask(created.id).status, 'failed');
-  assert.equal(calls, 4);
+  assert.equal(calls, 8);
   const failure = store.getTaskFailure(created.id);
   assert.equal(failure.code, 'WHATSAPP_JID_INVALID');
   assert.equal(failure.details.received, 'nobody');

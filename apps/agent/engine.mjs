@@ -1000,10 +1000,12 @@ export function normalizeWhatsAppJid(value, conversationId) {
 }
 
 // A failing tool is information, not the end of the task: the error goes back to the model so it can fix its arguments or try another route.
-// Only a run of consecutive failures (or the same failing call repeated) fails the task.
-const MAX_CONSECUTIVE_TOOL_FAILURES = 4;
-const MAX_REPEATED_ACTIONS = 5;
-const MAX_TASK_STEPS = 40;
+// Keep protection against genuinely stuck loops, but give EMMA enough room for
+// real repository work: long investigations, test suites, and recovery paths
+// should not be cut off by an arbitrary small task budget.
+const MAX_CONSECUTIVE_TOOL_FAILURES = 8;
+const MAX_REPEATED_ACTIONS = 10;
+const MAX_TASK_STEPS = 120;
 const PROMPT_RESULT_LIMIT = 6000;
 const PROMPT_RESULT_KEEP = 12;
 const MAX_OUTPUT = 16_000;
@@ -3775,7 +3777,7 @@ Return strictly ONE JSON object:
         effectiveArgs,
         tools,
         liveCaps: liveWhatsappCaps(),
-        allowModelCheck: this.rethinkActions && actionRethinkRounds < 3
+        allowModelCheck: this.rethinkActions && actionRethinkRounds < 8
       });
       if (rethink.action !== 'proceed') {
         if (rethink.deterministic) deterministicRethinkBlocks += 1;
@@ -3825,7 +3827,7 @@ Return strictly ONE JSON object:
           effectiveArgs: stepArgs,
           tools,
           liveCaps: liveWhatsappCaps(),
-          allowModelCheck: this.rethinkActions && actionRethinkRounds < 3
+          allowModelCheck: this.rethinkActions && actionRethinkRounds < 8
         });
         if (stepRethink.action !== 'proceed') {
           throw new AgentError(stepRethink.code || 'ACTION_RETHINK_BLOCKED', stepRethink.feedback);
@@ -3869,7 +3871,7 @@ Return strictly ONE JSON object:
       if (step > MAX_TASK_STEPS) {
         throw fail(new AgentError('AGENT_LOOP_STUCK', `EMMA exceeded ${MAX_TASK_STEPS} steps without finishing the task.`));
       }
-      if (step === 32) {
+      if (step === 96) {
         context.messages.push({ role: 'system', content: 'You are nearing the maximum step limit for this task. Synthesize what you have observed and provide a clear final answer.' });
       }
       const stepId = randomUUID(); this.store.addTaskTrace({ taskId, stepId, event: 'model.request', details: { step } });
