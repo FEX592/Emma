@@ -17,6 +17,8 @@ This file is the authoritative inventory of EMMA's supported tools and WhatsApp/
 | `participant` / non-owner | `full` | 13 tools (`STANDARD_AGENT_TOOLS`, excluding owner-only management tools) |
 | `participant` / non-owner | `chat` (default) | 4 memory tools (`save_memory`, `search_memory`, `delete_memory`, `search_episodes`) |
 
+Voice delivery affects only the final reply format; it does not remove tools needed to inspect source material or complete another requested action. The runtime supplies the exact role-authorized tool list for every task and logs those tool names.
+
 ---
 
 ## Supported Top-Level Tools (Exact Names Only)
@@ -53,7 +55,8 @@ This file is the authoritative inventory of EMMA's supported tools and WhatsApp/
 
 ### 4. Access Control *(Owner-Only)*
 - **`manage_chat_access`** — Inspect or update DM/group access policies, group reading mode, contact allow/block rules, and group allow/mute rules.
-  - Arguments: `{ action: "get"|"set_policy"|"allow_contact"|"block_contact"|"unblock_contact"|"allow_group"|"mute_group"|"unmute_group" (required), dmPolicy?: "all"|"allowlist"|"owners_only", groupPolicy?: "all"|"allowlist"|"disabled", groupReadMode?: "adaptive"|"random"|"tagged_only"|"continuous", nonOwnerTools?: "chat"|"full", phoneNumber?: string, groupJid?: string }`
+  - Arguments: `{ action: "get"|"set_policy"|"set_chat_policy"|"clear_chat_policy"|"set_custom_policy"|"clear_custom_policy"|"allow_contact"|"block_contact"|"unblock_contact"|"allow_group"|"mute_group"|"unmute_group" (required), dmPolicy?: "all"|"allowlist"|"owners_only", groupPolicy?: "all"|"allowlist"|"disabled", groupReadMode?: "adaptive"|"random"|"tagged_only"|"continuous", groupTaggerMode?: "anyone"|"owners_only"|"allowlist", groupTaggerNumbers?: string[], nonOwnerTools?: "chat"|"full", scope?: "global"|"chat", text?: string, chatJid?: phone JID|group JID, phoneNumber?: string, groupJid?: string }`
+  - `set_chat_policy` / `clear_chat_policy` manage per-group reading and tagger overrides. `set_custom_policy` / `clear_custom_policy` save or remove owner-written natural-language rules globally or for one chat. These policy-management actions are owner-only.
 - **`manage_memory_links`** — Link/unlink/list another person's memories in the current chat; only the owner can create or remove links.
   - Arguments: `{ action: "list"|"link"|"unlink" (required), personActorId?: "whatsapp:<phone>", label?: exact person label }`
 

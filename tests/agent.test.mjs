@@ -114,6 +114,35 @@ test('agent executes a read-only tool then returns a verified final response and
   assert.equal(modelLogs.some(([, title, fields]) => title === 'Agent step proposal' && fields.type === 'final'), true);
 });
 
+test('voice-delivery requests keep and log all role-authorized tools for required source reading', async t => {
+  const { home, store } = await setup(); t.after(async () => { store.close(); await rm(home, { recursive: true, force: true }); });
+  const workspace = join(home, 'workspace');
+  await mkdir(workspace, { recursive: true });
+  await writeFile(join(workspace, 'brief.txt'), 'The project brief says the launch is Friday.');
+  const requests = [];
+  const logs = [];
+  const provider = { async complete(messages, tools) {
+    requests.push({ system: messages[0].content, user: messages[1].content, tools: tools.map(tool => tool.name) });
+    return requests.length === 1
+      ? { type: 'tool_call', tool: 'read_file', arguments: { path: 'brief.txt' } }
+      : { type: 'final', text: 'The launch is Friday.', delivery: 'voice', speechText: 'The launch is Friday.' };
+  } };
+  const agent = new AgentRuntime({ store, settings, workspace, provider, logger: { info: (...args) => logs.push(args) } });
+  const created = await agent.createTask({ goal: 'Read the project brief aloud in a voice note.', actorId: 'local-owner', actorRole: 'owner' });
+  for (let i = 0; i < 100 && !['completed', 'failed'].includes(store.getTask(created.id).status); i += 1) await new Promise(resolve => setTimeout(resolve, 10));
+
+  assert.equal(store.getTask(created.id).status, 'completed');
+  assert.equal(requests.length, 2);
+  assert.ok(requests[0].tools.includes('whatsapp_operation'));
+  assert.ok(requests[0].tools.includes('read_file'));
+  assert.ok(requests[0].tools.includes('save_memory'));
+  assert.match(requests[1].user, /The project brief says the launch is Friday/);
+  const toolsLog = logs.find(([, title]) => title === 'Available tools for task');
+  assert.equal(toolsLog[2].voiceDeliveryRequested, true);
+  assert.equal(toolsLog[2].toolCount, 17);
+  assert.ok(toolsLog[2].tools.includes('whatsapp_operation'));
+});
+
 test('inbound screening loads skills and socket references on every call and never receives tools', async t => {
   const { home, store } = await setup(); t.after(async () => { store.close(); await rm(home, { recursive: true, force: true }); });
   const requests = [];
