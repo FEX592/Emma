@@ -126,6 +126,64 @@ test('live adapter reports unavailable view-once stubs instead of silently dropp
   assert.equal(received[0].meta.isViewOnce, true);
 });
 
+test('live adapter forwards Baileys interactive, event, location, future-content, and alternate media variants', async t => {
+  const received = [];
+  const downloadedTypes = [];
+  const fixture = await setup({
+    onMessage: message => received.push(message),
+    mediaDownloader: async message => {
+      downloadedTypes.push(Object.keys(message.message || {}));
+      return Buffer.from('media-bytes');
+    }
+  });
+  t.after(() => rm(fixture.home, { recursive: true, force: true }));
+  await fixture.adapter.initialize();
+
+  await fixture.adapter.handleMessages({ type: 'notify', messages: [
+    {
+      key: { remoteJid: '15551234567@s.whatsapp.net', id: 'native-flow' },
+      message: { interactiveResponseMessage: { nativeFlowResponseMessage: { name: 'quick_reply', paramsJson: '{"display_text":"Approve request","selected_option":"yes"}' } } }
+    },
+    {
+      key: { remoteJid: '15551234567@s.whatsapp.net', id: 'event-message' },
+      message: { eventMessage: { name: 'Release planning', description: 'Bring the checklist', startTime: 1234, location: 'Room 2' } }
+    },
+    {
+      key: { remoteJid: '15551234567@s.whatsapp.net', id: 'live-location' },
+      message: { liveLocationMessage: { degreesLatitude: 6.5, degreesLongitude: 3.4, caption: 'At the entrance' } }
+    },
+    {
+      key: { remoteJid: '15551234567@s.whatsapp.net', id: 'future-content' },
+      message: { futureApprovalMessage: { title: 'Approve transfer', description: 'A new Baileys content variant' } }
+    },
+    {
+      key: { remoteJid: '15551234567@s.whatsapp.net', id: 'video-note' },
+      message: { ptvMessage: { mimetype: 'video/mp4', mediaKey: 'video-key', fileLength: 11 } }
+    },
+    {
+      key: { remoteJid: '15551234567@s.whatsapp.net', id: 'future-image' },
+      message: { instantImageMessage: { mimetype: 'image/jpeg', mediaKey: 'image-key', fileLength: 11 } }
+    }
+  ] });
+
+  assert.equal(received.length, 6);
+  assert.match(received[0].text, /Approve request/);
+  assert.match(received[0].text, /yes/);
+  assert.match(received[1].text, /Release planning/);
+  assert.match(received[1].text, /Bring the checklist/);
+  assert.match(received[2].text, /6\.5, 3\.4/);
+  assert.match(received[2].text, /At the entrance/);
+  assert.equal(received[3].meta.waMessageType, 'futureApprovalMessage');
+  assert.match(received[3].text, /Approve transfer/);
+  assert.match(received[3].text, /new Baileys content variant/);
+  assert.equal(received[4].meta.mediaKind, 'video');
+  assert.equal(received[4].meta.attachments[0].downloaded, true);
+  assert.equal(received[5].meta.mediaKind, 'image');
+  assert.equal(received[5].meta.attachments[0].downloaded, true);
+  assert.ok(downloadedTypes.some(types => types.includes('videoMessage')));
+  assert.ok(downloadedTypes.some(types => types.includes('imageMessage')));
+});
+
 test('phone resolver extracts phone JIDs and mapped LIDs but never treats opaque LID digits as a phone', async t => {
   const fixture = await setup(); t.after(() => rm(fixture.home, { recursive: true, force: true }));
   await fixture.adapter.connect();
@@ -797,7 +855,7 @@ test('live adapter captures all WhatsApp inbound socket events, populates joiner
   assert.equal(capturedEvents.some(e => e.event === 'messages.reaction' && e.action === 'react' && e.actionable === true), true);
   assert.equal(capturedEvents.some(e => e.event === 'poll.vote' && e.actionable === true), true);
   assert.equal(capturedEvents.some(e => e.event === 'presence.update' && e.actionable === false), true);
-  assert.equal(capturedEvents.some(e => e.event === 'messages.upsert' && e.action === 'append' && e.actionable === false), true);
+  assert.equal(capturedEvents.some(e => e.event === 'messages.upsert' && e.action === 'append:conversation' && e.actionable === false), true);
   // Existing onMessage contract must still ignore type: 'append'
   assert.equal(receivedMessages.some(m => m.messageId === 'hist-1'), false);
 
@@ -846,15 +904,15 @@ test('live adapter identifies exact inbound message/socket protocol types and em
   await events.emit('connection.update', { connection: 'open' });
 
   // Inbound text, voice note (ptt), and view-once image retain exact socket/protocol types without breaking enumerable keys
-  await adapter.handleMessages({
+  await events.emit('messages.upsert', {
     type: 'notify',
     messages: [{ key: { remoteJid: dmJid, id: 'in-txt-1', fromMe: false }, message: { conversation: 'hi emma' }, messageTimestamp: 100 }]
   });
-  await adapter.handleMessages({
+  await events.emit('messages.upsert', {
     type: 'notify',
     messages: [{ key: { remoteJid: dmJid, id: 'in-ptt-1', fromMe: false }, message: { audioMessage: { mimetype: 'audio/ogg; codecs=opus', ptt: true, mediaKey: 'k' } }, messageTimestamp: 101 }]
   });
-  await adapter.handleMessages({
+  await events.emit('messages.upsert', {
     type: 'notify',
     messages: [{ key: { remoteJid: dmJid, id: 'in-vo-1', fromMe: false, isViewOnce: true }, message: { viewOnceMessageV2: { message: { imageMessage: { mimetype: 'image/jpeg', mediaKey: 'k2' } } } }, messageTimestamp: 102 }]
   });
@@ -912,16 +970,14 @@ test('live adapter identifies exact inbound message/socket protocol types and em
   assert.equal(outbound.some(e => e.event === 'outbound.message' && e.socketEvent === 'messages.upsert' && e.protocolType === 'conversation' && e.messageId === 'out-exact-1'), true);
   assert.equal(outbound.some(e => e.event === 'outbound.voice_note' && e.socketEvent === 'messages.upsert' && e.protocolType === 'audioMessage (ptt)' && e.operation === 'send_media'), true);
   assert.equal(outbound.some(e => e.event === 'outbound.reaction' && e.socketEvent === 'messages.reaction' && e.protocolType === 'reactionMessage' && e.action === 'react'), true);
-  assert.equal(outbound.some(e => e.event === 'outbound.message_edit' && e.socketEvent === 'messages.update' && e.protocolType === 'protocolMessage.MESSAGE_EDIT'), true);
-  assert.equal(outbound.some(e => e.event === 'outbound.message_delete' && e.socketEvent === 'messages.delete' && e.protocolType === 'protocolMessage.REVOKE'), true);
-  assert.equal(outbound.some(e => e.event === 'outbound.receipt' && e.socketEvent === 'message-receipt.update' && e.protocolType === 'receipt.read'), true);
+  assert.equal(outbound.some(e => e.event === 'outbound.edit' && e.socketEvent === 'messages.update' && e.protocolType === 'protocolMessage.MESSAGE_EDIT'), true);
+  assert.equal(outbound.some(e => e.event === 'outbound.delete' && e.socketEvent === 'messages.delete' && e.protocolType === 'protocolMessage.REVOKE'), true);
+  assert.equal(outbound.some(e => e.event === 'outbound.read_receipt' && e.socketEvent === 'message-receipt.update' && e.protocolType === 'receipt.read'), true);
   assert.equal(outbound.some(e => e.event === 'outbound.poll' && e.socketEvent === 'messages.upsert' && e.protocolType === 'pollCreationMessage'), true);
   assert.equal(outbound.some(e => e.event === 'outbound.presence' && e.socketEvent === 'presence.update' && e.protocolType === 'presence.recording'), true);
   assert.equal(outbound.some(e => e.event === 'outbound.group_participants' && e.socketEvent === 'group-participants.update' && e.protocolType === 'group-participants.add'), true);
   assert.equal(outbound.some(e => e.event === 'outbound.group_update' && e.socketEvent === 'groups.update' && e.protocolType === 'groups.update.subject'), true);
-  assert.equal(outbound.some(e => e.event === 'outbound.block' && e.socketEvent === 'blocklist.update' && e.protocolType === 'blocklist.block'), true);
+  assert.equal(outbound.some(e => e.event === 'outbound.blocklist' && e.socketEvent === 'blocklist.update' && e.protocolType === 'blocklist.block'), true);
 
   await adapter.shutdown();
 });
-
-

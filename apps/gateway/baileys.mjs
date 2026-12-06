@@ -195,43 +195,63 @@ function isTextLikeAttachment(mime, fileName = '') {
 }
 
 function statusCode(error) { return Number(error?.output?.statusCode || error?.statusCode || error?.data?.statusCode || 0); }
-function unwrapMessage(message) {
-  let content = message?.message;
-  for (let depth = 0; depth < 4; depth += 1) {
-    const wrapped = content?.ephemeralMessage || content?.viewOnceMessage || content?.viewOnceMessageV2 || content?.viewOnceMessageV2Extension || content?.documentWithCaptionMessage || content?.editedMessage || content?.botInvokeMessage;
-    if (!wrapped?.message) break;
-    content = wrapped.message;
-  }
-  return content;
-}
-function inspectWhatsAppMessageShape(message) {
+const MESSAGE_TEXT_FIELDS = new Set([
+  'conversation', 'text', 'caption', 'title', 'name', 'description', 'displayname', 'vcard',
+  'selecteddisplaytext', 'displaytext', 'selectedbuttonid', 'selectedrowid', 'selectedid', 'body', 'footer',
+  'header', 'question', 'questiontext', 'prompt', 'optionname', 'artist', 'album', 'trackname',
+  'productname', 'ordertext', 'formattedname', 'address', 'location', 'phonenumber', 'email', 'joinlink', 'invitelink',
+  'invitecode', 'groupname', 'groupsubject',
+  'currency', 'amount', 'degreeslatitude', 'degreeslongitude', 'latitude', 'longitude', 'starttime',
+  'endtime', 'duration', 'sequenceNumber', 'liveoffset', 'speed', 'isCanceled', 'iscancelled',
+  'selectedoption'
+].map(value => value.toLowerCase()));
+const MESSAGE_TEXT_IGNORED_FIELDS = new Set([
+  'messagecontextinfo', 'contextinfo', 'senderkeydistributionmessage', 'fastRatchetKeySenderKeyDistributionMessage',
+  'mediakey', 'filesha256', 'fileencsha256', 'thumbnailsha256', 'thumbnailencsha256', 'thumbnaildirectpath',
+  'directpath', 'streamingsidecar', 'jpegthumbnail', 'thumbnail', 'mimetype', 'filelength', 'mediaKeyTimestamp',
+  'message', 'key', 'participant', 'participantPn', 'senderPn', 'senderLid', 'remoteJid', 'remoteJidAlt'
+].map(value => value.toLowerCase()));
+const MEDIA_MESSAGE_TYPES = new Map([
+  ['imageMessage', 'image'], ['instantImageMessage', 'image'],
+  ['videoMessage', 'video'], ['instantVideoMessage', 'video'], ['ptvMessage', 'video'],
+  ['audioMessage', 'audio'], ['documentMessage', 'document'], ['stickerMessage', 'sticker']
+]);
+const NON_CONVERSATIONAL_MESSAGE_TYPES = new Set([
+  'messageContextInfo', 'senderKeyDistributionMessage', 'fastRatchetKeySenderKeyDistributionMessage',
+  'protocolMessage', 'placeholderMessage', 'secretEncryptedMessage', 'messageHistoryBundle',
+  'messageHistoryNotice', 'rootSecretDistributeMessage'
+]);
+
+function unwrapMessageShape(message) {
   let content = message?.message;
   const wrapperTypes = [];
-  const wrapperKeys = [
-    'ephemeralMessage',
-    'viewOnceMessage',
-    'viewOnceMessageV2',
-    'viewOnceMessageV2Extension',
-    'documentWithCaptionMessage',
-    'editedMessage',
-    'botInvokeMessage'
-  ];
-  for (let depth = 0; depth < 4; depth += 1) {
+  for (let depth = 0; depth < 8; depth += 1) {
     if (!content || typeof content !== 'object') break;
-    const hitKey = wrapperKeys.find(k => content[k]?.message);
-    if (!hitKey) break;
-    wrapperTypes.push(hitKey);
-    content = content[hitKey].message;
+    const wrapper = Object.entries(content).find(([, value]) =>
+      value && typeof value === 'object' && value.message && typeof value.message === 'object'
+    );
+    if (!wrapper) break;
+    wrapperTypes.push(wrapper[0]);
+    content = wrapper[1].message;
   }
+  return { unwrapped: content, wrapperTypes };
+}
+
+function unwrapMessage(message) {
+  return unwrapMessageShape(message).unwrapped;
+}
+function inspectWhatsAppMessageShape(message) {
+  const { unwrapped: content, wrapperTypes } = unwrapMessageShape(message);
   const ignoredKeys = new Set(['messageContextInfo', 'senderKeyDistributionMessage']);
   const contentKeys = content && typeof content === 'object'
     ? Object.keys(content).filter(k => !ignoredKeys.has(k) && content[k] !== undefined && content[k] !== null)
     : [];
   const waMessageType = contentKeys[0] || (typeof message?.messageStubType === 'number' ? 'protocolStub' : 'unknown');
-  const mediaKind = extractMediaKind(content);
+  const mediaInfo = extractMediaInfo(content);
+  const mediaKind = mediaInfo?.kind || null;
   const isViewOnce = isViewOnceMessage(message, content);
   const isVoiceNote = Boolean(content?.audioMessage?.ptt);
-  return { unwrapped: content, wrapperTypes, waMessageType, mediaKind, isViewOnce, isVoiceNote };
+  return { unwrapped: content, wrapperTypes, waMessageType, mediaKind, mediaInfo, isViewOnce, isVoiceNote };
 }
 function chatCategoryFromJid(jid) {
   if (typeof jid !== 'string' || !jid) return 'system';
@@ -283,6 +303,7 @@ function eventCategoryForSocketEvent(eventName, isStub = false) {
 }
 function isViewOnceMessage(message, unwrapped = null) {
   const content = message?.message;
+  const mediaViewOnce = Object.entries(unwrapped || {}).some(([key, value]) => MEDIA_MESSAGE_TYPES.has(key) && value?.viewOnce);
   return Boolean(
     message?.key?.isViewOnce
     || content?.viewOnceMessage
@@ -291,6 +312,7 @@ function isViewOnceMessage(message, unwrapped = null) {
     || unwrapped?.imageMessage?.viewOnce
     || unwrapped?.videoMessage?.viewOnce
     || unwrapped?.audioMessage?.viewOnce
+    || mediaViewOnce
   );
 }
 function extractContextInfo(content) {
@@ -300,37 +322,117 @@ function extractContextInfo(content) {
     || content?.documentMessage?.contextInfo
     || content?.audioMessage?.contextInfo
     || content?.stickerMessage?.contextInfo
+    || content?.ptvMessage?.contextInfo
+    || content?.instantImageMessage?.contextInfo
+    || content?.instantVideoMessage?.contextInfo
+    || Object.values(content || {}).map(value => value?.contextInfo).find(Boolean)
     || null;
 }
-function extractMediaKind(content) {
+function inferMediaKind(typeKey, mediaObj) {
+  const knownKind = MEDIA_MESSAGE_TYPES.get(typeKey);
+  if (knownKind) return knownKind;
+  const mimetype = String(mediaObj?.mimetype || '').split(';')[0].trim().toLowerCase();
+  if (mimetype.startsWith('image/')) return 'image';
+  if (mimetype.startsWith('video/')) return 'video';
+  if (mimetype.startsWith('audio/')) return 'audio';
+  if (typeKey.toLowerCase().includes('sticker')) return 'sticker';
+  return 'document';
+}
+function extractMediaInfo(content) {
   if (!content || typeof content !== 'object') return null;
-  if (content.imageMessage) return 'image';
-  if (content.stickerMessage) return 'sticker';
-  if (content.videoMessage) return 'video';
-  if (content.audioMessage) return 'audio';
-  if (content.documentMessage) return 'document';
-  if (content.locationMessage || content.liveLocationMessage) return 'location';
-  if (content.contactMessage || content.contactsArrayMessage) return 'contact';
-  if (content.reactionMessage) return 'reaction';
-  if (content.pollCreationMessage || content.pollUpdateMessage) return 'poll';
+  for (const [typeKey, mediaObj] of Object.entries(content)) {
+    if (!mediaObj || typeof mediaObj !== 'object') continue;
+    if (MEDIA_MESSAGE_TYPES.has(typeKey)) return { key: typeKey, kind: MEDIA_MESSAGE_TYPES.get(typeKey), payload: mediaObj };
+    if (!(mediaObj.mediaKey || mediaObj.directPath || mediaObj.fileLength) || !mediaObj.mimetype) continue;
+    return { key: typeKey, kind: inferMediaKind(typeKey, mediaObj), payload: mediaObj };
+  }
   return null;
+}
+function extractMediaKind(content) {
+  const mediaInfo = extractMediaInfo(content);
+  if (mediaInfo) return mediaInfo.kind;
+  if (content?.locationMessage || content?.liveLocationMessage || content?.requestLocationMessage || content?.requestLocationUpdateMessage) return 'location';
+  if (content?.contactMessage || content?.contactsArrayMessage) return 'contact';
+  if (content?.reactionMessage || content?.encReactionMessage) return 'reaction';
+  if (Object.keys(content || {}).some(key => /^poll(?:Creation|Update|Result|Add)/i.test(key))) return 'poll';
+  return null;
+}
+function humanizeMessageType(type) {
+  return String(type || 'unknown').replace(/Message$/i, '').replace(/[_-]+/g, ' ').replace(/([a-z0-9])([A-Z])/g, '$1 $2').replace(/([A-Z])([A-Z][a-z])/g, '$1 $2').trim() || 'unknown';
+}
+function normalizeMessageFieldKey(key) {
+  return String(key || '').replace(/[_-]+/g, '').toLowerCase();
+}
+function collectUserFacingMessageText(content) {
+  const values = [];
+  const seen = new Set();
+  const add = (key, value) => {
+    const clean = String(value ?? '').replace(/\s+/g, ' ').trim();
+    if (!clean || values.length >= 16) return;
+    const normalizedKey = normalizeMessageFieldKey(key);
+    const identity = `${normalizedKey}:${clean}`;
+    if (seen.has(identity)) return;
+    seen.add(identity);
+    const label = normalizedKey === 'conversation' || normalizedKey === 'text' || normalizedKey === 'caption' || normalizedKey === 'description' || normalizedKey === 'vcard'
+      ? ''
+      : `${humanizeMessageType(key)}: `;
+    values.push(`${label}${clean}`);
+  };
+  const visit = (value, key = '', depth = 0) => {
+    if (depth > 6 || values.length >= 16 || value === null || value === undefined) return;
+    const normalizedKey = normalizeMessageFieldKey(key);
+    if (MESSAGE_TEXT_IGNORED_FIELDS.has(normalizedKey)) return;
+    if (normalizedKey === 'paramsjson' && typeof value === 'string') {
+      try { visit(JSON.parse(value), '', depth + 1); } catch {}
+      return;
+    }
+    if (typeof value === 'string') {
+      if (MESSAGE_TEXT_FIELDS.has(normalizedKey)) add(key, value);
+      return;
+    }
+    if (typeof value === 'number' || typeof value === 'boolean') {
+      if (MESSAGE_TEXT_FIELDS.has(normalizedKey)) add(key, value);
+      return;
+    }
+    if (ArrayBuffer.isView(value) || value instanceof ArrayBuffer) return;
+    if (Array.isArray(value)) {
+      for (const item of value.slice(0, 20)) visit(item, key, depth + 1);
+      return;
+    }
+    if (typeof value === 'object') {
+      for (const [childKey, childValue] of Object.entries(value)) visit(childValue, childKey, depth + 1);
+    }
+  };
+  visit(content);
+  return values.join('\n').slice(0, 6000);
 }
 function messageText(message) {
   const content = unwrapMessage(message);
+  const liveLocation = content?.liveLocationMessage;
+  const liveLocationText = liveLocation
+    ? `[live location: ${liveLocation.degreesLatitude ?? 'unknown'}, ${liveLocation.degreesLongitude ?? 'unknown'}${liveLocation.caption ? `; ${liveLocation.caption}` : ''}]`
+    : '';
   return content?.conversation
     || content?.extendedTextMessage?.text
     || content?.imageMessage?.caption
     || content?.videoMessage?.caption
+    || content?.ptvMessage?.caption
     || content?.documentMessage?.caption
-    || content?.contactMessage?.displayName
-    || content?.contactsArrayMessage?.contacts?.map(item => item?.displayName || item?.vcard).filter(Boolean).join(', ')
+    || (content?.contactMessage ? [content.contactMessage.displayName, content.contactMessage.vcard].filter(Boolean).join('\n') : '')
+    || content?.contactsArrayMessage?.contacts?.map(item => [item?.displayName, item?.vcard].filter(Boolean).join('\n')).filter(Boolean).join('\n')
     || content?.reactionMessage?.text
-    || content?.pollCreationMessage?.name
+    || (() => {
+      const poll = Object.entries(content || {}).find(([key]) => /^pollCreationMessage(?:V\d+)?$/i.test(key))?.[1];
+      return poll ? collectUserFacingMessageText(poll) : '';
+    })()
+    || content?.pollUpdateMessage?.name
     || (content?.locationMessage ? `[location: ${content.locationMessage.degreesLatitude}, ${content.locationMessage.degreesLongitude}]` : '')
+    || liveLocationText
     || content?.buttonsResponseMessage?.selectedDisplayText
     || content?.listResponseMessage?.title
     || content?.templateButtonReplyMessage?.selectedDisplayText
-    || '';
+    || (content?.interactiveResponseMessage ? collectUserFacingMessageText(content.interactiveResponseMessage) : '')
+    || collectUserFacingMessageText(content);
 }
 function jidUser(jid) {
   if (typeof jid !== 'string') return '';
@@ -1074,7 +1176,7 @@ export class BaileysAdapter {
       sock.ev.on('groups.update', groups => { if (sock === this.sock && Array.isArray(groups)) groups.forEach(group => this.rememberGroupMetadata(group)); });
       sock.ev.on('group-participants.update', event => { if (sock === this.sock) this.applyGroupParticipantsUpdate(event); });
       sock.ev.on('connection.update', update => { if (sock === this.sock) this.handleConnection(update); });
-      sock.ev.on('messages.upsert', event => { if (sock === this.sock) this.handleMessages(event); });
+      sock.ev.on('messages.upsert', event => { if (sock === this.sock) return this.handleMessages(event); });
       for (const eventName of ALL_WHATSAPP_INBOUND_EVENTS) {
         sock.ev.on(eventName, payload => {
           if (sock === this.sock) return this.handleInboundSocketEvent(eventName, payload);
@@ -2018,14 +2120,19 @@ export class BaileysAdapter {
     this.reconnectTimer.unref?.();
   }
 
-  async extractInboundAttachment(rawMessage, unwrapped, mediaKind, { isViewOnce = false } = {}) {
+  async extractInboundAttachment(rawMessage, unwrapped, mediaKind, { isViewOnce = false, mediaMessageKey = null } = {}) {
     if (!mediaKind || !unwrapped) return null;
-    const mediaObj = unwrapped[`${mediaKind}Message`];
+    const mediaInfo = extractMediaInfo(unwrapped);
+    const mediaObj = unwrapped[mediaMessageKey || mediaInfo?.key || `${mediaKind}Message`];
     if (!mediaObj || typeof mediaObj !== 'object') return null;
     const mimetype = String(mediaObj.mimetype || (mediaKind === 'image' ? 'image/jpeg' : mediaKind === 'sticker' ? 'image/webp' : mediaKind === 'audio' ? 'audio/ogg' : mediaKind === 'video' ? 'video/mp4' : 'application/octet-stream'));
     const rawFileName = mediaObj.fileName || `${mediaKind}${extensionForMime(mimetype, '')}`;
     const safeFileName = basename(String(rawFileName)).replace(/[^A-Za-z0-9._-]/g, '_') || `${mediaKind}.bin`;
     const declaredBytes = Number(mediaObj.fileLength || 0);
+    const canonicalMediaKey = `${mediaKind}Message`;
+    const downloadMessage = mediaInfo?.key && mediaInfo.key !== canonicalMediaKey
+      ? { ...rawMessage, message: { [canonicalMediaKey]: mediaObj } }
+      : rawMessage;
     const hasDownloadKeys = Boolean(mediaObj.mediaKey || mediaObj.directPath || this.customMediaDownloader);
     if (!hasDownloadKeys || !this.mediaDownloader) {
       return { kind: mediaKind, mimetype, fileName: safeFileName, bytes: declaredBytes || 0, downloaded: false, isViewOnce };
@@ -2036,7 +2143,7 @@ export class BaileysAdapter {
     }
     try {
       const ctx = this.sock ? { logger: this.logger, reuploadRequest: this.sock.updateMediaMessage?.bind(this.sock) } : undefined;
-      const buf = await this.mediaDownloader(rawMessage, 'buffer', {}, ctx);
+      const buf = await this.mediaDownloader(downloadMessage, 'buffer', {}, ctx);
       if (!Buffer.isBuffer(buf) || buf.byteLength === 0) return { kind: mediaKind, mimetype, fileName: safeFileName, bytes: 0, downloaded: false, isViewOnce };
       if (buf.byteLength > MAX_MEDIA_DOWNLOAD_BYTES) {
         return { kind: mediaKind, mimetype, fileName: safeFileName, bytes: buf.byteLength, downloaded: false, error: 'ATTACHMENT_TOO_LARGE', isViewOnce };
@@ -2135,6 +2242,10 @@ export class BaileysAdapter {
       if (!text && !mediaKind && isViewOnce && message?.key?.isViewOnce) {
         text = 'A view-once message arrived, but WhatsApp did not provide its content to this linked device. Ask the sender to resend it normally or pair EMMA as an Android companion.';
       }
+      if (!text && !mediaKind && shape.waMessageType !== 'unknown' && shape.waMessageType !== 'protocolStub'
+        && !NON_CONVERSATIONAL_MESSAGE_TYPES.has(shape.waMessageType)) {
+        text = collectUserFacingMessageText(unwrapped) || `[WhatsApp ${humanizeMessageType(shape.waMessageType)} message received]`;
+      }
       if ((!text && !mediaKind) || !jid || isSelfSender) continue;
       this.antiBan.recordInbound(jid);
       const contextInfo = extractContextInfo(unwrapped);
@@ -2215,8 +2326,8 @@ export class BaileysAdapter {
         });
       }
       const fileName = unwrapped?.documentMessage?.fileName || '';
-      const downloadedAttachment = ['image', 'sticker', 'video', 'audio', 'document'].includes(mediaKind)
-        ? await this.extractInboundAttachment(message, unwrapped, mediaKind, { isViewOnce })
+      const downloadedAttachment = shape.mediaInfo
+        ? await this.extractInboundAttachment(message, unwrapped, mediaKind, { isViewOnce, mediaMessageKey: shape.mediaInfo.key })
         : null;
       const attachments = downloadedAttachment ? [downloadedAttachment] : [];
       if (!downloadedAttachment && contextInfo?.quotedMessage) {
@@ -2230,13 +2341,14 @@ export class BaileysAdapter {
           message: contextInfo.quotedMessage
         };
         const quotedUnwrapped = unwrapMessage(quotedMsgContainer);
+        const quotedMediaInfo = extractMediaInfo(quotedUnwrapped);
         const quotedMediaKind = extractMediaKind(quotedUnwrapped);
-        if (['image', 'sticker', 'video', 'audio', 'document'].includes(quotedMediaKind)) {
+        if (quotedMediaInfo) {
           const quotedAttachment = await this.extractInboundAttachment(
             quotedMsgContainer,
             quotedUnwrapped,
             quotedMediaKind,
-            { isViewOnce: isViewOnceMessage(quotedMsgContainer, quotedUnwrapped) }
+            { isViewOnce: isViewOnceMessage(quotedMsgContainer, quotedUnwrapped), mediaMessageKey: quotedMediaInfo.key }
           );
           if (quotedAttachment) {
             quotedAttachment.fromQuotedMessage = true;
@@ -2508,9 +2620,11 @@ export class BaileysAdapter {
       if (cached?.message) {
         const unwrapped = unwrapMessage(cached.message);
         const mediaKind = extractMediaKind(unwrapped);
-        if (['image', 'sticker', 'video', 'audio', 'document'].includes(mediaKind)) {
+        const mediaInfo = extractMediaInfo(unwrapped);
+        if (mediaInfo) {
           const att = await this.extractInboundAttachment(cached.message, unwrapped, mediaKind, {
-            isViewOnce: isViewOnceMessage(cached.message, unwrapped)
+            isViewOnce: isViewOnceMessage(cached.message, unwrapped),
+            mediaMessageKey: mediaInfo.key
           });
           if (att?.downloaded && att?.path) {
             return {
@@ -2599,7 +2713,7 @@ export class BaileysAdapter {
       this.emitOutboundEvent({
         event: isVoiceNoteOut ? 'outbound.voice_note' : 'outbound.media',
         socketEvent: 'messages.upsert',
-        protocolType: `${effectiveType}Message`,
+        protocolType: isVoiceNoteOut ? 'audioMessage (ptt)' : `${effectiveType}Message`,
         operation: op,
         action: isVoiceNoteOut ? 'ptt' : effectiveType,
         chatId: jid,
