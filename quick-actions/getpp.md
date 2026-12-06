@@ -51,7 +51,8 @@ Fetch a WhatsApp profile picture for any phone number (with country code) and se
       "tool": "whatsapp_operation",
       "arguments": {
         "operation": "profile_picture",
-        "jid": "{{number}}@s.whatsapp.net"
+        "jid": "{{number}}@s.whatsapp.net",
+        "download": true
       }
     },
     {
@@ -60,7 +61,7 @@ Fetch a WhatsApp profile picture for any phone number (with country code) and se
       "arguments": {
         "operation": "send_media",
         "jid": "{{chatId}}",
-        "path": "{{steps.profilePic.url}}",
+        "path": "{{steps.profilePic.path}}",
         "caption": "{{caption|Here's the profile pic for {{number}} 💅}}"
       }
     }

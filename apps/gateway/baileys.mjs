@@ -187,6 +187,33 @@ function extensionForMime(mime, fallback = '') {
   return fallback;
 }
 
+async function cacheWhatsAppImage(url, mediaDir) {
+  let remote;
+  try { remote = new URL(url); } catch { throw Object.assign(new Error('Profile-picture URL is invalid.'), { code: 'WHATSAPP_MEDIA_URL_INVALID' }); }
+  const hostname = remote.hostname.toLowerCase();
+  if (remote.protocol !== 'https:' || (hostname !== 'whatsapp.net' && !hostname.endsWith('.whatsapp.net'))) {
+    throw Object.assign(new Error('Only WhatsApp-hosted profile-picture URLs can be downloaded.'), { code: 'WHATSAPP_MEDIA_URL_INVALID' });
+  }
+  let response;
+  try { response = await fetch(remote); } catch (error) {
+    throw Object.assign(new Error('The WhatsApp profile picture could not be downloaded.', { cause: error }), { code: 'WHATSAPP_MEDIA_DOWNLOAD_FAILED' });
+  }
+  const contentType = String(response.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
+  if (!response.ok || !contentType.startsWith('image/')) {
+    throw Object.assign(new Error('The WhatsApp profile picture could not be downloaded as an image.'), { code: 'WHATSAPP_MEDIA_DOWNLOAD_FAILED' });
+  }
+  const bytes = Buffer.from(await response.arrayBuffer());
+  if (!bytes.length || bytes.length > 8 * 1024 * 1024) {
+    throw Object.assign(new Error('The WhatsApp profile picture is empty or too large.'), { code: 'WHATSAPP_MEDIA_DOWNLOAD_FAILED' });
+  }
+  const extension = contentType === 'image/png' ? '.png' : contentType === 'image/webp' ? '.webp' : '.jpg';
+  const cacheDir = join(mediaDir, 'profile-pictures');
+  await mkdir(cacheDir, { recursive: true, mode: 0o700 });
+  const cachedPath = join(cacheDir, `${randomUUID()}${extension}`);
+  await writeFile(cachedPath, bytes, { mode: 0o600 });
+  return cachedPath;
+}
+
 function isTextLikeAttachment(mime, fileName = '') {
   const cleanMime = String(mime || '').split(';')[0].trim().toLowerCase();
   if (cleanMime.startsWith('text/') || TEXT_LIKE_MIMES.has(cleanMime)) return true;
@@ -2655,7 +2682,7 @@ export class BaileysAdapter {
     };
   }
 
-  async executeOperation({ operation, jid, text, mediaType, kind, path, caption = '', filename, fileName, mimetype, ptt = false, gifPlayback = false, asDocument = false, mentions = [], numbers, participantAction, socketArgs = [], query, limit, messageId, messageIds, quotedMessageId, emoji, fromMe = false, participant, groupAction, subject, description, setting, duration, question, options, values, selectableCount, latitude, longitude, name, address, state } = {}) {
+  async executeOperation({ operation, jid, text, mediaType, kind, path, caption = '', filename, fileName, mimetype, ptt = false, gifPlayback = false, asDocument = false, mentions = [], numbers, participantAction, socketArgs = [], query, limit, messageId, messageIds, quotedMessageId, emoji, fromMe = false, participant, groupAction, subject, description, setting, duration, question, options, values, selectableCount, latitude, longitude, name, address, state, download = false } = {}) {
     if (!this.sock || this.status !== 'paired') throw Object.assign(new Error('Baileys session is not connected.'), { code: 'SESSION_NOT_PAIRED' });
     const op = typeof operation === 'string' ? operation.trim() : '';
     const requireJid = () => { if (typeof jid !== 'string' || !jid.includes('@')) throw Object.assign(new Error('A WhatsApp JID is required.'), { code: 'WHATSAPP_JID_INVALID' }); return jid; };
@@ -2666,13 +2693,20 @@ export class BaileysAdapter {
     if (op === 'send_media' || op === 'send_file') {
       requireJid();
       if (typeof path !== 'string' || !path.trim()) throw Object.assign(new Error('A media or file path is required.'), { code: 'WHATSAPP_MEDIA_PATH_INVALID' });
-      const info = await stat(path).catch(() => null);
-      if (!info?.isFile()) throw Object.assign(new Error(`File not found at path: ${path}`), { code: 'WHATSAPP_MEDIA_PATH_INVALID' });
-      const descriptor = inferMediaDescriptor(path, mediaType, Boolean(asDocument) || operation === 'send_file' && !mediaType && !IMAGE_EXTENSIONS.has(extname(path).toLowerCase()) && !VIDEO_EXTENSIONS.has(extname(path).toLowerCase()) && !AUDIO_EXTENSIONS.has(extname(path).toLowerCase()));
+      let resolvedPath = path;
+      if (/^https:\/\//i.test(path)) {
+        resolvedPath = await cacheWhatsAppImage(path, this.mediaDir);
+      } else {
+        const info = await stat(path).catch(() => null);
+        if (!info?.isFile()) throw Object.assign(new Error(`File not found at path: ${path}`), { code: 'WHATSAPP_MEDIA_PATH_INVALID' });
+      }
+      const info = await stat(resolvedPath).catch(() => null);
+      if (!info?.isFile()) throw Object.assign(new Error(`File not found at path: ${resolvedPath}`), { code: 'WHATSAPP_MEDIA_PATH_INVALID' });
+      const descriptor = inferMediaDescriptor(resolvedPath, mediaType, Boolean(asDocument) || operation === 'send_file' && !mediaType && !IMAGE_EXTENSIONS.has(extname(resolvedPath).toLowerCase()) && !VIDEO_EXTENSIONS.has(extname(resolvedPath).toLowerCase()) && !AUDIO_EXTENSIONS.has(extname(resolvedPath).toLowerCase()));
       const effectiveType = descriptor.mediaType;
       const effectiveName = filename || fileName || descriptor.fileName;
       const effectiveMime = mimetype || descriptor.mimetype;
-      const data = await readFile(path);
+      const data = await readFile(resolvedPath);
       const content = { [effectiveType]: data };
       if (caption) {
         const guardedCaption = guardOutboundText(scrubRawWhatsAppIds(String(caption)));
@@ -2964,7 +2998,10 @@ export class BaileysAdapter {
       if (!values.length) throw Object.assign(new Error('Provide one or more phone numbers.'), { code: 'WHATSAPP_CONTACTS_REQUIRED' });
       return this.sock.onWhatsApp(...values.map(value => String(value).replace(/\D/g, '')));
     }
-    if (op === 'profile_picture') return { url: await this.sock.profilePictureUrl(requireJid(), 'image').catch(() => null) };
+    if (op === 'profile_picture') {
+      const url = await this.sock.profilePictureUrl(requireJid(), 'image').catch(() => null);
+      return { url, ...(url && download ? { path: await cacheWhatsAppImage(url, this.mediaDir) } : {}) };
+    }
     if (op === 'group_participants') {
       requireJid();
       if (!Array.isArray(numbers) || !numbers.length) throw Object.assign(new Error('Provide participant phone numbers.'), { code: 'WHATSAPP_CONTACTS_REQUIRED' });

@@ -359,6 +359,42 @@ test('live adapter sends only through validated text dispatch', async t => {
   await assert.rejects(fixture.adapter.sendText('chat', 'too late'), { code: 'SESSION_NOT_PAIRED' });
 });
 
+test('send_media materializes profile_picture URLs into a local media file for /getpp', async t => {
+  const fixture = await setup(); t.after(() => rm(fixture.home, { recursive: true, force: true }));
+  await fixture.adapter.initialize();
+  await fixture.adapter.connect();
+  fixture.adapter.status = 'paired';
+
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async () => ({
+    ok: true,
+    headers: new Headers({ 'content-type': 'image/jpeg' }),
+    arrayBuffer: async () => Uint8Array.from([255, 216, 255, 217]).buffer
+  });
+  t.after(() => { globalThis.fetch = originalFetch; });
+
+  fixture.socket.profilePictureUrl = async () => 'https://pps.whatsapp.net/profile-picture-token';
+  const profilePic = await fixture.adapter.executeOperation({
+    operation: 'profile_picture',
+    jid: '123@s.whatsapp.net',
+    download: true
+  });
+  assert.equal(profilePic.path.startsWith(fixture.home), true);
+
+  const sent = await fixture.adapter.executeOperation({
+    operation: 'send_media',
+    jid: '123@s.whatsapp.net',
+    path: profilePic.path,
+    mediaType: 'image',
+    caption: 'Profile picture'
+  });
+
+  assert.deepEqual(sent, { messageId: 'outbound-1', accepted: true, mediaType: 'image' });
+  const outbound = fixture.socket.sent.at(-1);
+  assert.equal(Buffer.from(outbound.content.image).equals(Buffer.from([255, 216, 255, 217])), true);
+  assert.equal(outbound.content.caption, 'Profile picture');
+});
+
 test('live adapter shows typing and pauses for a length-based duration before sending', async t => {
   const fixture = await setup(); t.after(() => rm(fixture.home, { recursive: true, force: true }));
   await fixture.adapter.initialize();
