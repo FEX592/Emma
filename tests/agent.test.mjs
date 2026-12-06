@@ -925,6 +925,10 @@ test('validateProposal routes WhatsApp sub-ops, prefixes, and action replies cle
     validateProposal({ type: 'tool_call', tool: 'functions.read_file', arguments: { path: 'README.md' } }, 't', 's', ownerTools),
     { taskId: 't', stepId: 's', type: 'tool_call', intent: '', tool: 'read_file', arguments: { path: 'README.md' } }
   );
+  for (const action of ['set_chat_policy', 'clear_chat_policy', 'set_custom_policy', 'clear_custom_policy']) {
+    assert.equal(validateProposal({ type: 'tool_call', tool: 'manage_chat_access', arguments: { action } }, 't', 's', ownerTools).arguments.action, action);
+    assert.equal(validateProposal({ type: 'tool_call', tool: action, arguments: {} }, 't', 's', ownerTools).arguments.action, action);
+  }
   assert.deepEqual(
     validateProposal({ type: 'tool_call', tool: 'groupFetchAllParticipating', arguments: {} }, 't', 's', ownerTools),
     { taskId: 't', stepId: 's', type: 'tool_call', intent: '', tool: 'whatsapp_operation', arguments: { operation: 'list_groups' } }
@@ -981,6 +985,37 @@ test('AgentRuntime scopes active callable tools in prompts by actor role and kee
   assert.match(seen[1].system, /## Active callable tools for this task \(4\)/);
   assert.match(seen[1].user, /Allowed tool names ONLY \(4\):/);
   assert.match(seen[1].user, /Do NOT call file, shell, WhatsApp, diagnostic, or access-control tools/);
+});
+
+test('owner agent can save a custom chat policy, read a file, and save memory in one task', async t => {
+  const { home, store } = await setup(); t.after(async () => { store.close(); await rm(home, { recursive: true, force: true }); });
+  const workspace = join(home, 'workspace');
+  const conversationId = '120363025246125486@g.us';
+  await mkdir(workspace, { recursive: true });
+  await writeFile(join(workspace, 'policy-reference.txt'), 'Use the quiet, concise style requested by the owner.');
+  const proposals = [
+    { type: 'tool_call', tool: 'manage_chat_access', arguments: { action: 'set_custom_policy', scope: 'chat', text: 'In this group, keep replies concise and answer only direct questions.' } },
+    { type: 'tool_call', tool: 'read_file', arguments: { path: 'policy-reference.txt' } },
+    { type: 'tool_call', tool: 'save_memory', arguments: { key: 'group.policy-preference', content: 'Prefers concise replies in this group.', scope: 'actor', kind: 'preference' } },
+    { type: 'final', text: 'The group policy, file check, and memory are all saved.' }
+  ];
+  const calls = [];
+  const provider = { async complete(messages, tools) { calls.push({ messages, tools }); return proposals.shift(); } };
+  const agent = new AgentRuntime({ store, settings, workspace, provider });
+  const created = await agent.createTask({
+    goal: 'Set a group custom policy, inspect its reference file, and remember my preference.',
+    actorId: 'whatsapp:15550001111', actorRole: 'owner', conversationId
+  });
+  for (let i = 0; i < 100 && !['completed', 'failed'].includes(store.getTask(created.id).status); i += 1) await new Promise(resolve => setTimeout(resolve, 10));
+
+  assert.equal(store.getTask(created.id).status, 'completed');
+  const savedAccess = store.getSetting('whatsapp.chatAccess');
+  assert.equal(savedAccess.customPolicies.chats[conversationId], 'In this group, keep replies concise and answer only direct questions.');
+  assert.equal(store.searchMemory('whatsapp:15550001111', 'concise replies', { scope: 'actor' }).some(memory => memory.key === 'group.policy-preference'), true);
+  assert.equal(calls.length, 4);
+  assert.equal(calls[0].tools.some(tool => tool.name === 'read_file'), true);
+  assert.equal(calls[0].tools.some(tool => tool.name === 'save_memory'), true);
+  assert.equal(store.listTaskTraces(created.id).filter(trace => trace.event === 'tool.result').length, 3);
 });
 
 test('AgentRuntime.shutdown terminates running shell commands and closes interrupted tasks cleanly', async t => {

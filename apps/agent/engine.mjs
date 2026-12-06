@@ -276,7 +276,10 @@ const PROPOSAL_ACTION_TYPES = PROPOSAL_TYPE_SET;
 const WHATSAPP_DIRECT_OPS = WHATSAPP_OPERATION_ALIASES;
 
 const REPAIR_DIRECT_ACTIONS = new Set(['reconnect_whatsapp', 'dedupe_memory', 'close_stuck_tasks']);
-const ACCESS_DIRECT_ACTIONS = new Set(['allow_contact', 'block_contact', 'unblock_contact', 'allow_group', 'mute_group', 'unmute_group', 'set_policy']);
+const ACCESS_DIRECT_ACTIONS = new Set([
+  'allow_contact', 'block_contact', 'unblock_contact', 'allow_group', 'mute_group', 'unmute_group',
+  'set_policy', 'set_chat_policy', 'clear_chat_policy', 'set_custom_policy', 'clear_custom_policy'
+]);
 
 function normalizeToolArguments(toolName, rawArgs, sourceAlias = '') {
   if (!rawArgs || typeof rawArgs !== 'object' || Array.isArray(rawArgs)) return rawArgs;
@@ -560,7 +563,10 @@ const VALID_GROUP_SETTINGS = new Set(['announcement', 'not_announcement', 'locke
 const VALID_PRESENCE_STATES = new Set(['available', 'unavailable', 'composing', 'recording', 'paused']);
 const VALID_DIAGNOSE_SCOPES = new Set(['recent_failures', 'task', 'system']);
 const VALID_REPAIR_ACTIONS = new Set(['reconnect_whatsapp', 'dedupe_memory', 'close_stuck_tasks']);
-const VALID_CHAT_ACCESS_ACTIONS = new Set(['get', 'set_policy', 'allow_contact', 'block_contact', 'unblock_contact', 'allow_group', 'mute_group', 'unmute_group']);
+const VALID_CHAT_ACCESS_ACTIONS = new Set([
+  'get', 'set_policy', 'set_chat_policy', 'clear_chat_policy', 'set_custom_policy', 'clear_custom_policy',
+  'allow_contact', 'block_contact', 'unblock_contact', 'allow_group', 'mute_group', 'unmute_group'
+]);
 const VALID_QUICK_ACTION_ACTIONS = new Set(['list', 'inspect', 'run', 'save', 'delete']);
 const VALID_SCHEDULE_ACTIONS = new Set(['create', 'list', 'pause', 'resume', 'cancel']);
 const VALID_SYSTEM_UPDATE_ACTIONS = new Set(['status', 'check', 'update', 'restart']);
@@ -690,7 +696,7 @@ function validateStrictToolArguments(toolName, rawArgs, { liveWhatsappCapabiliti
   if (toolName === 'manage_chat_access') {
     const action = String(args.action || '').trim();
     if (!VALID_CHAT_ACCESS_ACTIONS.has(action)) {
-      throw new AgentError('CAPABILITY_UNSUPPORTED', `Unsupported manage_chat_access action "${action || '(missing)'}". Valid actions are: get, set_policy, allow_contact, block_contact, unblock_contact, allow_group, mute_group, unmute_group.`, false, { tool: 'manage_chat_access' });
+      throw new AgentError('CAPABILITY_UNSUPPORTED', `Unsupported manage_chat_access action "${action || '(missing)'}". Valid actions are: ${[...VALID_CHAT_ACCESS_ACTIONS].join(', ')}.`, false, { tool: 'manage_chat_access' });
     }
     if (args.dmPolicy !== undefined && !VALID_DM_POLICIES.has(args.dmPolicy)) {
       throw new AgentError('MODEL_PROPOSAL_INVALID', `Unsupported dmPolicy "${args.dmPolicy}".`);
