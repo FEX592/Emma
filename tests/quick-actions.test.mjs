@@ -10,6 +10,7 @@ import { AgentRuntime, executeTool } from '../apps/agent/engine.mjs';
 import { BaileysAdapter } from '../apps/gateway/baileys.mjs';
 import {
   deleteQuickAction,
+  findQuickActions,
   getQuickAction,
   listQuickActions,
   parseBotLaunchCommand,
@@ -364,6 +365,81 @@ test('quick-actions.mjs validates non-fixed templates, auto-syncs index.md, pars
   assert.doesNotMatch(indexAfter, /\/summarize-media-and-note/);
 });
 
+test('quick_action create/find/edit/delete management keeps slash commands runnable', async t => {
+  const { dir, store } = await makeTempEnv(t);
+  const ctx = {
+    workspace: dir,
+    store,
+    taskId: 'qa-management',
+    actorId: 'whatsapp:15550001111',
+    actorRole: 'owner',
+    conversationId: '15550001111@s.whatsapp.net'
+  };
+
+  const created = await executeTool('quick_action', {
+    action: 'create',
+    definition: {
+      slug: 'daily-report',
+      title: 'Daily status report',
+      description: 'Collect the current project status for a daily report.',
+      parameters: [{ name: 'topic', required: true, description: 'Report topic' }],
+      steps: [{ alias: 'collect', tool: 'list_files', arguments: { path: '.' } }]
+    }
+  }, ctx);
+  assert.equal(created.operation, 'create');
+  assert.equal(created.command, '/daily-report');
+  const nonOwnerCtx = { ...ctx, actorId: 'whatsapp:15550002222', actorRole: 'participant' };
+  await assert.rejects(
+    executeTool('quick_action', { action: 'create', definition: created.definition }, nonOwnerCtx),
+    { code: 'ACCESS_DENIED' }
+  );
+  await assert.rejects(
+    executeTool('quick_action', { action: 'edit', target: '/daily-report', title: 'Unauthorized edit' }, nonOwnerCtx),
+    { code: 'ACCESS_DENIED' }
+  );
+  await assert.rejects(
+    executeTool('quick_action', {
+      action: 'create',
+      definition: {
+        slug: 'daily-report',
+        description: 'Duplicate action',
+        steps: [{ tool: 'list_files', arguments: { path: '.' } }]
+      }
+    }, ctx),
+    { code: 'QUICK_ACTION_ALREADY_EXISTS' }
+  );
+
+  const found = await executeTool('quick_action', { action: 'find', query: 'daily report' }, ctx);
+  assert.equal(found.matches[0].command, '/daily-report');
+  assert.equal(findQuickActions('project status', dir)[0].slug, 'daily-report');
+
+  const edited = await executeTool('quick_action', {
+    action: 'edit',
+    target: '/daily-report',
+    newSlug: 'project-report',
+    description: 'Collect project updates for the daily status report.'
+  }, ctx);
+  assert.equal(edited.operation, 'edit');
+  assert.equal(edited.previousSlug, 'daily-report');
+  assert.equal(getQuickAction('/project-report', dir).steps[0].alias, 'collect');
+  assert.equal(getQuickAction('/daily-report', dir), null);
+
+  const ran = await executeTool('quick_action', {
+    action: 'run',
+    command: '/project-report topic=release'
+  }, {
+    ...ctx,
+    quickActionStepRunner: async (tool, args) => ({ tool, args })
+  });
+  assert.equal(ran.ok, true);
+  assert.equal(ran.slug, 'project-report');
+  assert.deepEqual(ran.stepResults.collect.args, { path: '.' });
+
+  const deleted = await executeTool('quick_action', { action: 'delete', target: '/project-report' }, ctx);
+  assert.equal(deleted.deleted, true);
+  assert.equal(getQuickAction('/project-report', dir), null);
+});
+
 test('executeTool quick_action enforces owner-only save/delete and runs /forward-media 1-shot across pulled media + group lookup + send_media', async t => {
   const { dir, store } = await makeTempEnv(t);
   const mediaDir = join(dir, 'media', 'inbound');
@@ -560,6 +636,10 @@ test('CLI helper scripts/qa.mjs lists and dry-runs 1-shot quick actions cleanly'
   assert.equal(parsedList.count >= 4, true);
   assert.equal(parsedList.actions.some(a => a.command === '/pull-media'), true);
   assert.equal(parsedList.actions.some(a => a.command === '/forward-media'), true);
+
+  const found = await execFileAsync(process.execPath, ['scripts/qa.mjs', 'find', 'pull', 'media'], { cwd: process.cwd() });
+  const parsedFound = JSON.parse(found.stdout);
+  assert.equal(parsedFound.actions.some(a => a.command === '/pull-media'), true);
 
   const dry = await execFileAsync(
     process.execPath,

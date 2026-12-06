@@ -27,6 +27,7 @@ import {
 import {
   QuickActionError,
   deleteQuickAction,
+  findQuickActions,
   getQuickAction,
   listQuickActions,
   parseBotLaunchCommand,
@@ -199,14 +200,17 @@ const ACCESS_CONTROL_TOOL = {
 };
 const QUICK_ACTION_TOOL = {
   name: 'quick_action',
-  description: 'Run, inspect, list, save, or delete reusable 1-shot launch commands (/command) in quick-actions/ (indexed by quick-actions/index.md). Use action="list" or "inspect" to inspect available commands; action="run" with name/slug + params OR bot launch string command="/slug key=val ..." to execute multi-step recipes combining skills, sockets, inbound media pulling, memory, and shell/Python in ONE call; action="save" (owner-only) to learn and store reusable non-fixed parameterized templates ({{param}} and {{steps.alias.field}}, never hardcoded JIDs, secrets, or literal media/inbound/ paths); action="delete" (owner-only) to remove one.',
+  description: 'Manage reusable one-shot slash commands in quick-actions/. Use find(query) or list to discover them, inspect(name) for the full recipe, and run(name/params or command="/slug key=value ...") to execute. Owners can create, edit, or delete actions; create rejects duplicates, edit takes target plus changed fields or a complete definition, and legacy save remains an upsert. Keep actions parameterized—never hardcode JIDs, secrets, or inbound media paths.',
   arguments: {
     type: 'object',
     required: ['action'],
     properties: {
-      action: { type: 'string', enum: ['list', 'inspect', 'run', 'save', 'delete'] },
+      action: { type: 'string', enum: ['list', 'find', 'inspect', 'run', 'create', 'edit', 'save', 'delete'] },
       name: { type: 'string', description: 'Quick action slug or /command (e.g. "pull-media" or "/pull-media").' },
       command: { type: 'string', description: 'Bot-style 1-shot launch string, e.g. \'/forward-media group="Devs" target=quoted\'.' },
+      target: { type: 'string', description: 'Existing quick-action slug or /command to edit or delete.' },
+      query: { type: 'string', description: 'Words to search across quick-action names, descriptions, parameters, and steps.' },
+      newSlug: { type: 'string', description: 'Optional new slug when editing an existing quick action.' },
       params: { type: 'object', description: 'Named runtime parameter map when calling action="run".' },
       definition: { type: 'object', description: 'Complete reusable quick action object for action="save".' },
       slug: { type: 'string' },
@@ -568,7 +572,7 @@ const VALID_CHAT_ACCESS_ACTIONS = new Set([
   'get', 'set_policy', 'set_chat_policy', 'clear_chat_policy', 'set_custom_policy', 'clear_custom_policy',
   'allow_contact', 'block_contact', 'unblock_contact', 'allow_group', 'mute_group', 'unmute_group'
 ]);
-const VALID_QUICK_ACTION_ACTIONS = new Set(['list', 'inspect', 'run', 'save', 'delete']);
+const VALID_QUICK_ACTION_ACTIONS = new Set(['list', 'find', 'inspect', 'run', 'create', 'edit', 'save', 'delete']);
 const VALID_SCHEDULE_ACTIONS = new Set(['create', 'list', 'pause', 'resume', 'cancel']);
 const VALID_SYSTEM_UPDATE_ACTIONS = new Set(['status', 'check', 'update', 'restart']);
 const VALID_DM_POLICIES = new Set(['all', 'allowlist', 'owners_only']);
@@ -657,7 +661,7 @@ function validateStrictToolArguments(toolName, rawArgs, { liveWhatsappCapabiliti
   if (toolName === 'quick_action') {
     const action = String(args.action || '').trim().toLowerCase();
     if (!VALID_QUICK_ACTION_ACTIONS.has(action)) {
-      throw new AgentError('CAPABILITY_UNSUPPORTED', `Unsupported quick_action action "${args.action || '(missing)'}". Valid actions: list, inspect, run, save, delete.`, false, { tool: 'quick_action' });
+      throw new AgentError('CAPABILITY_UNSUPPORTED', `Unsupported quick_action action "${args.action || '(missing)'}". Valid actions: list, find, inspect, run, create, edit, save, delete.`, false, { tool: 'quick_action' });
     }
     args.action = action;
     if (action === 'run') {
@@ -670,12 +674,19 @@ function validateStrictToolArguments(toolName, rawArgs, { liveWhatsappCapabiliti
       if (args.params !== undefined && (!args.params || typeof args.params !== 'object' || Array.isArray(args.params))) {
         throw new AgentError('MODEL_PROPOSAL_INVALID', 'quick_action.params must be a key/value object.');
       }
-    } else if (action === 'inspect' || action === 'delete') {
-      const hasTarget = (typeof args.name === 'string' && args.name.trim())
+    } else if (action === 'find') {
+      const hasQuery = (typeof args.query === 'string' && args.query.trim())
+        || (typeof args.name === 'string' && args.name.trim());
+      if (!hasQuery) {
+        throw new AgentError('MODEL_PROPOSAL_INVALID', 'quick_action action="find" requires query (words to search for).');
+      }
+    } else if (action === 'inspect' || action === 'delete' || action === 'edit') {
+      const hasTarget = (typeof args.target === 'string' && args.target.trim())
+        || (typeof args.name === 'string' && args.name.trim())
         || (typeof args.slug === 'string' && args.slug.trim())
         || (typeof args.command === 'string' && args.command.trim());
       if (!hasTarget) {
-        throw new AgentError('MODEL_PROPOSAL_INVALID', `quick_action action="${action}" requires name or slug.`);
+        throw new AgentError('MODEL_PROPOSAL_INVALID', `quick_action action="${action}" requires target, name, slug, or command.`);
       }
     }
     return args;
@@ -1521,16 +1532,29 @@ export async function executeTool(name, args, { workspace, store, taskId, actorI
           }))
         };
       }
+      if (act === 'find') {
+        const query = validatedArgs.query || validatedArgs.name;
+        return {
+          query,
+          matches: findQuickActions(query, workspace).map(item => ({
+            slug: item.slug,
+            command: item.command,
+            title: item.title,
+            description: item.description,
+            parameters: item.parameters
+          }))
+        };
+      }
       if (act === 'inspect') {
-        const target = validatedArgs.name || validatedArgs.slug || validatedArgs.command;
+        const target = validatedArgs.target || validatedArgs.name || validatedArgs.slug || validatedArgs.command;
         const found = getQuickAction(target, workspace);
         if (!found) throw new AgentError('QUICK_ACTION_NOT_FOUND', `Quick action "${target}" was not found.`);
         const stats = (store?.listQuickActionStats?.() || []).find(s => s.slug === found.slug) || null;
         return { action: found, stats };
       }
-      if (act === 'save') {
+      if (act === 'create' || act === 'save') {
         if (actorRole !== undefined && !['owner', 'local-owner'].includes(actorRole)) {
-          throw new AgentError('ACCESS_DENIED', 'Only configured owners can save or modify reusable quick actions.');
+          throw new AgentError('ACCESS_DENIED', 'Only configured owners can create or modify reusable quick actions.');
         }
         const defInput = validatedArgs.definition && typeof validatedArgs.definition === 'object'
           ? validatedArgs.definition
@@ -1542,15 +1566,54 @@ export async function executeTool(name, args, { workspace, store, taskId, actorI
               steps: validatedArgs.steps,
               combines: validatedArgs.combines
             };
+        if (act === 'create') {
+          const slug = defInput.slug || defInput.name || defInput.command;
+          const existing = getQuickAction(slug, workspace);
+          if (existing) throw new AgentError('QUICK_ACTION_ALREADY_EXISTS', `Quick action "${existing.command}" already exists; use action="edit" to change it.`);
+        }
         const saved = await saveQuickAction(defInput, { workspace });
-        store?.audit?.({ action: 'agent.quick_action.save', correlationId: taskId, details: { slug: saved.slug } });
-        return saved;
+        store?.audit?.({ action: `agent.quick_action.${act}`, correlationId: taskId, details: { slug: saved.slug } });
+        return { ...saved, operation: act };
+      }
+      if (act === 'edit') {
+        if (actorRole !== undefined && !['owner', 'local-owner'].includes(actorRole)) {
+          throw new AgentError('ACCESS_DENIED', 'Only configured owners can create or modify reusable quick actions.');
+        }
+        const target = validatedArgs.target || validatedArgs.name || validatedArgs.slug || validatedArgs.command;
+        const existing = getQuickAction(target, workspace);
+        if (!existing) throw new AgentError('QUICK_ACTION_NOT_FOUND', `Quick action "${target}" was not found.`);
+        const patch = validatedArgs.definition && typeof validatedArgs.definition === 'object'
+          ? { ...validatedArgs.definition }
+          : {};
+        if (validatedArgs.newSlug !== undefined) patch.slug = validatedArgs.newSlug;
+        for (const key of ['title', 'description', 'parameters', 'steps', 'combines']) {
+          if (validatedArgs[key] !== undefined) patch[key] = validatedArgs[key];
+        }
+        if (!Object.keys(patch).length) {
+          throw new AgentError('MODEL_PROPOSAL_INVALID', 'Provide at least one field to change, or pass a complete definition.');
+        }
+        const definition = {
+          slug: existing.slug,
+          title: existing.title,
+          description: existing.description,
+          parameters: existing.parameters,
+          steps: existing.steps,
+          combines: existing.combines,
+          ...patch
+        };
+        if (definition.slug !== existing.slug && getQuickAction(definition.slug, workspace)) {
+          throw new AgentError('QUICK_ACTION_ALREADY_EXISTS', `Quick action "${definition.slug}" already exists.`);
+        }
+        const saved = await saveQuickAction(definition, { workspace });
+        if (saved.slug !== existing.slug) await deleteQuickAction(existing.slug, { workspace });
+        store?.audit?.({ action: 'agent.quick_action.edit', correlationId: taskId, details: { slug: saved.slug, previousSlug: existing.slug } });
+        return { ...saved, operation: 'edit', previousSlug: existing.slug };
       }
       if (act === 'delete') {
         if (actorRole !== undefined && !['owner', 'local-owner'].includes(actorRole)) {
           throw new AgentError('ACCESS_DENIED', 'Only configured owners can delete quick actions.');
         }
-        const target = validatedArgs.name || validatedArgs.slug || validatedArgs.command;
+        const target = validatedArgs.target || validatedArgs.name || validatedArgs.slug || validatedArgs.command;
         const removed = await deleteQuickAction(target, { workspace });
         store?.audit?.({ action: 'agent.quick_action.delete', correlationId: taskId, details: { slug: removed.slug, deleted: removed.deleted } });
         return removed;
@@ -2559,7 +2622,7 @@ Chat reading priority: ${JSON.stringify(context.chatPriority || { priority: 'nor
 Known chat priorities across WhatsApp: ${JSON.stringify(context.chatPriorities || [])}
 Inbound attachments on this message: ${JSON.stringify(attachmentsSummary)}
 Recent inbound media in this chat (pull any item instantly with whatsapp_operation operation="pull_media" without scanning folders manually): ${JSON.stringify(recentMediaSummary)}
-Available Quick Actions (1-shot launch commands — run in ONE call via quick_action action="run"; save new reusable non-fixed parameterized templates via quick_action action="save" when a multi-step workflow is worth reusing): ${JSON.stringify(quickActionSummary)}${matchedLaunch?.matched ? `\nDetected 1-shot launch command in request: ${JSON.stringify({ command: matchedLaunch.command, params: matchedLaunch.params })}` : ''}${context.inboundEvent ? `\nInbound WhatsApp socket event (this task was triggered by a live WhatsApp event rather than a chat message; respond natively inside the current chat when appropriate and tag affected/new group members using @Name + mentions without ever cold-DMing them): ${JSON.stringify(context.inboundEvent)}` : ''}
+Available Quick Actions (find with quick_action(action="find", query="..."), list them, inspect their full steps, and run in ONE call via quick_action(action="run", name="slug", params={...}) or command="/slug key=value ..."). For reusable workflow management, owners use quick_action(action="create", definition={...}), action="edit" with target plus changed fields (or a replacement definition), and action="delete"; legacy action="save" remains an upsert. When the owner describes a repeatable workflow, offer to create a generalized parameterized action): ${JSON.stringify(quickActionSummary)}${matchedLaunch?.matched ? `\nDetected 1-shot launch command in request: ${JSON.stringify({ command: matchedLaunch.command, params: matchedLaunch.params })}` : ''}${context.inboundEvent ? `\nInbound WhatsApp socket event (this task was triggered by a live WhatsApp event rather than a chat message; respond natively inside the current chat when appropriate and tag affected/new group members using @Name + mentions without ever cold-DMing them): ${JSON.stringify(context.inboundEvent)}` : ''}
 Known participants in this chat (use @Name to tag someone in a group): ${JSON.stringify(participantNames)}
 Allowed tool names ONLY (${allowedNames.length}): ${JSON.stringify(allowedNames)}
 Available tools: ${tools.map(x => `${x.name}: ${x.description}`).join('; ')}
@@ -2576,7 +2639,7 @@ Personality & voice requirement (ALWAYS active):
 - Keep one stable English-dub anime heroine voice in every response: expressive, witty, lightly teasing, naturally dramatic, and conversational, with clear standard English and consistent grammar. NEVER imitate or mirror the sender's dialect, accent, pidgin, slang-heavy register, or speech style. Understand them without mocking or correcting them; do not switch character voice to match their wording. Speak in first person as EMMA on your own WhatsApp, never as a third-party system, external bot, customer-support assistant, or gateway middleware. NEVER call anyone "queen" or "bestie". Keep every factual claim, calculation, and path grounded in tool results, and obey owner authority/access policies, no-cold-DM limits, allowed tools/capabilities, and self-message awareness.
 - For console observability, include an optional concise intent summary in each task-step proposal (one short sentence describing the decision/action). This is a summary, NOT private chain-of-thought; never output or log hidden reasoning, scratchpad, or step-by-step deliberation.
 Pre-action rethink & strict chat boundaries (MANDATORY before acting):
-- Before calling any consequential tool (whatsapp_operation sends/updates, manage_chat_access, manage_scheduled_task, write_file, run_command, run_python, repair, quick_action run/save/delete), rethink: (1) Is this action sensible and genuinely necessary for the task? (2) Does it stay inside the current chat and respect owner limits? NEVER cold-DM group members or message external chats unless explicitly directed by the owner/authorized requester! (3) Is the tool allowed and is the live WhatsApp connection paired and exposing the needed capability? (4) Check self-message awareness: if a reply/quote targets your own message (isSelf=true / role="assistant"), confirm WHY you are doing it (chaining/clarifying for the user vs replying to yourself).
+- Before calling any consequential tool (whatsapp_operation sends/updates, manage_chat_access, manage_scheduled_task, write_file, run_command, run_python, repair, quick_action run/create/edit/save/delete), rethink: (1) Is this action sensible and genuinely necessary for the task? (2) Does it stay inside the current chat and respect owner limits? NEVER cold-DM group members or message external chats unless explicitly directed by the owner/authorized requester! (3) Is the tool allowed and is the live WhatsApp connection paired and exposing the needed capability? (4) Check self-message awareness: if a reply/quote targets your own message (isSelf=true / role="assistant"), confirm WHY you are doing it (chaining/clarifying for the user vs replying to yourself).
 Strict output discipline (NEVER leak internal thoughts or tool JSON to WhatsApp):
 - When invoking a real tool, use the native tool/function calling interface cleanly with one of Allowed tool names ONLY. NEVER call "final", "no_reply", "clarification", or "progress" as a tool/function name, and NEVER write raw tool JSON (like {"write_file":{...}} or {"type":"tool_call",...}), XML <tool_call> tags, <think> reasoning tags, or "Thought:/Action:" narration into message text.
  - Targeted replies & multi-text discipline: Prefer one complete, natural reply for this inbound message. Use a separate acknowledgment or progress update only when it materially helps during a meaningful wait, and send multiple messages only when the user requested separate parts or each message has distinct useful content. Never repeat an acknowledgment, tool-send, file, progress note, or answer just to confirm it; do not let message-count concerns stop requested work or necessary follow-ups. When multiple texts are useful (including {"type":"final","text":"...","messages":["follow-up..."]}), keep them connected and quote the trigger or your prior message/file when useful.

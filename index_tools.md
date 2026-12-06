@@ -104,10 +104,11 @@ Voice delivery affects only the final reply format; it does not remove tools nee
   - `block_contact` / `unblock_contact` — Block or unblock a contact JID.
 
 ### 7. Quick Actions & Self-Learning 1-Shot Launch Codes (`quick_action`)
-- **`quick_action`** — Execute, inspect, or save reusable, parameterized 1-shot launch commands (`quick-actions/*.md`, indexed in `quick-actions/index.md`) that combine `skills/`, `sockets/`, `whatsapp_operation`, inbound media, memory, and shell/Python steps into a single tool call.
-  - Arguments: `{ action: "list"|"inspect"|"run"|"save"|"delete" (required), name?: string, slug?: string, command?: string (e.g. "/pull-media target=quoted"), params?: object, title?: string, description?: string, parameters?: [{ name, description?, required?, default? }], steps?: [{ alias?, tool, arguments, optional? }], combines?: { skills?: string[], sockets?: string[], tools?: string[] }, definition?: object }`
+- **`quick_action`** — Find, list, inspect, run, create, edit, or delete reusable parameterized slash commands (`quick-actions/*.md`, indexed in `quick-actions/index.md`) that combine `skills/`, `sockets/`, `whatsapp_operation`, inbound media, memory, and shell/Python steps.
+  - Arguments: `{ action: "list"|"find"|"inspect"|"run"|"create"|"edit"|"save"|"delete" (required), query?: string, target?: slug, name?: string, slug?: string, newSlug?: string, command?: string (e.g. "/pull-media target=quoted"), params?: object, title?: string, description?: string, parameters?: [{ name, description?, required?, default? }], steps?: [{ alias?, tool, arguments, optional? }], combines?: { skills?: string[], sockets?: string[], tools?: string[] }, definition?: object }`
   - Rules:
-    - `save` and `delete` are **owner-only** (`owner` / `local-owner`) and automatically regenerate `quick-actions/index.md`.
+    - `find` searches names, descriptions, parameters, and steps; `inspect` returns the full definition; run with `name` + `params` or a `/command key=value ...` launch string.
+    - `create` rejects an existing command, `edit` merges changed fields (or accepts a replacement `definition`), and legacy `save` remains an upsert. `create`, `edit`, `save`, and `delete` are **owner-only** (`owner` / `local-owner`) and automatically regenerate `quick-actions/index.md`.
     - Saved quick actions must **never hardcode** secrets, fixed WhatsApp JIDs, or fixed `media/inbound/` file paths—use `{{param}}`, `{{param|default}}`, runtime tokens (`{{chatId}}`, `{{quotedMessageId}}`), and `{{steps.alias.field}}` step chaining (plus `QA_*` / `EMMA_QA_PARAMS_JSON` inside `run_command`/`run_python`).
 
 #### Verified Allowlisted Safe Baileys (`plogme@2.2.20`) Socket Methods

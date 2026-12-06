@@ -310,6 +310,26 @@ export function getQuickAction(nameOrCommand, workspace = null) {
   return listQuickActions(workspace).find(item => item.slug === slug) || null;
 }
 
+export function findQuickActions(query, workspace = null) {
+  const terms = String(query || '').trim().toLowerCase().split(/\s+/).filter(Boolean);
+  const actions = listQuickActions(workspace);
+  if (!terms.length) return actions;
+  return actions.filter(action => {
+    const searchable = [
+      action.slug,
+      action.command,
+      action.title,
+      action.description,
+      ...action.parameters.flatMap(param => [param.name, param.description]),
+      ...collectStrings(action.steps),
+      ...action.combines.tools,
+      ...action.combines.skills,
+      ...action.combines.sockets
+    ].join(' ').toLowerCase();
+    return terms.every(term => searchable.includes(term));
+  });
+}
+
 export async function syncQuickActionsIndex(dirPath) {
   await mkdir(dirPath, { recursive: true, mode: 0o700 });
   const entries = (await readdir(dirPath, { withFileTypes: true }).catch(() => []))

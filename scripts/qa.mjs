@@ -3,6 +3,7 @@ import { join, resolve } from 'node:path';
 import { Store } from '../apps/server/lib/store.mjs';
 import { executeTool } from '../apps/agent/engine.mjs';
 import {
+  findQuickActions,
   getQuickAction,
   listQuickActions,
   parseBotLaunchCommand,
@@ -68,7 +69,25 @@ async function main() {
       }, null, 2));
       return;
     }
-    console.log('Usage: pnpm run qa -- [list | inspect <slug> | /command [key=val ...]] [--dry-run] [--chat <jid>]');
+    console.log('Usage: pnpm run qa -- [list | find <words> | inspect <slug> | /command [key=val ...]] [--dry-run] [--chat <jid>]');
+    return;
+  }
+
+  if (first === 'find') {
+    const query = rest.join(' ').trim();
+    if (!query) throw new Error('Provide one or more search words.');
+    const matches = findQuickActions(query, workspace);
+    console.log(JSON.stringify({
+      query,
+      count: matches.length,
+      actions: matches.map(a => ({
+        command: a.command,
+        slug: a.slug,
+        title: a.title,
+        description: a.description,
+        parameters: a.parameters
+      }))
+    }, null, 2));
     return;
   }
 
