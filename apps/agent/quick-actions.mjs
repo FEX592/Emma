@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { mkdir, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { join, resolve, sep } from 'node:path';
@@ -23,6 +23,21 @@ const HARDCODED_JID_RE = /\b\d{6,}(?:-\d+)?@(?:s\.whatsapp\.net|c\.us|g\.us|lid|
 const HARDCODED_INBOUND_MEDIA_PATH_RE = /(?:^|[\s"'=/])media\/inbound\/\d{10,}-[a-f0-9]{6,}-[^\s"']+/i;
 const SECRET_RE = /\b(?:password|passwd|api[_ -]?key|access[_ -]?token|refresh[_ -]?token|secret|private[_ -]?key|bearer\s+[a-z0-9._-]{12,}|nvapi-[a-z0-9_-]{12,}|sk-[a-z0-9_-]{12,})\b/i;
 const UNSAFE_SHELL_VALUE_RE = /[\r\n\0;|&$`<>]/;
+const QUICK_ACTION_LOCKS = new Map();
+
+async function withQuickActionLock(lockKey, operation) {
+  const previous = QUICK_ACTION_LOCKS.get(lockKey) || Promise.resolve();
+  let release;
+  const current = new Promise(resolve => { release = resolve; });
+  QUICK_ACTION_LOCKS.set(lockKey, current);
+  await previous;
+  try {
+    return await operation();
+  } finally {
+    release();
+    if (QUICK_ACTION_LOCKS.get(lockKey) === current) QUICK_ACTION_LOCKS.delete(lockKey);
+  }
+}
 
 export class QuickActionError extends Error {
   constructor(code, message, details = {}) {
@@ -281,8 +296,9 @@ export function resolveWritableQuickActionsDir(workspace = null) {
     : join(resolvedWs, 'quick-actions');
 }
 
-export function listQuickActions(workspace = null) {
+export function inspectQuickActions(workspace = null) {
   const bySlug = new Map();
+  const errors = [];
   for (const { dir, source } of quickActionDirs(workspace)) {
     let entries = [];
     try {
@@ -299,10 +315,31 @@ export function listQuickActions(workspace = null) {
         const text = readFileSync(fullPath, 'utf8');
         const parsed = parseQuickActionMarkdown(text, { filePath: fullPath, source });
         if (parsed) bySlug.set(parsed.slug, parsed);
-      } catch {}
+        else errors.push({ code: 'QUICK_ACTION_PARSE_FAILED', message: `Missing quick-action JSON block in ${fullPath}.`, filePath: fullPath, source });
+      } catch (error) {
+        errors.push({
+          code: error?.code || 'QUICK_ACTION_DISCOVERY_FAILED',
+          message: error?.message || 'Quick action could not be loaded.',
+          filePath: fullPath,
+          source
+        });
+      }
     }
   }
-  return [...bySlug.values()].sort((a, b) => a.slug.localeCompare(b.slug));
+  return { actions: [...bySlug.values()].sort((a, b) => a.slug.localeCompare(b.slug)), errors };
+}
+
+export function listQuickActions(workspace = null, { strict = true } = {}) {
+  const result = inspectQuickActions(workspace);
+  if (strict && result.errors.length) {
+    const first = result.errors[0];
+    throw new QuickActionError(
+      'QUICK_ACTION_DISCOVERY_FAILED',
+      `Could not load ${result.errors.length} quick action definition${result.errors.length === 1 ? '' : 's'}: ${first.message}`,
+      { errors: result.errors }
+    );
+  }
+  return result.actions;
 }
 
 export function getQuickAction(nameOrCommand, workspace = null) {
@@ -330,19 +367,27 @@ export function findQuickActions(query, workspace = null) {
   });
 }
 
-export async function syncQuickActionsIndex(dirPath) {
-  await mkdir(dirPath, { recursive: true, mode: 0o700 });
-  const entries = (await readdir(dirPath, { withFileTypes: true }).catch(() => []))
-    .filter(e => e.isFile() && e.name.toLowerCase().endsWith('.md') && !['index.md', 'readme.md'].includes(e.name.toLowerCase()))
-    .sort((a, b) => a.name.localeCompare(b.name));
-  const actions = [];
-  for (const entry of entries) {
-    const full = join(dirPath, entry.name);
-    try {
-      const parsed = parseQuickActionMarkdown(await readFile(full, 'utf8'), { filePath: full });
-      if (parsed) actions.push({ fileName: entry.name, ...parsed });
-    } catch {}
-  }
+export async function syncQuickActionsIndex(dirPath, { lock = true } = {}) {
+  const rebuild = async () => {
+    await mkdir(dirPath, { recursive: true, mode: 0o700 });
+    const entries = (await readdir(dirPath, { withFileTypes: true }).catch(() => []))
+      .filter(e => e.isFile() && e.name.toLowerCase().endsWith('.md') && !['index.md', 'readme.md'].includes(e.name.toLowerCase()))
+      .sort((a, b) => a.name.localeCompare(b.name));
+    const actions = [];
+    const errors = [];
+    for (const entry of entries) {
+      const full = join(dirPath, entry.name);
+      try {
+        const parsed = parseQuickActionMarkdown(await readFile(full, 'utf8'), { filePath: full });
+        if (parsed) actions.push({ fileName: entry.name, ...parsed });
+        else errors.push({ code: 'QUICK_ACTION_PARSE_FAILED', message: `Missing quick-action JSON block in ${full}.`, filePath: full });
+      } catch (error) {
+        errors.push({ code: error?.code || 'QUICK_ACTION_PARSE_FAILED', message: error?.message || 'Invalid quick-action definition.', filePath: full });
+      }
+    }
+    if (errors.length) {
+      throw new QuickActionError('QUICK_ACTION_INDEX_FAILED', `Cannot rebuild quick-action index: ${errors[0].message}`, { errors });
+    }
 
   const rows = actions.length
     ? actions.map(action => {
@@ -375,44 +420,44 @@ ${rows}
 3. Run any quick action in one shot via \`quick_action(action="run", name="...", params={...})\` or \`quick_action(action="run", command="/slug key=val ...")\`, or directly from CLI with \`pnpm run qa -- /slug ...\`.
 `;
 
-  const indexPath = join(dirPath, 'index.md');
-  const tmp = `${indexPath}.tmp-${process.pid}-${randomUUID()}`;
-  await writeFile(tmp, content, { encoding: 'utf8', mode: 0o600 });
-  await rename(tmp, indexPath);
-  return indexPath;
+    const indexPath = join(dirPath, 'index.md');
+    const tmp = `${indexPath}.tmp-${process.pid}-${randomUUID()}`;
+    await writeFile(tmp, content, { encoding: 'utf8', mode: 0o600 });
+    await rename(tmp, indexPath);
+    return indexPath;
+  };
+  return lock ? withQuickActionLock(resolve(dirPath), rebuild) : rebuild();
 }
 
-export async function saveQuickAction(rawDefinition, { workspace = null } = {}) {
+export async function saveQuickAction(rawDefinition, { workspace = null, overwrite = true } = {}) {
   const def = validateQuickActionDefinition(rawDefinition);
   const targetDir = resolveWritableQuickActionsDir(workspace);
-  await mkdir(targetDir, { recursive: true, mode: 0o700 });
-  const filePath = join(targetDir, `${def.slug}.md`);
-  const markdown = renderQuickActionMarkdown(def);
-  const tmp = `${filePath}.tmp-${process.pid}-${randomUUID()}`;
-  await writeFile(tmp, markdown, { encoding: 'utf8', mode: 0o600 });
-  await rename(tmp, filePath);
-  const indexPath = await syncQuickActionsIndex(targetDir);
-  return {
-    saved: true,
-    slug: def.slug,
-    command: def.command,
-    filePath,
-    indexPath,
-    definition: def
-  };
+  return withQuickActionLock(resolve(targetDir), async () => {
+    await mkdir(targetDir, { recursive: true, mode: 0o700 });
+    const filePath = join(targetDir, `${def.slug}.md`);
+    if (!overwrite && await stat(filePath).then(info => info.isFile()).catch(() => false)) {
+      throw new QuickActionError('QUICK_ACTION_ALREADY_EXISTS', `Quick action "/${def.slug}" already exists; use action="edit" to change it.`);
+    }
+    const markdown = renderQuickActionMarkdown(def);
+    const tmp = `${filePath}.tmp-${process.pid}-${randomUUID()}`;
+    await writeFile(tmp, markdown, { encoding: 'utf8', mode: 0o600 });
+    await rename(tmp, filePath);
+    const indexPath = await syncQuickActionsIndex(targetDir, { lock: false });
+    return { saved: true, slug: def.slug, command: def.command, filePath, indexPath, definition: def };
+  });
 }
 
 export async function deleteQuickAction(nameOrCommand, { workspace = null } = {}) {
   const slug = normalizeQuickActionSlug(nameOrCommand);
   const targetDir = resolveWritableQuickActionsDir(workspace);
-  const filePath = join(targetDir, `${slug}.md`);
-  const exists = await stat(filePath).then(s => s.isFile()).catch(() => false);
-  if (!exists) {
-    return { deleted: false, slug };
-  }
-  await rm(filePath, { force: true });
-  const indexPath = await syncQuickActionsIndex(targetDir);
-  return { deleted: true, slug, indexPath };
+  return withQuickActionLock(resolve(targetDir), async () => {
+    const filePath = join(targetDir, `${slug}.md`);
+    const exists = await stat(filePath).then(s => s.isFile()).catch(() => false);
+    if (!exists) return { deleted: false, slug };
+    await rm(filePath, { force: true });
+    const indexPath = await syncQuickActionsIndex(targetDir, { lock: false });
+    return { deleted: true, slug, indexPath };
+  });
 }
 
 function tokenizeCommandLine(input) {
@@ -627,7 +672,12 @@ export async function runQuickAction({
   workspace = null,
   runtimeContext = {},
   executeStep,
-  store = null
+  store = null,
+  runId = null,
+  idempotencyKey = null,
+  actorId = null,
+  conversationId = null,
+  taskId = null
 } = {}) {
   if (typeof executeStep !== 'function') {
     throw new QuickActionError('QUICK_ACTION_RUNNER_INVALID', 'An executeStep handler is required to run a quick action.');
@@ -651,6 +701,16 @@ export async function runQuickAction({
 
   const resolvedParams = resolveQuickActionParams(definition, mergedParams, runtimeContext);
   const startedAt = Date.now();
+  const executionId = runId || randomUUID();
+  let executionKey = `${idempotencyKey || taskId || executionId}:${definition.slug}:${createHash('sha256').update(JSON.stringify(resolvedParams)).digest('hex').slice(0, 16)}`;
+  let claim = store?.beginQuickActionRun?.({ runId: executionId, idempotencyKey: executionKey, slug: definition.slug, actorId, conversationId, taskId });
+  if (claim && !claim.claimed && claim.status !== 'running') {
+    executionKey = `${executionKey}:${executionId}`;
+    claim = store?.beginQuickActionRun?.({ runId: executionId, idempotencyKey: executionKey, slug: definition.slug, actorId, conversationId, taskId });
+  }
+  if (claim && !claim.claimed) {
+    throw new QuickActionError('QUICK_ACTION_ALREADY_RUNNING', `Quick action "${definition.command}" is already running for this request.`, { runId: claim.runId });
+  }
   const stepResults = {};
   const stepsLog = [];
   let lastResult = null;
@@ -687,9 +747,12 @@ export async function runQuickAction({
       }
     }
     const durationMs = Date.now() - startedAt;
+    store?.finishQuickActionRun?.({ runId: executionId, status: 'succeeded', durationMs });
     const stats = store?.recordQuickActionRun?.({ slug: definition.slug, success: true, durationMs }) || null;
     return {
       ok: true,
+      runId: executionId,
+      status: 'succeeded',
       slug: definition.slug,
       command: definition.command,
       durationMs,
@@ -707,6 +770,7 @@ export async function runQuickAction({
       durationMs,
       errorCode: error?.code || 'QUICK_ACTION_FAILED'
     });
+    store?.finishQuickActionRun?.({ runId: executionId, status: 'failed', durationMs, errorCode: error?.code || 'QUICK_ACTION_FAILED' });
     throw error;
   }
 }

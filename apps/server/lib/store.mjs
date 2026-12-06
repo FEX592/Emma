@@ -250,6 +250,20 @@ export class Store {
         last_error_code TEXT,
         updated_at TEXT NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS quick_action_runs (
+        run_id TEXT PRIMARY KEY,
+        idempotency_key TEXT NOT NULL UNIQUE,
+        slug TEXT NOT NULL,
+        status TEXT NOT NULL,
+        actor_id TEXT,
+        conversation_id TEXT,
+        task_id TEXT,
+        started_at TEXT NOT NULL,
+        finished_at TEXT,
+        duration_ms INTEGER,
+        error_code TEXT
+      );
+      CREATE INDEX IF NOT EXISTS quick_action_runs_status_started ON quick_action_runs(status, started_at);
       CREATE TABLE IF NOT EXISTS whatsapp_events (
         id TEXT PRIMARY KEY,
         event_type TEXT NOT NULL,
@@ -1010,6 +1024,44 @@ export class Store {
       ...row,
       avgDurationMs: row.runCount > 0 ? Math.round(row.totalDurationMs / row.runCount) : 0
     }));
+  }
+
+  beginQuickActionRun({ runId, idempotencyKey, slug, actorId = null, conversationId = null, taskId = null } = {}) {
+    if (!runId || !idempotencyKey || !slug) return null;
+    const now = new Date().toISOString();
+    try {
+      this.db.prepare(`
+        INSERT INTO quick_action_runs(run_id, idempotency_key, slug, status, actor_id, conversation_id, task_id, started_at)
+        VALUES(?, ?, ?, 'running', ?, ?, ?, ?)
+      `).run(String(runId), String(idempotencyKey).slice(0, 240), String(slug).slice(0, 80), actorId, conversationId, taskId, now);
+      return { claimed: true, runId: String(runId), status: 'running' };
+    } catch (error) {
+      if (!String(error?.message || '').includes('UNIQUE')) throw error;
+      const existing = this.db.prepare('SELECT run_id AS runId, status FROM quick_action_runs WHERE idempotency_key=?').get(String(idempotencyKey).slice(0, 240));
+      return { claimed: false, runId: existing?.runId || null, status: existing?.status || 'running' };
+    }
+  }
+
+  finishQuickActionRun({ runId, status, durationMs = 0, errorCode = null } = {}) {
+    if (!runId || !['succeeded', 'failed'].includes(status)) return null;
+    this.db.prepare(`
+      UPDATE quick_action_runs
+      SET status=?, finished_at=?, duration_ms=?, error_code=?
+      WHERE run_id=? AND status='running'
+    `).run(status, new Date().toISOString(), Math.max(0, Math.round(Number(durationMs) || 0)), errorCode ? String(errorCode).slice(0, 80) : null, String(runId));
+    return this.db.prepare(`
+      SELECT run_id AS runId, idempotency_key AS idempotencyKey, slug, status, actor_id AS actorId,
+             conversation_id AS conversationId, task_id AS taskId, started_at AS startedAt,
+             finished_at AS finishedAt, duration_ms AS durationMs, error_code AS errorCode
+      FROM quick_action_runs WHERE run_id=?
+    `).get(String(runId)) || null;
+  }
+
+  listQuickActionRuns({ slug = null, limit = 20 } = {}) {
+    const cap = Math.max(1, Math.min(100, Number(limit) || 20));
+    return slug
+      ? this.db.prepare(`SELECT run_id AS runId, slug, status, actor_id AS actorId, conversation_id AS conversationId, task_id AS taskId, started_at AS startedAt, finished_at AS finishedAt, duration_ms AS durationMs, error_code AS errorCode FROM quick_action_runs WHERE slug=? ORDER BY started_at DESC LIMIT ?`).all(String(slug), cap)
+      : this.db.prepare(`SELECT run_id AS runId, slug, status, actor_id AS actorId, conversation_id AS conversationId, task_id AS taskId, started_at AS startedAt, finished_at AS finishedAt, duration_ms AS durationMs, error_code AS errorCode FROM quick_action_runs ORDER BY started_at DESC LIMIT ?`).all(cap);
   }
 
   recordWhatsAppEvent({

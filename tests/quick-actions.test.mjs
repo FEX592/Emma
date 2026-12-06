@@ -12,6 +12,7 @@ import {
   deleteQuickAction,
   findQuickActions,
   getQuickAction,
+  inspectQuickActions,
   listQuickActions,
   parseBotLaunchCommand,
   parseQuickActionMarkdown,
@@ -424,6 +425,18 @@ test('quick_action create/find/edit/delete management keeps slash commands runna
   assert.equal(getQuickAction('/project-report', dir).steps[0].alias, 'collect');
   assert.equal(getQuickAction('/daily-report', dir), null);
 
+  const stringifiedEdit = JSON.stringify({
+    ...getQuickAction('/project-report', dir),
+    description: 'Collect project updates from a stringified complete definition.'
+  });
+  const stringifiedResult = await executeTool('quick_action', {
+    action: 'edit',
+    target: '/project-report',
+    definition: stringifiedEdit
+  }, ctx);
+  assert.equal(stringifiedResult.operation, 'edit');
+  assert.match(getQuickAction('/project-report', dir).description, /stringified complete definition/);
+
   const ran = await executeTool('quick_action', {
     action: 'run',
     command: '/project-report topic=release'
@@ -652,4 +665,46 @@ test('CLI helper scripts/qa.mjs lists and dry-runs 1-shot quick actions cleanly'
   assert.equal(parsedDry.steps[0].arguments.messageId, 'quoted');
   assert.equal(parsedDry.steps[1].arguments.query, 'Engineering');
   assert.equal(parsedDry.steps[2].arguments.caption, 'Check this');
+});
+
+test('quick-action discovery reports malformed files and concurrent runs have one owner with terminal status', async t => {
+  const { dir, store } = await makeTempEnv(t);
+  const workspace = join(dir, 'isolated');
+  await mkdir(join(workspace, 'quick-actions'), { recursive: true });
+  await writeFile(join(workspace, 'quick-actions', 'broken.md'), '# Broken action\nThis is not a recipe.\n');
+
+  const inspected = inspectQuickActions(workspace);
+  assert.equal(inspected.actions.some(action => action.slug === 'broken'), false);
+  assert.equal(inspected.errors.length, 1);
+  assert.equal(inspected.errors[0].code, 'QUICK_ACTION_PARSE_FAILED');
+  assert.throws(() => listQuickActions(workspace), { code: 'QUICK_ACTION_DISCOVERY_FAILED' });
+
+  await rm(join(workspace, 'quick-actions', 'broken.md'));
+  await saveQuickAction({
+    slug: 'slow-check',
+    description: 'Run one slow check with an explicit lifecycle.',
+    steps: [{ alias: 'check', tool: 'run_python', arguments: { code: 'print("ok")' } }]
+  }, { workspace });
+
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  const executeStep = async () => {
+    await gate;
+    return { ok: true };
+  };
+  const first = runQuickAction({
+    nameOrCommand: 'slow-check', workspace, store, taskId: 'duplicate-task',
+    actorId: 'whatsapp:15550001111', conversationId: '15550001111@s.whatsapp.net', executeStep
+  });
+  await new Promise(resolve => setTimeout(resolve, 5));
+  const second = runQuickAction({
+    nameOrCommand: 'slow-check', workspace, store, taskId: 'duplicate-task',
+    actorId: 'whatsapp:15550001111', conversationId: '15550001111@s.whatsapp.net', executeStep
+  });
+  await assert.rejects(second, { code: 'QUICK_ACTION_ALREADY_RUNNING' });
+  release();
+  const result = await first;
+  assert.equal(result.status, 'succeeded');
+  assert.equal(store.listQuickActionRuns({ slug: 'slow-check' })[0].status, 'succeeded');
+  assert.equal(store.listQuickActionRuns({ slug: 'slow-check' })[0].actorId, 'whatsapp:15550001111');
 });

@@ -348,6 +348,10 @@ function normalizeToolArguments(toolName, rawArgs, sourceAlias = '') {
       const parsed = tryParseJsonObject(args.params);
       if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) args.params = parsed;
     }
+    if (typeof args.definition === 'string') {
+      const parsed = tryParseJsonObject(args.definition);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) args.definition = parsed;
+    }
   } else if (toolName === 'manage_system_update') {
     const alias = sourceAlias.toLowerCase();
     if (args.action === undefined) {
@@ -1514,7 +1518,8 @@ export async function executeTool(name, args, { workspace, store, taskId, actorI
     && typeof gateway?.capabilities === 'function'
     && gateway?.state?.()?.state === 'paired'
   ) ? new Set(gateway.capabilities()) : null;
-  const validatedArgs = validateStrictToolArguments(name, args, { liveWhatsappCapabilities, fromExecute: true });
+  const normalizedArgs = normalizeToolArguments(name, args);
+  const validatedArgs = validateStrictToolArguments(name, normalizedArgs, { liveWhatsappCapabilities, fromExecute: true });
   if (name === 'quick_action') {
     const act = validatedArgs.action;
     try {
@@ -1571,7 +1576,7 @@ export async function executeTool(name, args, { workspace, store, taskId, actorI
           const existing = getQuickAction(slug, workspace);
           if (existing) throw new AgentError('QUICK_ACTION_ALREADY_EXISTS', `Quick action "${existing.command}" already exists; use action="edit" to change it.`);
         }
-        const saved = await saveQuickAction(defInput, { workspace });
+        const saved = await saveQuickAction(defInput, { workspace, overwrite: act !== 'create' });
         store?.audit?.({ action: `agent.quick_action.${act}`, correlationId: taskId, details: { slug: saved.slug } });
         return { ...saved, operation: act };
       }
@@ -1643,6 +1648,10 @@ export async function executeTool(name, args, { workspace, store, taskId, actorI
           nameOrCommand: nameOrCmd,
           params: validatedArgs.params || {},
           workspace,
+          taskId,
+          actorId,
+          conversationId,
+          idempotencyKey: taskId ? `${taskId}:${nameOrCmd}` : null,
           runtimeContext: {
             chatId: conversationId || '',
             actorId: actorId || '',
