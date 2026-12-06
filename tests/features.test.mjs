@@ -536,15 +536,15 @@ test('strict guard blocks unsupported or internal Baileys socket methods at disc
   const validSafeSocket = validateProposal({ type: 'tool_call', tool: 'whatsapp_operation', arguments: { operation: 'groupCreate', socketArgs: ['My Team', '[]'] } }, 't', 's', undefined, { liveWhatsappCapabilities: liveCapsSet });
   assert.equal(validSafeSocket.arguments.operation, 'groupCreate');
 
-  // Read-only workspace navigation is available to non-owners, but writes remain restricted.
+  // Non-owners have autonomy inside EMMA's workspace, while WhatsApp remains restricted.
   await writeFile(join(dir, 'README.md'), 'inside workspace');
   assert.deepEqual(
     await executeTool('read_file', { path: 'README.md' }, { workspace: dir, store, taskId: 't-role', actorId: 'whatsapp:15559990000', actorRole: 'participant', conversationId: '15559990000@s.whatsapp.net' }),
     { path: 'README.md', content: 'inside workspace' }
   );
-  await assert.rejects(
-    executeTool('write_file', { path: 'README.md', content: 'not allowed' }, { workspace: dir, store, taskId: 't-write-role', actorId: 'whatsapp:15559990000', actorRole: 'participant', conversationId: '15559990000@s.whatsapp.net' }),
-    { code: 'ACCESS_DENIED' }
+  assert.deepEqual(
+    await executeTool('write_file', { path: 'README.md', content: 'updated by EMMA' }, { workspace: dir, store, taskId: 't-write-role', actorId: 'whatsapp:15559990000', actorRole: 'participant', conversationId: '15559990000@s.whatsapp.net' }),
+    { path: 'README.md', bytes: 15, written: true }
   );
   await assert.rejects(
     executeTool('whatsapp_operation', { operation: 'logout' }, { workspace: dir, store, taskId: 't-op', actorId: 'local-owner', actorRole: 'owner', gateway: adapter }),

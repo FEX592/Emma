@@ -222,7 +222,10 @@ const QUICK_ACTION_TOOL = {
     }
   }
 };
-const WORKSPACE_READ_TOOLS = FILE_TOOL_DEFINITIONS.slice(0, 2);
+// Chat access controls govern WhatsApp capabilities, not EMMA's own project
+// workspace. Non-owner tasks can inspect, edit, and run the project they are
+// operating in; direct file paths still stay inside the configured root.
+const WORKSPACE_AGENT_TOOLS = [...FILE_TOOL_DEFINITIONS, ...MEMORY_TOOLS];
 const STANDARD_AGENT_TOOLS = [...FILE_TOOL_DEFINITIONS, ...MEMORY_TOOLS, ...DIAGNOSTIC_TOOLS, WHATSAPP_TOOL, QUICK_ACTION_TOOL];
 const MEMORY_LINK_TOOL = { name: 'manage_memory_links', description: 'Owner-only. Explicitly link/unlink a named person’s actor-scoped memories for the current chat, or list links. Linked people memory is never loaded automatically; search_memory must use the exact label and a specific query. Links are limited to the current conversation.', arguments: { type: 'object', required: ['action'], properties: { action: { type: 'string', enum: ['list', 'link', 'unlink'] }, personActorId: { type: 'string', maxLength: 160, description: 'Exact person actor ID, in whatsapp:<phone> form.' }, label: { type: 'string', maxLength: 80 } } } };
 const SCHEDULE_TOOL = { name: 'manage_scheduled_task', description: 'Owner-only durable scheduling. Create a one-time agent task with runAt as ISO-8601 including Z/UTC offset, or a recurring task with a standard five-field cronExpression and IANA timezone. The task runs through EMMA’s normal agent loop as the owner, with current actor memory, saved chat rules, tools, trace, and result delivery in the selected destination (defaults to this chat). Also list, pause, resume, or cancel schedules. Ask for clarification rather than guessing an ambiguous time or destination.', arguments: { type: 'object', required: ['action'], properties: { action: { type: 'string', enum: ['create', 'list', 'pause', 'resume', 'cancel'] }, id: { type: 'string' }, goal: { type: 'string', maxLength: 4000 }, runAt: { type: 'string', description: 'One-time execution time as ISO-8601 with explicit Z or UTC offset.' }, cronExpression: { type: 'string', description: 'Recurring cadence as a standard five-field cron expression.' }, timezone: { type: 'string', description: 'IANA time zone, e.g. Europe/London or America/New_York; defaults to UTC.' }, destination: { type: 'string', description: 'Optional WhatsApp phone number/JID or local-dashboard. Defaults to this conversation.' } } } };
@@ -236,7 +239,7 @@ export class AgentError extends Error {
 export function toolsFor(role, { nonOwnerTools = 'chat' } = {}) {
   if (role === 'owner' || role === 'local-owner') return TOOL_DEFINITIONS;
   if (nonOwnerTools === 'full') return STANDARD_AGENT_TOOLS;
-  return [...WORKSPACE_READ_TOOLS, ...MEMORY_TOOLS];
+  return WORKSPACE_AGENT_TOOLS;
 }
 
 function safeJson(value) { try { return JSON.stringify(value); } catch { return '{}'; } }
@@ -2535,7 +2538,7 @@ function promptForTask(task, context, tools, workspace = null) {
   const toolGuidance = toolSet.has('whatsapp_operation')
     ? `- FREE WILL WITHIN STRICT SUPPORTED BOUNDARIES: You have full autonomy to freely choose and combine ANY supported tool in Allowed tool names ONLY (${allowedNames.join(', ')}) and ANY supported operation inside whatsapp_operation (${[...STORE_WHATSAPP_OPERATIONS, ...GATEWAY_CONVENIENCE_OPERATIONS].join(', ')}, plus allowlisted safe Baileys socket methods in whatsapp_operation.operation enum / discover). NEVER attempt, guess, or invoke any unsupported tool, unlisted whatsapp_operation, or internal socket method (such as logout, end, requestPairingCode, sendNode, query). Pass WhatsApp operations inside whatsapp_operation.arguments.operation—never as top-level tool names. Use tools iteratively and ground every claim in observed results.`
     : toolSet.has('read_file')
-      ? `- WORKSPACE LOOKUP: You may use list_files and read_file to find and inspect files within the configured agent workspace only, plus the listed memory tools. The workspace capabilities are read-only; memory tools retain their normal functions. Do NOT call write_file, shell, WhatsApp, diagnostic, or access-control tools; if the request requires one, explain the limitation in character or answer helpfully with plain reply text.`
+      ? `- WORKSPACE AUTONOMY: You have full autonomy inside the configured agent workspace. Use list_files, read_file, write_file, run_command, and run_python freely to inspect, create, edit, test, run, and manage the project. Direct file paths must remain inside the configured workspace root; shell and Python run in that workspace with EMMA's existing OS permissions. WhatsApp, diagnostic, access-control, scheduling, update, and cross-person memory-management tools are not enabled for this sender; do not call them. Do not describe the workspace as read-only.`
       : `- IMPORTANT: For this sender/chat, ONLY these tools are enabled: ${allowedNames.join(', ')}. Do NOT call file, shell, WhatsApp, diagnostic, or access-control tools; if the request needs restricted system tools, explain the limitation in character or answer helpfully with plain reply text.`;
   const sentSummary = (context.sentToCurrentChat || []).slice(-6).map(item => (
     typeof item === 'string'
