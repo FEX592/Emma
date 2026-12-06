@@ -168,7 +168,17 @@ const EXTENSION_MIME_TYPES = {
   '.xlsx': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
   '.ppt': 'application/vnd.ms-powerpoint',
   '.pptx': 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
-  '.apk': 'application/vnd.android.package-archive'
+  '.apk': 'application/vnd.android.package-archive',
+  '.epub': 'application/epub+zip',
+  '.rtf': 'application/rtf',
+  '.odt': 'application/vnd.oasis.opendocument.text',
+  '.ods': 'application/vnd.oasis.opendocument.spreadsheet',
+  '.odp': 'application/vnd.oasis.opendocument.presentation',
+  '.yaml': 'text/yaml',
+  '.yml': 'text/yaml',
+  '.toml': 'text/toml',
+  '.sql': 'application/sql',
+  '.log': 'text/plain'
 };
 
 const IMAGE_EXTENSIONS = new Set(['.jpg', '.jpeg', '.png', '.bmp', '.heic']);
@@ -2160,9 +2170,13 @@ export class BaileysAdapter {
     const mediaInfo = extractMediaInfo(unwrapped);
     const mediaObj = unwrapped[mediaMessageKey || mediaInfo?.key || `${mediaKind}Message`];
     if (!mediaObj || typeof mediaObj !== 'object') return null;
-    const mimetype = String(mediaObj.mimetype || (mediaKind === 'image' ? 'image/jpeg' : mediaKind === 'sticker' ? 'image/webp' : mediaKind === 'audio' ? 'audio/ogg' : mediaKind === 'video' ? 'video/mp4' : 'application/octet-stream'));
-    const rawFileName = mediaObj.fileName || `${mediaKind}${extensionForMime(mimetype, '')}`;
+    const rawMime = String(mediaObj.mimetype || '').split(';')[0].trim().toLowerCase();
+    const rawFileName = mediaObj.fileName || `${mediaKind}${extensionForMime(rawMime, '')}`;
     const safeFileName = basename(String(rawFileName)).replace(/[^A-Za-z0-9._-]/g, '_') || `${mediaKind}.bin`;
+    const ext = extname(safeFileName).toLowerCase();
+    const mimetype = (!rawMime || rawMime === 'application/octet-stream') && EXTENSION_MIME_TYPES[ext]
+      ? EXTENSION_MIME_TYPES[ext]
+      : (rawMime || (mediaKind === 'image' ? 'image/jpeg' : mediaKind === 'sticker' ? 'image/webp' : mediaKind === 'audio' ? 'audio/ogg' : mediaKind === 'video' ? 'video/mp4' : 'application/octet-stream'));
     const declaredBytes = Number(mediaObj.fileLength || 0);
     const canonicalMediaKey = `${mediaKind}Message`;
     const downloadMessage = mediaInfo?.key && mediaInfo.key !== canonicalMediaKey
@@ -2502,7 +2516,10 @@ export class BaileysAdapter {
       await this.fetchGroupParticipants(jid);
     }
     const resolved = this.resolveMentions(jid, guarded.text, mentions);
-    const content = resolved.mentions.length ? { text: resolved.wireText, mentions: resolved.mentions } : { text: resolved.wireText };
+    const hasUrl = /https?:\/\/[^\s]+/i.test(resolved.wireText);
+    const content = resolved.mentions.length || hasUrl
+      ? { text: resolved.wireText, ...(resolved.mentions.length ? { mentions: resolved.mentions } : {}), ...(hasUrl ? { richPreview: true } : {}) }
+      : { text: resolved.wireText };
     const options = {};
     if (quotedMessageId) {
       const quotedRecord = this.resolveMessageRecord({ jid, messageId: quotedMessageId, fromMe, participant });

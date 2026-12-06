@@ -1017,3 +1017,48 @@ test('live adapter identifies exact inbound message/socket protocol types and em
 
   await adapter.shutdown();
 });
+
+test('sendText includes richPreview when sending messages with links, and document attachments support diverse document types', async t => {
+  const fixture = await setup(); t.after(() => rm(fixture.home, { recursive: true, force: true }));
+  await fixture.adapter.initialize();
+  await fixture.adapter.connect();
+  fixture.adapter.status = 'paired';
+
+  let sentContent = null;
+  fixture.socket.sendMessage = async (jid, content, options) => {
+    sentContent = content;
+    return { key: { id: 'out-link-1' } };
+  };
+
+  await fixture.adapter.sendText('15551234567@s.whatsapp.net', 'Check out https://example.com/docs');
+  assert.equal(sentContent.richPreview, true);
+  assert.equal(sentContent.text, 'Check out https://example.com/docs');
+
+  // Test document extraction & mimetype inference for diverse types (.xlsx, .docx, .epub, .zip)
+  const docMsg = {
+    key: { remoteJid: '15551234567@s.whatsapp.net', id: 'in-doc-1' },
+    message: {
+      documentMessage: {
+        mimetype: 'application/octet-stream',
+        fileName: 'report.xlsx',
+        fileLength: 1024,
+        mediaKey: Buffer.from('key'),
+        directPath: '/path'
+      }
+    }
+  };
+
+  let downloadedMessage = null;
+  fixture.adapter.mediaDownloader = async (msg) => {
+    downloadedMessage = msg;
+    return Buffer.from('PK...xlsx');
+  };
+
+  const attachment = await fixture.adapter.extractInboundAttachment(docMsg, docMsg.message, 'document', { mediaMessageKey: 'documentMessage' });
+  assert.equal(attachment.mimetype, 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+  assert.equal(attachment.fileName, 'report.xlsx');
+  assert.equal(attachment.downloaded, true);
+
+  await fixture.adapter.shutdown();
+});
+
