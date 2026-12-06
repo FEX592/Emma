@@ -17,6 +17,6 @@ When admitting a version, record:
 - event and message schema tests;
 - outbound-host and account-operation audit;
 - OSV/pnpm audit result;
-- adapter capability allowlist and review date.
+- adapter pairing/connection guard and review date.
 
 Sources: <https://www.npmjs.com/package/plogme>, <https://registry.npmjs.org/plogme/-/plogme-2.2.20.tgz>, <https://baileys.wiki/installation>.

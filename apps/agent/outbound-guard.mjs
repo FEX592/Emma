@@ -135,10 +135,8 @@ export const GATEWAY_CONVENIENCE_OPERATIONS = new Set([
   'unblock_contact'
 ]);
 
-// Curated allowlist of safe, verified plogme@2.2.20 / Baileys socket methods for user-level chat,
-// group, community, newsletter, and privacy actions. Internal transport/auth/lifecycle/payment/stub
-// methods (logout, end, requestPairingCode, sendNode, query, uploadPreKeys, resyncAppState, etc.)
-// are strictly excluded.
+// Curated baseline list of verified plogme@2.2.20 / Baileys socket methods (kept for prompt reference & compatibility).
+// At runtime, EMMA can invoke ANY live callable raw Baileys socket method except pairing/connection lifecycle methods.
 export const SAFE_BAILEYS_SOCKET_METHODS = new Set([
   'sendMessage',
   'readMessages',
@@ -194,6 +192,49 @@ export const SAFE_BAILEYS_SOCKET_METHODS = new Set([
   'newsletterCreate',
   'newsletterSubscribed'
 ]);
+
+// ONLY pairing and connection-lifecycle methods/properties remain blocked from agent/tool invocation.
+export const PAIRING_CONNECTION_BLOCKED_SOCKET_METHODS = new Set([
+  'requestPairingCode',
+  'fetchQRCode',
+  'pairingCode',
+  'requestRegistrationCode',
+  'register',
+  'startFreshPairing',
+  'completePairing',
+  'waitForPairing',
+  'logout',
+  'end',
+  'connect',
+  'reconnect',
+  'disconnect',
+  'shutdown',
+  'ws',
+  'ev',
+  'authState',
+  'auth',
+  'saveCreds',
+  '__proto__',
+  'constructor',
+  'prototype'
+]);
+
+const PAIRING_CONNECTION_BLOCKED_LOWER = new Set(
+  [...PAIRING_CONNECTION_BLOCKED_SOCKET_METHODS].map(name => name.toLowerCase())
+);
+
+export const SOCKET_METHOD_PATH_RE = /^[a-zA-Z_$][a-zA-Z0-9_$]*(?:\.[a-zA-Z_$][a-zA-Z0-9_$]*)*$/;
+
+export function isValidSocketMethodPath(rawName) {
+  const trimmed = typeof rawName === 'string' ? rawName.trim() : '';
+  return Boolean(trimmed && SOCKET_METHOD_PATH_RE.test(trimmed));
+}
+
+export function isPairingConnectionSocketMethodBlocked(rawName) {
+  const trimmed = typeof rawName === 'string' ? rawName.trim() : '';
+  if (!trimmed) return false;
+  return trimmed.split('.').some(segment => PAIRING_CONNECTION_BLOCKED_LOWER.has(segment.toLowerCase()));
+}
 
 export const SUPPORTED_WHATSAPP_OPERATIONS = new Set([
   ...STORE_WHATSAPP_OPERATIONS,
@@ -284,30 +325,53 @@ export function resolveSupportedWhatsAppOperation(rawOp, liveCapabilities = null
   const trimmed = typeof rawOp === 'string' ? rawOp.trim() : '';
   if (!trimmed) return { ok: false, operation: '', reason: 'missing' };
 
+  if (isPairingConnectionSocketMethodBlocked(trimmed)) {
+    return { ok: false, operation: trimmed, reason: 'pairing_connection_restricted' };
+  }
+
   let canonical = '';
-  if (SUPPORTED_WHATSAPP_OPERATIONS.has(trimmed)) {
+  if (STORE_WHATSAPP_OPERATIONS.has(trimmed) || GATEWAY_CONVENIENCE_OPERATIONS.has(trimmed)) {
     canonical = trimmed;
   } else {
     const lower = trimmed.toLowerCase();
-    canonical = SUPPORTED_WHATSAPP_OPERATIONS_LOWER.get(lower)
+    const knownMatch = SUPPORTED_WHATSAPP_OPERATIONS_LOWER.get(lower)
       || WHATSAPP_OPERATION_ALIASES.get(lower)
       || '';
+    if (knownMatch && (STORE_WHATSAPP_OPERATIONS.has(knownMatch) || GATEWAY_CONVENIENCE_OPERATIONS.has(knownMatch))) {
+      canonical = knownMatch;
+    } else if (SAFE_BAILEYS_SOCKET_METHODS.has(trimmed)) {
+      canonical = trimmed;
+    } else if (knownMatch && SAFE_BAILEYS_SOCKET_METHODS.has(knownMatch)) {
+      canonical = knownMatch;
+    }
   }
 
-  if (!canonical || !SUPPORTED_WHATSAPP_OPERATIONS.has(canonical)) {
+  if (canonical && (STORE_WHATSAPP_OPERATIONS.has(canonical) || GATEWAY_CONVENIENCE_OPERATIONS.has(canonical))) {
+    return { ok: true, operation: canonical, reason: null };
+  }
+
+  const candidate = canonical || trimmed;
+  if (!isValidSocketMethodPath(candidate)) {
     return { ok: false, operation: trimmed, reason: 'unsupported' };
   }
-
-  if (
-    liveCapabilities instanceof Set
-    && liveCapabilities.size > 0
-    && SAFE_BAILEYS_SOCKET_METHODS.has(canonical)
-    && !liveCapabilities.has(canonical)
-  ) {
-    return { ok: false, operation: canonical, reason: 'unavailable_on_live_socket' };
+  if (isPairingConnectionSocketMethodBlocked(candidate)) {
+    return { ok: false, operation: candidate, reason: 'pairing_connection_restricted' };
   }
 
-  return { ok: true, operation: canonical, reason: null };
+  if (liveCapabilities instanceof Set && liveCapabilities.size > 0) {
+    if (liveCapabilities.has(candidate)) {
+      return { ok: true, operation: candidate, reason: null };
+    }
+    const candidateLower = candidate.toLowerCase();
+    for (const cap of liveCapabilities) {
+      if (cap.toLowerCase() === candidateLower && !isPairingConnectionSocketMethodBlocked(cap)) {
+        return { ok: true, operation: cap, reason: null };
+      }
+    }
+    return { ok: false, operation: candidate, reason: 'unavailable_on_live_socket' };
+  }
+
+  return { ok: true, operation: candidate, reason: null };
 }
 
 export const PROPOSAL_TYPE_SET = new Set([
@@ -335,12 +399,10 @@ export function isKnownToolOrOperationKey(rawName) {
   if (WHATSAPP_OPERATION_ALIASES.has(lower)) return true;
   if (SUPPORTED_WHATSAPP_OPERATIONS.has(name) || SUPPORTED_WHATSAPP_OPERATIONS_LOWER.has(lower)) return true;
   if (lower === 'shell' || lower === 'whatsapp' || lower === 'wa') return true;
-  const prefixed = name.match(/^whatsapp_operation[.:/]([a-z0-9_]+)$/i);
+  const prefixed = name.match(/^whatsapp_operation[.:/]([a-zA-Z0-9_.$]+)$/i);
   if (prefixed) {
     const sub = prefixed[1];
-    return SUPPORTED_WHATSAPP_OPERATIONS.has(sub)
-      || SUPPORTED_WHATSAPP_OPERATIONS_LOWER.has(sub.toLowerCase())
-      || WHATSAPP_OPERATION_ALIASES.has(sub.toLowerCase());
+    return !isPairingConnectionSocketMethodBlocked(sub) && isValidSocketMethodPath(sub);
   }
   return false;
 }

@@ -8,11 +8,11 @@ EMMA runs a live `plogme@2.2.20` integration with pairing-code flow, reconnect h
 
 The adapter selects `Browsers.android('13')` by default because WhatsApp may withhold view-once media from web-class linked devices. A fresh pairing is required after changing the companion browser profile, and some WhatsApp Business accounts may reject the Android-class profile. Delivered view-once wrappers are unwrapped and passed through the ordinary inbound media path; retained files follow the existing private-media policy and are not automatically deleted. Empty or unavailable stubs are surfaced as unavailable rather than downloaded or silently discarded.
 
-## Strict Capability Guard Policy
+## Raw Socket & Pairing/Connection Policy
 
-- **Only verified operations may run**: Every `whatsapp_operation` call is validated against `SUPPORTED_WHATSAPP_OPERATIONS` (the 3 store operations, 20 gateway convenience operations, and `SAFE_BAILEYS_SOCKET_METHODS` verified in `plogme@2.2.20`) before execution and at the gateway boundary.
-- **Dangerous & internal socket methods are blocked**: Even though `plogme` attaches 700+ internal/auth/payment/experimental functions to the socket object, EMMA strictly blocks `logout`, `end`, `requestPairingCode`, `fetchQRCode`, `sendNode`, `sendRawMessage`, `query`, key/session-management internals, payment/UPI helpers, and non-allowlisted names with `CAPABILITY_UNSUPPORTED` / `WHATSAPP_OPERATION_UNSUPPORTED`.
-- **Never attempt unsupported operations**: If an operation is not in `index_tools.md` or returned by `whatsapp_operation(discover)`, do not try it or guess method names.
+- **Unrestricted raw Baileys socket access**: Every live callable method on the paired `plogme@2.2.20` socket (including transport/MEX/session helpers such as `sendNode`, `query`, `sendRawMessage`, `assertSessions`, `uploadPreKeys`, `resyncAppState`, `signalRepository.*`, etc.) is exposed by `whatsapp_operation(discover)` and callable via `socketArgs`, alongside the 26 store and convenience operations.
+- **Only pairing & connection lifecycle are blocked**: EMMA strictly reserves pairing and connection-lifecycle control (`requestPairingCode`, `fetchQRCode`, `pairingCode`, `requestRegistrationCode`, `register`, `startFreshPairing`, `completePairing`, `waitForPairing`, `logout`, `end`, `connect`, `reconnect`, `disconnect`, `shutdown`, `ws`, `ev`, `authState`, `auth`, `saveCreds`) for the gateway itself and rejects calls to them with `CAPABILITY_UNSUPPORTED` / `WHATSAPP_OPERATION_UNSUPPORTED`.
+- **Inspect live methods first**: Call `whatsapp_operation({ operation: "discover" })` to inspect exact methods available on the paired socket; calling a non-existent method fails with `CAPABILITY_UNSUPPORTED` / `WHATSAPP_OPERATION_UNSUPPORTED`.
 - Automated contract tests may mock adapter dependencies; those mocks do not prove live WhatsApp account behavior. See `docs/live-pairing-review.md` for dependency review details.
 
 Sources: <https://github.com/WhiskeySockets/Baileys/blob/master/README.md>, <https://baileys.wiki/authentication/session-management>.

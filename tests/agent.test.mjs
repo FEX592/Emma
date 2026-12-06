@@ -1176,6 +1176,7 @@ test('AgentRuntime scopes active callable tools in prompts by actor role and kee
   assert.match(seen[0].user, /Allowed tool names ONLY \(19\):/);
   const whatsappTool = seen[0].tools.find(tool => tool.name === 'whatsapp_operation');
   assert.equal(whatsappTool.arguments.properties.socketArgs.items.type, 'string');
+  assert.equal(whatsappTool.arguments.properties.operation.enum, undefined);
 
   assert.match(seen[1].system, /## Active callable tools for this task \(10\)/);
   assert.match(seen[1].user, /Allowed tool names ONLY \(10\):/);

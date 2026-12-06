@@ -462,22 +462,40 @@ test('server delivers immediate task ack, quoted final reply with @mentions, and
   assert.equal(sent[1].options.quotedMessageId, 'IMG-88');
 });
 
-test('strict guard blocks unsupported or internal Baileys socket methods at discovery, proposal, execution, and gateway boundaries', async t => {
-  const dir = await mkdtemp(join(tmpdir(), 'emma-strict-guard-'));
+test('raw Baileys socket access is unrestricted except for pairing and connection-lifecycle methods across discovery, proposal, execution, and gateway boundaries', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'emma-raw-socket-guard-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const store = new Store(join(dir, 'emma.sqlite'));
   await store.open();
   t.after(() => store.close());
 
+  const outboundEvents = [];
+  const wsEmitter = Object.assign(new EventEmitter(), { close: () => { throw new Error('ws.close should never be called'); } });
   const sock = Object.assign(new EventEmitter(), {
     ev: new EventEmitter(),
+    ws: wsEmitter,
+    authState: { creds: { me: { id: '15550000001@s.whatsapp.net' } } },
+    saveCreds: async () => { throw new Error('saveCreds should never be called'); },
     sent: [],
-    logout: async () => { throw new Error('should never be called'); },
-    end: () => { throw new Error('should never be called'); },
+    logout: async () => { throw new Error('logout should never be called'); },
+    end: () => { throw new Error('end should never be called'); },
+    connect: async () => { throw new Error('connect should never be called'); },
+    reconnect: async () => { throw new Error('reconnect should never be called'); },
+    disconnect: async () => { throw new Error('disconnect should never be called'); },
+    shutdown: async () => { throw new Error('shutdown should never be called'); },
     requestPairingCode: async () => '9999-9999',
-    sendNode: async () => { throw new Error('should never be called'); },
-    query: async () => { throw new Error('should never be called'); },
-    C2582: async () => 'junk',
+    fetchQRCode: async () => 'qr-secret',
+    requestRegistrationCode: async () => ({ code: '123456' }),
+    register: async () => ({ ok: false }),
+    sendNode: async node => ({ ack: true, tag: node?.tag || 'none', isBuffer: Buffer.isBuffer(node?.payload) }),
+    query: async (stanza, timeoutMs) => ({ tag: 'result', stanza, timeoutMs: timeoutMs ?? null }),
+    sendRawMessage: async (jid, bytes, useAck) => ({ jid, byteLength: bytes.length, useAck }),
+    assertSessions: async (jids, force) => ({ asserted: jids, force }),
+    uploadPreKeys: async count => ({ uploaded: count ?? 30 }),
+    C2582: async arg => ({ ok: true, arg }),
+    signalRepository: {
+      encryptMessage: async ({ jid, data }) => ({ jid, encryptedBytes: Buffer.isBuffer(data) ? data.length : 0 })
+    },
     sendMessage: async (jid, content) => ({ key: { id: 'SAFE-1', remoteJid: jid }, content }),
     chatModify: async (mod, jid) => ({ ok: true, mod, jid }),
     groupCreate: async (subject, participants) => ({ id: 'newgroup@g.us', subject, participants }),
@@ -486,35 +504,115 @@ test('strict guard blocks unsupported or internal Baileys socket methods at disc
   const adapter = new BaileysAdapter({
     home: dir,
     socketFactory: () => sock,
-    authStateLoader: async () => ({ state: { creds: { registered: true, me: { id: '15550000001@s.whatsapp.net' } } }, saveCreds: async () => {} })
+    onEvent: event => {
+      if (event?.direction === 'outbound') outboundEvents.push(event);
+    },
+    authStateLoader: async () => ({ state: { creds: { registered: true, me: { id: '15550000001@s.whatsapp.net' } }, keys: {} }, saveCreds: async () => {} })
   });
   await adapter.connect();
   adapter.status = 'paired';
 
   const caps = adapter.capabilities();
-  for (const blocked of ['logout', 'end', 'requestPairingCode', 'sendNode', 'query', 'C2582']) {
-    assert.equal(caps.includes(blocked), false, `unsafe method ${blocked} must not be advertised`);
+  const pairingAndLifecycleBlocked = [
+    'logout',
+    'end',
+    'connect',
+    'reconnect',
+    'disconnect',
+    'shutdown',
+    'requestPairingCode',
+    'fetchQRCode',
+    'requestRegistrationCode',
+    'register',
+    'ws',
+    'ev',
+    'authState',
+    'saveCreds'
+  ];
+  for (const blocked of pairingAndLifecycleBlocked) {
+    assert.equal(caps.includes(blocked), false, `pairing/connection item ${blocked} must not be advertised`);
     await assert.rejects(
       adapter.executeOperation({ operation: blocked, socketArgs: [] }),
       { code: 'WHATSAPP_OPERATION_UNSUPPORTED' }
     );
   }
-  for (const allowed of ['sendMessage', 'chatModify', 'groupCreate', 'newsletterMetadata', 'read_chat_history', 'set_reading_priority', 'get_reading_priorities', 'send_text', 'discover']) {
-    assert.equal(caps.includes(allowed), true, `supported method ${allowed} must be advertised`);
+  for (const nestedOrCaseBlocked of ['RequestPairingCode', 'LOGOUT', 'ws.close', 'authState.creds', '__proto__', 'constructor']) {
+    await assert.rejects(
+      adapter.executeOperation({ operation: nestedOrCaseBlocked, socketArgs: [] }),
+      { code: 'WHATSAPP_OPERATION_UNSUPPORTED' }
+    );
   }
 
-  // Free will across verified safe Baileys socket methods works cleanly
+  for (const allowed of [
+    'sendMessage',
+    'chatModify',
+    'groupCreate',
+    'newsletterMetadata',
+    'sendNode',
+    'query',
+    'sendRawMessage',
+    'assertSessions',
+    'uploadPreKeys',
+    'C2582',
+    'signalRepository.encryptMessage',
+    'read_chat_history',
+    'set_reading_priority',
+    'get_reading_priorities',
+    'send_text',
+    'discover'
+  ]) {
+    assert.equal(caps.includes(allowed), true, `raw/convenience method ${allowed} must be advertised`);
+  }
+
+  // Raw Baileys methods (including custom, nested, Buffer, and boolean args) execute end-to-end
   const createdGroup = await adapter.executeOperation({ operation: 'groupCreate', socketArgs: ['My Team', ['15551234567@s.whatsapp.net']] });
   assert.equal(createdGroup.id, 'newgroup@g.us');
 
+  const nodeRes = await adapter.executeOperation({
+    operation: 'sendNode',
+    socketArgs: [JSON.stringify({ tag: 'iq', payload: { type: 'Buffer', data: [1, 2, 3, 4] } })]
+  });
+  assert.deepEqual(nodeRes, { ack: true, tag: 'iq', isBuffer: true });
+  assert.equal(outboundEvents.some(event => event.event === 'outbound.socket_call' && event.socketEvent === 'sendNode'), true);
+
+  const queryRes = await adapter.executeOperation({
+    operation: 'query',
+    socketArgs: [JSON.stringify({ tag: 'iq', attrs: { type: 'get' } }), '5000']
+  });
+  assert.equal(queryRes.tag, 'result');
+  assert.equal(queryRes.timeoutMs, '5000');
+
+  const rawMsgRes = await adapter.executeOperation({
+    operation: 'sendRawMessage',
+    socketArgs: ['15551234567@s.whatsapp.net', JSON.stringify({ type: 'Buffer', data: [9, 8, 7] }), 'true']
+  });
+  assert.deepEqual(rawMsgRes, { jid: '15551234567@s.whatsapp.net', byteLength: 3, useAck: true });
+
+  const signalRes = await adapter.executeOperation({
+    operation: 'signalRepository.encryptMessage',
+    socketArgs: [JSON.stringify({ jid: '15551234567@s.whatsapp.net', data: { type: 'Buffer', data: [65, 66] } })]
+  });
+  assert.deepEqual(signalRes, { jid: '15551234567@s.whatsapp.net', encryptedBytes: 2 });
+
+  const customRes = await adapter.executeOperation({ operation: 'C2582', socketArgs: ['ping'] });
+  assert.deepEqual(customRes, { ok: true, arg: 'ping' });
+
   const liveCapsSet = new Set(caps);
-  // validateProposal rejects invented ops, blocked socket ops, unavailable safe ops, and invalid enums
+  // validateProposal allows raw socket methods while still rejecting invented unavailable ops, pairing/connection ops, and invalid enums
   assert.throws(
     () => validateProposal({ type: 'tool_call', tool: 'whatsapp_operation', arguments: { operation: 'ban_user', jid: '123@s.whatsapp.net' } }, 't', 's', undefined, { liveWhatsappCapabilities: liveCapsSet }),
     error => error.code === 'CAPABILITY_UNSUPPORTED'
   );
   assert.throws(
     () => validateProposal({ type: 'tool_call', tool: 'whatsapp_operation', arguments: { operation: 'logout' } }, 't', 's', undefined, { liveWhatsappCapabilities: liveCapsSet }),
+    error => error.code === 'CAPABILITY_UNSUPPORTED'
+  );
+  assert.throws(
+    () => validateProposal({ type: 'tool_call', tool: 'whatsapp_operation', arguments: { operation: 'requestPairingCode', socketArgs: ['15551234567'] } }, 't', 's', undefined, { liveWhatsappCapabilities: liveCapsSet }),
+    error => error.code === 'CAPABILITY_UNSUPPORTED'
+  );
+  assert.throws(
+    () => validateProposal({ type: 'tool_call', tool: 'whatsapp_operation', arguments: { operation: 'ws.close' } }, 't', 's', undefined, { liveWhatsappCapabilities: liveCapsSet }),
     error => error.code === 'CAPABILITY_UNSUPPORTED'
   );
   assert.throws(
@@ -530,11 +628,14 @@ test('strict guard blocks unsupported or internal Baileys socket methods at disc
     error => error.code === 'CAPABILITY_UNSUPPORTED'
   );
 
-  // Valid operations and aliases normalize strictly
+  // Valid operations, raw socket methods, dotted paths, and aliases normalize strictly
   const validGroupUpdate = validateProposal({ type: 'tool_call', tool: 'whatsapp_operation', arguments: { operation: 'group_update', jid: 'g@g.us', groupAction: 'settings', setting: 'announcement' } }, 't', 's', undefined, { liveWhatsappCapabilities: liveCapsSet });
   assert.equal(validGroupUpdate.arguments.groupAction, 'setting');
-  const validSafeSocket = validateProposal({ type: 'tool_call', tool: 'whatsapp_operation', arguments: { operation: 'groupCreate', socketArgs: ['My Team', '[]'] } }, 't', 's', undefined, { liveWhatsappCapabilities: liveCapsSet });
-  assert.equal(validSafeSocket.arguments.operation, 'groupCreate');
+  const validRawNode = validateProposal({ type: 'tool_call', tool: 'whatsapp_operation', arguments: { operation: 'sendNode', socketArgs: ['{"tag":"iq"}'] } }, 't', 's', undefined, { liveWhatsappCapabilities: liveCapsSet });
+  assert.equal(validRawNode.arguments.operation, 'sendNode');
+  const validPrefixedRaw = validateProposal({ type: 'tool_call', tool: 'whatsapp_operation.signalRepository.encryptMessage', arguments: { socketArgs: ['{"jid":"1@s.whatsapp.net"}'] } }, 't', 's', undefined, { liveWhatsappCapabilities: liveCapsSet });
+  assert.equal(validPrefixedRaw.tool, 'whatsapp_operation');
+  assert.equal(validPrefixedRaw.arguments.operation, 'signalRepository.encryptMessage');
 
   // Non-owners have autonomy inside EMMA's workspace, while WhatsApp remains restricted.
   await writeFile(join(dir, 'README.md'), 'inside workspace');
@@ -550,8 +651,35 @@ test('strict guard blocks unsupported or internal Baileys socket methods at disc
     executeTool('whatsapp_operation', { operation: 'logout' }, { workspace: dir, store, taskId: 't-op', actorId: 'local-owner', actorRole: 'owner', gateway: adapter }),
     { code: 'WHATSAPP_OPERATION_UNSUPPORTED' }
   );
+  await assert.rejects(
+    executeTool('whatsapp_operation', { operation: 'requestPairingCode', socketArgs: ['15551234567'] }, { workspace: dir, store, taskId: 't-pair', actorId: 'local-owner', actorRole: 'owner', gateway: adapter }),
+    { code: 'WHATSAPP_OPERATION_UNSUPPORTED' }
+  );
 
-  // AgentRuntime fails cleanly with CAPABILITY_UNSUPPORTED when model keeps retrying an unsupported WhatsApp op
+  // AgentRuntime allows raw Baileys socket calls end-to-end and fails cleanly when model keeps retrying a pairing/connection blocked op
+  const rawRuntime = new AgentRuntime({
+    store,
+    settings: { provider: 'openai', model: 'gpt-4o-mini' },
+    workspace: dir,
+    gateway: adapter,
+    reviewResponses: false,
+    provider: {
+      complete: (() => {
+        let step = 0;
+        return async () => {
+          step += 1;
+          if (step === 1) {
+            return { type: 'tool_call', tool: 'whatsapp_operation', arguments: { operation: 'sendNode', socketArgs: [JSON.stringify({ tag: 'ping' })] } };
+          }
+          return { type: 'final', text: 'Sent raw node cleanly.' };
+        };
+      })()
+    }
+  });
+  const okRawTask = await rawRuntime.createTask({ goal: 'Send a raw iq node', actorId: 'local-owner', actorRole: 'owner' });
+  await rawRuntime.running.get(okRawTask.id);
+  assert.equal(store.getTask(okRawTask.id).status, 'completed');
+
   const runtime = new AgentRuntime({
     store,
     settings: { provider: 'openai', model: 'gpt-4o-mini' },
@@ -559,10 +687,10 @@ test('strict guard blocks unsupported or internal Baileys socket methods at disc
     gateway: adapter,
     reviewResponses: false,
     provider: {
-      complete: async () => ({ type: 'tool_call', tool: 'whatsapp_operation', arguments: { operation: 'logout' } })
+      complete: async () => ({ type: 'tool_call', tool: 'whatsapp_operation', arguments: { operation: 'requestPairingCode', socketArgs: ['15551234567'] } })
     }
   });
-  const badTask = await runtime.createTask({ goal: 'Try blocked socket method', actorId: 'local-owner', actorRole: 'owner' });
+  const badTask = await runtime.createTask({ goal: 'Try blocked pairing socket method', actorId: 'local-owner', actorRole: 'owner' });
   await assert.rejects(runtime.running.get(badTask.id), { code: 'CAPABILITY_UNSUPPORTED' });
 });
 

@@ -14,6 +14,9 @@ import {
   GATEWAY_CONVENIENCE_OPERATIONS,
   SAFE_BAILEYS_SOCKET_METHODS,
   SUPPORTED_WHATSAPP_OPERATIONS,
+  PAIRING_CONNECTION_BLOCKED_SOCKET_METHODS,
+  isPairingConnectionSocketMethodBlocked,
+  isValidSocketMethodPath,
   resolveSupportedWhatsAppOperation,
   PROPOSAL_TYPE_SET,
   normalizeToolKeyName,
@@ -166,7 +169,7 @@ const FILE_TOOL_DEFINITIONS = [
   { name: 'run_command', description: 'Run any shell command directly as EMMA inside its existing dedicated Linux/proot environment. Use it to explore and operate that environment, manage packages/processes/services, run programs, and create or use scripts. No nested sandbox or command allowlist is applied. timeoutMs is optional; omit it for no timeout.', arguments: { type: 'object', required: ['command'], properties: { command: { type: 'string', minLength: 1 }, timeoutMs: { type: 'integer', minimum: 1 } } } },
   { name: 'run_python', description: 'Execute Python 3 code directly with the same EMMA environment, working directory, timeout, and output handling as run_command. Use for calculations, data processing, APIs, files, and automation scripts. The code runs with EMMA process permissions.', arguments: { type: 'object', required: ['code'], properties: { code: { type: 'string', minLength: 1, maxLength: 100000 }, timeoutMs: { type: 'integer', minimum: 1 } } } }
 ];
-const WHATSAPP_TOOL = { name: 'whatsapp_operation', description: 'Use the live WhatsApp gateway through its strict allowlisted capability interface. You have full free will to use ANY supported operation listed in operation.enum (bot store operations, gateway convenience operations, and allowlisted safe Baileys/plogme socket methods); NEVER attempt or invent any unsupported operation or internal socket method (such as logout, end, requestPairingCode, sendNode, query). Set operation to discover to inspect live callable methods on the connected socket. Supported convenience & store operations: list_events (inspect persisted inbound AND outbound WhatsApp events with exact direction, socketEvent, protocolType, and operation—such as group joins/leaves, join requests, calls, reactions, edits, deletes, receipts, and EMMA outbound messages/voice notes; filters by event, direction="inbound"|"outbound", jid, actionableOnly, limit), list_media (instantly list recent inbound media items without scanning folders manually; filters by jid, kind, query, limit), pull_media (instantly pull an inbound media file into active context & return its verified disk path—accepts messageId="latest"|"quoted"|"current"|<id>, mediaId, kind, or query), send_text (supports mentions array, @Name tags, and optional quotedMessageId), send_media / send_file (sends ANY file type from path—images, videos, audio/ptt voice notes, stickers, PDFs, archives, documents, code—auto-detecting mediaType, mimetype, and fileName when omitted; optional quotedMessageId), react (react to a messageId with emoji or "" to remove), edit_message (edit bot text messageId), delete_message (delete messageId), mark_read (mark messageIds read), read_chat_history (read stored recent/unread messages in a chat and mark them read), set_reading_priority (set a chat reading priority: high, normal, low, or muted with optional reason), get_reading_priorities (inspect stored chat reading priorities and unread counts), send_poll (question/options/selectableCount), send_location (latitude/longitude/name/address), send_presence (available|unavailable|composing|recording|paused), find_group (query = group name, returns best matches by name), list_groups (names and sizes; optional query filter), group_metadata, group_update (subject|description|setting|invite_code|revoke_invite|leave|ephemeral), contact_lookup, profile_picture, group_participants (add|remove|promote|demote), block_contact, unblock_contact. For allowlisted safe Baileys socket methods (such as chatModify, star, groupCreate, newsletterMetadata, communityMetadata, etc.), pass operation as the exact method name and positional args in socketArgs. To reply to the current chat, emit plain text directly instead of calling send_text on the same chat. Refer to groups and people by name; never show raw WhatsApp IDs to the user unless they ask for one.', arguments: { type: 'object', required: ['operation'], properties: { operation: { type: 'string', enum: [...SUPPORTED_WHATSAPP_OPERATIONS], description: 'Exact supported bot/gateway operation or allowlisted safe Baileys socket method.' }, event: { type: 'string', description: 'Optional event type filter for list_events (e.g. "group-participants.update", "group.join-request", "call", "messages.reaction", "outbound.message").' }, direction: { type: 'string', enum: ['inbound', 'outbound'], description: 'Optional direction filter for list_events ("inbound" received events vs "outbound" sent events).' }, actionableOnly: { type: 'boolean', description: 'Optional filter for list_events to return only actionable events.' }, query: { type: 'string', description: 'Group name or search text for find_group / list_groups / list_media / pull_media / list_events.' }, limit: { type: 'integer', minimum: 1, maximum: 50 }, jid: { type: 'string' }, text: { type: 'string' }, mediaId: { type: 'string', description: 'Optional indexed inbound media ID for pull_media.' }, kind: { type: 'string', enum: ['image', 'video', 'audio', 'document', 'sticker'], description: 'Optional inbound media kind filter for list_media / pull_media.' }, messageId: { type: 'string', description: 'Target WhatsApp message key ID for react, edit_message, delete_message, pull_media ("latest"|"quoted"|"current"|<id>), or quoted reply.' }, messageIds: { type: 'array', items: { type: 'string' }, description: 'Message IDs for mark_read.' }, quotedMessageId: { type: 'string', description: 'Optional message ID to quote/reply to when sending text/media or pulling quoted media.' }, priority: { type: 'string', enum: ['high', 'normal', 'low', 'muted'], description: 'Reading priority for set_reading_priority.' }, reason: { type: 'string', description: 'Short explanation for set_reading_priority.' }, emoji: { type: 'string', description: 'Reaction emoji (empty string removes reaction).' }, fromMe: { type: 'boolean' }, participant: { type: 'string' }, mediaType: { type: 'string', enum: ['image', 'video', 'audio', 'document', 'sticker'], description: 'Optional: image, video, audio, document, sticker (auto-detected from path if omitted).' }, path: { type: 'string' }, caption: { type: 'string' }, filename: { type: 'string' }, mimetype: { type: 'string' }, ptt: { type: 'boolean', description: 'Send audio as a voice note (push-to-talk).' }, gifPlayback: { type: 'boolean', description: 'Play video/gif as animated GIF.' }, asDocument: { type: 'boolean', description: 'Force sending media as a downloadable document.' }, mentions: { type: 'array', items: { type: 'string' }, description: 'Optional participant names, phone numbers, or JIDs to @tag in the message.' }, socketArgs: { type: 'array', items: { type: 'string' }, description: 'Positional arguments when invoking an allowlisted safe Baileys socket method.' }, numbers: { type: 'array', items: { type: 'string' } }, participantAction: { type: 'string', enum: ['add', 'remove', 'promote', 'demote'], description: 'For group_participants: add, remove, promote, demote.' }, groupAction: { type: 'string', enum: ['subject', 'description', 'setting', 'invite_code', 'revoke_invite', 'leave', 'ephemeral'], description: 'For group_update: subject, description, setting, invite_code, revoke_invite, leave, ephemeral.' }, subject: { type: 'string' }, description: { type: 'string' }, setting: { type: 'string', enum: ['announcement', 'not_announcement', 'locked', 'unlocked'], description: 'For group_update with groupAction=setting.' }, duration: { type: 'integer', minimum: 0 }, question: { type: 'string' }, options: { type: 'array', items: { type: 'string' } }, selectableCount: { type: 'integer', minimum: 1 }, latitude: { type: 'number' }, longitude: { type: 'number' }, name: { type: 'string' }, address: { type: 'string' }, state: { type: 'string', enum: ['available', 'unavailable', 'composing', 'recording', 'paused'] } } } };
+const WHATSAPP_TOOL = { name: 'whatsapp_operation', description: 'Use the live WhatsApp gateway and EMMA\'s raw Baileys/plogme socket with full freedom (ONLY pairing and connection-lifecycle methods/properties such as requestPairingCode, fetchQRCode, logout, end, connect, reconnect, disconnect, shutdown, ws, ev, authState, saveCreds are restricted). Set operation to discover to inspect every live callable method on the connected socket. Supported store & convenience operations: list_events (inspect persisted inbound AND outbound WhatsApp events with exact direction, socketEvent, protocolType, and operation; filters by event, direction="inbound"|"outbound", jid, actionableOnly, limit), list_media (instantly list recent inbound media items without scanning folders manually; filters by jid, kind, query, limit), pull_media (instantly pull an inbound media file into active context & return its verified disk path—accepts messageId="latest"|"quoted"|"current"|<id>, mediaId, kind, or query), send_text (supports mentions array, @Name tags, and optional quotedMessageId), send_media / send_file (sends ANY file type from path—images, videos, audio/ptt voice notes, stickers, PDFs, archives, documents, code—auto-detecting mediaType, mimetype, and fileName when omitted; optional quotedMessageId), react (react to a messageId with emoji or "" to remove), edit_message (edit bot text messageId), delete_message (delete messageId), mark_read (mark messageIds read), read_chat_history (read stored recent/unread messages in a chat and mark them read), set_reading_priority (set a chat reading priority: high, normal, low, or muted with optional reason), get_reading_priorities (inspect stored chat reading priorities and unread counts), send_poll (question/options/selectableCount), send_location (latitude/longitude/name/address), send_presence (available|unavailable|composing|recording|paused), find_group (query = group name, returns best matches by name), list_groups (names and sizes; optional query filter), group_metadata, group_update (subject|description|setting|invite_code|revoke_invite|leave|ephemeral), contact_lookup, profile_picture, group_participants (add|remove|promote|demote), block_contact, unblock_contact. For ANY raw Baileys/plogme socket method (including sendMessage, sendNode, query, sendRawMessage, assertSessions, uploadPreKeys, resyncAppState, chatModify, star, groupCreate, newsletterMetadata, communityMetadata, checkStatusWA, checkUsername, signalRepository.* methods, etc.), pass operation as the exact socket method name (or dotted sub-path) and positional args in socketArgs (JSON object/array strings and boolean/null strings are parsed automatically). To reply to the current chat, emit plain text directly instead of calling send_text on the same chat. Refer to groups and people by name; never show raw WhatsApp IDs to the user unless they ask for one.', arguments: { type: 'object', required: ['operation'], properties: { operation: { type: 'string', description: 'Store/gateway convenience operation or ANY live raw Baileys/plogme socket method name (excluding pairing/connection lifecycle methods).' }, event: { type: 'string', description: 'Optional event type filter for list_events (e.g. "group-participants.update", "group.join-request", "call", "messages.reaction", "outbound.message").' }, direction: { type: 'string', enum: ['inbound', 'outbound'], description: 'Optional direction filter for list_events ("inbound" received events vs "outbound" sent events).' }, actionableOnly: { type: 'boolean', description: 'Optional filter for list_events to return only actionable events.' }, query: { type: 'string', description: 'Group name or search text for find_group / list_groups / list_media / pull_media / list_events.' }, limit: { type: 'integer', minimum: 1, maximum: 50 }, jid: { type: 'string' }, text: { type: 'string' }, mediaId: { type: 'string', description: 'Optional indexed inbound media ID for pull_media.' }, kind: { type: 'string', enum: ['image', 'video', 'audio', 'document', 'sticker'], description: 'Optional inbound media kind filter for list_media / pull_media.' }, messageId: { type: 'string', description: 'Target WhatsApp message key ID for react, edit_message, delete_message, pull_media ("latest"|"quoted"|"current"|<id>), or quoted reply.' }, messageIds: { type: 'array', items: { type: 'string' }, description: 'Message IDs for mark_read.' }, quotedMessageId: { type: 'string', description: 'Optional message ID to quote/reply to when sending text/media or pulling quoted media.' }, priority: { type: 'string', enum: ['high', 'normal', 'low', 'muted'], description: 'Reading priority for set_reading_priority.' }, reason: { type: 'string', description: 'Short explanation for set_reading_priority.' }, emoji: { type: 'string', description: 'Reaction emoji (empty string removes reaction).' }, fromMe: { type: 'boolean' }, participant: { type: 'string' }, mediaType: { type: 'string', enum: ['image', 'video', 'audio', 'document', 'sticker'], description: 'Optional: image, video, audio, document, sticker (auto-detected from path if omitted).' }, path: { type: 'string' }, caption: { type: 'string' }, filename: { type: 'string' }, mimetype: { type: 'string' }, ptt: { type: 'boolean', description: 'Send audio as a voice note (push-to-talk).' }, gifPlayback: { type: 'boolean', description: 'Play video/gif as animated GIF.' }, asDocument: { type: 'boolean', description: 'Force sending media as a downloadable document.' }, mentions: { type: 'array', items: { type: 'string' }, description: 'Optional participant names, phone numbers, or JIDs to @tag in the message.' }, socketArgs: { type: 'array', items: { type: 'string' }, description: 'Positional arguments when invoking any raw Baileys socket method (pass objects/arrays as JSON strings).' }, numbers: { type: 'array', items: { type: 'string' } }, participantAction: { type: 'string', enum: ['add', 'remove', 'promote', 'demote'], description: 'For group_participants: add, remove, promote, demote.' }, groupAction: { type: 'string', enum: ['subject', 'description', 'setting', 'invite_code', 'revoke_invite', 'leave', 'ephemeral'], description: 'For group_update: subject, description, setting, invite_code, revoke_invite, leave, ephemeral.' }, subject: { type: 'string' }, description: { type: 'string' }, setting: { type: 'string', enum: ['announcement', 'not_announcement', 'locked', 'unlocked'], description: 'For group_update with groupAction=setting.' }, duration: { type: 'integer', minimum: 0 }, question: { type: 'string' }, options: { type: 'array', items: { type: 'string' } }, selectableCount: { type: 'integer', minimum: 1 }, latitude: { type: 'number' }, longitude: { type: 'number' }, name: { type: 'string' }, address: { type: 'string' }, state: { type: 'string', enum: ['available', 'unavailable', 'composing', 'recording', 'paused'] } } } };
 const MEMORY_TOOLS = [
   { name: 'save_memory', description: 'Remember a durable, non-secret fact across future tasks. Use a short stable key in the form topic.detail (reuse the key to correct it). scope: actor (this person), chat (shared within this group or DM conversation), or global (shared across all chats; owners only). kind: preference (how they want things done), rule (a standing instruction), fact, person, project, lesson (something learned from a mistake). Set importance 1-5 (5 = must never forget) and pinned=true for standing preferences/rules. Avoid temporary details and credentials.', arguments: { type: 'object', required: ['key', 'content'], properties: { key: { type: 'string', minLength: 1, maxLength: 80 }, content: { type: 'string', minLength: 1, maxLength: 2000 }, scope: { type: 'string', enum: ['actor', 'chat', 'global'] }, kind: { type: 'string', enum: ['preference', 'rule', 'fact', 'person', 'project', 'lesson'] }, importance: { type: 'integer', minimum: 1, maximum: 5 }, pinned: { type: 'boolean' } } } },
   { name: 'search_memory', description: "Search only this person's and global memories by default; never dump another person's or group memory. Use scope=chat for this conversation's shared memory, or about=<exact owner-linked person label> plus a specific query to fetch only relevant actor memories for that linked person. Empty queries never retrieve linked-person memories.", arguments: { type: 'object', properties: { query: { type: 'string', maxLength: 200 }, kind: { type: 'string', enum: ['preference', 'rule', 'fact', 'person', 'project', 'lesson'] }, scope: { type: 'string', enum: ['actor', 'chat', 'global'] }, about: { type: 'string', maxLength: 80, description: 'Exact label of a person explicitly linked by the owner in this chat; requires a specific non-empty query and returns only relevant memories for that person.' } } } },
@@ -450,7 +453,7 @@ function resolveRequestedTool(rawName, rawArgs, availableTools = TOOL_DEFINITION
   }
 
   if (allowedNames.has('whatsapp_operation')) {
-    const prefixedOp = stripped.match(/^whatsapp_operation[.:/]([a-z0-9_]+)$/i);
+    const prefixedOp = stripped.match(/^whatsapp_operation[.:/]([a-zA-Z0-9_.$]+)$/i);
     const opCandidate = prefixedOp ? prefixedOp[1] : stripped;
     const opLower = opCandidate.toLowerCase();
     const mappedOp = WHATSAPP_DIRECT_OPS.get(opLower) || WHATSAPP_DIRECT_OPS.get(opCandidate);
@@ -482,12 +485,23 @@ function resolveRequestedTool(rawName, rawArgs, availableTools = TOOL_DEFINITION
         resolvedArgs: normalizeToolArguments('whatsapp_operation', { operation: mappedOp, ...(baseArgs || {}) }, opLower)
       };
     }
-    const supportedDirect = resolveSupportedWhatsAppOperation(opCandidate);
-    if (supportedDirect.ok) {
-      return {
-        toolName: 'whatsapp_operation',
-        resolvedArgs: normalizeToolArguments('whatsapp_operation', { operation: supportedDirect.operation, ...(baseArgs || {}) }, opLower)
-      };
+    const isKnownWhatsappOp = SUPPORTED_WHATSAPP_OPERATIONS.has(opCandidate)
+      || WHATSAPP_OPERATION_ALIASES.has(opLower)
+      || [...SUPPORTED_WHATSAPP_OPERATIONS].some(known => known.toLowerCase() === opLower);
+    if (prefixedOp || isKnownWhatsappOp || (Array.isArray(baseArgs?.socketArgs) && isValidSocketMethodPath(opCandidate))) {
+      const supportedDirect = resolveSupportedWhatsAppOperation(opCandidate);
+      if (supportedDirect.ok) {
+        return {
+          toolName: 'whatsapp_operation',
+          resolvedArgs: normalizeToolArguments('whatsapp_operation', { operation: supportedDirect.operation, ...(baseArgs || {}) }, opLower)
+        };
+      }
+      if (isPairingConnectionSocketMethodBlocked(opCandidate)) {
+        return {
+          toolName: 'whatsapp_operation',
+          resolvedArgs: normalizeToolArguments('whatsapp_operation', { operation: opCandidate, ...(baseArgs || {}) }, opLower)
+        };
+      }
     }
     if ((opLower === 'whatsapp' || opLower === 'wa') && baseArgs && typeof baseArgs.operation === 'string') {
       return {
@@ -1642,6 +1656,9 @@ function describeOutboundWhatsAppEvent(operationArgs, result, fallbackChatId = n
   if (MUTATING_SAFE_SOCKET_EVENTS[op]) {
     const meta = MUTATING_SAFE_SOCKET_EVENTS[op];
     return { direction: 'outbound', event: meta.event, socketEvent: meta.socketEvent, protocolType: meta.protocolType, operation: op, ...(chatId ? { chatId } : {}), ...(messageId ? { messageId } : {}) };
+  }
+  if (!STORE_WHATSAPP_OPERATIONS.has(op) && !GATEWAY_CONVENIENCE_OPERATIONS.has(op) && isValidSocketMethodPath(op)) {
+    return { direction: 'outbound', event: 'outbound.socket_call', socketEvent: op, protocolType: op, operation: op, ...(chatId ? { chatId } : {}), ...(messageId ? { messageId } : {}) };
   }
   return null;
 }
@@ -2844,7 +2861,7 @@ function promptForTask(task, context, tools, workspace = null) {
   const toolGuidance = tools.length === 0
     ? '- CONVERSATIONAL VOICE REPLY MODE: No tools are enabled or needed for this turn. Reply directly as yourself in your normal EMMA voice—never attempt or output any tool call (including whatsapp_operation, run_command, run_python, or "final"/"no_reply").'
     : toolSet.has('whatsapp_operation')
-    ? `- FREE WILL WITHIN STRICT SUPPORTED BOUNDARIES: You have full autonomy to freely choose and combine ANY supported tool in Allowed tool names ONLY (${allowedNames.join(', ')}) and ANY supported operation inside whatsapp_operation (${[...STORE_WHATSAPP_OPERATIONS, ...GATEWAY_CONVENIENCE_OPERATIONS].join(', ')}, plus allowlisted safe Baileys socket methods in whatsapp_operation.operation enum / discover). NEVER attempt, guess, or invoke any unsupported tool, unlisted whatsapp_operation, or internal socket method (such as logout, end, requestPairingCode, sendNode, query). Pass WhatsApp operations inside whatsapp_operation.arguments.operation—never as top-level tool names. Use tools iteratively and ground every claim in observed results.`
+    ? `- FULL RAW BAILEYS SOCKET ACCESS & TOOL FREEDOM: You have full autonomy to choose and combine ANY supported tool in Allowed tool names ONLY (${allowedNames.join(', ')}) and ANY operation inside whatsapp_operation (${[...STORE_WHATSAPP_OPERATIONS, ...GATEWAY_CONVENIENCE_OPERATIONS].join(', ')}, plus ANY live raw Baileys/plogme socket method via operation="<methodName>" & socketArgs=[...], or operation="discover" to inspect all live socket methods). The ONLY exception on the socket is pairing & connection lifecycle (${[...PAIRING_CONNECTION_BLOCKED_SOCKET_METHODS].filter(x => !x.startsWith('_')).join(', ')}). Never invoke unknown top-level tools—pass WhatsApp operations inside whatsapp_operation.arguments.operation. Use tools iteratively and ground every claim in observed results.`
     : toolSet.has('read_file')
       ? `- WORKSPACE AUTONOMY: You have full autonomy inside the configured agent workspace. Use list_files, read_file, write_file, run_command, and run_python freely to inspect, create, edit, test, run, and manage the project. Direct file paths must remain inside the configured workspace root; shell and Python run in that workspace with EMMA's existing OS permissions. WhatsApp, diagnostic, access-control, scheduling, update, and cross-person memory-management tools are not enabled for this sender; do not call them. Do not describe the workspace as read-only.`
       : `- IMPORTANT: For this sender/chat, ONLY these tools are enabled: ${allowedNames.join(', ')}. Do NOT call file, shell, WhatsApp, diagnostic, or access-control tools; if the request needs restricted system tools, explain the limitation in character or answer helpfully with plain reply text.`;
@@ -3004,7 +3021,7 @@ function runtimeSystemPrompt(root, tools = null) {
   const quickActions = preloadMarkdown('quick-actions/', root);
   const toolSection = toolIndex ? `\n\n## Preloaded tool index (index_tools.md)\n${toolIndex}` : '';
   const activeToolsSection = Array.isArray(tools)
-    ? `\n\n## Active callable tools for this task (${tools.length})\nCall ONLY these exact top-level tool names: ${tools.map(t => t.name).join(', ') || '(none)'}. You have full freedom to use any of these allowed tools and any supported whatsapp_operation listed in index_tools.md / whatsapp_operation.operation. NEVER call "final", "no_reply", "clarification", or "progress" as tool names, and NEVER attempt or guess any unsupported tool, unlisted whatsapp_operation, internal socket method (logout, end, requestPairingCode, sendNode, query), skill name, or markdown filename. NEVER leak raw JSON tool calls or private thinking into replies.`
+    ? `\n\n## Active callable tools for this task (${tools.length})\nCall ONLY these exact top-level tool names: ${tools.map(t => t.name).join(', ') || '(none)'}. Inside whatsapp_operation, you have unrestricted access to all store/convenience operations AND any raw Baileys/plogme socket method (sendNode, query, sendRawMessage, assertSessions, uploadPreKeys, sendMessage, groupCreate, signalRepository.*, etc.) via operation="<method>" and socketArgs=[...], with ONLY pairing & connection lifecycle methods/properties (requestPairingCode, fetchQRCode, logout, end, connect, reconnect, disconnect, shutdown, ws, ev, authState, saveCreds) restricted. NEVER call "final", "no_reply", "clarification", or "progress" as tool names, and NEVER leak raw JSON tool calls or private thinking into replies.`
     : '';
   return `${readFileSync(new URL('../../config/emma-system-prompt.md', import.meta.url), 'utf8')}${activeToolsSection}${toolSection}\n\n## Preloaded skills and capability references\n${skills}\n\n## Preloaded socket reference\n${sockets}\n\n## Preloaded quick actions (quick-actions/index.md)\n${quickActions}${activeToolsSection}\n\nRuntime-resolved proot root: ${root}`;
 }
@@ -3656,14 +3673,25 @@ Return strictly one JSON object:
       'group_participants', 'group_update', 'block_contact', 'unblock_contact',
       'groupCreate', 'groupSettingUpdate', 'groupParticipantsUpdate',
       'groupUpdateSubject', 'groupUpdateDescription', 'groupLeave',
-      'updateBlockStatus', 'chatModify'
+      'updateBlockStatus', 'chatModify',
+      'sendNode', 'sendRawMessage', 'query', 'appPatch', 'assertSessions', 'uploadPreKeys', 'resyncAppState'
     ]);
 
     let targetJid = null;
     let selfReplyContext = null;
     if (toolName === 'whatsapp_operation') {
-      const isGatewayOp = GATEWAY_CONVENIENCE_OPERATIONS.has(op) || SAFE_BAILEYS_SOCKET_METHODS.has(op);
-      if (isGatewayOp && op !== 'discover') {
+      if (isPairingConnectionSocketMethodBlocked(op)) {
+        return {
+          action: 'rethink',
+          deterministic: true,
+          code: 'CAPABILITY_UNSUPPORTED',
+          reason: 'pairing_connection_restricted',
+          feedback: `Pre-action rethink BLOCKED "${op}": pairing and connection lifecycle methods/properties are strictly managed by the gateway and cannot be invoked directly.`
+        };
+      }
+      const isStoreOp = STORE_WHATSAPP_OPERATIONS.has(op);
+      const isGatewayOp = !isStoreOp && op !== 'discover';
+      if (isGatewayOp) {
         if (typeof this.gateway?.executeOperation !== 'function') {
           return {
             action: 'rethink',
@@ -3685,14 +3713,18 @@ Return strictly one JSON object:
             };
           }
         }
-        if (SAFE_BAILEYS_SOCKET_METHODS.has(op) && liveCaps && !liveCaps.has(op)) {
-          return {
-            action: 'rethink',
-            deterministic: true,
-            code: 'CAPABILITY_UNSUPPORTED',
-            reason: 'socket_method_unavailable',
-            feedback: `Pre-action rethink: Socket method "${op}" is not exposed on the live Baileys socket right now. Call whatsapp_operation(operation="discover") to check live capabilities.`
-          };
+        if (!GATEWAY_CONVENIENCE_OPERATIONS.has(op) && liveCaps) {
+          const opLower = op.toLowerCase();
+          const hasCap = liveCaps.has(op) || [...liveCaps].some(cap => cap.toLowerCase() === opLower);
+          if (!hasCap) {
+            return {
+              action: 'rethink',
+              deterministic: true,
+              code: 'CAPABILITY_UNSUPPORTED',
+              reason: 'socket_method_unavailable',
+              feedback: `Pre-action rethink: Socket method "${op}" is not exposed on the live Baileys socket right now. Call whatsapp_operation(operation="discover") to check live capabilities.`
+            };
+          }
         }
       }
 

@@ -4,12 +4,14 @@ import https from 'node:https';
 import { mkdir, chmod, rm, readFile, writeFile, stat, readdir } from 'node:fs/promises';
 import { basename, extname, resolve, join } from 'node:path';
 import { randomUUID } from 'node:crypto';
+import { EventEmitter } from 'node:events';
 import makeWASocket, { Browsers, DisconnectReason, WAMessageStubType, useMultiFileAuthState, downloadMediaMessage, fetchLatestBaileysVersion } from 'plogme';
 import {
   GATEWAY_CONVENIENCE_OPERATIONS,
-  SAFE_BAILEYS_SOCKET_METHODS,
   STORE_WHATSAPP_OPERATIONS,
-  guardOutboundText
+  guardOutboundText,
+  isPairingConnectionSocketMethodBlocked,
+  isValidSocketMethodPath
 } from '../agent/outbound-guard.mjs';
 import { typingDelayMs, WhatsAppAntiBanRegulator } from './anti-ban.mjs';
 
@@ -74,16 +76,85 @@ const READ_ONLY_SAFE_SOCKET_METHODS = new Set([
   'groupRequestParticipantsList',
   'fetchBlocklist',
   'fetchPrivacySettings',
+  'fetchDisappearingDuration',
   'fetchStatus',
   'getBusinessProfile',
+  'getGroupProfilePictures',
   'newsletterMetadata',
   'newsletterSubscribers',
   'newsletterAdminCount',
   'newsletterFetchMessages',
   'newsletterFetchUpdates',
+  'newsletterSubscribed',
   'communityMetadata',
-  'communityFetchAllParticipating'
+  'communityFetchAllParticipating',
+  'communityFetchLinkedGroups',
+  'communityInviteCode',
+  'communityGetInviteInfo',
+  'checkStatusWA',
+  'fetchAccountReachoutTimelock',
+  'fetchNewChatMessageCap',
+  'generateMessageTag',
+  'getPrivacySettings',
+  'getPrivacyContactList',
+  'getTextStatusList',
+  'fetchUserPictureInfo',
+  'fetchMobileConfig',
+  'getTrustedDevices',
+  'getCatalog',
+  'getCollections',
+  'checkUsername',
+  'checkUsernameMulti',
+  'getMyUsername',
+  'getUsernameRecommendations',
+  'findUserByUsername',
+  'fetchContactUsernames'
 ]);
+
+function isReadOnlySocketMethod(op) {
+  if (!op) return false;
+  if (READ_ONLY_SAFE_SOCKET_METHODS.has(op)) return true;
+  if (op.startsWith('signalRepository.')) return true;
+  return false;
+}
+
+function hasOwnOrCustomProtoProperty(obj, key) {
+  for (let current = obj; current && current !== Object.prototype && current !== Function.prototype; current = Object.getPrototypeOf(current)) {
+    if (Object.prototype.hasOwnProperty.call(current, key)) return true;
+  }
+  return false;
+}
+
+function reviveSocketBuffers(value, depth = 0) {
+  if (depth > 8 || value === null || value === undefined || typeof value !== 'object') return value;
+  if (Buffer.isBuffer(value) || value instanceof Uint8Array) return value;
+  if (Array.isArray(value)) return value.map(item => reviveSocketBuffers(item, depth + 1));
+  if (
+    value.type === 'Buffer'
+    && Array.isArray(value.data)
+    && value.data.length <= 16 * 1024 * 1024
+    && value.data.every(n => Number.isInteger(n) && n >= 0 && n <= 255)
+  ) {
+    return Buffer.from(value.data);
+  }
+  return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, reviveSocketBuffers(v, depth + 1)]));
+}
+
+function parseSocketCallArgs(socketArgs) {
+  return socketArgs.map(arg => {
+    if (typeof arg !== 'string') return reviveSocketBuffers(arg);
+    const trimmed = arg.trim();
+    if (trimmed === 'true') return true;
+    if (trimmed === 'false') return false;
+    if (trimmed === 'null') return null;
+    if ((trimmed.startsWith('{') && trimmed.endsWith('}')) || (trimmed.startsWith('[') && trimmed.endsWith(']'))) {
+      try {
+        return reviveSocketBuffers(JSON.parse(trimmed));
+      } catch {}
+    }
+    return arg;
+  });
+}
 
 function extractErrorCode(err) {
   if (!err || typeof err !== 'object') return null;
@@ -2560,18 +2631,67 @@ export class BaileysAdapter {
     return { messageId: result?.key?.id || null, accepted: true };
   }
   capabilities() {
-    const safeLiveMethods = new Set();
-    for (let current = this.sock; current && current !== Object.prototype; current = Object.getPrototypeOf(current)) {
-      for (const name of Object.getOwnPropertyNames(current)) {
-        if (!SAFE_BAILEYS_SOCKET_METHODS.has(name)) continue;
-        try { if (typeof this.sock[name] === 'function') safeLiveMethods.add(name); } catch {}
+    const liveSocketMethods = new Set();
+    const seenObjects = new WeakSet();
+    const collectFrom = (obj, prefix = '', depth = 0) => {
+      if (!obj || (typeof obj !== 'object' && typeof obj !== 'function') || seenObjects.has(obj)) return;
+      seenObjects.add(obj);
+      for (let current = obj; current && current !== Object.prototype && current !== Function.prototype; current = Object.getPrototypeOf(current)) {
+        if (current === EventEmitter.prototype || (current !== obj && current?.constructor?.name === 'EventEmitter')) break;
+        for (const name of Object.getOwnPropertyNames(current)) {
+          if (name === 'constructor' || isPairingConnectionSocketMethodBlocked(name)) continue;
+          const fullPath = prefix ? `${prefix}.${name}` : name;
+          let value;
+          try { value = obj[name]; } catch { continue; }
+          if (typeof value === 'function') {
+            liveSocketMethods.add(fullPath);
+          } else if (
+            depth < 2
+            && value
+            && typeof value === 'object'
+            && !Array.isArray(value)
+            && !Buffer.isBuffer(value)
+            && !(value instanceof Uint8Array)
+            && !(value instanceof Map)
+            && !(value instanceof Set)
+            && !['user', 'wamBuffer', 'REGISTRATION_MEX_IDS'].includes(name)
+            && value?.constructor?.name !== 'EventEmitter'
+          ) {
+            collectFrom(value, fullPath, depth + 1);
+          }
+        }
       }
+    };
+    if (this.sock && typeof this.sock === 'object') {
+      collectFrom(this.sock);
     }
     return [...new Set([
       ...STORE_WHATSAPP_OPERATIONS,
       ...GATEWAY_CONVENIENCE_OPERATIONS,
-      ...safeLiveMethods
+      ...liveSocketMethods
     ])].sort();
+  }
+
+  resolveSocketCallable(op) {
+    if (!this.sock || typeof op !== 'string') return null;
+    const trimmed = op.trim();
+    if (!isValidSocketMethodPath(trimmed) || isPairingConnectionSocketMethodBlocked(trimmed)) return null;
+    const segments = trimmed.split('.');
+    let parent = null;
+    let target = this.sock;
+    for (const seg of segments) {
+      if (!target || (typeof target !== 'object' && typeof target !== 'function')) return null;
+      if (isPairingConnectionSocketMethodBlocked(seg)) return null;
+      if (!hasOwnOrCustomProtoProperty(target, seg)) return null;
+      parent = target;
+      try {
+        target = target[seg];
+      } catch {
+        return null;
+      }
+    }
+    if (typeof target !== 'function') return null;
+    return { fn: target, thisArg: parent, path: trimmed };
   }
 
   normalizeName(value) { return String(value || '').toLowerCase().normalize('NFKD').replace(/[^\p{L}\p{N}]+/gu, ' ').trim(); }
@@ -2710,6 +2830,14 @@ export class BaileysAdapter {
   async executeOperation({ operation, jid, text, mediaType, kind, path, caption = '', filename, fileName, mimetype, ptt = false, gifPlayback = false, asDocument = false, mentions = [], numbers, participantAction, socketArgs = [], query, limit, messageId, messageIds, quotedMessageId, emoji, fromMe = false, participant, groupAction, subject, description, setting, duration, question, options, values, selectableCount, latitude, longitude, name, address, state, download = false } = {}) {
     if (!this.sock || this.status !== 'paired') throw Object.assign(new Error('Baileys session is not connected.'), { code: 'SESSION_NOT_PAIRED' });
     const op = typeof operation === 'string' ? operation.trim() : '';
+    if (!op || isPairingConnectionSocketMethodBlocked(op)) {
+      throw Object.assign(
+        new Error(op
+          ? `WhatsApp pairing/connection operation is restricted: ${op}`
+          : 'Unsupported WhatsApp operation: (missing)'),
+        { code: 'WHATSAPP_OPERATION_UNSUPPORTED' }
+      );
+    }
     const requireJid = () => { if (typeof jid !== 'string' || !jid.includes('@')) throw Object.assign(new Error('A WhatsApp JID is required.'), { code: 'WHATSAPP_JID_INVALID' }); return jid; };
     if (op === 'discover') return this.capabilities();
     if (op === 'list_media') return this.listInboundMedia({ jid, kind: kind || mediaType, query, limit });
@@ -3106,18 +3234,12 @@ export class BaileysAdapter {
       });
       return { jid, status: action === 'block' ? 'blocked' : 'unblocked', accepted: true };
     }
-    if (op && SAFE_BAILEYS_SOCKET_METHODS.has(op) && typeof this.sock[op] === 'function') {
+    const callable = this.resolveSocketCallable(op);
+    if (callable) {
       if (!Array.isArray(socketArgs)) throw Object.assign(new Error('socketArgs must be an array.'), { code: 'WHATSAPP_SOCKET_ARGUMENTS_INVALID' });
-      const parsedArgs = socketArgs.map(arg => {
-        if (typeof arg !== 'string') return arg;
-        const trimmed = arg.trim();
-        if ((trimmed.startsWith('{') && trimmed.endsWith('}')) || (trimmed.startsWith('[') && trimmed.endsWith(']'))) {
-          try { return JSON.parse(trimmed); } catch {}
-        }
-        return arg;
-      });
-      const mutatingSocketOp = !READ_ONLY_SAFE_SOCKET_METHODS.has(op);
-      if (mutatingSocketOp && ['sendMessage', 'relayMessage'].includes(op)) {
+      const parsedArgs = parseSocketCallArgs(socketArgs);
+      const readOnlyOp = isReadOnlySocketMethod(callable.path);
+      if (!readOnlyOp && ['sendMessage', 'relayMessage'].includes(callable.path)) {
         const rawTarget = parsedArgs[0];
         const validTarget = typeof rawTarget === 'string' && (
           canonicalPhoneJid(rawTarget)
@@ -3127,7 +3249,7 @@ export class BaileysAdapter {
         if (!validTarget) throw Object.assign(new Error('A validated WhatsApp target JID is required for this operation.'), { code: 'WHATSAPP_JID_INVALID' });
         if (canonicalPhoneJid(rawTarget)) parsedArgs[0] = canonicalPhoneJid(rawTarget);
       }
-      if (op === 'sendMessage' && parsedArgs[1] && typeof parsedArgs[1] === 'object') {
+      if (callable.path === 'sendMessage' && parsedArgs[1] && typeof parsedArgs[1] === 'object') {
         for (const field of ['text', 'caption']) {
           if (typeof parsedArgs[1][field] === 'string' && parsedArgs[1][field]) {
             const guarded = guardOutboundText(parsedArgs[1][field]);
@@ -3139,14 +3261,14 @@ export class BaileysAdapter {
         }
       }
       let result;
-      if (READ_ONLY_SAFE_SOCKET_METHODS.has(op)) {
-        result = await this.sock[op](...parsedArgs);
+      if (readOnlyOp) {
+        result = await callable.fn.apply(callable.thisArg, parsedArgs);
       } else {
         const targetJid = typeof parsedArgs[0] === 'string' && parsedArgs[0].includes('@') ? parsedArgs[0] : '_global';
-        const msgObj = op === 'sendMessage' && parsedArgs[1] && typeof parsedArgs[1] === 'object' ? parsedArgs[1] : null;
+        const msgObj = callable.path === 'sendMessage' && parsedArgs[1] && typeof parsedArgs[1] === 'object' ? parsedArgs[1] : null;
         const isMutationControl = Boolean(msgObj && (msgObj.react || msgObj.edit || msgObj.delete));
         const isTextReply = Boolean(
-          op === 'sendMessage'
+          callable.path === 'sendMessage'
           && targetJid !== '_global'
           && msgObj
           && typeof msgObj.text === 'string'
@@ -3154,7 +3276,7 @@ export class BaileysAdapter {
           && !isMutationControl
           && !msgObj.poll
         );
-        const kind = (op === 'sendMessage' || op === 'relayMessage') && !isMutationControl ? 'message' : 'control';
+        const kind = (callable.path === 'sendMessage' || callable.path === 'relayMessage') && !isMutationControl ? 'message' : 'control';
         result = await this.antiBan.schedule(
           {
             chatId: targetJid,
@@ -3163,29 +3285,29 @@ export class BaileysAdapter {
             typing: isTextReply,
             sendPresence: isTextReply ? (presenceState, chat) => this.sendTyping(chat, presenceState) : null
           },
-          async () => withOperationTimeout(() => this.sock[op](...parsedArgs))
+          async () => withOperationTimeout(() => callable.fn.apply(callable.thisArg, parsedArgs))
         );
       }
-      if (result?.key?.id && !READ_ONLY_SAFE_SOCKET_METHODS.has(op)) {
+      if (result?.key?.id && !readOnlyOp) {
         this.rememberMessageKey({ ...result.key, fromMe: true }, result, typeof parsedArgs[0] === 'string' ? parsedArgs[0] : undefined);
       }
-      if (!READ_ONLY_SAFE_SOCKET_METHODS.has(op)) {
+      if (!readOnlyOp) {
         const targetChat = typeof parsedArgs[0] === 'string' && parsedArgs[0].includes('@') ? parsedArgs[0] : null;
-        const msgObj = op === 'sendMessage' && parsedArgs[1] && typeof parsedArgs[1] === 'object' ? parsedArgs[1] : null;
+        const msgObj = callable.path === 'sendMessage' && parsedArgs[1] && typeof parsedArgs[1] === 'object' ? parsedArgs[1] : null;
         const contentShape = msgObj ? inspectWhatsAppMessageShape({ message: msgObj }) : null;
-        const inferredSocketEvent = op === 'sendMessage' || op === 'relayMessage'
+        const inferredSocketEvent = callable.path === 'sendMessage' || callable.path === 'relayMessage'
           ? (msgObj?.react ? 'messages.reaction' : (msgObj?.edit ? 'messages.update' : (msgObj?.delete ? 'messages.delete' : 'messages.upsert')))
-          : op === 'readMessages'
+          : callable.path === 'readMessages'
             ? 'message-receipt.update'
-            : op === 'sendPresenceUpdate'
+            : callable.path === 'sendPresenceUpdate'
               ? 'presence.update'
-              : op === 'groupParticipantsUpdate'
+              : callable.path === 'groupParticipantsUpdate'
                 ? 'group-participants.update'
-                : op.startsWith('group')
+                : callable.path.startsWith('group')
                   ? 'groups.update'
-                  : op === 'updateBlockStatus'
+                  : callable.path === 'updateBlockStatus'
                     ? 'blocklist.update'
-                    : op;
+                    : callable.path;
         const inferredProtocol = msgObj?.react
           ? 'reactionMessage'
           : msgObj?.edit
@@ -3196,16 +3318,16 @@ export class BaileysAdapter {
                 ? 'pollCreationMessage'
                 : (contentShape?.waMessageType && contentShape.waMessageType !== 'unknown'
                     ? contentShape.waMessageType
-                    : (typeof msgObj?.text === 'string' ? 'extendedTextMessage' : op));
+                    : (typeof msgObj?.text === 'string' ? 'extendedTextMessage' : callable.path));
         this.emitOutboundEvent({
           event: `outbound.socket_call`,
           socketEvent: inferredSocketEvent,
           protocolType: inferredProtocol,
-          operation: op,
-          action: op,
+          operation: callable.path,
+          action: callable.path,
           chatId: targetChat,
           messageId: result?.key?.id || null,
-          summary: `Executed WhatsApp socket method ${op}${targetChat ? '' : ' (global)'}`
+          summary: `Executed WhatsApp socket method ${callable.path}${targetChat ? '' : ' (global)'}`
         });
       }
       return sanitizeSocketResult(result);
