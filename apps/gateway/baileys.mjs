@@ -5,7 +5,7 @@ import { mkdir, chmod, rm, readFile, writeFile, stat, readdir } from 'node:fs/pr
 import { basename, extname, resolve, join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
-import makeWASocket, { Browsers, DisconnectReason, WAMessageStubType, useMultiFileAuthState, downloadMediaMessage, fetchLatestBaileysVersion } from 'wolfsocket';
+import makeWASocket, { Browsers, DisconnectReason, WAMessageStubType, useMultiFileAuthState, downloadMediaMessage, fetchLatestBaileysVersion } from 'plogme';
 import QRCode from 'qrcode';
 import {
   GATEWAY_CONVENIENCE_OPERATIONS,
@@ -925,8 +925,8 @@ export class BaileysAdapter {
     }
 
     try {
-      const phoneNumber = await this.sock?.signalRepository?.lidMapping?.getPNForLID?.(jid);
-      const resolvedPhone = canonicalPhoneJid(phoneNumber);
+      const userId = await this.sock?.findUserId?.(jid);
+      const resolvedPhone = canonicalPhoneJid(userId?.phoneNumber);
       if (resolvedPhone) {
         this.rememberLidPhoneMapping(jid, resolvedPhone);
         return resolvedPhone;

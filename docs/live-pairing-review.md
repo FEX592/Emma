@@ -2,36 +2,37 @@
 
 ## Decision
 
-EMMA follows npm's `latest` dist-tag in `package.json`. The current tag resolves to `wolfsocket@1.1.0`; `pnpm-lock.yaml` records its exact artifact for reproducible installs, without fixing the manifest to that version. The package is ESM, declares Node.js `>=20.0.0`, and is loaded only by `apps/gateway/baileys.mjs`. EMMA requires Node.js `>=22.13.0`. The live adapter remains required at runtime; mocked adapter tests do not establish account-side connectivity.
+The documented dependency is admitted as `plogme@2.2.20` from the JavaScript package registry, pinned in `pnpm-lock.yaml` by the integrity shown below. pnpm is the only supported package manager. EMMA loads the dependency only through `apps/gateway/baileys.mjs`; the live adapter is required at runtime. Tests inject mocked adapters and do not establish account-side connectivity.
 
-The published entry point exports the functions used by EMMA: `makeWASocket`, `useMultiFileAuthState`, `DisconnectReason`, `Browsers`, `WAMessageStubType`, `downloadMediaMessage`, and `fetchLatestBaileysVersion`. The socket API is Baileys-compatible. The adapter uses Wolf Sockets' standard `signalRepository.lidMapping.getPNForLID()` for LID-to-phone resolution instead of Plogme's fork-specific `findUserId()` method. It continues to use `Browsers.android('13')` by default; `EMMA_WA_BROWSER=ubuntu` remains available for web-class compatibility.
+The package is a maintained Baileys fork, not the official WhiskeySockets package. Its exported surface was checked from the exact tarball: `makeWASocket`, `useMultiFileAuthState`, `DisconnectReason`, `Browsers`, `downloadMediaMessage`, credential events, connection updates, message upserts, pairing-code requests, and `sendMessage` are present. EMMA selects `Browsers.android('13')` by default so WhatsApp can deliver view-once media to a phone-class companion; `EMMA_WA_BROWSER=ubuntu` remains available for web-class compatibility. The package's bundled lifecycle script only checks the Node engine. The production gateway does not expose the raw socket to the agent or browser.
 
-The exact npm tarball was inspected without executing its build scripts. Its `preinstall` script only checks the Node.js major version. pnpm approval for `wolfsocket` is recorded in `pnpm-workspace.yaml`. `pnpm audit --prod` reports no known vulnerabilities. This is a third-party fork with a smaller independent review history than upstream Baileys; the audit and static checks are not a security guarantee. Live WhatsApp protocol behavior still needs account-side testing.
+The dependency audit for the installed tree reported zero known advisories at review time. Static inspection also found fork-specific optional network helpers, including `fetchLatestBaileysVersion` targeting `pair.crysnovax.link`; EMMA does not call that helper. Live WhatsApp traffic still necessarily reaches WhatsApp endpoints through the protocol client. A changed package version requires this review again.
 
 ## Runtime controls
 
-- Auth state stays under `$EMMA_HOME/auth/baileys` with restrictive directory permissions and is never put in SQLite, the dashboard, prompts, model context, logs, or Git.
+- Auth state is stored under `$EMMA_HOME/auth/baileys` with restrictive directory permissions and is never put in SQLite, the dashboard, prompts, model context, logs, or Git.
 - `creds.update` is persisted immediately through the package auth-state callback.
 - `connection.update` drives paired, reconnecting, logged-out, and failed states. Logged-out and account-replaced sessions do not reconnect automatically.
 - `messages.upsert` accepts only `notify` events and normalizes text messages at the gateway boundary. History/backfill events are ignored by the inbound path.
-- Delivered view-once media is unwrapped and downloaded through the normal private inbound-media path. Empty view-once stubs are surfaced as unavailable; no automatic cache deletion is added.
+- Delivered `viewOnceMessage`, `viewOnceMessageV2`, and `viewOnceMessageV2Extension` media are unwrapped and downloaded through the normal private inbound-media path. Empty view-once stubs are surfaced as unavailable; no automatic cache deletion is added.
 - Outbound text is restricted to the adapter's validated `sendText(jid, text)` method. The raw JavaScript socket is not serialized or returned.
-- Pairing codes are returned only to the same-origin local dashboard response. They remain secrets.
+- Pairing codes are returned only to the same-origin local dashboard response. They must be treated as secrets and never copied into chat, prompts, logs, screenshots, or issues.
 
-## Current resolution evidence
+## Exact package evidence
 
-- Package: `wolfsocket`
-- Current npm `latest` resolution: `1.1.0` at review time, 2026-12-07.
-- Registry integrity from `pnpm-lock.yaml`: `sha512-LPjDozbcobx5wCNJBOjghnWmLMsHL6wvyjzb9CfvpZlft7kLlze8ZKuh9Fo1TmX8u5Zt3CNwLZJny4Mnmvhg+A==`
+- Package: `plogme`
+- Version: `2.2.20`
+- Registry integrity (recorded in `pnpm-lock.yaml`): `sha512-JD0VbrRIyQ0iIdLaLBZbsQteU2fipGhDjRsC9Tq6uw55CJ+UuVbJ7EcwNLD0EVjRuJnkkwJOGYF9d0VQzo/ubQ==`
 - Node requirement: `>=20.0.0`; EMMA requires Node `>=22.13.0`.
-- Repository declared in registry metadata: `https://github.com/wolvarex-254/wolfsocket`.
-- Lifecycle: `preinstall` checks the Node.js engine requirement.
-- `pnpm audit --prod`: no known vulnerabilities at review time, 2026-12-07.
+- Package repository declared by registry metadata: `https://github.com/crysnovax/bailey`
+- Static dependency audit: `pnpm audit --prod` reported zero advisories for the installed tree at review time.
 
-## Sources
+## Source notes
 
-- [Wolf Sockets npm package](https://www.npmjs.com/package/wolfsocket) — package identity, version, README, and documented additions.
-- [Wolf Sockets 1.1.0 tarball](https://registry.npmjs.org/wolfsocket/-/wolfsocket-1.1.0.tgz) — current `latest` artifact reviewed for exports, engine check, and auth-state implementation.
-- [Wolf Sockets source repository](https://github.com/wolvarex-254/wolfsocket) — declared project source.
-- [Socket.dev package alerts](https://socket.dev/npm/package/wolfsocket/alerts/1.1.0) — independent package alert page.
-- [Baileys authentication guide](https://baileys.wiki/authentication/session-management) — upstream-compatible auth-state reference.
+- [plogme registry package](https://www.npmjs.com/package/plogme) — package identity, version, installation, and exported usage.
+- [plogme source tarball](https://registry.npmjs.org/plogme/-/plogme-2.2.20.tgz) — exact source artifact reviewed for exports, scripts, and network helpers.
+- [Baileys QR authentication guide](https://baileys.wiki/authentication/qr-code) — connection update and QR lifecycle concepts shared by the fork.
+- [Baileys pairing-code guide](https://baileys.wiki/authentication/pairing-code) — phone format and pairing-code flow reference.
+- [Baileys session-management guide](https://baileys.wiki/authentication/session-management) — credential persistence and private auth-state guidance.
+- [Baileys events guide](https://baileys.wiki/concepts/events) — connection, credential, and message event concepts.
+- [plogme advisory history](https://github.com/advisories/GHSA-q276-hmjg-47qw) — historical concern affecting old `1.0.x` releases; the exact v2.2.20 package remains a fork with its own review obligations.

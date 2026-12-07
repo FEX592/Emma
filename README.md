@@ -1,6 +1,6 @@
 # EMMA
 
-EMMA is a local-first WhatsApp agent with a private local control dashboard. The Node.js runtime uses persistent task, memory, and episode storage; preloads `skills/` and `sockets/` references; and connects to WhatsApp through the live `wolfsocket` gateway. Every eligible new inbound text notification is screened by the configured model only after persisted DM/group access and mute rules pass. The model decides whether a useful reply or action is warranted; owner-defined access and group-reading rules are enforced before screening. Non-owner tools follow the owner-configured `chat` or `full` setting. The dashboard does not submit or approve tasks.
+EMMA is a local-first WhatsApp agent with a private local control dashboard. The Node.js runtime uses persistent task, memory, and episode storage; preloads `skills/` and `sockets/` references; and connects to WhatsApp through the live `plogme` gateway. Every eligible new inbound text notification is screened by the configured model only after persisted DM/group access and mute rules pass. The model decides whether a useful reply or action is warranted; owner-defined access and group-reading rules are enforced before screening. Non-owner tools follow the owner-configured `chat` or `full` setting. The dashboard does not submit or approve tasks.
 
 EMMA is designed around a larger hybrid architecture:
 
@@ -39,14 +39,14 @@ The current build includes:
 - Model triage decides whether to reply after hard access checks; owner-defined DM/group policies and non-owner tool settings are authoritative. Inbound text-screening failure produces no reply.
 - No browser agent-task submission or approval routes.
 - Secret storage in a private `.env` file with `0600` permissions.
-- A live Wolf Sockets WhatsApp adapter with pairing-code authentication, auth persistence, reconnect handling, inbound text normalization, and outbound text dispatch.
+- A live `plogme@2.2.20` WhatsApp adapter with pairing-code authentication, auth persistence, reconnect handling, inbound text normalization, and outbound text dispatch.
 - A versioned EMMA operating prompt loaded by the agent runtime.
-- A Wolf Sockets reference library for its Baileys-compatible API under `sockets/bailey/`.
+- A Baileys reference library under `sockets/bailey/`.
 - Durable inbound/outbound message state with atomic duplicate claims, retryable delivery failures, and idempotency keys for acknowledgements, progress, final replies, follow-ups, and failure replies.
 
 ## WhatsApp runtime
 
-`wolfsocket` follows npm's `latest` dist-tag rather than a fixed manifest version. The current tag resolves to `1.1.0`; `pnpm-lock.yaml` records that artifact for reproducible installs. Refresh the lockfile to the current tag with `pnpm update wolfsocket --latest`. The live gateway is a required runtime dependency: EMMA uses the dashboard's phone-number pairing flow, receives new inbound WhatsApp text notifications, sends each to the configured model for a reply-or-ignore decision, and dispatches validated outbound text responses. Mocked adapters may be used for deterministic tests; those tests do not establish account-side connectivity.
+The exact dependency documented by the supplied EMMA material is installed and pinned as `plogme@2.2.20`. The live gateway is a required runtime dependency: EMMA uses the dashboard's phone-number pairing flow, receives new inbound WhatsApp text notifications, sends each to the configured model for a reply-or-ignore decision, and dispatches validated outbound text responses. Mocked adapters may be used for deterministic tests; those tests do not establish account-side connectivity.
 
 The live adapter owns the socket and auth files and does not return the raw socket object to the model. The agent can ask the gateway to discover and invoke public methods exposed by the installed socket, in addition to convenience operations for text and path-based media. Gateway tests use mocks; no live WhatsApp account is exercised by this implementation pass. Package review and integrity are recorded in [`docs/live-pairing-review.md`](docs/live-pairing-review.md) and [`config/accepted-library-behaviors.json`](config/accepted-library-behaviors.json).
 
@@ -198,8 +198,8 @@ Supported runtime variables:
 - `EMMA_PORT`: port from `1024` through `65535`; defaults to `3000`.
 - `EMMA_HOST`: bind host; defaults to `127.0.0.1`.
 - `EMMA_ALLOW_REMOTE=1`: explicitly permits non-loopback binding.
-- The live Wolf Sockets adapter is required; there is no runtime mode switch.
-- `EMMA_WA_BROWSER=android` (default) selects `wolfsocket`'s Android-class companion profile so WhatsApp can deliver view-once media. Set `EMMA_WA_BROWSER=ubuntu` only when web-class compatibility is more important than view-once delivery.
+- The live `plogme@2.2.20` adapter is required; there is no runtime mode switch.
+- `EMMA_WA_BROWSER=android` (default) selects `plogme`'s Android-class companion profile so WhatsApp can deliver view-once media. Set `EMMA_WA_BROWSER=ubuntu` only when web-class compatibility is more important than view-once delivery.
 
 Remote binding is not safe for public exposure. The dashboard has no authentication suitable for an untrusted network and should not be published without a separate authenticated and encrypted access layer.
 
@@ -289,9 +289,9 @@ Inbound messages and outbound deliveries are durable SQLite records. An inbound 
 
 The `sockets/` directory is the technical reference library and remains separate from reusable task guidance in `skills/`. Both directories are dynamically preloaded for agent calls. Executable WhatsApp operations are mediated by the Node gateway.
 
-Start with [`sockets/README.md`](sockets/README.md), then read [`sockets/bailey/version-compatibility.md`](sockets/bailey/version-compatibility.md) before using the Baileys-compatible API reference.
+Start with [`sockets/README.md`](sockets/README.md), then read [`sockets/bailey/version-compatibility.md`](sockets/bailey/version-compatibility.md) before using any Baileys reference.
 
-The Wolf Sockets reference covers:
+The Baileys library covers:
 
 - Installation and admission review.
 - Socket configuration.
@@ -314,7 +314,7 @@ The default runtime directory contains:
 $EMMA_HOME/
 ├── .env                 private provider values, mode 0600
 ├── data/emma.sqlite    settings, tasks, traces, diagnostics, audit
-├── auth/                private wolfsocket auth state; never commit or serve
+├── auth/                private plogme auth state; never commit or serve
 ├── logs/                reserved for private runtime logs
 └── skills/ + sockets/   dynamically preloaded guidance and integration references
 ```
@@ -345,7 +345,7 @@ This is a deliberately unrestricted and potentially dangerous agent configuratio
 emma/
 ├── apps/
 │   ├── agent/              Node agent runtime and persistent memory
-│   ├── gateway/            required live Wolf Sockets adapter and pairing coordinator
+│   ├── gateway/            required live plogme adapter and pairing coordinator
 │   └── server/             HTTP control plane and persistence
 ├── config/
 │   ├── accepted-library-behaviors.json
