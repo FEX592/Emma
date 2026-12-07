@@ -13,13 +13,14 @@ class Events {
   async emit(name, payload) { for (const fn of this.handlers.get(name) || []) await fn(payload); }
 }
 
-async function setup({ registered = false, onMessage = null, browser = undefined, mediaDownloader = undefined } = {}) {
+async function setup({ registered = false, onMessage = null, browser = undefined, mediaDownloader = undefined, appLogger = null } = {}) {
   const home = await mkdtemp(join(tmpdir(), 'emma-baileys-'));
   const events = new Events(); let socket; let saved = 0;
   const adapter = new BaileysAdapter({
     home,
     onMessage,
     browser,
+    appLogger,
     mediaDownloader,
     authStateLoader: async () => ({ state: { creds: { registered }, keys: {} }, saveCreds: async () => { saved += 1; } }),
     socketFactory: config => {
@@ -65,6 +66,31 @@ test('live adapter renders QR pairing locally without returning raw QR payload o
   assert.equal(fixture.adapter.pendingPairingState().phoneNumber, undefined);
   assert.equal(fixture.adapter.pendingPairingState().qrDataUrl, pairing.qrDataUrl);
   assert.deepEqual(fixture.socket.config.browser, ['Ubuntu', 'Chrome', '22.04.4']);
+});
+
+test('pairing failure logs stream:error code and selected pairing profile', async t => {
+  const logs = [];
+  const fixture = await setup({ appLogger: { warn: (...args) => logs.push(args) } });
+  t.after(() => rm(fixture.home, { recursive: true, force: true }));
+  await fixture.adapter.initialize();
+  await fixture.adapter.startFreshPairing({ phoneNumber: '15551234567', method: 'code', deviceProfile: 'android' });
+
+  await fixture.events.emit('connection.update', {
+    connection: 'close',
+    lastDisconnect: { error: { output: { statusCode: 516 }, data: { tag: 'stream:error', attrs: { code: 516 } } } }
+  });
+
+  const failure = logs.find(([, title]) => title === 'WhatsApp pairing closed before completion');
+  assert.ok(failure);
+  assert.deepEqual(failure[2], {
+    state: 'failed',
+    code: 'BAILEYS_516',
+    statusCode: 516,
+    serverReason: 516,
+    serverErrorTag: 'stream:error',
+    pairingMethod: 'code',
+    deviceProfile: 'android'
+  });
 });
 
 test('live reconnect does not report connected until the socket confirms open', async t => {

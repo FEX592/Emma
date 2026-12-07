@@ -2185,9 +2185,23 @@ export class BaileysAdapter {
           this.emitState();
           return;
         }
+        const pairingMethod = this.pendingPairing.method;
+        const deviceProfile = this.pendingPairing.deviceProfile;
+        const rawServerReason = rawNetError?.reason ?? rawNetError?.attrs?.code ?? rawNetError?.code;
+        const serverReason = typeof rawServerReason === 'string' || typeof rawServerReason === 'number'
+          ? rawServerReason
+          : undefined;
         this.pendingPairing = null;
         this.status = TERMINAL_CODES.has(code) && code !== DisconnectReason.multideviceMismatch ? 'logged_out' : 'failed';
-        this.appLogger?.warn?.('GATEWAY', 'WhatsApp pairing closed before completion', { state: this.status, code: this.lastErrorCode });
+        this.appLogger?.warn?.('GATEWAY', 'WhatsApp pairing closed before completion', {
+          state: this.status,
+          code: this.lastErrorCode,
+          statusCode: code || undefined,
+          serverReason,
+          serverErrorTag: typeof rawNetError?.tag === 'string' ? rawNetError.tag : undefined,
+          pairingMethod,
+          deviceProfile
+        });
         this.settleConnectionWaiters(Object.assign(new Error('WhatsApp pairing connection closed before completion.'), { code: this.lastErrorCode, retryable: this.status === 'failed' }));
         this.emitState();
         return;
