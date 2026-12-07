@@ -4,6 +4,9 @@ settings:
   autoInstallPeers: true
   excludeLinksFromLockfile: false
 
+patchedDependencies:
+  plogme@2.2.20: cfbe4f90c537ae19291bfa22efc1830d4d694aa45b4bb40d0d26c0df16a65a4b
+
 importers:
 
   .:
@@ -13,7 +16,7 @@ importers:
         version: 5.10.7
       plogme:
         specifier: 2.2.20
-        version: 2.2.20(sharp@0.35.6(@types/node@26.6.11))
+        version: 2.2.20(patch_hash=cfbe4f90c537ae19291bfa22efc1830d4d694aa45b4bb40d0d26c0df16a65a4b)(sharp@0.35.6(@types/node@26.6.11))
       qrcode:
         specifier: ^1.5.4
         version: 1.5.4
@@ -936,7 +939,7 @@ snapshots:
       sonic-boom: 4.2.1
       thread-stream: 3.2.0
 
-  plogme@2.2.20(sharp@0.35.6(@types/node@26.6.11)):
+  plogme@2.2.20(patch_hash=cfbe4f90c537ae19291bfa22efc1830d4d694aa45b4bb40d0d26c0df16a65a4b)(sharp@0.35.6(@types/node@26.6.11)):
     dependencies:
       '@adiwajshing/keyed-db': 0.2.4
       '@cacheable/node-cache': 1.7.6

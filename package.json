@@ -20,8 +20,5 @@
     "cron-parser": "^5.10.7",
     "plogme": "2.2.20",
     "qrcode": "^1.5.4"
-  },
-  "patchedDependencies": {
-    "plogme@2.2.20": "patches/plogme@2.2.20.patch"
   }
 }
