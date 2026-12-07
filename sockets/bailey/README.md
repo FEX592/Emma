@@ -1,6 +1,8 @@
-# Baileys reference index
+# Wolf Sockets reference index
 
-Baileys is a TypeScript/JavaScript WebSocket library for interacting with WhatsApp Web. EMMA must treat it as an external, versioned dependency. The installed runtime package is **plogme@2.2.20**. The live adapter is required at runtime; mocks may be used only in tests and do not establish live connectivity.
+`wolfsocket@1.1.0` is WOLF TECH's Baileys-compatible TypeScript/JavaScript WebSocket fork for WhatsApp Web. EMMA treats it as an external, pinned dependency. Its documented standard Baileys APIs are used through the single live adapter in `apps/gateway/baileys.mjs`; mocked adapters are limited to tests and do not establish live connectivity.
+
+Wolf Sockets documents these additional APIs: `sendGroupStatus()` for group status updates, `sendArticleCard()` for external-ad reply cards, `markdownTable` message content and Markdown table helpers, and enhanced sticker fields. These are package-provided capabilities, not proof of WhatsApp account-side support; inspect the connected socket and test live behavior before relying on them.
 
 ## Reference map
 
@@ -10,5 +12,3 @@ Baileys is a TypeScript/JavaScript WebSocket library for interacting with WhatsA
 - Groups and media: `groups.md`, `participants.md`, `media.md`
 - Presence and message state: `presence.md`, `message-management.md`
 - Surface area and safety: `utilities.md`, `types-and-interfaces.md`, `version-compatibility.md`, `limitations.md`
-
-The gateway can enumerate callable public methods on the installed socket and invoke them by operation name with JSON arguments. The tool also has convenience wrappers for text/media and common group/contact actions. The raw socket object remains private to the gateway; generic operations can still trigger consequential WhatsApp actions.

@@ -1,16 +1,17 @@
-# Baileys getting started
+# Wolf Sockets getting started
 
-## Official baseline
+## Package baseline
 
-The supplied EMMA material selects the registry package `plogme@2.2.20`, which is a Baileys fork with an ESM `makeWASocket` import and Node.js 20 or later requirement. Read the exact installed types and README before using fork-specific features.
+EMMA pins the npm package `wolfsocket@1.1.0`, a WOLF TECH fork of Baileys with an ESM `makeWASocket` entry point and a Node.js 20 or later requirement. EMMA requires Node.js 22.13 or later. The package documents API compatibility with Baileys and adds group-status, article-card, Markdown-table, and sticker capabilities. Verify the installed package and its types before relying on fork-specific behavior.
 
 ## EMMA admission procedure
 
-1. Use the exact pinned version selected by the project; do not install an unpinned edge build.
-2. Install with lifecycle scripts disabled for review, inspect the lockfile and dependency tree, and run the project supply-chain checks.
-3. Inspect the installed package exports and TypeScript declarations.
-4. Create one adapter module that imports Baileys; do not scatter imports across EMMA.
-5. Run connect-time tests for outbound hosts, account operations, auth persistence, and event shapes.
-6. Register only capabilities that pass the tests.
+1. Keep the exact pinned package version in `package.json` and `pnpm-lock.yaml`; use pnpm, not npm.
+2. Review the package tarball, registry integrity, lifecycle scripts, and dependency tree before upgrading it.
+3. Confirm the exports used by `apps/gateway/baileys.mjs` and the installed declarations.
+4. Keep the live package import and socket ownership in that gateway adapter.
+5. Test auth persistence, LID mapping, event shapes, reconnect behavior, and outbound-host controls.
+6. Treat mocked contract tests as adapter tests only; they do not establish live WhatsApp account connectivity.
+7. Re-review the exact package version and lockfile whenever the dependency changes.
 
-Sources: <https://www.npmjs.com/package/plogme>, <https://baileys.wiki/installation>, <https://github.com/WhiskeySockets/Baileys/blob/master/README.md>.
+Sources: <https://www.npmjs.com/package/wolfsocket>, <https://registry.npmjs.org/wolfsocket/-/wolfsocket-1.1.0.tgz>, <https://github.com/wolvarex-254/wolfsocket>, <https://baileys.wiki/installation>.

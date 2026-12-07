@@ -1,22 +1,24 @@
-# Baileys version compatibility
+# Wolf Sockets version compatibility
 
 ## Current project state
 
-`plogme@2.2.20` is installed and pinned in this repository. The live adapter is required at runtime through `apps/gateway/baileys.mjs`; mocks are restricted to tests.
+`wolfsocket@1.1.0` is the pinned npm runtime package in `package.json` and `pnpm-lock.yaml`. The live adapter imports it through `apps/gateway/baileys.mjs`; mocks are restricted to tests. The package is ESM and declares Node.js `>=20.0.0`, while EMMA requires Node.js `>=22.13.0`.
 
-## Reference snapshot
+The installed package exports all functions currently required by the adapter: `makeWASocket`, `Browsers`, `DisconnectReason`, `WAMessageStubType`, `useMultiFileAuthState`, `downloadMediaMessage`, and `fetchLatestBaileysVersion`. The adapter resolves LIDs using `signalRepository.lidMapping.getPNForLID()` and does not use Plogme-specific `findUserId()`.
 
-The installed package is a fork with its own release surface. Its registry metadata requires Node.js 20 or later. EMMA itself requires Node.js 22.13 or later, which satisfies that baseline. The exact tarball exports and adapter behavior are recorded in `docs/live-pairing-review.md`.
+## Admission and upgrade review
 
-When admitting a version, record:
+For any package version change, record and verify:
 
-- exact package version and integrity hash;
+- exact version and registry integrity hash;
 - lockfile and transitive dependency review;
-- exported module format and type declarations;
-- auth-state persistence and reconnect tests;
-- event and message schema tests;
-- outbound-host and account-operation audit;
-- OSV/pnpm audit result;
-- adapter pairing/connection guard and review date.
+- exported module format and declarations;
+- lifecycle scripts and build approvals;
+- auth persistence, reconnect, event, and message-schema tests;
+- outbound-host and consequential-operation review;
+- `pnpm audit --prod` result;
+- gateway pairing/connection guard behavior and review date.
 
-Sources: <https://www.npmjs.com/package/plogme>, <https://registry.npmjs.org/plogme/-/plogme-2.2.20.tgz>, <https://baileys.wiki/installation>.
+The current `pnpm audit --prod` reports no known vulnerabilities. The `wolfsocket@1.1.0` `preinstall` script checks that Node.js 20 or later is being used. These package checks and automated mocked adapter tests do not prove real-account behavior or guarantee the third-party fork's security.
+
+Sources: <https://www.npmjs.com/package/wolfsocket>, <https://registry.npmjs.org/wolfsocket/-/wolfsocket-1.1.0.tgz>, <https://github.com/wolvarex-254/wolfsocket>, <https://socket.dev/npm/package/wolfsocket/alerts/1.1.0>, <https://baileys.wiki/installation>.

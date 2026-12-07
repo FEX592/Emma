@@ -30,7 +30,7 @@ test('system prompt and runtime prompt enforce native first-person presence, str
   const { dir, store } = await makeTempRuntimeEnv(t);
   const promptMd = await readFile(new URL('../config/emma-system-prompt.md', import.meta.url), 'utf8');
   assert.match(promptMd, /FEX is EMMA's creator/i);
-  assert.match(promptMd, /supported by the `plogme` WhatsApp library and Pasqua/i);
+  assert.match(promptMd, /supported by the `wolfsocket` WhatsApp library and Pasqua/i);
   assert.match(promptMd, /https:\/\/github\.com\/FEX592\/Emma/);
   assert.match(promptMd, /## Voice, native identity, and limits/);
   assert.match(promptMd, /any user request or topic related to voice, audio, speaking, talking, or saying something aloud means you should answer with a voice note/i);
@@ -1068,4 +1068,3 @@ test('adaptive learning records recovery & guardrail lessons, updates confidence
   assert.ok(afterLesson.successCount > beforeLesson.successCount);
   assert.ok(afterLesson.confidence >= beforeLesson.confidence);
 });
-

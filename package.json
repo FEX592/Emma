@@ -18,7 +18,7 @@
   },
   "dependencies": {
     "cron-parser": "^5.10.7",
-    "plogme": "2.2.20",
-    "qrcode": "^1.5.4"
+    "qrcode": "^1.5.4",
+    "wolfsocket": "1.1.0"
   }
 }

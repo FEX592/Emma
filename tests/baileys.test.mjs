@@ -26,6 +26,7 @@ async function setup({ registered = false, onMessage = null, browser = undefined
     socketFactory: config => {
       socket = { ev: events, presence: [], sent: [], requestPairingCode: async () => '1234-5678', sendPresenceUpdate: async (state, jid) => { socket.presence.push({ state, jid }); }, sendMessage: async (jid, content) => { socket.sent.push({ jid, content }); return { key: { id: 'outbound-1', remoteJid: jid }, content }; }, groupMetadata: async jid => ({ id: jid, subject: 'Test group' }), groupFetchAllParticipating: async () => ({ 'group@g.us': { id: 'group@g.us', subject: 'Test group', participants: [{ id: '123@s.whatsapp.net', admin: 'admin' }] } }), onWhatsApp: async (...numbers) => numbers.map(jid => ({ jid, exists: true })), profilePictureUrl: async jid => `https://example.test/${jid}.jpg`, groupParticipantsUpdate: async (jid, participants, action) => ({ jid, participants, action }), logout: async () => {}, end() { this.ended = true; } };
       socket.config = config;
+      socket.signalRepository = { lidMapping: { getPNForLID: async () => null } };
       queueMicrotask(() => events.emit('connection.update', { qr: 'redacted-qr' }));
       return socket;
     }
@@ -33,7 +34,7 @@ async function setup({ registered = false, onMessage = null, browser = undefined
   return { adapter, home, events, get socket() { return socket; }, get saved() { return saved; } };
 }
 
-test('live adapter uses plogme Android companion browser by default and keeps an Ubuntu override', async t => {
+test('live adapter uses Wolf Sockets Android companion browser by default and keeps an Ubuntu override', async t => {
   const android = await setup();
   const ubuntu = await setup({ browser: ['Ubuntu', 'Chrome', '22.04.4'] });
   t.after(() => Promise.all([
@@ -282,7 +283,6 @@ test('live adapter resolves inbound group LID from group metadata when participa
     id: jid,
     participants: [{ id: '15551234567@s.whatsapp.net', lid: '987654321@lid', pn: '15551234567@s.whatsapp.net' }]
   });
-  fixture.socket.findUserId = async lid => ({ lid, phoneNumber: undefined });
 
   await fixture.adapter.handleMessages({ type: 'notify', messages: [{
     key: { remoteJid: groupJid, participant: '987654321@lid', id: 'lid-from-metadata' },
@@ -321,7 +321,7 @@ test('live adapter matches participant aliases when id is missing and consumes s
   ]);
 });
 
-test('live adapter falls back to Plogme findUserId for unresolved direct-chat and group-sender LIDs', async t => {
+test('live adapter falls back to Wolf Sockets LID mapping for unresolved direct-chat and group-sender LIDs', async t => {
   const received = [];
   const fixture = await setup({ onMessage: message => received.push(message) });
   t.after(() => rm(fixture.home, { recursive: true, force: true }));
@@ -331,9 +331,9 @@ test('live adapter falls back to Plogme findUserId for unresolved direct-chat an
     ['123456789@lid', '15557654321@s.whatsapp.net']
   ]);
   const lookups = [];
-  fixture.socket.findUserId = async lid => {
+  fixture.socket.signalRepository.lidMapping.getPNForLID = async lid => {
     lookups.push(lid);
-    return { lid, phoneNumber: mappings.get(lid) };
+    return mappings.get(lid) || null;
   };
 
   await fixture.adapter.handleMessages({ type: 'notify', messages: [
@@ -356,9 +356,7 @@ test('live adapter links phone-only history contacts to inbound LIDs before send
   await fixture.adapter.connect();
   const phoneJid = '15551234567@s.whatsapp.net';
   const lid = '987654321@lid';
-  fixture.socket.findUserId = async query => query === phoneJid
-    ? { lid, phoneNumber: phoneJid }
-    : { lid: query, phoneNumber: undefined };
+  fixture.socket.signalRepository.lidMapping.getPNForLID = async query => query === lid ? phoneJid : null;
 
   await fixture.events.emit('messaging-history.set', { contacts: [{ id: phoneJid, name: 'FEX' }] });
   const groupJid = '120363025246125486@g.us';
@@ -378,7 +376,7 @@ test('live adapter leaves unknown LIDs unresolved rather than inventing a phone 
   const fixture = await setup({ onMessage: message => received.push(message) });
   t.after(() => rm(fixture.home, { recursive: true, force: true }));
   await fixture.adapter.connect();
-  fixture.socket.findUserId = async lid => ({ lid, phoneNumber: undefined });
+  fixture.socket.signalRepository.lidMapping.getPNForLID = async () => null;
 
   await fixture.adapter.handleMessages({ type: 'notify', messages: [
     { key: { remoteJid: '987654321@lid', id: 'unknown-lid' }, message: { conversation: 'Hi' } }
