@@ -8,7 +8,7 @@ import { runWithNaturalTyping } from '../gateway/anti-ban.mjs';
 import { Store } from './lib/store.mjs';
 import { createLogger } from './lib/logger.mjs';
 import { redact, safeError, newSessionSecret, cookieValue, constantTimeEqual } from './lib/security.mjs';
-import { recoverStoredSettings, validateSettings, DEFAULT_CHAT_ACCESS, normalizeGroupJid, validateChatAccess } from './lib/settings.mjs';
+import { recoverStoredSettings, validateSettings, DEFAULT_PAIRING_SETTINGS, validatePairingSettings, DEFAULT_CHAT_ACCESS, normalizeGroupJid, validateChatAccess } from './lib/settings.mjs';
 import { SECRET_KEYS, secretStatuses, setSecret, unsetSecret } from './lib/env.mjs';
 import { AgentRuntime } from '../agent/engine.mjs';
 import { TTSProvider } from '../agent/tts.mjs';
@@ -34,6 +34,13 @@ function resolveHomePath(value) {
 
 function chatAccessPolicy(store) {
   return validateChatAccess(store.getSetting('whatsapp.chatAccess') || DEFAULT_CHAT_ACCESS);
+}
+
+function pairingSettingsForStore(store) {
+  const saved = store.getSetting('whatsapp.pairingSettings');
+  if (saved) return validatePairingSettings(saved);
+  const deviceProfile = String(process.env.EMMA_WA_BROWSER || 'android').trim().toLowerCase() === 'ubuntu' ? 'desktop' : DEFAULT_PAIRING_SETTINGS.deviceProfile;
+  return validatePairingSettings({ ...DEFAULT_PAIRING_SETTINGS, deviceProfile });
 }
 
 function isReplyDestination({ senderNumber, chatId }) {
@@ -1230,7 +1237,8 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
     }
   };
   if (process.env.EMMA_WHATSAPP_MODE && process.env.EMMA_WHATSAPP_MODE !== 'live') throw new Error('Unsupported EMMA_WHATSAPP_MODE; remove it and use the live WhatsApp adapter.');
-  const selectedAdapter = adapter || new BaileysAdapter({ home: actualHome, onMessage: message => handleInbound(message), onEvent: event => handleInboundEvent(event), onState: onGatewayState, appLogger });
+  const savedPairingSettings = pairingSettingsForStore(store);
+  const selectedAdapter = adapter || new BaileysAdapter({ home: actualHome, onMessage: message => handleInbound(message), onEvent: event => handleInboundEvent(event), onState: onGatewayState, appLogger, browserProfile: savedPairingSettings.deviceProfile });
   if (!selectedAdapter.liveIntegration) throw new Error('A live WhatsApp adapter is required.');
   if (selectedAdapter.liveIntegration && selectedAdapter.onMessage !== undefined) selectedAdapter.onMessage = message => handleInbound(message);
   if (selectedAdapter.liveIntegration && selectedAdapter.onEvent !== undefined) selectedAdapter.onEvent = event => handleInboundEvent(event);
@@ -1387,10 +1395,23 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
         store.audit({ action: 'pairing.reconnect', correlationId, details: { mode: pairing.adapter.kind } });
         return send(res, 200, state);
       }
+      if (isApi && req.method === 'GET' && url.pathname === '/api/pairing/settings') return send(res, 200, pairingSettingsForStore(store));
+      if (isApi && req.method === 'PUT' && url.pathname === '/api/pairing/settings') {
+        const next = validatePairingSettings(await bodyJson(req));
+        store.setSetting('whatsapp.pairingSettings', next);
+        store.audit({ action: 'pairing.settings.update', correlationId, details: next });
+        return send(res, 200, { ...next, saved: true });
+      }
       if (isApi && req.method === 'GET' && url.pathname === '/api/pairing') return send(res, 200, { ...pairing.state(), pairing: pairing.pendingPairingState() });
       if (isApi && req.method === 'POST' && url.pathname === '/api/pairing/start') {
         const body = await bodyJson(req);
-        const result = await pairing.startFresh({ phoneNumber: String(body.phoneNumber || '').replace(/\D/g, '') });
+        const defaults = pairingSettingsForStore(store);
+        const selected = validatePairingSettings({ method: body.method || defaults.method, deviceProfile: body.deviceProfile || defaults.deviceProfile });
+        const result = await pairing.startFresh({
+          phoneNumber: String(body.phoneNumber || '').replace(/\D/g, ''),
+          method: selected.method,
+          deviceProfile: selected.deviceProfile
+        });
         store.audit({ action: 'pairing.live.start', correlationId, details: { mode: pairing.adapter.kind } });
         return send(res, 200, result);
       }

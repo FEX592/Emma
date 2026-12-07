@@ -136,6 +136,12 @@ h1 { margin: 6px 0; font-size: 28px; font-weight: 600; line-height: 1.15; letter
 .state-pill.failed, .state-pill.logged_out { border-color: rgba(220, 38, 38, .45); color: #f87171; }
 .gateway-details h3 { margin: 12px 0 8px; font-size: 18px; font-weight: 500; }
 .gateway-details p { max-width: 560px; margin: 0 0 16px; color: var(--secondary); font-size: 14px; }
+.pair-settings { display: grid; grid-template-columns: repeat(2, minmax(180px, 1fr)); gap: 10px 12px; max-width: 600px; margin: 0 0 16px; }
+.pair-settings label { display: grid; gap: 6px; color: var(--secondary); font-size: 13px; }
+.pair-settings select { width: 100%; min-height: 40px; padding: 8px 12px; color: var(--text); background: var(--raised); border: 1px solid var(--line); border-radius: 8px; }
+.pair-settings-actions { grid-column: 1 / -1; display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+.pair-settings-actions span { color: var(--muted); font-size: 12px; }
+.pair-settings-help { grid-column: 1 / -1; color: var(--muted); font-size: 12px; line-height: 1.5; }
 .pair-phone { display: grid; gap: 6px; max-width: 280px; margin-bottom: 16px; color: var(--secondary); font-size: 13px; }
 
 .pair-phone input, .settings-form input, .settings-form select, .secret-form input, .secret-form select, .allowlist-form textarea, .activity-search {
@@ -156,10 +162,20 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
 input::placeholder, textarea::placeholder { color: var(--faint); }
 
 .pair-code-wrap { display: flex; max-width: 440px; flex-wrap: wrap; align-items: center; gap: 8px 12px; margin-bottom: 16px; padding: 12px 16px; background: var(--raised); border: 1px dashed rgba(226, 232, 240, .24); border-radius: 8px; }
+.pair-code-wrap[hidden], .pair-qr-wrap[hidden] { display: none; }
 .pair-code-label { width: 100%; color: var(--muted); font-size: 12px; }
 .pair-code-wrap code { color: var(--accent); font-family: var(--mono); font-size: 20px; letter-spacing: .04em; }
 .pair-code-wrap span:last-child { color: var(--secondary); font-size: 12px; font-variant-numeric: tabular-nums; }
+.pair-qr-wrap { display: grid; justify-items: start; gap: 8px; width: max-content; max-width: 100%; margin-bottom: 16px; padding: 12px; background: #fff; border: 1px dashed rgba(226, 232, 240, .24); border-radius: 8px; }
+.pair-qr-wrap .pair-code-label { color: #334155; }
+.pair-qr-wrap img { display: block; width: 240px; max-width: min(240px, 70vw); height: auto; image-rendering: pixelated; }
+.pair-qr-wrap span:last-child { color: #334155; font-size: 12px; font-variant-numeric: tabular-nums; }
 .action-row { display: flex; flex-wrap: wrap; gap: 8px; }
+
+@media (max-width: 600px) {
+  .pair-settings { grid-template-columns: 1fr; }
+  .pair-settings-actions { grid-column: auto; }
+}
 
 .button { display: inline-flex; min-height: 40px; align-items: center; justify-content: center; gap: 8px; padding: 8px 16px; border: 1px solid transparent; border-radius: 8px; font-size: 13px; font-weight: 500; text-decoration: none; white-space: nowrap; transition: color 160ms var(--ease), background-color 160ms var(--ease), border-color 160ms var(--ease); }
 .button:active { transform: scale(.98); }

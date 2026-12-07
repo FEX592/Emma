@@ -6,6 +6,7 @@ import { basename, extname, resolve, join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import makeWASocket, { Browsers, DisconnectReason, WAMessageStubType, useMultiFileAuthState, downloadMediaMessage, fetchLatestBaileysVersion } from 'plogme';
+import QRCode from 'qrcode';
 import {
   GATEWAY_CONVENIENCE_OPERATIONS,
   STORE_WHATSAPP_OPERATIONS,
@@ -21,6 +22,7 @@ net.setDefaultAutoSelectFamilyAttemptTimeout?.(5000);
 const TERMINAL_CODES = new Set([DisconnectReason.loggedOut, DisconnectReason.connectionReplaced, DisconnectReason.forbidden, DisconnectReason.multideviceMismatch]);
 const NETWORK_ERROR_CODES = new Set(['ETIMEDOUT', 'ENETUNREACH', 'ECONNREFUSED', 'EHOSTUNREACH', 'EAI_AGAIN', 'ENOTFOUND', 'ECONNRESET']);
 const GROUP_METADATA_CACHE_TTL_MS = 5 * 60_000;
+function browserForProfile(profile) { return profile === 'desktop' ? Browsers.ubuntu('Chrome') : Browsers.android('13'); }
 const STUB_TYPE_NAME_BY_CODE = new Map(
   Object.entries(WAMessageStubType || {})
     .filter(([, value]) => typeof value === 'number')
@@ -632,8 +634,8 @@ function sanitizeSocketResult(value, seen = new WeakSet()) {
 }
 
 export class BaileysAdapter {
-  constructor({ home, onMessage = null, onEvent = null, onState = null, logger = undefined, appLogger = null, socketFactory = makeWASocket, authStateLoader = useMultiFileAuthState, mediaDownloader = undefined, versionFetcher = fetchLatestBaileysVersion, antiBan = undefined, browser = undefined } = {}) {
-    this.kind = 'baileys'; this.liveIntegration = true; this.home = resolve(home); this.authDir = resolve(this.home, 'auth', 'baileys'); this.mediaDir = resolve(this.home, 'media', 'inbound'); this.onMessage = onMessage; this.onEvent = onEvent; this.onState = onState; this.appLogger = appLogger; this.logger = createSafeLogger(logger || appLogger?.asBaileysLogger?.()); this.socketFactory = socketFactory; this.versionFetcher = versionFetcher; this.waVersion = null; this.browser = browser || (String(process.env.EMMA_WA_BROWSER || 'android').trim().toLowerCase() === 'ubuntu' ? Browsers.ubuntu('Chrome') : Browsers.android('13')); this.authStateLoader = authStateLoader; this.customMediaDownloader = typeof mediaDownloader === 'function' ? mediaDownloader : null; this.mediaDownloader = this.customMediaDownloader || downloadMediaMessage; this.sock = null; this.authState = null; this.saveCreds = null; this.pendingCredSaves = new Set(); this.status = 'unpaired'; this.lastErrorCode = null; this.pendingPairing = null; this.connecting = null; this.reconnectTimer = null; this.reconnectAttempt = 0; this.pairingRetries = 0; this.preferIPv4 = process.env.EMMA_WA_FORCE_IPV4 === '1' || process.env.EMMA_WA_FORCE_IPV4 === 'true'; this.lidToPhone = new Map(); this.phoneToLid = new Map(); this.jidNames = new Map(); this.groupParticipants = new Map(); this.groupMetadataCache = new Map(); this.recentMessages = new Map(); this.sentMessageIds = new Set(); this.readMessageIds = new Set(); this.recentEventKeys = new Map(); this.connectionWaiters = new Set(); this.stopped = false;
+  constructor({ home, onMessage = null, onEvent = null, onState = null, logger = undefined, appLogger = null, socketFactory = makeWASocket, authStateLoader = useMultiFileAuthState, mediaDownloader = undefined, versionFetcher = fetchLatestBaileysVersion, antiBan = undefined, browser = undefined, browserProfile = undefined } = {}) {
+    this.kind = 'baileys'; this.liveIntegration = true; this.home = resolve(home); this.authDir = resolve(this.home, 'auth', 'baileys'); this.mediaDir = resolve(this.home, 'media', 'inbound'); this.onMessage = onMessage; this.onEvent = onEvent; this.onState = onState; this.appLogger = appLogger; this.logger = createSafeLogger(logger || appLogger?.asBaileysLogger?.()); this.socketFactory = socketFactory; this.versionFetcher = versionFetcher; this.waVersion = null; this.browserOverridden = browser !== undefined; this.browserProfile = browserProfile || (String(process.env.EMMA_WA_BROWSER || 'android').trim().toLowerCase() === 'ubuntu' ? 'desktop' : 'android'); this.browser = browser || browserForProfile(this.browserProfile); this.authStateLoader = authStateLoader; this.customMediaDownloader = typeof mediaDownloader === 'function' ? mediaDownloader : null; this.mediaDownloader = this.customMediaDownloader || downloadMediaMessage; this.sock = null; this.authState = null; this.saveCreds = null; this.pendingCredSaves = new Set(); this.status = 'unpaired'; this.lastErrorCode = null; this.pendingPairing = null; this.connecting = null; this.reconnectTimer = null; this.reconnectAttempt = 0; this.pairingRetries = 0; this.preferIPv4 = process.env.EMMA_WA_FORCE_IPV4 === '1' || process.env.EMMA_WA_FORCE_IPV4 === 'true'; this.lidToPhone = new Map(); this.phoneToLid = new Map(); this.jidNames = new Map(); this.groupParticipants = new Map(); this.groupMetadataCache = new Map(); this.recentMessages = new Map(); this.sentMessageIds = new Set(); this.readMessageIds = new Set(); this.recentEventKeys = new Map(); this.connectionWaiters = new Set(); this.stopped = false;
     this.antiBan = antiBan instanceof WhatsAppAntiBanRegulator
       ? antiBan
       : new WhatsAppAntiBanRegulator({ logger: appLogger, ...(antiBan && typeof antiBan === 'object' ? antiBan : {}) });
@@ -2131,17 +2133,20 @@ export class BaileysAdapter {
   }
 
   async handleConnection({ connection, lastDisconnect, qr }) {
-    if (qr && this.pendingPairing && !this.pendingPairing.code && !this.pendingPairing.requesting && this.pendingPairing.phoneNumber) {
-      this.pendingPairing.requesting = true;
+    const pending = this.pendingPairing;
+    if (qr && pending && !pending.requesting && (pending.method === 'qr' ? !pending.qrDataUrl : (!pending.code && pending.phoneNumber))) {
+      pending.requesting = true;
       try {
-        this.pendingPairing.code = await this.sock.requestPairingCode(this.pendingPairing.phoneNumber);
-        this.pendingPairing.expiresAt = new Date(Date.now() + 120_000).toISOString();
+        if (pending.method === 'qr') pending.qrDataUrl = await QRCode.toDataURL(qr, { width: 280, margin: 2, errorCorrectionLevel: 'M' });
+        else pending.code = await this.sock.requestPairingCode(pending.phoneNumber);
+        pending.expiresAt = new Date(Date.now() + 120_000).toISOString();
+        this.emitState();
       } catch (error) {
-        this.lastErrorCode = error?.code || 'PAIRING_CODE_REQUEST_FAILED';
+        this.lastErrorCode = error?.code || (pending.method === 'qr' ? 'QR_RENDER_FAILED' : 'PAIRING_CODE_REQUEST_FAILED');
         this.status = 'failed';
         this.emitState();
       } finally {
-        if (this.pendingPairing) this.pendingPairing.requesting = false;
+        if (this.pendingPairing === pending) pending.requesting = false;
       }
     }
     if (connection === 'open') {
@@ -2509,9 +2514,13 @@ export class BaileysAdapter {
     }
   }
 
-  async startFreshPairing({ phoneNumber = '' } = {}) {
-    if (!phoneNumber || !/^\d{8,15}$/.test(phoneNumber)) throw Object.assign(new Error('Enter a phone number with country code and digits only.'), { code: 'PHONE_NUMBER_INVALID' });
+  async startFreshPairing({ phoneNumber = '', method = 'code', deviceProfile = this.browserProfile } = {}) {
+    if (!['code', 'qr'].includes(method)) throw Object.assign(new Error('Choose phone-number code or QR pairing.'), { code: 'PAIRING_METHOD_INVALID' });
+    if (method === 'code' && (!phoneNumber || !/^\d{8,15}$/.test(phoneNumber))) throw Object.assign(new Error('Enter a phone number with country code and digits only.'), { code: 'PHONE_NUMBER_INVALID' });
+    if (!['android', 'desktop'].includes(deviceProfile)) throw Object.assign(new Error('Choose Android companion or desktop device profile.'), { code: 'PAIRING_PROFILE_INVALID' });
     if (this.status === 'paired' || this.authState?.creds?.registered) throw Object.assign(new Error('A registered session already exists.'), { code: 'PAIRING_STATE_CONFLICT' });
+    this.browserProfile = deviceProfile;
+    if (!this.browserOverridden) this.browser = browserForProfile(deviceProfile);
     clearTimeout(this.reconnectTimer);
     this.reconnectTimer = null;
     this.stopped = false;
@@ -2527,14 +2536,14 @@ export class BaileysAdapter {
       this.authState = null;
       this.saveCreds = null;
     }
-    this.pendingPairing = { phoneNumber, code: null, requesting: false, expiresAt: new Date(Date.now() + 120_000).toISOString(), mode: 'baileys' };
+    this.pendingPairing = { ...(method === 'code' ? { phoneNumber } : {}), method, deviceProfile, code: null, qrDataUrl: null, requesting: false, expiresAt: new Date(Date.now() + 120_000).toISOString(), mode: 'baileys' };
     await this.connect();
     const deadline = Date.now() + 30_000;
-    while (this.pendingPairing && !this.pendingPairing.code && !this.stopped && !['failed', 'logged_out'].includes(this.status) && Date.now() < deadline) {
+    while (this.pendingPairing && !(method === 'qr' ? this.pendingPairing.qrDataUrl : this.pendingPairing.code) && !this.stopped && !['failed', 'logged_out'].includes(this.status) && Date.now() < deadline) {
       await new Promise(resolve => setTimeout(resolve, 100));
     }
-    if (!this.pendingPairing?.code) {
-      const code = this.lastErrorCode || (this.status === 'failed' || this.status === 'logged_out' ? 'PAIRING_CODE_REQUEST_FAILED' : 'PAIRING_CODE_TIMEOUT');
+    if (!(method === 'qr' ? this.pendingPairing?.qrDataUrl : this.pendingPairing?.code)) {
+      const code = this.lastErrorCode || (this.status === 'failed' || this.status === 'logged_out' ? (method === 'qr' ? 'QR_PAIRING_FAILED' : 'PAIRING_CODE_REQUEST_FAILED') : (method === 'qr' ? 'QR_PAIRING_TIMEOUT' : 'PAIRING_CODE_TIMEOUT'));
       const retryable = this.status !== 'logged_out';
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
@@ -2547,12 +2556,12 @@ export class BaileysAdapter {
         this.lastErrorCode = code;
         this.emitState();
       }
-      throw Object.assign(new Error(code === 'PAIRING_CODE_TIMEOUT' ? 'Baileys did not provide a pairing code in time.' : `WhatsApp pairing failed (${code}).`), { code, retryable });
+      throw Object.assign(new Error(code === 'PAIRING_CODE_TIMEOUT' ? 'Baileys did not provide a pairing code in time.' : code === 'QR_PAIRING_TIMEOUT' ? 'Baileys did not provide a QR code in time.' : `WhatsApp pairing failed (${code}).`), { code, retryable });
     }
-    return { code: this.pendingPairing.code, expiresAt: this.pendingPairing.expiresAt, mode: 'baileys' };
+    return { ...(method === 'qr' ? { qrDataUrl: this.pendingPairing.qrDataUrl } : { code: this.pendingPairing.code }), expiresAt: this.pendingPairing.expiresAt, mode: 'baileys', method, deviceProfile };
   }
 
-  pendingPairingState() { return this.pendingPairing && Date.parse(this.pendingPairing.expiresAt) > Date.now() ? { code: this.pendingPairing.code, expiresAt: this.pendingPairing.expiresAt, mode: this.kind } : null; }
+  pendingPairingState() { return this.pendingPairing && Date.parse(this.pendingPairing.expiresAt) > Date.now() ? { ...(this.pendingPairing.method === 'qr' ? { qrDataUrl: this.pendingPairing.qrDataUrl } : { code: this.pendingPairing.code }), method: this.pendingPairing.method, deviceProfile: this.pendingPairing.deviceProfile, expiresAt: this.pendingPairing.expiresAt, mode: this.kind } : null; }
   async completePairing() { return { sessionHint: 'Waiting for the phone to confirm the Baileys pairing code.' }; }
   async reconnect() {
     if (!this.authState?.creds?.registered) {

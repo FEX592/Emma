@@ -44,12 +44,12 @@ export class PairingCoordinator {
     return this.state();
   }
 
-  startFresh({ phoneNumber = '' } = {}) {
+  startFresh({ phoneNumber = '', method = 'code', deviceProfile = 'android' } = {}) {
     return this.runExclusive(async () => {
       if (!['unpaired', 'logged_out', 'failed'].includes(this.store.getPairing().state)) throw new PairingError('PAIRING_STATE_CONFLICT', 'A session is already active. Reconnect or reset it explicitly first.');
       this.transition('pairing', { hint: 'WhatsApp pairing is starting. The code is private; display it only on this local dashboard.' });
       try {
-        const pairing = await this.adapter.startFreshPairing({ phoneNumber });
+        const pairing = await this.adapter.startFreshPairing({ phoneNumber, method, deviceProfile });
         this.pendingPairing = pairing;
         return { ...this.state(), pairing: { ...pairing, mode: this.adapter.kind } };
       } catch (error) {

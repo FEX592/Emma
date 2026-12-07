@@ -49,9 +49,22 @@ test('live adapter requests pairing code without exposing raw QR state', async t
   const fixture = await setup(); t.after(() => rm(fixture.home, { recursive: true, force: true }));
   await fixture.adapter.initialize();
   const pairing = await fixture.adapter.startFreshPairing({ phoneNumber: '15551234567' });
-  assert.deepEqual(pairing, { code: '1234-5678', expiresAt: pairing.expiresAt, mode: 'baileys' });
+  assert.deepEqual(pairing, { code: '1234-5678', expiresAt: pairing.expiresAt, mode: 'baileys', method: 'code', deviceProfile: 'android' });
   assert.equal(fixture.adapter.pendingPairingState().phoneNumber, undefined);
   assert.equal(fixture.adapter.pendingPairingState().qr, undefined);
+});
+
+test('live adapter renders QR pairing locally without returning raw QR payload or requiring a phone number', async t => {
+  const fixture = await setup(); t.after(() => rm(fixture.home, { recursive: true, force: true }));
+  await fixture.adapter.initialize();
+  const pairing = await fixture.adapter.startFreshPairing({ method: 'qr', deviceProfile: 'desktop' });
+  assert.match(pairing.qrDataUrl, /^data:image\/png;base64,/);
+  assert.equal(pairing.code, undefined);
+  assert.equal(pairing.method, 'qr');
+  assert.equal(fixture.adapter.pendingPairingState().qr, undefined);
+  assert.equal(fixture.adapter.pendingPairingState().phoneNumber, undefined);
+  assert.equal(fixture.adapter.pendingPairingState().qrDataUrl, pairing.qrDataUrl);
+  assert.deepEqual(fixture.socket.config.browser, ['Ubuntu', 'Chrome', '22.04.4']);
 });
 
 test('live reconnect does not report connected until the socket confirms open', async t => {
@@ -1061,4 +1074,3 @@ test('sendText includes richPreview when sending messages with links, and docume
 
   await fixture.adapter.shutdown();
 });
-

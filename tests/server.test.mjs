@@ -15,7 +15,12 @@ class LiveAdapterFixture {
   onEvent = null;
   sent = [];
   async initialize() { return { state: 'unpaired' }; }
-  async startFreshPairing() { return { code: 'ABCD1234', expiresAt: new Date(Date.now() + 60_000).toISOString(), mode: this.kind }; }
+  async startFreshPairing(options = {}) {
+    this.lastPairingOptions = options;
+    return options.method === 'qr'
+      ? { qrDataUrl: 'data:image/png;base64,ZmFrZQ==', expiresAt: new Date(Date.now() + 60_000).toISOString(), mode: this.kind, method: 'qr', deviceProfile: options.deviceProfile }
+      : { code: 'ABCD1234', expiresAt: new Date(Date.now() + 60_000).toISOString(), mode: this.kind, method: 'code', deviceProfile: options.deviceProfile };
+  }
   pendingPairingState() { return null; }
   async reconnect() { return { sessionHint: 'WhatsApp session reconnected.' }; }
   async disconnect() {}
@@ -119,6 +124,23 @@ test('pairing API uses live adapter and reset requires exact confirmation', asyn
   const goodReset = await call('/api/pairing', { method: 'DELETE', body: { confirm: 'RESET SESSION' } });
   assert.equal(goodReset.status, 200);
   assert.equal((await goodReset.json()).state, 'unpaired');
+});
+
+test('pairing settings default to code plus Android, persist profile choices, and can start QR mode', async t => {
+  const { call, adapter } = await serve(t);
+  const initial = await call('/api/pairing/settings');
+  assert.deepEqual(await initial.json(), { method: 'code', deviceProfile: 'android' });
+
+  const saved = await call('/api/pairing/settings', { method: 'PUT', body: { method: 'qr', deviceProfile: 'desktop' } });
+  assert.deepEqual(await saved.json(), { method: 'qr', deviceProfile: 'desktop', saved: true });
+  const started = await call('/api/pairing/start', { method: 'POST', body: {} });
+  assert.equal(started.status, 200);
+  assert.equal(adapter.lastPairingOptions.method, 'qr');
+  assert.equal(adapter.lastPairingOptions.deviceProfile, 'desktop');
+  assert.match((await started.json()).pairing.qrDataUrl, /^data:image\/png;base64,/);
+
+  const invalid = await call('/api/pairing/settings', { method: 'PUT', body: { method: 'magic', deviceProfile: 'android' } });
+  assert.equal(invalid.status, 400);
 });
 
 test('owner-number list is private, validated, normalized, and deduplicated', async t => {
@@ -1362,5 +1384,4 @@ test('requested voice notes never tool-call or send acks and deliver identically
   assert.equal(gatewayOps[0].mediaType, 'audio');
   assert.equal(gatewayOps[0].ptt, true);
 });
-
 

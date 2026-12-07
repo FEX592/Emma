@@ -14,6 +14,17 @@ export const DEFAULT_SETTINGS = Object.freeze({
   ttsSampleRateHz: 44_100
 });
 
+export const DEFAULT_PAIRING_SETTINGS = Object.freeze({ method: 'code', deviceProfile: 'android' });
+
+export function validatePairingSettings(input = {}) {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) throw new TypeError('Pairing settings must be a JSON object.');
+  for (const key of Object.keys(input)) if (!['method', 'deviceProfile'].includes(key)) throw new TypeError(`Unsupported pairing setting: ${key}`);
+  const result = { ...DEFAULT_PAIRING_SETTINGS, ...input };
+  if (!['code', 'qr'].includes(result.method)) throw new TypeError('Pairing method must be code or qr.');
+  if (!['android', 'desktop'].includes(result.deviceProfile)) throw new TypeError('Device profile must be android or desktop.');
+  return result;
+}
+
 const IMPLEMENTED_PROVIDERS = new Set(['openai', 'anthropic', 'custom']);
 const IMPLEMENTED_TTS_PROVIDERS = new Set(['openai-compatible', 'nvidia-nim']);
 const IMPLEMENTED_TTS_ENCODINGS = new Set(['LINEAR_PCM', 'OGG_OPUS', 'ALAW', 'MULAW']);
