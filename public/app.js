@@ -24,7 +24,6 @@ const state = {
   code: null,
   qrDataUrl: null,
   expiresAt: null,
-  pairingSettings: { method: 'code', deviceProfile: 'android' },
   busy: false,
   activityRows: [],
   activityFilter: 'all',
@@ -109,7 +108,7 @@ async function api(path, options = {}) {
 
 function setBusy(busy) {
   state.busy = busy;
-  document.querySelectorAll('form button, .action-row button, .pair-settings-actions button, .session-card-actions button').forEach(button => { button.disabled = busy; });
+  document.querySelectorAll('form button, .action-row button, .session-card-actions button').forEach(button => { button.disabled = busy; });
 }
 
 function renderOverview() {
@@ -273,7 +272,7 @@ async function waitForRestartReconnect() {
       if (healthRes.ok) {
         await fetch('/', { credentials: 'same-origin', cache: 'no-store' });
         state.restarting = false;
-        await Promise.all([refreshStatus(), refreshPairingSettings(), refreshSessions(), refreshAllowlist(), refreshSettings(), refreshSecrets(), refreshActivity(), refreshUpdateStatus()]);
+        await Promise.all([refreshStatus(), refreshSessions(), refreshAllowlist(), refreshSettings(), refreshSecrets(), refreshActivity(), refreshUpdateStatus()]);
         if ($('#update-message')) $('#update-message').textContent = 'EMMA restarted cleanly and reconnected.';
         say('EMMA restarted cleanly and is back online');
         return;
@@ -291,7 +290,7 @@ function updatePairing(pairing) {
   state.pairing = pairing;
   const current = pairing.state || 'unpaired';
   const canStart = ['unpaired', 'logged_out', 'failed'].includes(current);
-  const method = state.pairingSettings.method || 'code';
+  const method = pairing.pairing?.method || 'code';
   const pill = $('#state-pill');
   pill.textContent = labels[current] || current;
   pill.className = `state-pill ${current}`;
@@ -359,25 +358,6 @@ async function refreshStatus() {
     $('#service-status').textContent = 'Service unavailable';
     $('#service-beacon').className = 'beacon error';
   }
-}
-
-async function refreshPairingSettings() {
-  try {
-    const settings = await api('/api/pairing/settings');
-    state.pairingSettings = { method: settings.method, deviceProfile: settings.deviceProfile };
-    $('#pairing-method').value = state.pairingSettings.method;
-    $('#pairing-device-profile').value = state.pairingSettings.deviceProfile;
-    $('#pairing-settings-message').textContent = `Defaults: ${state.pairingSettings.method === 'qr' ? 'QR scan' : 'pairing code'} · ${state.pairingSettings.deviceProfile === 'android' ? 'Android companion' : 'desktop'}`;
-    updatePairing(state.pairing || { state: 'unpaired' });
-  } catch (error) { say(error.message, true); }
-}
-
-function syncPairingMethodControl() {
-  const method = $('#pairing-method').value;
-  const canStart = ['unpaired', 'logged_out', 'failed'].includes(state.pairing?.state || 'unpaired');
-  $('#phone-number-wrap').hidden = !canStart || method !== 'code';
-  $('#phone-number').required = canStart && method === 'code';
-  $('#pair-start').firstChild.textContent = method === 'qr' ? 'Start QR pairing ' : 'Start pairing ';
 }
 
 function formatBytes(bytes) {
@@ -772,25 +752,12 @@ $('#check-sessions-button')?.addEventListener('click', () => withAction(async ()
 
 $('#pair-start').addEventListener('click', () => withAction(async () => {
   const phoneNumber = $('#phone-number').value.replace(/\D/g, '');
-  const method = $('#pairing-method').value;
-  const deviceProfile = $('#pairing-device-profile').value;
-  const result = await api('/api/pairing/start', { method: 'POST', body: JSON.stringify({ phoneNumber, method, deviceProfile }) });
+  const result = await api('/api/pairing/start', { method: 'POST', body: JSON.stringify({ phoneNumber, method: 'code', deviceProfile: 'desktop' }) });
   state.code = result.pairing.code;
   state.qrDataUrl = result.pairing.qrDataUrl || null;
   state.expiresAt = result.pairing.expiresAt;
   updatePairing(result);
-  say(method === 'qr' ? 'QR pairing created. Scan it in WhatsApp on your phone.' : 'Pairing code created. Enter it in WhatsApp on your phone.');
-}));
-
-$('#pairing-method').addEventListener('change', syncPairingMethodControl);
-
-$('#pairing-settings-save').addEventListener('click', () => withAction(async () => {
-  const next = { method: $('#pairing-method').value, deviceProfile: $('#pairing-device-profile').value };
-  const saved = await api('/api/pairing/settings', { method: 'PUT', body: JSON.stringify(next) });
-  state.pairingSettings = { method: saved.method, deviceProfile: saved.deviceProfile };
-  $('#pairing-settings-message').textContent = `Defaults saved: ${saved.method === 'qr' ? 'QR scan' : 'pairing code'} · ${saved.deviceProfile === 'android' ? 'Android companion' : 'desktop'}`;
-  syncPairingMethodControl();
-  say('Pairing defaults saved');
+  say('Pairing code created. Enter it in WhatsApp on your phone.');
 }));
 
 $('#pair-reconnect').addEventListener('click', () => withAction(async () => {
@@ -1010,12 +977,12 @@ $('#overview-update-apply-btn')?.addEventListener('click', handleApplyUpdates);
 $('#update-apply-btn')?.addEventListener('click', handleApplyUpdates);
 $('#restart-service-btn')?.addEventListener('click', handleRestartService);
 
-$('#refresh-button').addEventListener('click', () => Promise.all([refreshStatus(), refreshPairingSettings(), refreshSessions(), refreshAllowlist(), refreshSettings(), refreshSecrets(), refreshActivity(), refreshUpdateStatus()]));
+$('#refresh-button').addEventListener('click', () => Promise.all([refreshStatus(), refreshSessions(), refreshAllowlist(), refreshSettings(), refreshSecrets(), refreshActivity(), refreshUpdateStatus()]));
 $('#activity-refresh').addEventListener('click', refreshActivity);
 $('#current-time').textContent = new Date().toLocaleDateString(undefined, { weekday: 'short', month: 'short', day: 'numeric' });
 
 navigateTo(routeFromHash(), { updateHash: !location.hash });
-await Promise.all([refreshStatus(), refreshPairingSettings(), refreshSessions(), refreshAllowlist(), refreshSettings(), refreshSecrets(), refreshActivity(), refreshUpdateStatus()]);
+await Promise.all([refreshStatus(), refreshSessions(), refreshAllowlist(), refreshSettings(), refreshSecrets(), refreshActivity(), refreshUpdateStatus()]);
 setInterval(refreshStatus, 8000);
 setInterval(refreshSessions, 15000);
 setInterval(refreshActivity, 8000);

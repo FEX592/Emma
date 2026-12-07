@@ -34,24 +34,24 @@ async function setup({ registered = false, onMessage = null, browser = undefined
   return { adapter, home, events, get socket() { return socket; }, get saved() { return saved; } };
 }
 
-test('live adapter uses Wolf Sockets Android companion browser by default and keeps an Ubuntu override', async t => {
-  const android = await setup();
-  const ubuntu = await setup({ browser: ['Ubuntu', 'Chrome', '22.04.4'] });
+test('live adapter uses Desktop/Ubuntu browser by default and keeps an explicit Android profile', async t => {
+  const desktop = await setup();
+  const android = await setup({ browser: ['13', 'Android', ''] });
   t.after(() => Promise.all([
-    rm(android.home, { recursive: true, force: true }),
-    rm(ubuntu.home, { recursive: true, force: true })
+    rm(desktop.home, { recursive: true, force: true }),
+    rm(android.home, { recursive: true, force: true })
   ]));
+  await desktop.adapter.connect();
   await android.adapter.connect();
-  await ubuntu.adapter.connect();
+  assert.deepEqual(desktop.socket.config.browser, ['Ubuntu', 'Chrome', '22.04.4']);
   assert.deepEqual(android.socket.config.browser, ['13', 'Android', '']);
-  assert.deepEqual(ubuntu.socket.config.browser, ['Ubuntu', 'Chrome', '22.04.4']);
 });
 
 test('live adapter requests pairing code without exposing raw QR state', async t => {
   const fixture = await setup(); t.after(() => rm(fixture.home, { recursive: true, force: true }));
   await fixture.adapter.initialize();
   const pairing = await fixture.adapter.startFreshPairing({ phoneNumber: '15551234567' });
-  assert.deepEqual(pairing, { code: '1234-5678', expiresAt: pairing.expiresAt, mode: 'baileys', method: 'code', deviceProfile: 'android' });
+  assert.deepEqual(pairing, { code: '1234-5678', expiresAt: pairing.expiresAt, mode: 'baileys', method: 'code', deviceProfile: 'desktop' });
   assert.equal(fixture.adapter.pendingPairingState().phoneNumber, undefined);
   assert.equal(fixture.adapter.pendingPairingState().qr, undefined);
 });

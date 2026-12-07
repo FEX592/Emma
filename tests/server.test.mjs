@@ -126,10 +126,10 @@ test('pairing API uses live adapter and reset requires exact confirmation', asyn
   assert.equal((await goodReset.json()).state, 'unpaired');
 });
 
-test('pairing settings default to code plus Android, persist profile choices, and can start QR mode', async t => {
+test('pairing settings default to code plus Desktop, persist profile choices, and can start QR mode', async t => {
   const { call, adapter } = await serve(t);
   const initial = await call('/api/pairing/settings');
-  assert.deepEqual(await initial.json(), { method: 'code', deviceProfile: 'android' });
+  assert.deepEqual(await initial.json(), { method: 'code', deviceProfile: 'desktop' });
 
   const saved = await call('/api/pairing/settings', { method: 'PUT', body: { method: 'qr', deviceProfile: 'desktop' } });
   assert.deepEqual(await saved.json(), { method: 'qr', deviceProfile: 'desktop', saved: true });
@@ -1384,4 +1384,3 @@ test('requested voice notes never tool-call or send acks and deliver identically
   assert.equal(gatewayOps[0].mediaType, 'audio');
   assert.equal(gatewayOps[0].ptt, true);
 });
-

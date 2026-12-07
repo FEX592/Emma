@@ -207,25 +207,7 @@
                   </div>
                   <h3 id="pair-title">No linked session</h3>
                   <p id="pair-copy">Link the live WhatsApp device. No messages receive replies until you configure owner numbers on the Agent owners page.</p>
-                  <div class="pair-settings" id="pair-settings">
-                    <label>Pairing method
-                      <select id="pairing-method">
-                        <option value="code" selected>Phone number + pairing code (default)</option>
-                        <option value="qr">Scan a QR code</option>
-                      </select>
-                    </label>
-                    <label>Linked-device profile
-                      <select id="pairing-device-profile">
-                        <option value="android" selected>Android companion (default)</option>
-                        <option value="desktop">Desktop / WhatsApp Web</option>
-                      </select>
-                    </label>
-                    <div class="pair-settings-actions">
-                      <button class="button secondary small" id="pairing-settings-save" type="button">Save as defaults</button>
-                      <span id="pairing-settings-message" role="status">Defaults: pairing code · Android companion</span>
-                    </div>
-                    <small class="pair-settings-help">Code pairing uses WhatsApp → Linked devices → Link with phone number. QR pairing uses Link a device. Saved defaults apply to future pairing attempts; Android companion is the recommended default.</small>
-                  </div>
+                  <p class="pairing-help">Use WhatsApp → Linked devices → Link with phone number. EMMA uses a desktop/Ubuntu profile for pairing-code compatibility. Some companion-only features, including view-once handling, may differ.</p>
                   <label id="phone-number-wrap" class="pair-phone" hidden>
                     Phone number with country code
                     <input id="phone-number" inputmode="numeric" autocomplete="tel" placeholder="15551234567" maxlength="15">

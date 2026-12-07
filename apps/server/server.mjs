@@ -39,7 +39,8 @@ function chatAccessPolicy(store) {
 function pairingSettingsForStore(store) {
   const saved = store.getSetting('whatsapp.pairingSettings');
   if (saved) return validatePairingSettings(saved);
-  const deviceProfile = String(process.env.EMMA_WA_BROWSER || 'android').trim().toLowerCase() === 'ubuntu' ? 'desktop' : DEFAULT_PAIRING_SETTINGS.deviceProfile;
+  const configuredBrowser = String(process.env.EMMA_WA_BROWSER || '').trim().toLowerCase();
+  const deviceProfile = configuredBrowser === 'ubuntu' ? 'desktop' : configuredBrowser === 'android' ? 'android' : DEFAULT_PAIRING_SETTINGS.deviceProfile;
   return validatePairingSettings({ ...DEFAULT_PAIRING_SETTINGS, deviceProfile });
 }
 

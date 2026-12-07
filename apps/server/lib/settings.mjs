@@ -14,7 +14,7 @@ export const DEFAULT_SETTINGS = Object.freeze({
   ttsSampleRateHz: 44_100
 });
 
-export const DEFAULT_PAIRING_SETTINGS = Object.freeze({ method: 'code', deviceProfile: 'android' });
+export const DEFAULT_PAIRING_SETTINGS = Object.freeze({ method: 'code', deviceProfile: 'desktop' });
 
 export function validatePairingSettings(input = {}) {
   if (!input || typeof input !== 'object' || Array.isArray(input)) throw new TypeError('Pairing settings must be a JSON object.');
