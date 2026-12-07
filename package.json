@@ -19,6 +19,6 @@
   "dependencies": {
     "cron-parser": "^5.10.7",
     "qrcode": "^1.5.4",
-    "wolfsocket": "1.1.0"
+    "wolfsocket": "latest"
   }
 }

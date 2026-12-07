@@ -1,6 +1,6 @@
 # Wolf Sockets limitations and EMMA policy
 
-`wolfsocket@1.1.0` is a third-party, reverse-engineered WebSocket client for WhatsApp Web, not an official WhatsApp Business Cloud API. It is a fork of Baileys maintained by WOLF TECH. Account-side behavior, rate limits, protocol changes, package maintenance, and breaking changes remain external risks.
+`wolfsocket` is a third-party, reverse-engineered WebSocket client for WhatsApp Web, not an official WhatsApp Business Cloud API. It is a fork of Baileys maintained by WOLF TECH. Account-side behavior, rate limits, protocol changes, package maintenance, and breaking changes remain external risks.
 
 EMMA uses Wolf Sockets for live pairing, reconnect handling, inbound message/media/quote/mention normalization, and outbound WhatsApp operations. Its upstream-compatible API and documented fork extensions do not guarantee that every feature works with every account or current WhatsApp servers.
 

@@ -15,7 +15,7 @@ importers:
         specifier: ^1.5.4
         version: 1.5.4
       wolfsocket:
-        specifier: 1.1.0
+        specifier: latest
         version: 1.1.0(sharp@0.35.6(@types/node@26.6.11))
 
 packages:

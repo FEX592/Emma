@@ -39,14 +39,14 @@ The current build includes:
 - Model triage decides whether to reply after hard access checks; owner-defined DM/group policies and non-owner tool settings are authoritative. Inbound text-screening failure produces no reply.
 - No browser agent-task submission or approval routes.
 - Secret storage in a private `.env` file with `0600` permissions.
-- A live `wolfsocket@1.1.0` WhatsApp adapter with pairing-code authentication, auth persistence, reconnect handling, inbound text normalization, and outbound text dispatch.
+- A live Wolf Sockets WhatsApp adapter with pairing-code authentication, auth persistence, reconnect handling, inbound text normalization, and outbound text dispatch.
 - A versioned EMMA operating prompt loaded by the agent runtime.
 - A Wolf Sockets reference library for its Baileys-compatible API under `sockets/bailey/`.
 - Durable inbound/outbound message state with atomic duplicate claims, retryable delivery failures, and idempotency keys for acknowledgements, progress, final replies, follow-ups, and failure replies.
 
 ## WhatsApp runtime
 
-The exact dependency documented by the supplied EMMA material is installed and pinned as `wolfsocket@1.1.0`. The live gateway is a required runtime dependency: EMMA uses the dashboard's phone-number pairing flow, receives new inbound WhatsApp text notifications, sends each to the configured model for a reply-or-ignore decision, and dispatches validated outbound text responses. Mocked adapters may be used for deterministic tests; those tests do not establish account-side connectivity.
+`wolfsocket` follows npm's `latest` dist-tag rather than a fixed manifest version. The current tag resolves to `1.1.0`; `pnpm-lock.yaml` records that artifact for reproducible installs. Refresh the lockfile to the current tag with `pnpm update wolfsocket --latest`. The live gateway is a required runtime dependency: EMMA uses the dashboard's phone-number pairing flow, receives new inbound WhatsApp text notifications, sends each to the configured model for a reply-or-ignore decision, and dispatches validated outbound text responses. Mocked adapters may be used for deterministic tests; those tests do not establish account-side connectivity.
 
 The live adapter owns the socket and auth files and does not return the raw socket object to the model. The agent can ask the gateway to discover and invoke public methods exposed by the installed socket, in addition to convenience operations for text and path-based media. Gateway tests use mocks; no live WhatsApp account is exercised by this implementation pass. Package review and integrity are recorded in [`docs/live-pairing-review.md`](docs/live-pairing-review.md) and [`config/accepted-library-behaviors.json`](config/accepted-library-behaviors.json).
 
@@ -198,7 +198,7 @@ Supported runtime variables:
 - `EMMA_PORT`: port from `1024` through `65535`; defaults to `3000`.
 - `EMMA_HOST`: bind host; defaults to `127.0.0.1`.
 - `EMMA_ALLOW_REMOTE=1`: explicitly permits non-loopback binding.
-- The live `wolfsocket@1.1.0` adapter is required; there is no runtime mode switch.
+- The live Wolf Sockets adapter is required; there is no runtime mode switch.
 - `EMMA_WA_BROWSER=android` (default) selects `wolfsocket`'s Android-class companion profile so WhatsApp can deliver view-once media. Set `EMMA_WA_BROWSER=ubuntu` only when web-class compatibility is more important than view-once delivery.
 
 Remote binding is not safe for public exposure. The dashboard has no authentication suitable for an untrusted network and should not be published without a separate authenticated and encrypted access layer.

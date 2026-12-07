@@ -1,6 +1,6 @@
 # EMMA Tool Index (`index_tools.md`)
 
-This file is the authoritative inventory of EMMA's supported tools and WhatsApp/Wolf Sockets (`wolfsocket@1.1.0`, Baileys-compatible) operations. The runtime preloads `index_tools.md` into every model system prompt and enforces these exact tool and pairing/connection boundaries in code (`apps/agent/outbound-guard.mjs`, `apps/agent/engine.mjs`, `apps/gateway/baileys.mjs`).
+This file is the authoritative inventory of EMMA's supported tools and WhatsApp/Wolf Sockets (npm `latest` dist-tag, Baileys-compatible) operations. The runtime preloads `index_tools.md` into every model system prompt and enforces these exact tool and pairing/connection boundaries in code (`apps/agent/outbound-guard.mjs`, `apps/agent/engine.mjs`, `apps/gateway/baileys.mjs`).
 
 ## Free Will Within Clear Supported Boundaries
 
@@ -118,7 +118,7 @@ Voice delivery is native to EMMA's final reply (`delivery: "voice"`), never a to
     - `create` rejects an existing command, `edit` merges changed fields (or accepts a replacement `definition`), and legacy `save` remains an upsert. `create`, `edit`, `save`, and `delete` are **owner-only** (`owner` / `local-owner`) and automatically regenerate `quick-actions/index.md`.
     - Saved quick actions must **never hardcode** secrets, fixed WhatsApp JIDs, or fixed `media/inbound/` file paths—use `{{param}}`, `{{param|default}}`, runtime tokens (`{{chatId}}`, `{{quotedMessageId}}`), and `{{steps.alias.field}}` step chaining (plus `QA_*` / `EMMA_QA_PARAMS_JSON` inside `run_command`/`run_python`).
 
-#### Raw Wolf Sockets (`wolfsocket@1.1.0`, Baileys-compatible) Socket Access (Unrestricted Except Pairing/Connection)
+#### Raw Wolf Sockets (npm `latest` dist-tag, Baileys-compatible) Socket Access (Unrestricted Except Pairing/Connection)
 Use `operation: "<exactMethodName>"` (or dotted sub-path such as `"signalRepository.encryptMessage"`) with positional `socketArgs`. **All live socket methods on the paired connection are callable** without a static allowlist—call `operation: "discover"` to see every method currently exposed on the live socket. Common methods include:
 - **Messaging, transport & sessions**: `sendMessage`, `readMessages`, `sendPresenceUpdate`, `presenceSubscribe`, `chatModify`, `star`, `fetchMessageHistory`, `updateMediaMessage`, `relayMessage`, `sendNode`, `query`, `sendRawMessage`, `appPatch`, `assertSessions`, `uploadPreKeys`, `resyncAppState`, `signalRepository.*`
 - **Profile, contacts, calls & privacy**: `onWhatsApp`, `profilePictureUrl`, `updateProfilePicture`, `removeProfilePicture`, `updateProfileName`, `updateProfileStatus`, `fetchStatus`, `fetchBlocklist`, `updateBlockStatus`, `fetchPrivacySettings`, `fetchDisappearingDuration`, `rejectCall`, `checkStatusWA`, `checkUsername`

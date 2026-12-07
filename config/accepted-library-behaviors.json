@@ -2,19 +2,28 @@
   "schema_version": 1,
   "admitted_packages": [
     {
-      "name": "plogme",
-      "version": "2.2.20",
-      "integrity": "sha512-JD0VbrRIyQ0iIdLaLBZbsQteU2fipGhDjRsC9Tq6uw55CJ+UuVbJ7EcwNLD0EVjRuJnkkwJOGYF9d0VQzo/ubQ==",
-      "source": "https://www.npmjs.com/package/plogme",
+      "name": "wolfsocket",
+      "specifier": "latest",
+      "resolved_version": "1.1.0",
+      "integrity": "sha512-LPjDozbcobx5wCNJBOjghnWmLMsHL6wvyjzb9CfvpZlft7kLlze8ZKuh9Fo1TmX8u5Zt3CNwLZJny4Mnmvhg+A==",
+      "source": "https://www.npmjs.com/package/wolfsocket",
       "adapter": "apps/gateway/baileys.mjs",
-      "accepted_exports": ["makeWASocket", "useMultiFileAuthState", "DisconnectReason", "Browsers", "downloadMediaMessage"],
-      "accepted_events": ["creds.update", "connection.update", "messages.upsert"],
-      "accepted_operations": ["requestPairingCode", "sendMessage"],
-      "excluded_helpers": ["fetchLatestBaileysVersion", "fetchLatestWaWebVersion"],
-      "reviewed_outbound_behavior": "WhatsApp protocol traffic is expected; the optional crysnovax version helper is not called by EMMA.",
-      "reviewed_at": "2026-12-03"
+      "accepted_exports": [
+        "makeWASocket",
+        "useMultiFileAuthState",
+        "DisconnectReason",
+        "Browsers",
+        "WAMessageStubType",
+        "downloadMediaMessage",
+        "fetchLatestBaileysVersion"
+      ],
+      "accepted_events": ["creds.update", "connection.update", "messages.upsert", "lid-mapping.update"],
+      "accepted_operations": ["requestPairingCode", "sendMessage", "signalRepository.lidMapping.getPNForLID"],
+      "lifecycle_review": "The preinstall script checks the Node.js engine requirement.",
+      "reviewed_outbound_behavior": "WhatsApp protocol traffic is expected; the gateway controls outbound operations and preserves LID-to-phone resolution through the socket signal repository.",
+      "reviewed_at": "2026-12-07"
     }
   ],
   "live_gateway_enabled": true,
-  "activation": "The live plogme adapter is required at runtime; test mocks are not runtime alternatives."
+  "activation": "The live Wolf Sockets adapter follows npm's latest dist-tag; the pnpm lockfile records the current resolved artifact. Test mocks are not runtime alternatives."
 }

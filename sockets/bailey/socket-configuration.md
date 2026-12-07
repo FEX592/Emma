@@ -14,7 +14,7 @@ Potential configuration areas include:
 
 ## Companion browser profile and view-once messages
 
-EMMA uses `Browsers.android('13')` by default through `wolfsocket@1.1.0`. WhatsApp has historically delivered view-once media to phone-class companions while withholding it from web-class companions. A session linked with the Ubuntu/web-class profile cannot be upgraded in place: delete the session and pair again after changing `EMMA_WA_BROWSER=ubuntu` or the default Android profile. The Android profile may not be accepted by some WhatsApp Business accounts.
+EMMA uses `Browsers.android('13')` by default through the current Wolf Sockets package resolution. WhatsApp has historically delivered view-once media to phone-class companions while withholding it from web-class companions. A session linked with the Ubuntu/web-class profile cannot be upgraded in place: delete the session and pair again after changing `EMMA_WA_BROWSER=ubuntu` or the default Android profile. The Android profile may not be accepted by some WhatsApp Business accounts.
 
 When a delivered `viewOnceMessage`, `viewOnceMessageV2`, or `viewOnceMessageV2Extension` contains media, EMMA unwraps it and sends it through the normal inbound attachment path. Files remain in the private inbound media directory under the existing retention policy; this feature does not delete them automatically. If WhatsApp sends an empty or unavailable view-once stub, the gateway exposes a truthful unavailable notice instead of attempting a download with an empty media key.
 
