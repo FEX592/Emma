@@ -561,6 +561,50 @@ test('executeTool quick_action enforces owner-only save/delete and runs /forward
   assert.equal(gatewayOps[1].caption, 'Latest spec');
 });
 
+test('sticker packs persist reusable sticker/audio choices and send only to the current chat', async t => {
+  const { dir, store } = await makeTempEnv(t);
+  const mediaDir = join(dir, 'media', 'inbound');
+  await mkdir(mediaDir, { recursive: true });
+  const stickerPath = join(mediaDir, 'reaction.webp');
+  const audioPath = join(mediaDir, 'laugh.ogg');
+  await writeFile(stickerPath, Buffer.from('webp-sticker'));
+  await writeFile(audioPath, Buffer.from('opus-audio'));
+  const actorId = 'whatsapp:15551112222';
+  const chatId = '15551112222@s.whatsapp.net';
+
+  store.addStickerPackItem({ ownerActorId: actorId, slug: 'reactions', title: 'Reactions', command: '/sticker pack=reactions', kind: 'sticker', path: stickerPath, fileName: 'reaction.webp', mimetype: 'image/webp' });
+  store.addStickerPackItem({ ownerActorId: actorId, slug: 'reactions', kind: 'audio', path: audioPath, fileName: 'laugh.ogg', mimetype: 'audio/ogg; codecs=opus' });
+  assert.deepEqual(store.listStickerPacks(actorId)[0], {
+    id: store.listStickerPacks(actorId)[0].id,
+    ownerActorId: actorId,
+    slug: 'reactions',
+    title: 'Reactions',
+    description: null,
+    command: '/sticker pack=reactions',
+    createdAt: store.listStickerPacks(actorId)[0].createdAt,
+    updatedAt: store.listStickerPacks(actorId)[0].updatedAt,
+    itemCount: 2,
+    stickerCount: 1,
+    audioCount: 1
+  });
+  assert.equal(store.chooseStickerPackItem('whatsapp:other', 'reactions'), null);
+
+  const gatewayOps = [];
+  const gateway = {
+    executeOperation: async args => { gatewayOps.push(args); return { accepted: true, messageId: 'STICKER-1', mediaType: args.mediaType }; }
+  };
+  const ctx = { workspace: dir, store, actorId, actorRole: 'owner', conversationId: chatId, gateway };
+  const sent = await executeTool('manage_sticker_packs', { action: 'send', pack: 'reactions', kind: 'sticker' }, ctx);
+  assert.equal(sent.accepted, true);
+  assert.equal(gatewayOps[0].jid, chatId);
+  assert.equal(gatewayOps[0].mediaType, 'sticker');
+  assert.equal(gatewayOps[0].path, stickerPath);
+
+  const stickerAction = getQuickAction('/sticker');
+  assert.equal(stickerAction.steps[0].tool, 'manage_sticker_packs');
+  assert.equal(stickerAction.steps[0].arguments.action, 'send');
+});
+
 test('Self-learning & rethink guard: EMMA saves a generalized quick action, reuses it across chats, and blocks cross-chat cold-DMs inside steps', async t => {
   const { dir, store } = await makeTempEnv(t);
   const groupJid = '120363025246125486@g.us';

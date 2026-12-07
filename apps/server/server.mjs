@@ -474,6 +474,20 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
         isViewOnce: Boolean(att.isViewOnce),
         downloaded: att.downloaded !== false
       });
+      if (auth.role === 'owner' && att.kind === 'sticker') {
+        store.addStickerPackItem?.({
+          ownerActorId: actorId,
+          slug: 'recent',
+          title: 'Recent Stickers',
+          description: 'Stickers EMMA has recently received from the owner.',
+          command: '/sticker pack=recent kind=sticker',
+          kind: 'sticker',
+          path: att.path,
+          fileName: att.fileName || null,
+          mimetype: att.mimetype || 'image/webp',
+          sourceMessageId: att.sourceMessageId || message.messageId
+        });
+      }
     }
     store.setChatPriority?.(message.chatId, { lastMessageAt: new Date().toISOString(), incrementUnread: true });
 

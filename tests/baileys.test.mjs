@@ -557,7 +557,7 @@ test('gateway resolves inbound/outbound group @mentions cleanly and records medi
   assert.match(lastSent.content.text, /@15553334444/);
 });
 
-test('gateway sends any file type (pdf, zip, script, voice audio, document) with automatic mimetype and filename detection', async t => {
+test('gateway sends any file type (pdf, zip, sticker, audio, voice audio, document) with automatic mimetype and filename detection', async t => {
   const fixture = await setup();
   t.after(() => rm(fixture.home, { recursive: true, force: true }));
   await fixture.adapter.initialize();
@@ -568,9 +568,11 @@ test('gateway sends any file type (pdf, zip, script, voice audio, document) with
   const pdfPath = join(fixture.home, 'report.pdf');
   const zipPath = join(fixture.home, 'bundle.zip');
   const voicePath = join(fixture.home, 'note.ogg');
+  const stickerPath = join(fixture.home, 'reaction.webp');
   await writeFile(pdfPath, Buffer.from('%PDF-1.4'));
   await writeFile(zipPath, Buffer.from('PK\x03\x04'));
   await writeFile(voicePath, Buffer.from('OggS'));
+  await writeFile(stickerPath, Buffer.from('RIFF-webp-sticker'));
 
   const pdfRes = await fixture.adapter.executeOperation({ operation: 'send_media', jid: '123@s.whatsapp.net', path: pdfPath, caption: 'Here is the report' });
   assert.equal(pdfRes.mediaType, 'document');
@@ -586,6 +588,16 @@ test('gateway sends any file type (pdf, zip, script, voice audio, document) with
   assert.equal(voiceRes.mediaType, 'audio');
   assert.equal(fixture.socket.sent.at(-1).content.ptt, true);
   assert.equal(fixture.socket.sent.at(-1).content.mimetype, 'audio/ogg; codecs=opus');
+
+  const stickerRes = await fixture.adapter.executeOperation({ operation: 'send_media', jid: '123@s.whatsapp.net', path: stickerPath, mediaType: 'sticker' });
+  assert.equal(stickerRes.mediaType, 'sticker');
+  assert.equal(Buffer.isBuffer(fixture.socket.sent.at(-1).content.sticker), true);
+  assert.equal(fixture.socket.sent.at(-1).content.mimetype, 'image/webp');
+
+  const audioStickerRes = await fixture.adapter.executeOperation({ operation: 'send_media', jid: '123@s.whatsapp.net', path: voicePath, mediaType: 'audio', ptt: false });
+  assert.equal(audioStickerRes.mediaType, 'audio');
+  assert.equal(fixture.socket.sent.at(-1).content.audio.equals(Buffer.from('OggS')), true);
+  assert.equal(fixture.socket.sent.at(-1).content.ptt, false);
 });
 
 test('baileys adapter inspects existing session credentials on disk and deletes them cleanly', async t => {

@@ -227,6 +227,27 @@ const QUICK_ACTION_TOOL = {
     }
   }
 };
+const STICKER_PACK_TOOL = {
+  name: 'manage_sticker_packs',
+  description: 'Manage reusable sticker packs owned by the current actor. Packs can contain WhatsApp stickers or audio-sticker items saved from verified local media. Use list to inspect choices, save to add an item, use to select one for a later send_media call, send to choose and send one into the current chat, and delete to remove a pack. EMMA may choose a fitting saved item naturally during casual conversation, but sends only to the current chat.',
+  arguments: {
+    type: 'object',
+    required: ['action'],
+    properties: {
+      action: { type: 'string', enum: ['list', 'save', 'add', 'use', 'send', 'delete'] },
+      pack: { type: 'string', description: 'Pack slug, e.g. reactions or recent.' },
+      title: { type: 'string' },
+      description: { type: 'string' },
+      command: { type: 'string', description: 'Optional friendly command label such as /reactions.' },
+      path: { type: 'string', description: 'Verified local sticker/audio path, normally from pull_media.' },
+      kind: { type: 'string', enum: ['sticker', 'audio'] },
+      fileName: { type: 'string' },
+      mimetype: { type: 'string' },
+      sourceMessageId: { type: 'string' },
+      caption: { type: 'string' }
+    }
+  }
+};
 const TASK_MANAGER_TOOL = {
   name: 'manage_tasks',
   description: 'Persistent Task Manager for organizing and controlling EMMA\'s own tasks across turns and restarts. Actions: list (browse active/paused/completed/failed tasks), get (inspect details, subtasks, checkpoint, notes, traces), summary (counts & open tasks), create (create a task or subtask via parentTaskId, optionally runNow=true), update (set title, priority, progressPct, dueAt, tags, note), checkpoint (save structured progress state for pause/resume), pause (cooperatively pause a running/queued task), resume (resume a paused task, optionally runNow=true), retry (requeue a failed/cancelled task, optionally runNow=true), cancel (cooperatively cancel a running/queued/paused task), complete (mark complete), add_note (append timestamped note).',
@@ -258,7 +279,7 @@ const TASK_MANAGER_TOOL = {
 // workspace. Non-owner tasks can inspect, edit, and run the project they are
 // operating in; direct file paths still stay inside the configured root.
 const WORKSPACE_AGENT_TOOLS = [...FILE_TOOL_DEFINITIONS, ...MEMORY_TOOLS, TASK_MANAGER_TOOL];
-const STANDARD_AGENT_TOOLS = [...FILE_TOOL_DEFINITIONS, ...MEMORY_TOOLS, TASK_MANAGER_TOOL, ...DIAGNOSTIC_TOOLS, WHATSAPP_TOOL, QUICK_ACTION_TOOL];
+const STANDARD_AGENT_TOOLS = [...FILE_TOOL_DEFINITIONS, ...MEMORY_TOOLS, TASK_MANAGER_TOOL, ...DIAGNOSTIC_TOOLS, WHATSAPP_TOOL, QUICK_ACTION_TOOL, STICKER_PACK_TOOL];
 const MEMORY_LINK_TOOL = { name: 'manage_memory_links', description: 'Owner-only. Explicitly link/unlink a named person’s actor-scoped memories for the current chat, or list links. Linked people memory is never loaded automatically; search_memory must use the exact label and a specific query. Links are limited to the current conversation.', arguments: { type: 'object', required: ['action'], properties: { action: { type: 'string', enum: ['list', 'link', 'unlink'] }, personActorId: { type: 'string', maxLength: 160, description: 'Exact person actor ID, in whatsapp:<phone> form.' }, label: { type: 'string', maxLength: 80 } } } };
 const SCHEDULE_TOOL = { name: 'manage_scheduled_task', description: 'Owner-only durable scheduling. Create a one-time agent task with runAt as ISO-8601 including Z/UTC offset, or a recurring task with a standard five-field cronExpression and IANA timezone. The task runs through EMMA’s normal agent loop as the owner, with current actor memory, saved chat rules, tools, trace, and result delivery in the selected destination (defaults to this chat). Also list, pause, resume, or cancel schedules. Ask for clarification rather than guessing an ambiguous time or destination.', arguments: { type: 'object', required: ['action'], properties: { action: { type: 'string', enum: ['create', 'list', 'pause', 'resume', 'cancel'] }, id: { type: 'string' }, goal: { type: 'string', maxLength: 4000 }, runAt: { type: 'string', description: 'One-time execution time as ISO-8601 with explicit Z or UTC offset.' }, cronExpression: { type: 'string', description: 'Recurring cadence as a standard five-field cron expression.' }, timezone: { type: 'string', description: 'IANA time zone, e.g. Europe/London or America/New_York; defaults to UTC.' }, destination: { type: 'string', description: 'Optional WhatsApp phone number/JID or local-dashboard. Defaults to this conversation.' } } } };
 const SYSTEM_UPDATE_TOOL = { name: 'manage_system_update', description: 'Owner-only self-update and restart manager. action="status" checks git branch, commit, working tree, and run.sh readiness; action="check" fetches upstream updates without restarting; action="update" runs git pull --ff-only, shuts down completely, and launches a detached ./run.sh restart (set restart=false only when asked not to restart); action="restart" triggers a clean complete shutdown and detached ./run.sh restart. Failures abort safely before exiting so EMMA stays online.', arguments: { type: 'object', required: ['action'], properties: { action: { type: 'string', enum: ['status', 'check', 'update', 'restart'] }, remote: { type: 'string', maxLength: 64 }, branch: { type: 'string', maxLength: 128 }, allowDirty: { type: 'boolean' }, restart: { type: 'boolean', description: 'For action="update", perform complete shutdown and detached ./run.sh restart afterward (default true).' } } } };
@@ -1668,6 +1689,42 @@ export async function executeTool(name, args, { workspace, store, taskId, actorI
   const definition = customCapability || TOOL_DEFINITIONS.find(tool => tool.name === name);
   if (!definition) throw new AgentError('CAPABILITY_UNSUPPORTED', `Tool ${name} is not available.`);
   if (name === 'manage_chat_access') return manageChatAccess(args, { store, taskId, actorRole, conversationId, gateway });
+  if (name === 'manage_sticker_packs') {
+    if (actorRole !== undefined && !toolsFor(actorRole, { nonOwnerTools: validateChatAccess(store?.getSetting?.('whatsapp.chatAccess') || DEFAULT_CHAT_ACCESS).nonOwnerTools, capabilities }).some(tool => tool.name === name)) {
+      throw new AgentError('ACCESS_DENIED', `Tool "${name}" is not allowed for role ${actorRole}.`);
+    }
+    const actor = String(actorId || 'local-owner').slice(0, 160);
+    const action = String(args?.action || '').trim().toLowerCase();
+    const slug = String(args?.pack || 'recent').trim().toLowerCase();
+    if (!store?.listStickerPacks || !store?.chooseStickerPackItem) throw new AgentError('STICKER_PACKS_UNAVAILABLE', 'Sticker-pack storage is not available.');
+    if (action === 'list') return { packs: store.listStickerPacks(actor) };
+    if (action === 'delete') return { deleted: store.removeStickerPack(actor, slug), pack: slug };
+    if (action === 'save' || action === 'add') {
+      if (typeof args?.path !== 'string' || !args.path.trim()) throw new AgentError('STICKER_PACK_PATH_REQUIRED', 'Provide a verified local sticker or audio path, normally from pull_media.');
+      const info = await stat(args.path).catch(() => null);
+      if (!info?.isFile()) throw new AgentError('STICKER_PACK_PATH_INVALID', 'The sticker or audio path does not exist on disk.');
+      const kind = args.kind || (String(args.mimetype || '').toLowerCase().startsWith('audio/') ? 'audio' : 'sticker');
+      if (!['sticker', 'audio'].includes(kind)) throw new AgentError('STICKER_PACK_KIND_INVALID', 'Sticker-pack items must be kind sticker or audio.');
+      const suffix = extname(args.path).toLowerCase();
+      const mime = String(args.mimetype || '').toLowerCase();
+      if (kind === 'sticker' && suffix !== '.webp' && mime !== 'image/webp') throw new AgentError('STICKER_PACK_KIND_INVALID', 'Sticker items must be WebP media.');
+      if (kind === 'audio' && !mime.startsWith('audio/') && !['.ogg', '.opus', '.mp3', '.m4a', '.wav'].includes(suffix)) throw new AgentError('STICKER_PACK_KIND_INVALID', 'Audio-sticker items must be audio media.');
+      return store.addStickerPackItem({ ownerActorId: actor, slug, title: args.title || slug, description: args.description, command: args.command, kind, path: args.path, fileName: args.fileName, mimetype: args.mimetype, sourceMessageId: args.sourceMessageId });
+    }
+    const item = store.chooseStickerPackItem(actor, slug, args.kind || null);
+    if (!item) throw new AgentError('STICKER_PACK_EMPTY', `Sticker pack "${slug}" has no matching items.`);
+    const info = await stat(item.path).catch(() => null);
+    if (!info?.isFile()) throw new AgentError('STICKER_PACK_ITEM_MISSING', 'The selected sticker-pack item is no longer available on disk.');
+    if (action === 'use') return item;
+    if (action === 'send') {
+      const target = normalizeWhatsAppJid(conversationId, conversationId);
+      if (!target) throw new AgentError('WHATSAPP_JID_INVALID', 'Sticker packs can only send into the current WhatsApp chat.');
+      if (!gateway?.executeOperation) throw new AgentError('GATEWAY_UNAVAILABLE', 'The WhatsApp gateway is not available.');
+      const result = await gateway.executeOperation({ operation: 'send_media', jid: target, path: item.path, mediaType: item.kind === 'audio' ? 'audio' : 'sticker', caption: args.caption || '' });
+      return { ...result, pack: item.pack, item: { kind: item.kind, fileName: item.fileName } };
+    }
+    throw new AgentError('STICKER_PACK_ACTION_INVALID', 'Use list, save, add, use, send, or delete for sticker packs.');
+  }
   if (actorRole !== undefined) {
     const chatAccess = validateChatAccess(store?.getSetting?.('whatsapp.chatAccess') || DEFAULT_CHAT_ACCESS);
     const allowedForRole = toolsFor(actorRole, { nonOwnerTools: chatAccess.nonOwnerTools, capabilities });

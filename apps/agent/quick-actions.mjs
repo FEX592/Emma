@@ -7,6 +7,7 @@ export const QUICK_ACTIONS_PROJECT_DIR = new URL('../../quick-actions/', import.
 
 export const ALLOWED_QUICK_ACTION_STEP_TOOLS = new Set([
   'whatsapp_operation',
+  'manage_sticker_packs',
   'run_command',
   'run_python',
   'save_memory',

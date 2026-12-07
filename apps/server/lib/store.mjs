@@ -253,6 +253,30 @@ export class Store {
         downloaded INTEGER NOT NULL DEFAULT 1,
         created_at TEXT NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS sticker_packs (
+        id TEXT PRIMARY KEY,
+        owner_actor_id TEXT NOT NULL,
+        slug TEXT NOT NULL,
+        title TEXT NOT NULL,
+        description TEXT,
+        command TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        UNIQUE(owner_actor_id, slug)
+      );
+      CREATE TABLE IF NOT EXISTS sticker_pack_items (
+        id TEXT PRIMARY KEY,
+        pack_id TEXT NOT NULL REFERENCES sticker_packs(id) ON DELETE CASCADE,
+        kind TEXT NOT NULL,
+        file_path TEXT NOT NULL,
+        file_name TEXT,
+        mimetype TEXT,
+        source_message_id TEXT,
+        use_count INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL,
+        UNIQUE(pack_id, file_path)
+      );
+      CREATE INDEX IF NOT EXISTS sticker_pack_items_pack_kind ON sticker_pack_items(pack_id, kind, created_at DESC);
       CREATE TABLE IF NOT EXISTS quick_action_stats (
         slug TEXT PRIMARY KEY,
         run_count INTEGER NOT NULL DEFAULT 0,
@@ -1729,6 +1753,67 @@ export class Store {
           .some(v => typeof v === 'string' && v.toLowerCase().includes(needle)))
       : rows;
     return filtered.slice(0, cap);
+  }
+
+  ensureStickerPack(ownerActorId, slug, { title = slug, description = null, command = null } = {}) {
+    const owner = String(ownerActorId || '').trim().slice(0, 160);
+    const cleanSlug = String(slug || '').trim().toLowerCase().replace(/[^a-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 64);
+    if (!owner || !cleanSlug) return null;
+    const now = new Date().toISOString();
+    const existing = this.db.prepare('SELECT id, title FROM sticker_packs WHERE owner_actor_id=? AND slug=?').get(owner, cleanSlug);
+    const id = existing?.id || crypto.randomUUID();
+    const effectiveTitle = String(title || existing?.title || cleanSlug).slice(0, 120);
+    this.db.prepare(`
+      INSERT INTO sticker_packs(id,owner_actor_id,slug,title,description,command,created_at,updated_at)
+      VALUES(?,?,?,?,?,?,?,?)
+      ON CONFLICT(owner_actor_id,slug) DO UPDATE SET title=excluded.title, description=COALESCE(excluded.description,sticker_packs.description), command=COALESCE(excluded.command,sticker_packs.command), updated_at=excluded.updated_at
+    `).run(id, owner, cleanSlug, effectiveTitle, description ? redact(String(description).slice(0, 500)) : null, command ? String(command).slice(0, 120) : null, now, now);
+    return this.getStickerPack(owner, cleanSlug);
+  }
+
+  getStickerPack(ownerActorId, slug) {
+    const owner = String(ownerActorId || '').trim().slice(0, 160);
+    const cleanSlug = String(slug || '').trim().toLowerCase();
+    const pack = this.db.prepare('SELECT id, owner_actor_id AS ownerActorId, slug, title, description, command, created_at AS createdAt, updated_at AS updatedAt FROM sticker_packs WHERE owner_actor_id=? AND slug=?').get(owner, cleanSlug);
+    if (!pack) return null;
+    const items = this.db.prepare('SELECT id, kind, file_path AS path, file_name AS fileName, mimetype, source_message_id AS sourceMessageId, use_count AS useCount, created_at AS createdAt FROM sticker_pack_items WHERE pack_id=? ORDER BY created_at DESC').all(pack.id);
+    return { ...pack, items };
+  }
+
+  listStickerPacks(ownerActorId) {
+    const owner = String(ownerActorId || '').trim().slice(0, 160);
+    return this.db.prepare(`
+      SELECT p.id, p.owner_actor_id AS ownerActorId, p.slug, p.title, p.description, p.command,
+             p.created_at AS createdAt, p.updated_at AS updatedAt, COUNT(i.id) AS itemCount,
+             SUM(CASE WHEN i.kind='sticker' THEN 1 ELSE 0 END) AS stickerCount,
+             SUM(CASE WHEN i.kind='audio' THEN 1 ELSE 0 END) AS audioCount
+      FROM sticker_packs p LEFT JOIN sticker_pack_items i ON i.pack_id=p.id
+      WHERE p.owner_actor_id=? GROUP BY p.id ORDER BY p.updated_at DESC
+    `).all(owner).map(row => ({ ...row, itemCount: Number(row.itemCount || 0), stickerCount: Number(row.stickerCount || 0), audioCount: Number(row.audioCount || 0) }));
+  }
+
+  addStickerPackItem({ ownerActorId, slug = 'recent', title = null, description = null, command = null, kind = 'sticker', path, fileName = null, mimetype = null, sourceMessageId = null } = {}) {
+    if (!path || !['sticker', 'audio'].includes(String(kind))) return null;
+    const pack = this.ensureStickerPack(ownerActorId, slug, { title, description, command });
+    if (!pack) return null;
+    const id = crypto.randomUUID();
+    this.db.prepare(`INSERT INTO sticker_pack_items(id,pack_id,kind,file_path,file_name,mimetype,source_message_id,created_at) VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(pack_id,file_path) DO UPDATE SET file_name=COALESCE(excluded.file_name,sticker_pack_items.file_name), mimetype=COALESCE(excluded.mimetype,sticker_pack_items.mimetype), source_message_id=COALESCE(excluded.source_message_id,sticker_pack_items.source_message_id)`).run(id, pack.id, String(kind), String(path).slice(0, 1000), fileName ? String(fileName).slice(0, 240) : null, mimetype ? String(mimetype).slice(0, 120) : null, sourceMessageId ? String(sourceMessageId).slice(0, 120) : null, new Date().toISOString());
+    return this.getStickerPack(ownerActorId, pack.slug);
+  }
+
+  chooseStickerPackItem(ownerActorId, slug = 'recent', kind = null) {
+    const pack = this.getStickerPack(ownerActorId, slug);
+    if (!pack) return null;
+    const item = kind && ['sticker', 'audio'].includes(String(kind))
+      ? this.db.prepare("SELECT id, kind, file_path AS path, file_name AS fileName, mimetype, source_message_id AS sourceMessageId, use_count AS useCount FROM sticker_pack_items WHERE pack_id=? AND kind=? ORDER BY RANDOM() LIMIT 1").get(pack.id, kind)
+      : this.db.prepare('SELECT id, kind, file_path AS path, file_name AS fileName, mimetype, source_message_id AS sourceMessageId, use_count AS useCount FROM sticker_pack_items WHERE pack_id=? ORDER BY RANDOM() LIMIT 1').get(pack.id);
+    if (!item) return null;
+    this.db.prepare('UPDATE sticker_pack_items SET use_count=use_count+1 WHERE id=?').run(item.id);
+    return { ...item, pack: { slug: pack.slug, title: pack.title, command: pack.command } };
+  }
+
+  removeStickerPack(ownerActorId, slug) {
+    return this.db.prepare('DELETE FROM sticker_packs WHERE owner_actor_id=? AND slug=?').run(String(ownerActorId || '').slice(0, 160), String(slug || '').trim().toLowerCase()).changes > 0;
   }
 
   findInboundMedia({ mediaId = null, conversationId = null, messageId = null, kind = null, query = '', allChats = false } = {}) {
