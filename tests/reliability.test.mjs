@@ -438,3 +438,36 @@ test('persistent task manager supports lifecycle control, subtasks, checkpoints,
   assert.equal(completedParent.status, 'completed');
   assert.equal(completedParent.progressPct, 100);
 });
+
+test('runNow background subtasks report launch and completion to their parent task', async t => {
+  const { home, store } = await setup();
+  t.after(async () => { try { store.close(); } catch {} await rm(home, { recursive: true, force: true }); });
+  const workspace = join(home, 'w');
+  let calls = 0;
+  const notifications = [];
+  const runtime = new AgentRuntime({
+    store,
+    settings,
+    workspace,
+    provider: { async complete() {
+      calls += 1;
+      return calls === 1
+        ? { type: 'tool_call', tool: 'manage_tasks', arguments: { action: 'create', goal: 'Run the background check', parentTaskId: parent.id, runNow: true } }
+        : { type: 'final', text: 'Background work finished.' };
+    } }
+  });
+  const parent = store.createTask({
+    goal: 'Track background work',
+    actorId: 'whatsapp:owner1',
+    actorRole: 'owner',
+    conversationId: 'owner1@s.whatsapp.net'
+  });
+  await finished(store, (await runtime.run(parent.id, { onBackgroundResult: event => notifications.push(event) })).id || parent.id);
+  const child = store.listTasks({ parentTaskId: parent.id, includeCompleted: true, limit: 5 })[0];
+  assert.ok(child);
+  assert.equal(child.status, 'completed');
+  assert.equal(store.listTaskTraces(child.id).some(trace => trace.event === 'task.background_started'), true);
+  assert.equal(store.listTaskTraces(child.id).some(trace => trace.event === 'task.background_finished' && trace.details.status === 'completed'), true);
+  assert.equal(store.listTaskTraces(parent.id).some(trace => trace.event === 'task.subtask_finished' && trace.details.childTaskId === child.id && trace.details.status === 'completed'), true);
+  assert.equal(notifications.some(event => event.task?.id === child.id && event.status === 'completed'), true);
+});

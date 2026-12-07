@@ -4026,7 +4026,7 @@ Return strictly ONE JSON object:
     } catch {}
     return fallback;
   }
-  async createTask({ goal, title = null, priority = 'normal', parentTaskId = null, tags = [], dueAt = null, actorId = 'local-owner', actorRole = 'owner', conversationId = 'local-dashboard', initialMessage = null, onAck = null, onProgress = null, onOutboundAction = null, participants = null, attachments = [], triggerMessageId = null, quotedMessageId = null, autoTaskAck = false, initialSent = [], isTagged = false, screeningContext = null, inboundEvent = null, inboundMessageEvent = null, runtimeDepth = 0 } = {}) {
+  async createTask({ goal, title = null, priority = 'normal', parentTaskId = null, tags = [], dueAt = null, actorId = 'local-owner', actorRole = 'owner', conversationId = 'local-dashboard', initialMessage = null, onAck = null, onProgress = null, onOutboundAction = null, onBackgroundResult = null, participants = null, attachments = [], triggerMessageId = null, quotedMessageId = null, autoTaskAck = false, initialSent = [], isTagged = false, screeningContext = null, inboundEvent = null, inboundMessageEvent = null, runtimeDepth = 0 } = {}) {
     if (typeof goal !== 'string' || goal.trim().length < 2) throw new AgentError('TASK_INVALID', 'Goal must contain at least two characters.');
     await mkdir(this.workspace, { recursive: true, mode: 0o700 });
     const task = this.store.createTask({ goal: goal.trim(), title, priority, parentTaskId, tags, dueAt, actorId, actorRole, conversationId });
@@ -4037,12 +4037,12 @@ Return strictly ONE JSON object:
       actor: `${actorId} (${actorRole})`,
       attachments: Array.isArray(attachments) && attachments.length ? attachments.length : undefined
     }, goal.trim());
-    this.run(task.id, { onAck, onProgress, onOutboundAction, participants, attachments, triggerMessageId, quotedMessageId, autoTaskAck, initialSent, isTagged, screeningContext, inboundEvent, inboundMessageEvent, runtimeDepth }).catch(() => {});
+    this.run(task.id, { onAck, onProgress, onOutboundAction, onBackgroundResult, participants, attachments, triggerMessageId, quotedMessageId, autoTaskAck, initialSent, isTagged, screeningContext, inboundEvent, inboundMessageEvent, runtimeDepth }).catch(() => {});
     return task;
   }
-  async run(taskId, { onAck = null, onProgress = null, onOutboundAction = null, participants = null, attachments = [], triggerMessageId = null, quotedMessageId = null, autoTaskAck = false, initialSent = [], isTagged = false, screeningContext = null, inboundEvent = null, inboundMessageEvent = null, runtimeDepth = 0 } = {}) {
+  async run(taskId, { onAck = null, onProgress = null, onOutboundAction = null, onBackgroundResult = null, participants = null, attachments = [], triggerMessageId = null, quotedMessageId = null, autoTaskAck = false, initialSent = [], isTagged = false, screeningContext = null, inboundEvent = null, inboundMessageEvent = null, runtimeDepth = 0 } = {}) {
     if (this.running.has(taskId)) return this.running.get(taskId);
-    const promise = this._run(taskId, { onAck, onProgress, onOutboundAction, participants, attachments, triggerMessageId, quotedMessageId, autoTaskAck, initialSent, isTagged, screeningContext, inboundEvent, inboundMessageEvent, runtimeDepth })
+    const promise = this._run(taskId, { onAck, onProgress, onOutboundAction, onBackgroundResult, participants, attachments, triggerMessageId, quotedMessageId, autoTaskAck, initialSent, isTagged, screeningContext, inboundEvent, inboundMessageEvent, runtimeDepth })
       .catch(error => {
         // Anything unexpected (database, programming error) must still end the task, otherwise the chat waits forever.
         const current = this.store.getTask(taskId);
@@ -4060,7 +4060,7 @@ Return strictly ONE JSON object:
       .finally(() => this.running.delete(taskId));
     this.running.set(taskId, promise); return promise;
   }
-  async _run(taskId, { onAck = null, onProgress = null, onOutboundAction = null, participants = null, attachments = [], triggerMessageId = null, quotedMessageId = null, autoTaskAck = false, initialSent = [], isTagged = false, screeningContext = null, inboundEvent = null, inboundMessageEvent = null, runtimeDepth = 0 } = {}) {
+  async _run(taskId, { onAck = null, onProgress = null, onOutboundAction = null, onBackgroundResult = null, participants = null, attachments = [], triggerMessageId = null, quotedMessageId = null, autoTaskAck = false, initialSent = [], isTagged = false, screeningContext = null, inboundEvent = null, inboundMessageEvent = null, runtimeDepth = 0 } = {}) {
     const task = this.store.getTask(taskId); if (!task) throw new AgentError('TASK_NOT_FOUND', 'Task not found.');
     const chatAccess = validateChatAccess(this.store.getSetting('whatsapp.chatAccess') || DEFAULT_CHAT_ACCESS);
     const scopedChatSettings = policyForConversation(chatAccess, task.conversationId);
@@ -4228,10 +4228,60 @@ Return strictly ONE JSON object:
       if (this.stopping || runtimeDepth >= 2 || launchedSubtasks >= 5) return false;
       launchedSubtasks += 1;
       const nextDepth = Number.isInteger(launchOpts.runtimeDepth) ? launchOpts.runtimeDepth : (runtimeDepth + 1);
-      this.run(childTaskId, {
+      try {
+        this.store.addTaskTrace({
+          taskId: childTaskId,
+          event: 'task.background_started',
+          details: { parentTaskId: taskId, parentRef: task.ref || taskId.slice(0, 8), runtimeDepth: nextDepth }
+        });
+      } catch {}
+      const backgroundRun = this.run(childTaskId, {
         participants,
         runtimeDepth: nextDepth
-      }).catch(() => {});
+      });
+      backgroundRun.then(() => {
+        const child = this.store.getTask(childTaskId);
+        try {
+          this.store.addTaskTrace({
+            taskId: childTaskId,
+            event: 'task.background_finished',
+            details: {
+              parentTaskId: taskId,
+              status: child?.status || 'unknown',
+              resultType: child?.resultType || null,
+              errorCode: child?.errorCode || null
+            }
+          });
+          this.store.addTaskTrace({
+            taskId,
+            event: 'task.subtask_finished',
+            details: { childTaskId, childRef: childTaskId.slice(0, 8), status: child?.status || 'unknown', errorCode: child?.errorCode || null }
+          });
+        } catch {}
+        Promise.resolve(onBackgroundResult?.({ parentTaskId: taskId, task: child, status: child?.status || 'completed' })).catch(() => {});
+      }).catch(error => {
+        // `run()` records the task failure; this trace makes the detached failure
+        // visible from the parent task as well instead of disappearing in a void catch.
+        const child = this.store.getTask(childTaskId);
+        try {
+          this.store.addTaskTrace({
+            taskId: childTaskId,
+            event: 'task.background_finished',
+            details: {
+              parentTaskId: taskId,
+              status: child?.status || 'failed',
+              resultType: child?.resultType || null,
+              errorCode: child?.errorCode || error?.code || 'TASK_FAILED'
+            }
+          });
+          this.store.addTaskTrace({
+            taskId,
+            event: 'task.subtask_finished',
+            details: { childTaskId, childRef: childTaskId.slice(0, 8), status: child?.status || 'failed', errorCode: child?.errorCode || error?.code || 'TASK_FAILED' }
+          });
+        } catch {}
+        Promise.resolve(onBackgroundResult?.({ parentTaskId: taskId, task: child, status: child?.status || 'failed', error })).catch(() => {});
+      });
       return true;
     };
     let progressCount = 0;

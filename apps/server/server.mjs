@@ -586,6 +586,27 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
           });
         } catch {}
       };
+      const notifyBackgroundResult = async ({ task: child, status }) => {
+        if (!child || child.conversationId !== message.chatId || !selectedAdapter?.sendText) return null;
+        const goal = limitText(child.goal, 220);
+        const completed = status === 'completed';
+        const result = completed && child.resultType !== 'no_reply' ? limitText(child.result, 700) : '';
+        const text = completed
+          ? `Background task completed: ${goal}${result ? `\n${result}` : ''}`
+          : `Background task failed: ${goal}\n${agentFailureReply(child.errorCode, child.id, {}, child.result || '')}`;
+        const quote = lastBotMessageId || message.messageId || null;
+        const sent = await sendSafeReply(message.chatId, text, child.id, {
+          quotedMessageId: quote,
+          fromMe: Boolean(lastBotMessageId && quote === lastBotMessageId),
+          dedupeKey: `${message.chatId}:${child.id}:background:${completed ? 'completed' : 'failed'}`,
+          taskId: child.id,
+          kind: 'task_update',
+          allowOwnerPolicyChange,
+          allowAcceptedInbound
+        });
+        if (sent?.ok) recordSentMessage(sent.text || text, sent.messageId || null, sent.outboundEvent || null);
+        return sent;
+      };
 
       const isRealTask = Boolean(selection.screening?.isTask || selection.actionIntent?.needsAction);
       const screeningAck = isRealTask && typeof selection.screening?.ack === 'string' && selection.screening.ack.trim()
@@ -656,6 +677,7 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
             }
           }
         },
+        onBackgroundResult: notifyBackgroundResult,
         initialMessage: { role: 'user', content: taskGoal },
         onAck: async (ackText, taskId) => {
           const ackRes = await sendSafeReply(message.chatId, ackText, taskId, {
@@ -1014,6 +1036,27 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
         });
       } catch {}
     };
+    const notifyBackgroundResult = async ({ task: child, status }) => {
+      if (!child || child.conversationId !== event.chatId || !selectedAdapter?.sendText) return null;
+      const goal = limitText(child.goal, 220);
+      const completed = status === 'completed';
+      const result = completed && child.resultType !== 'no_reply' ? limitText(child.result, 700) : '';
+      const text = completed
+        ? `Background task completed: ${goal}${result ? `\n${result}` : ''}`
+        : `Background task failed: ${goal}\n${agentFailureReply(child.errorCode, child.id, {}, child.result || '')}`;
+      const quote = lastBotMessageId || null;
+      const sent = await sendSafeReply(event.chatId, text, child.id, {
+        quotedMessageId: quote,
+        fromMe: Boolean(quote),
+        dedupeKey: `${event.chatId}:${child.id}:background:${completed ? 'completed' : 'failed'}`,
+        taskId: child.id,
+        kind: 'task_update',
+        allowOwnerPolicyChange,
+        allowAcceptedInbound
+      });
+      if (sent?.ok) recordSentEventMsg(sent.text || text, sent.messageId || null);
+      return sent;
+    };
 
     const task = await agent.createTask({
       goal,
@@ -1038,6 +1081,7 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
           if (actionResult?.messageId) lastBotMessageId = actionResult.messageId;
         }
       },
+      onBackgroundResult: notifyBackgroundResult,
       initialMessage: { role: 'user', content: goal }
     });
     updateEventInbound('task_created', task.id);
