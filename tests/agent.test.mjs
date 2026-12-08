@@ -568,7 +568,7 @@ test('store keeps the failure cause and details for diagnostics', async () => {
 
 test('owners receive full runtime tools while non-owners receive full workspace autonomy without chat controls', async t => {
   const { home, store } = await setup(); t.after(async () => { store.close(); await rm(home, { recursive: true, force: true }); });
-  assert.deepEqual(toolsFor('unknown-user').map(tool => tool.name), ['list_files', 'read_file', 'write_file', 'run_command', 'run_python', 'save_memory', 'search_memory', 'delete_memory', 'search_episodes', 'manage_tasks']);
+  assert.deepEqual(toolsFor('unknown-user').map(tool => tool.name), ['list_files', 'read_file', 'write_file', 'run_command', 'run_python', 'save_memory', 'search_memory', 'delete_memory', 'search_episodes', 'manage_tasks', 'quick_action']);
   assert.equal(toolsFor('unknown-user').some(tool => tool.name === 'write_file'), true);
   assert.equal(toolsFor('unknown-user').some(tool => tool.name === 'whatsapp_operation'), false);
   assert.equal(toolsFor('unknown-user', { nonOwnerTools: 'full' }).some(tool => tool.name === 'write_file'), true);
@@ -1178,8 +1178,8 @@ test('AgentRuntime scopes active callable tools in prompts by actor role and kee
   assert.equal(whatsappTool.arguments.properties.socketArgs.items.type, 'string');
   assert.equal(whatsappTool.arguments.properties.operation.enum, undefined);
 
-  assert.match(seen[1].system, /## Active callable tools for this task \(10\)/);
-  assert.match(seen[1].user, /Allowed tool names ONLY \(10\):/);
+  assert.match(seen[1].system, /## Active callable tools for this task \(11\)/);
+  assert.match(seen[1].user, /Allowed tool names ONLY \(11\):/);
   assert.match(seen[1].user, /WORKSPACE AUTONOMY: You have full autonomy inside the configured agent workspace/);
   assert.doesNotMatch(seen[1].user, /workspace capabilities are read-only/);
 });

@@ -1,8 +1,8 @@
 # EMMA Quick Actions Index (`quick-actions/index.md`)
 
-This directory contains **reusable 1-shot launch commands** (`/command`) for EMMA, parallel to `skills/` (`skills/index.md`) and `sockets/` (`sockets/index.md`). All Markdown files in `quick-actions/` are preloaded into every model call (with this index first).
+This directory contains **reusable 1-shot launch commands** (`/command`) for EMMA, parallel to `skills/` (`skills/index.md`) and `sockets/` (`sockets/index.md`). All Markdown files in `quick-actions/` are preloaded into model calls (with this index first), but a registered slash command sent in WhatsApp is parsed and executed directly without model screening, planning, or narration.
 
-Quick actions turn repeated multi-step tasks (combining `skills/`, `sockets/`, `whatsapp_operation`, inbound media pulling, memory, and shell/Python steps) into **single-shot parameterized launch codes**. Never hardcode fixed WhatsApp JIDs, secrets, or literal `media/inbound/` paths inside a quick action—parameterize them so every saved quick action remains reusable across chats and tasks.
+Quick actions turn repeated multi-step tasks (combining `skills/`, `sockets/`, `whatsapp_operation`, inbound media pulling, memory, and shell/Python steps) into **single-shot parameterized launch codes**. The owner controls action definitions; anyone admitted by the current chat-access policy can invoke them, subject to each step's normal role permissions and safety guards. Never hardcode fixed WhatsApp JIDs, secrets, or literal `media/inbound/` paths inside a quick action—parameterize them so every saved quick action remains reusable across chats and tasks.
 
 ## Available Quick Actions
 

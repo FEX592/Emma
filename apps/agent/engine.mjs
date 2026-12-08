@@ -278,7 +278,7 @@ const TASK_MANAGER_TOOL = {
 // Chat access controls govern WhatsApp capabilities, not EMMA's own project
 // workspace. Non-owner tasks can inspect, edit, and run the project they are
 // operating in; direct file paths still stay inside the configured root.
-const WORKSPACE_AGENT_TOOLS = [...FILE_TOOL_DEFINITIONS, ...MEMORY_TOOLS, TASK_MANAGER_TOOL];
+const WORKSPACE_AGENT_TOOLS = [...FILE_TOOL_DEFINITIONS, ...MEMORY_TOOLS, TASK_MANAGER_TOOL, QUICK_ACTION_TOOL];
 const STANDARD_AGENT_TOOLS = [...FILE_TOOL_DEFINITIONS, ...MEMORY_TOOLS, TASK_MANAGER_TOOL, ...DIAGNOSTIC_TOOLS, WHATSAPP_TOOL, QUICK_ACTION_TOOL, STICKER_PACK_TOOL];
 const MEMORY_LINK_TOOL = { name: 'manage_memory_links', description: 'Owner-only. Explicitly link/unlink a named person’s actor-scoped memories for the current chat, or list links. Linked people memory is never loaded automatically; search_memory must use the exact label and a specific query. Links are limited to the current conversation.', arguments: { type: 'object', required: ['action'], properties: { action: { type: 'string', enum: ['list', 'link', 'unlink'] }, personActorId: { type: 'string', maxLength: 160, description: 'Exact person actor ID, in whatsapp:<phone> form.' }, label: { type: 'string', maxLength: 80 } } } };
 const SCHEDULE_TOOL = { name: 'manage_scheduled_task', description: 'Owner-only durable scheduling. Create a one-time agent task with runAt as ISO-8601 including Z/UTC offset, or a recurring task with a standard five-field cronExpression and IANA timezone. The task runs through EMMA’s normal agent loop as the owner, with current actor memory, saved chat rules, tools, trace, and result delivery in the selected destination (defaults to this chat). Also list, pause, resume, or cancel schedules. Ask for clarification rather than guessing an ambiguous time or destination.', arguments: { type: 'object', required: ['action'], properties: { action: { type: 'string', enum: ['create', 'list', 'pause', 'resume', 'cancel'] }, id: { type: 'string' }, goal: { type: 'string', maxLength: 4000 }, runAt: { type: 'string', description: 'One-time execution time as ISO-8601 with explicit Z or UTC offset.' }, cronExpression: { type: 'string', description: 'Recurring cadence as a standard five-field cron expression.' }, timezone: { type: 'string', description: 'IANA time zone, e.g. Europe/London or America/New_York; defaults to UTC.' }, destination: { type: 'string', description: 'Optional WhatsApp phone number/JID or local-dashboard. Defaults to this conversation.' } } } };
@@ -1803,7 +1803,7 @@ export async function executeTool(name, args, { workspace, store, taskId, actorI
         return { action: found, stats };
       }
       if (act === 'create' || act === 'save') {
-        if (actorRole !== undefined && !['owner', 'local-owner'].includes(actorRole)) {
+        if (!['owner', 'local-owner'].includes(actorRole)) {
           throw new AgentError('ACCESS_DENIED', 'Only configured owners can create or modify reusable quick actions.');
         }
         const defInput = validatedArgs.definition && typeof validatedArgs.definition === 'object'
@@ -1826,7 +1826,7 @@ export async function executeTool(name, args, { workspace, store, taskId, actorI
         return { ...saved, operation: act };
       }
       if (act === 'edit') {
-        if (actorRole !== undefined && !['owner', 'local-owner'].includes(actorRole)) {
+        if (!['owner', 'local-owner'].includes(actorRole)) {
           throw new AgentError('ACCESS_DENIED', 'Only configured owners can create or modify reusable quick actions.');
         }
         const target = validatedArgs.target || validatedArgs.name || validatedArgs.slug || validatedArgs.command;
@@ -1860,7 +1860,7 @@ export async function executeTool(name, args, { workspace, store, taskId, actorI
         return { ...saved, operation: 'edit', previousSlug: existing.slug };
       }
       if (act === 'delete') {
-        if (actorRole !== undefined && !['owner', 'local-owner'].includes(actorRole)) {
+        if (!['owner', 'local-owner'].includes(actorRole)) {
           throw new AgentError('ACCESS_DENIED', 'Only configured owners can delete quick actions.');
         }
         const target = validatedArgs.target || validatedArgs.name || validatedArgs.slug || validatedArgs.command;
@@ -4636,7 +4636,7 @@ Return strictly ONE JSON object:
         effectiveArgs,
         tools,
         liveCaps: liveWhatsappCaps(),
-        allowModelCheck: this.rethinkActions && actionRethinkRounds < 8
+        allowModelCheck: !context.screeningContext?.directQuickAction && this.rethinkActions && actionRethinkRounds < 8
       });
       if (rethink.action !== 'proceed') {
         if (rethink.deterministic) {
@@ -4703,7 +4703,7 @@ Return strictly ONE JSON object:
           effectiveArgs: stepArgs,
           tools,
           liveCaps: liveWhatsappCaps(),
-          allowModelCheck: this.rethinkActions && actionRethinkRounds < 8
+          allowModelCheck: !context.screeningContext?.directQuickAction && this.rethinkActions && actionRethinkRounds < 8
         });
         if (stepRethink.action !== 'proceed') {
           throw new AgentError(stepRethink.code || 'ACTION_RETHINK_BLOCKED', stepRethink.feedback);
@@ -4795,6 +4795,21 @@ Return strictly ONE JSON object:
         context.messages.push({ role: 'system', content: 'You are nearing the maximum step limit for this task. Synthesize what you have observed and provide a clear final answer.' });
       }
       const stepId = randomUUID(); this.store.addTaskTrace({ taskId, stepId, event: 'model.request', details: { step } });
+      const directQuickAction = context.screeningContext?.directQuickAction;
+      if (directQuickAction && !context.directQuickActionResult) {
+        const command = String(directQuickAction.command || '').trim();
+        if (!command.startsWith('/')) throw fail(new AgentError('QUICK_ACTION_COMMAND_INVALID', 'The configured quick-action command is invalid.'));
+        const outcome = await executeToolCall({
+          tool: 'quick_action',
+          arguments: { action: 'run', command, params: directQuickAction.params || {} }
+        }, step, stepId);
+        if (outcome?.rethought) {
+          context.directQuickActionResult = { ok: false, message: 'The action was blocked by a safety or chat policy.' };
+        } else {
+          context.directQuickActionResult = context.toolResults.at(-1)?.result || { ok: false, message: 'No action result was recorded.' };
+        }
+        continue;
+      }
       this.logger?.model?.(`Requesting model step ${step}`, { taskId: taskId.slice(0, 8), provider: this.settings?.provider, model: this.settings?.model, attachments: context.attachments.length || undefined });
       const userPromptMsg = { role: 'user', content: promptForTask(task, context, tools, this.workspace) };
       if (context.attachments.length > 0) userPromptMsg.attachments = context.attachments;
@@ -4804,7 +4819,17 @@ Return strictly ONE JSON object:
         messages[0].content += `\n\n## Observed voice delivery result for this chat\nThe last attempted voice note failed (${context.voiceDeliveryFailure}); the server switched the reply to the clean text fallback. This is an observed delivery result, not a preflight check and not proof that voice will fail permanently. Do not claim the voice note was delivered. You can fall back to text or retry voice if TTS settings were updated or speaking still makes sense.`;
       }
       let raw; let repairCause = null;
-      try { raw = await completeModelRequest(messages, tools, { step }); }
+      if (directQuickAction && context.directQuickActionResult) {
+        const result = context.directQuickActionResult;
+        const stepCount = Array.isArray(result.steps) ? result.steps.length : 0;
+        raw = {
+          type: 'final',
+          delivery: 'text',
+          text: result.ok
+            ? `Done — ${directQuickAction.command} completed${stepCount ? ` (${stepCount} steps)` : ''}.`
+            : `I couldn't complete ${directQuickAction.command}. The saved action stopped at a safety check or failed step.`
+        };
+      } else try { raw = await completeModelRequest(messages, tools, { step }); }
       catch (error) {
         if (error.code === 'MODEL_RESPONSE_INVALID') repairCause = error;
         else throw fail(error);
@@ -4916,7 +4941,7 @@ Return strictly ONE JSON object:
           context.messages.push({ role: 'system', content: 'Do not reply with a promise to check or run something later. Call the needed tool now and return a final answer only after observing the real result.' });
           continue;
         }
-        if (this.reviewResponses && reviewRounds < 2) {
+        if (!directQuickAction && this.reviewResponses && reviewRounds < 2) {
           const decision = await this.reviewResponse({
             task,
             context,

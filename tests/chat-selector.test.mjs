@@ -11,6 +11,38 @@ import {
 } from '../apps/agent/chat-selector.mjs';
 import { DEFAULT_CHAT_ACCESS } from '../apps/server/lib/settings.mjs';
 
+test('registered slash commands dispatch before model screening and parse parameters', async () => {
+  const selector = new ChatSelector();
+  const agent = {
+    workspace: new URL('..', import.meta.url).pathname.replace(/\/$/, ''),
+    async screenInboundMessage() { throw new Error('Model screening must not be called for a registered command.'); }
+  };
+  const selection = await selector.select({
+    message: { chatId: '15551234567@s.whatsapp.net', messageId: 'direct-qa-1', text: '/pull-media target=quoted kind=image' },
+    transcriptContent: '/pull-media target=quoted kind=image',
+    senderNumber: '15551234567',
+    ownerNumbers: ['15551234567'],
+    policy: DEFAULT_CHAT_ACCESS,
+    agent,
+    hasModel: false
+  });
+  assert.equal(selection.engage, true);
+  assert.deepEqual(selection.directQuickAction, { command: '/pull-media', params: { target: 'quoted', kind: 'image' } });
+  assert.equal(selection.reason, 'configured_quick_action_command');
+
+  const participantSelection = await selector.select({
+    message: { chatId: '15557654321@s.whatsapp.net', messageId: 'direct-qa-2', text: '/pull-media target=latest' },
+    transcriptContent: '/pull-media target=latest',
+    senderNumber: '15557654321',
+    ownerNumbers: ['15551234567'],
+    policy: DEFAULT_CHAT_ACCESS,
+    agent,
+    hasModel: false
+  });
+  assert.equal(participantSelection.auth.role, 'participant');
+  assert.deepEqual(participantSelection.directQuickAction, { command: '/pull-media', params: { target: 'latest' } });
+});
+
 test('evaluateChatAccess enforces owner allowlist, muted groups, and DM/group policies first', () => {
   const group = '120363025246125486@g.us';
   assert.equal(evaluateChatAccess({ senderNumber: '15551234567', chatId: '15551234567@s.whatsapp.net', ownerNumbers: [], policy: DEFAULT_CHAT_ACCESS }).allowed, false);
@@ -373,4 +405,3 @@ test('custom chat policies filter non-matching messages and events before reachi
   assert.equal(ownerOverride.engage, true);
   assert.equal(screened.length, 4);
 });
-

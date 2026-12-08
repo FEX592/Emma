@@ -688,7 +688,7 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
           });
         } else deliveryFailed = true;
       }
-      const shouldAutoAck = (screeningAck || quietAction)
+      const shouldAutoAck = (selection.directQuickAction || screeningAck || quietAction)
         ? false
         : (typeof autoTaskAck === 'boolean' ? autoTaskAck : false);
 
@@ -712,11 +712,13 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
         screeningContext: selection.actionIntent
           ? {
               ...selection.actionIntent,
+              ...(selection.directQuickAction ? { directQuickAction: selection.directQuickAction } : {}),
               acceptedInbound: allowAcceptedInbound,
               inboundMessageEvent,
               ...(repliedToSelf ? { inboundQuotedSelf: true, quotedSelfText: String(effectiveQuotedText).slice(0, 300) } : {})
             }
           : {
+              ...(selection.directQuickAction ? { directQuickAction: selection.directQuickAction } : {}),
               acceptedInbound: allowAcceptedInbound,
               inboundMessageEvent,
               ...(repliedToSelf ? { inboundQuotedSelf: true, quotedSelfText: String(effectiveQuotedText).slice(0, 300) } : {})

@@ -419,6 +419,10 @@ test('quick_action create/find/edit/delete management keeps slash commands runna
     { code: 'ACCESS_DENIED' }
   );
   await assert.rejects(
+    executeTool('quick_action', { action: 'create', definition: created.definition }, { ...ctx, actorRole: undefined }),
+    { code: 'ACCESS_DENIED' }
+  );
+  await assert.rejects(
     executeTool('quick_action', {
       action: 'create',
       definition: {
@@ -471,6 +475,34 @@ test('quick_action create/find/edit/delete management keeps slash commands runna
   const deleted = await executeTool('quick_action', { action: 'delete', target: '/project-report' }, ctx);
   assert.equal(deleted.deleted, true);
   assert.equal(getQuickAction('/project-report', dir), null);
+});
+
+test('direct quick-action task runs its saved steps and deterministic completion with no model calls', async t => {
+  const { dir, store } = await makeTempEnv(t);
+  await saveQuickAction({
+    slug: 'direct-check',
+    description: 'Save a deterministic check result.',
+    steps: [{ alias: 'save', tool: 'save_memory', arguments: { key: 'direct-check', content: 'Completed without model planning.' } }]
+  }, { workspace: dir });
+  let providerCalls = 0;
+  const agent = new AgentRuntime({
+    store,
+    settings: baseSettings,
+    workspace: dir,
+    provider: { async complete() { providerCalls += 1; throw new Error('Provider must not be called for a direct quick action.'); } }
+  });
+  const task = await agent.createTask({
+    goal: '/direct-check',
+    actorId: 'whatsapp:15550001111',
+    actorRole: 'participant',
+    conversationId: 'local-dashboard',
+    screeningContext: { directQuickAction: { command: '/direct-check', params: {} } }
+  });
+  await agent.running.get(task.id);
+  assert.equal(providerCalls, 0);
+  assert.equal(store.getTask(task.id).status, 'completed');
+  assert.match(store.getTask(task.id).result, /\/direct-check completed/);
+  assert.equal(store.searchMemory('whatsapp:15550001111', 'direct-check').length, 1);
 });
 
 test('executeTool quick_action enforces owner-only save/delete and runs /forward-media 1-shot across pulled media + group lookup + send_media', async t => {
