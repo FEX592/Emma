@@ -339,6 +339,27 @@ export class Store {
         handled INTEGER NOT NULL DEFAULT 0,
         created_at TEXT NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS whatsapp_triggers (
+        id TEXT PRIMARY KEY,
+        owner_actor_id TEXT NOT NULL,
+        conversation_id TEXT NOT NULL,
+        name TEXT NOT NULL,
+        description TEXT,
+        event_type TEXT NOT NULL DEFAULT '*',
+        conditions_json TEXT NOT NULL DEFAULT '[]',
+        actions_json TEXT NOT NULL DEFAULT '[]',
+        enabled INTEGER NOT NULL DEFAULT 1,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        UNIQUE(owner_actor_id, conversation_id, name)
+      );
+      CREATE TABLE IF NOT EXISTS whatsapp_trigger_runs (
+        trigger_id TEXT NOT NULL REFERENCES whatsapp_triggers(id) ON DELETE CASCADE,
+        event_id TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        PRIMARY KEY(trigger_id, event_id)
+      );
+      CREATE INDEX IF NOT EXISTS whatsapp_triggers_scope ON whatsapp_triggers(owner_actor_id, conversation_id, enabled);
       CREATE INDEX IF NOT EXISTS agent_memory_actor_kind ON agent_memory(actor_id, kind);
       CREATE INDEX IF NOT EXISTS agent_episodes_conv_completed ON agent_episodes(conversation_id, completed_at DESC);
       CREATE INDEX IF NOT EXISTS tasks_conversation_created ON tasks(conversation_id, created_at DESC);
@@ -2068,6 +2089,58 @@ export class Store {
       handled: Boolean(row.handled),
       createdAt: row.createdAt
     }));
+  }
+
+  createWhatsAppTrigger({ ownerActorId, conversationId, name, description = '', eventType = '*', conditions = [], actions = [], enabled = true } = {}) {
+    if (!this.db || !ownerActorId || !conversationId || !name) throw new Error('ownerActorId, conversationId, and name are required');
+    const id = crypto.randomUUID();
+    const now = new Date().toISOString();
+    this.db.prepare(`INSERT INTO whatsapp_triggers
+      (id, owner_actor_id, conversation_id, name, description, event_type, conditions_json, actions_json, enabled, created_at, updated_at)
+      VALUES(?,?,?,?,?,?,?,?,?,?,?)`).run(id, String(ownerActorId), String(conversationId), String(name).trim().slice(0, 100),
+      String(description || '').slice(0, 500), String(eventType || '*').slice(0, 100), JSON.stringify(conditions || []).slice(0, 20_000),
+      JSON.stringify(actions || []).slice(0, 20_000), enabled ? 1 : 0, now, now);
+    return this.getWhatsAppTrigger(id);
+  }
+
+  getWhatsAppTrigger(id) {
+    if (!this.db || !id) return null;
+    const row = this.db.prepare('SELECT * FROM whatsapp_triggers WHERE id=?').get(String(id));
+    return row ? this.#formatWhatsAppTrigger(row) : null;
+  }
+
+  listWhatsAppTriggers({ ownerActorId = null, conversationId = null, includeDisabled = true } = {}) {
+    if (!this.db) return [];
+    const where = [], params = [];
+    if (ownerActorId) { where.push('owner_actor_id=?'); params.push(String(ownerActorId)); }
+    if (conversationId) { where.push('conversation_id=?'); params.push(String(conversationId)); }
+    if (!includeDisabled) where.push('enabled=1');
+    return this.db.prepare(`SELECT * FROM whatsapp_triggers ${where.length ? `WHERE ${where.join(' AND ')}` : ''} ORDER BY created_at`).all(...params).map(row => this.#formatWhatsAppTrigger(row));
+  }
+
+  updateWhatsAppTrigger(id, patch = {}) {
+    const current = this.getWhatsAppTrigger(id);
+    if (!current) return null;
+    const next = { ...current, ...patch };
+    this.db.prepare(`UPDATE whatsapp_triggers SET name=?, description=?, event_type=?, conditions_json=?, actions_json=?, enabled=?, updated_at=? WHERE id=?`)
+      .run(String(next.name).slice(0, 100), String(next.description || '').slice(0, 500), String(next.eventType || '*').slice(0, 100),
+        JSON.stringify(next.conditions || []).slice(0, 20_000), JSON.stringify(next.actions || []).slice(0, 20_000), next.enabled ? 1 : 0, new Date().toISOString(), String(id));
+    return this.getWhatsAppTrigger(id);
+  }
+
+  deleteWhatsAppTrigger(id) { return Boolean(this.db?.prepare('DELETE FROM whatsapp_triggers WHERE id=?').run(String(id)).changes); }
+
+  claimWhatsAppTriggerEvent(triggerId, eventId) {
+    if (!this.db || !triggerId || !eventId) return false;
+    try { this.db.prepare('INSERT INTO whatsapp_trigger_runs(trigger_id,event_id,created_at) VALUES(?,?,?)').run(String(triggerId), String(eventId).slice(0, 180), new Date().toISOString()); return true; }
+    catch (error) { if (error?.code === 'SQLITE_CONSTRAINT_PRIMARYKEY' || /UNIQUE constraint/i.test(error?.message || '')) return false; throw error; }
+  }
+
+  #formatWhatsAppTrigger(row) {
+    const parse = (value, fallback) => { try { return JSON.parse(value || ''); } catch { return fallback; } };
+    return { id: row.id, ownerActorId: row.owner_actor_id, conversationId: row.conversation_id, name: row.name,
+      description: row.description || '', eventType: row.event_type || '*', conditions: parse(row.conditions_json, []), actions: parse(row.actions_json, []),
+      enabled: Boolean(row.enabled), createdAt: row.created_at, updatedAt: row.updated_at };
   }
 
   close() {

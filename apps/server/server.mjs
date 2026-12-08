@@ -17,6 +17,7 @@ import { ChatSelector, describeInboundMessageEvent, evaluateChatAccess, isGroupJ
 import { ScheduledTaskService } from './lib/scheduler.mjs';
 import { SystemUpdater } from './lib/updater.mjs';
 import { activateCapabilities } from './lib/capabilities.mjs';
+import { normalizeTriggerEvent, triggerMatches, resolveTriggerTemplates } from './lib/whatsapp-triggers.mjs';
 
 const TYPES = { '.html':'text/html; charset=utf-8','.css':'text/css; charset=utf-8','.js':'text/javascript; charset=utf-8','.json':'application/json; charset=utf-8','.svg':'image/svg+xml' };
 const MAX_BODY = 16 * 1024;
@@ -349,12 +350,43 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
   let activeInboundCount = 0;
   let shuttingDown = false;
   let closingPromise = null;
+  const runWhatsAppTriggers = async ({ message = null, event = null } = {}) => {
+    const normalized = normalizeTriggerEvent({ message, inboundEvent: event });
+    if (!normalized.id || normalized.fromSelf || !normalized.chatId) return [];
+    const ownerNumbers = store.getSetting('whatsapp.allowedNumbers') || [];
+    const ownerActorIds = ownerNumbers.map(number => `whatsapp:${String(number).replace(/^\+/, '')}`);
+    const triggers = store.listWhatsAppTriggers({ conversationId: normalized.chatId, includeDisabled: false })
+      .filter(trigger => ownerActorIds.includes(trigger.ownerActorId));
+    const matched = [];
+    for (const trigger of triggers) {
+      if (!triggerMatches(trigger, normalized) || !store.claimWhatsAppTriggerEvent(trigger.id, normalized.id)) continue;
+      matched.push(trigger.name);
+      for (const originalAction of trigger.actions || []) {
+        const action = resolveTriggerTemplates(originalAction, { ...normalized, messageId: normalized.id });
+        try {
+          if (action.type === 'send_text' && selectedAdapter?.executeOperation) {
+            await selectedAdapter.executeOperation({ operation: 'send_text', jid: normalized.chatId, text: String(action.text || '').slice(0, 4000), quotedMessageId: action.quotedMessageId || undefined });
+          } else if (action.type === 'operation' && selectedAdapter?.executeOperation) {
+            const allowed = new Set(['delete_message', 'react', 'edit_message', 'mark_read']);
+            if (allowed.has(action.operation)) await selectedAdapter.executeOperation({ ...action, operation: action.operation, jid: normalized.chatId, messageId: action.messageId || normalized.id });
+          } else if (action.type === 'agent' && agent) {
+            const task = await agent.createTask({ goal: `${String(action.instruction || trigger.description || trigger.name).slice(0, 4000)}\nLive WhatsApp trigger payload: ${JSON.stringify(normalized).slice(0, 8000)}`, actorId: trigger.ownerActorId, actorRole: 'owner', conversationId: normalized.chatId, triggerMessageId: normalized.id, autoTaskAck: false, inboundEvent: event || normalized, initialMessage: { role: 'user', content: String(action.instruction || trigger.name) } });
+            const running = agent.running.get(task.id);
+            if (running) await running.catch(() => {});
+          }
+        } catch (error) {
+          appLogger.warn('TRIGGER', 'WhatsApp trigger action failed', { trigger: trigger.name, action: action.type, error: error.message });
+        }
+      }
+    }
+    if (matched.length) appLogger.route('WhatsApp triggers matched', { chat: normalized.chatId, triggers: matched });
+    return matched;
+  };
   const processInbound = async message => {
     if (shuttingDown) return;
     const senderNumber = (typeof selectedAdapter?.resolvePhoneNumber === 'function'
       ? await selectedAdapter.resolvePhoneNumber(message?.senderJid, { groupJid: isGroupJid(message?.chatId) ? message.chatId : null })
       : null) || phoneNumberFromJid(message?.senderJid);
-    if (!agent || !selectedAdapter?.sendText) return;
     const isMediaOnly = Boolean(message?.meta?.isMediaOnly && message?.meta?.mediaKind);
     if ((!message?.text && !isMediaOnly) || !message?.chatId) return;
 
@@ -458,6 +490,8 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
       attachments: message?.meta?.attachments || [],
       messageId: message.messageId
     });
+    await runWhatsAppTriggers({ message });
+    if (!agent || !selectedAdapter?.sendText) return;
     for (const att of message?.meta?.attachments || []) {
       if (!att?.path) continue;
       store.recordInboundMedia?.({
@@ -917,8 +951,7 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
     try {
       store.recordWhatsAppEvent?.(event);
     } catch {}
-    if (shuttingDown || !event.actionable || event.fromSelf || !event.chatId) return;
-    if (!agent || !selectedAdapter?.sendText) return;
+    if (shuttingDown || event.fromSelf || !event.chatId) return;
     const updateEventInbound = (status, taskId = null, error = null) => {
       if (!event.eventId) return;
       store.updateInboundMessage?.({ conversationId: event.chatId, messageId: event.eventId, status, taskId, error });
@@ -943,6 +976,9 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
         return;
       }
     }
+
+    await runWhatsAppTriggers({ event });
+    if (!event.actionable || !agent || !selectedAdapter?.sendText) return;
 
     const participants = [...(selectedAdapter.getChatParticipants?.(event.chatId) || [])];
     for (const p of Array.isArray(event.participants) ? event.participants : []) {

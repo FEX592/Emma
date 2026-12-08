@@ -12,6 +12,21 @@ import { ChatSelector, isAccessPolicyRequest, isOwnerChatPolicyInstruction } fro
 import { BaileysAdapter } from '../apps/gateway/baileys.mjs';
 import { AgentRuntime, OpenAIProvider, validateProposal, executeTool } from '../apps/agent/engine.mjs';
 import { createApp } from '../apps/server/server.mjs';
+import { triggerMatches, normalizeTriggerEvent } from '../apps/server/lib/whatsapp-triggers.mjs';
+
+test('WhatsApp triggers match text, media, exact events, and remain durable/idempotent', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'emma-trigger-features-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const store = await new Store(join(dir, 'emma.sqlite')).open();
+  t.after(() => store.close());
+  const trigger = store.createWhatsAppTrigger({ ownerActorId: 'whatsapp:15550001111', conversationId: '120@g.us', name: 'links', eventType: 'messages.upsert', conditions: [{ path: 'text', regex: 'https?://' }, { path: 'mediaKind', equals: 'text' }], actions: [{ type: 'operation', operation: 'delete_message', messageId: '{{messageId}}' }] });
+  const event = normalizeTriggerEvent({ message: { messageId: 'm1', chatId: '120@g.us', senderJid: '15550002222@s.whatsapp.net', text: 'see https://example.com', meta: { mediaKind: 'text' } } });
+  assert.equal(triggerMatches(trigger, event), true);
+  assert.equal(triggerMatches(trigger, { ...event, text: 'hello' }), false);
+  assert.equal(store.claimWhatsAppTriggerEvent(trigger.id, 'm1'), true);
+  assert.equal(store.claimWhatsAppTriggerEvent(trigger.id, 'm1'), false);
+  assert.equal(store.getWhatsAppTrigger(trigger.id).actions[0].operation, 'delete_message');
+});
 
 test('owner-defined group tagger allowlists are recognized as access-policy changes', () => {
   const instruction = 'Only owners and +15557770000 can trigger EMMA by tag in this group.';

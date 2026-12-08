@@ -282,9 +282,10 @@ const WORKSPACE_AGENT_TOOLS = [...FILE_TOOL_DEFINITIONS, ...MEMORY_TOOLS, TASK_M
 const STANDARD_AGENT_TOOLS = [...FILE_TOOL_DEFINITIONS, ...MEMORY_TOOLS, TASK_MANAGER_TOOL, ...DIAGNOSTIC_TOOLS, WHATSAPP_TOOL, QUICK_ACTION_TOOL, STICKER_PACK_TOOL];
 const MEMORY_LINK_TOOL = { name: 'manage_memory_links', description: 'Owner-only. Explicitly link/unlink a named person’s actor-scoped memories for the current chat, or list links. Linked people memory is never loaded automatically; search_memory must use the exact label and a specific query. Links are limited to the current conversation.', arguments: { type: 'object', required: ['action'], properties: { action: { type: 'string', enum: ['list', 'link', 'unlink'] }, personActorId: { type: 'string', maxLength: 160, description: 'Exact person actor ID, in whatsapp:<phone> form.' }, label: { type: 'string', maxLength: 80 } } } };
 const SCHEDULE_TOOL = { name: 'manage_scheduled_task', description: 'Owner-only durable scheduling. Create a one-time agent task with runAt as ISO-8601 including Z/UTC offset, or a recurring task with a standard five-field cronExpression and IANA timezone. The task runs through EMMA’s normal agent loop as the owner, with current actor memory, saved chat rules, tools, trace, and result delivery in the selected destination (defaults to this chat). Also list, pause, resume, or cancel schedules. Ask for clarification rather than guessing an ambiguous time or destination.', arguments: { type: 'object', required: ['action'], properties: { action: { type: 'string', enum: ['create', 'list', 'pause', 'resume', 'cancel'] }, id: { type: 'string' }, goal: { type: 'string', maxLength: 4000 }, runAt: { type: 'string', description: 'One-time execution time as ISO-8601 with explicit Z or UTC offset.' }, cronExpression: { type: 'string', description: 'Recurring cadence as a standard five-field cron expression.' }, timezone: { type: 'string', description: 'IANA time zone, e.g. Europe/London or America/New_York; defaults to UTC.' }, destination: { type: 'string', description: 'Optional WhatsApp phone number/JID or local-dashboard. Defaults to this conversation.' } } } };
+const WHATSAPP_TRIGGER_TOOL = { name: 'manage_whatsapp_triggers', description: 'Owner-only durable event automation for the current WhatsApp chat. Create named triggers that match any inbound message/media/event using eventType (exact, wildcard, or *), and conditions [{path, equals|contains|regex|exists|in}]. Actions are bounded: send_text, operation (delete_message/react/edit_message/mark_read), or agent (instruction runs as the owner in this chat with the live event payload). Use preset="antilink" for a link-deletion warning rule. Triggers ignore EMMA’s outbound events, are idempotent across duplicate delivery, and never run in another chat.', arguments: { type: 'object', required: ['action'], properties: { action: { type: 'string', enum: ['list', 'get', 'create', 'update', 'enable', 'disable', 'delete'] }, id: { type: 'string' }, name: { type: 'string' }, description: { type: 'string' }, eventType: { type: 'string', description: 'Exact socket/event/protocol type, prefix wildcard such as messages.*, or * for any inbound event.' }, conditions: { type: 'array', items: { type: 'object' } }, actions: { type: 'array', items: { type: 'object' } }, preset: { type: 'string', enum: ['antilink'] }, enabled: { type: 'boolean' } } } };
 const SYSTEM_UPDATE_TOOL = { name: 'manage_system_update', description: 'Owner-only self-update and restart manager. action="status" checks git branch, commit, working tree, and run.sh readiness; action="check" fetches upstream updates without restarting; action="update" runs git pull --ff-only, shuts down completely, and launches a detached ./run.sh restart (set restart=false only when asked not to restart); action="restart" triggers a clean complete shutdown and detached ./run.sh restart. Failures abort safely before exiting so EMMA stays online.', arguments: { type: 'object', required: ['action'], properties: { action: { type: 'string', enum: ['status', 'check', 'update', 'restart'] }, remote: { type: 'string', maxLength: 64 }, branch: { type: 'string', maxLength: 128 }, allowDirty: { type: 'boolean' }, restart: { type: 'boolean', description: 'For action="update", perform complete shutdown and detached ./run.sh restart afterward (default true).' } } } };
 const CAPABILITY_TOOL = { name: 'manage_capabilities', description: 'Owner-only capability branch manager. action="status" inspects the validated active overlay; action="stage_tool" validates and commits a new declarative capability tool to the isolated emma-capabilities branch. The tool is not activated until a fresh boot validates and atomically merges the branch overlay.', arguments: { type: 'object', required: ['action'], properties: { action: { type: 'string', enum: ['status', 'stage_tool'] }, manifest: { type: 'object', description: 'For stage_tool: name cap_lower_snake_case, description, object JSON-schema arguments, and a single-line command using EMMA_CAPABILITY_ARGS_JSON.' } } } };
-const TOOL_DEFINITIONS = [...STANDARD_AGENT_TOOLS, ACCESS_CONTROL_TOOL, MEMORY_LINK_TOOL, SCHEDULE_TOOL, SYSTEM_UPDATE_TOOL, CAPABILITY_TOOL];
+const TOOL_DEFINITIONS = [...STANDARD_AGENT_TOOLS, ACCESS_CONTROL_TOOL, MEMORY_LINK_TOOL, SCHEDULE_TOOL, WHATSAPP_TRIGGER_TOOL, SYSTEM_UPDATE_TOOL, CAPABILITY_TOOL];
 
 export class AgentError extends Error {
   constructor(code, message, retryable = false, details = {}) { super(message); this.name = 'AgentError'; this.code = code; this.retryable = retryable; this.details = details; }
@@ -667,6 +668,7 @@ const VALID_CHAT_ACCESS_ACTIONS = new Set([
 ]);
 const VALID_QUICK_ACTION_ACTIONS = new Set(['list', 'find', 'inspect', 'run', 'create', 'edit', 'save', 'delete']);
 const VALID_SCHEDULE_ACTIONS = new Set(['create', 'list', 'pause', 'resume', 'cancel']);
+const VALID_TRIGGER_ACTIONS = new Set(['list', 'get', 'create', 'update', 'enable', 'disable', 'delete']);
 const VALID_SYSTEM_UPDATE_ACTIONS = new Set(['status', 'check', 'update', 'restart']);
 const VALID_DM_POLICIES = new Set(['all', 'allowlist', 'owners_only']);
 const VALID_GROUP_POLICIES = new Set(['all', 'allowlist', 'disabled']);
@@ -830,6 +832,16 @@ function validateStrictToolArguments(toolName, rawArgs, { liveWhatsappCapabiliti
     if (!VALID_SCHEDULE_ACTIONS.has(action)) throw new AgentError('MODEL_PROPOSAL_INVALID', 'Use create, list, pause, resume, or cancel for manage_scheduled_task.');
     if (action === 'create' && (typeof args.goal !== 'string' || !args.goal.trim() || args.goal.length > 4000)) throw new AgentError('MODEL_PROPOSAL_INVALID', 'A scheduled task description of 1–4,000 characters is required.');
     for (const key of ['id', 'goal', 'runAt', 'cronExpression', 'timezone', 'destination']) if (args[key] !== undefined && typeof args[key] !== 'string') throw new AgentError('MODEL_PROPOSAL_INVALID', `${key} must be text.`);
+    return args;
+  }
+  if (toolName === 'manage_whatsapp_triggers') {
+    const action = String(args.action || '').trim().toLowerCase();
+    if (!VALID_TRIGGER_ACTIONS.has(action)) throw new AgentError('MODEL_PROPOSAL_INVALID', 'Use list, get, create, update, enable, disable, or delete for manage_whatsapp_triggers.');
+    args.action = action;
+    if (['get', 'update', 'enable', 'disable', 'delete'].includes(action) && !(args.id || args.name)) throw new AgentError('MODEL_PROPOSAL_INVALID', `Trigger action ${action} requires id or name.`);
+    if (action === 'create' && (!args.name || !String(args.name).trim())) throw new AgentError('MODEL_PROPOSAL_INVALID', 'A trigger name is required.');
+    if (args.conditions !== undefined && !Array.isArray(args.conditions)) throw new AgentError('MODEL_PROPOSAL_INVALID', 'Trigger conditions must be an array.');
+    if (args.actions !== undefined && !Array.isArray(args.actions)) throw new AgentError('MODEL_PROPOSAL_INVALID', 'Trigger actions must be an array.');
     return args;
   }
   if (toolName === 'manage_system_update') {
@@ -2239,6 +2251,35 @@ export async function executeTool(name, args, { workspace, store, taskId, actorI
       cronExpression: validatedArgs.cronExpression || null,
       timezone: validatedArgs.timezone || 'UTC'
     });
+  }
+  if (name === 'manage_whatsapp_triggers') {
+    if (!['owner', 'local-owner'].includes(actorRole)) throw new AgentError('ACCESS_DENIED', 'Only the owner can create or manage WhatsApp triggers.');
+    if (!store?.listWhatsAppTriggers) throw new AgentError('TRIGGERS_UNAVAILABLE', 'WhatsApp trigger storage is not available.');
+    const ownerActorId = actorId || 'local-owner';
+    const chatId = conversationId || 'local-dashboard';
+    const scoped = () => store.listWhatsAppTriggers({ ownerActorId, conversationId: chatId });
+    const find = () => scoped().find(item => (validatedArgs.id && item.id === validatedArgs.id) || (validatedArgs.name && item.name.toLowerCase() === String(validatedArgs.name).toLowerCase()));
+    if (validatedArgs.action === 'list') return { triggers: scoped() };
+    if (validatedArgs.action === 'get') { const found = find(); if (!found) throw new AgentError('TRIGGER_NOT_FOUND', 'No trigger with that id or name exists in this chat.'); return found; }
+    if (validatedArgs.action === 'create') {
+      let eventType = validatedArgs.eventType || '*';
+      let conditions = validatedArgs.conditions || [];
+      let actions = validatedArgs.actions || [];
+      let description = validatedArgs.description || '';
+      if (validatedArgs.preset === 'antilink') {
+        eventType = 'messages.upsert';
+        conditions = [{ path: 'text', regex: '(?:https?://|www\\.)\\S+|\\b[a-z0-9][a-z0-9-]+\\.(?:com|net|org|io|co|me|ly|app|dev)(?:/\\S*)?', flags: 'i' }];
+        actions = [{ type: 'operation', operation: 'delete_message', messageId: '{{messageId}}' }, { type: 'send_text', text: 'Links are not allowed here.', quotedMessageId: '{{messageId}}' }];
+        description ||= 'Delete messages containing links and warn the sender.';
+      }
+      if (scoped().some(item => item.name.toLowerCase() === String(validatedArgs.name).toLowerCase())) throw new AgentError('TRIGGER_EXISTS', `A trigger named "${validatedArgs.name}" already exists in this chat.`);
+      return store.createWhatsAppTrigger({ ownerActorId, conversationId: chatId, name: validatedArgs.name, description, eventType, conditions, actions, enabled: validatedArgs.enabled !== false });
+    }
+    const found = find();
+    if (!found) throw new AgentError('TRIGGER_NOT_FOUND', 'No trigger with that id or name exists in this chat.');
+    if (validatedArgs.action === 'delete') return { deleted: store.deleteWhatsAppTrigger(found.id), id: found.id };
+    if (validatedArgs.action === 'enable' || validatedArgs.action === 'disable') return store.updateWhatsAppTrigger(found.id, { enabled: validatedArgs.action === 'enable' });
+    return store.updateWhatsAppTrigger(found.id, { name: validatedArgs.name || found.name, description: validatedArgs.description ?? found.description, eventType: validatedArgs.eventType || found.eventType, conditions: validatedArgs.conditions ?? found.conditions, actions: validatedArgs.actions ?? found.actions, enabled: validatedArgs.enabled ?? found.enabled });
   }
   if (name === 'manage_system_update') {
     if (!['owner', 'local-owner'].includes(actorRole)) throw new AgentError('ACCESS_DENIED', 'Only configured owners can check updates, pull updates, or restart EMMA.');

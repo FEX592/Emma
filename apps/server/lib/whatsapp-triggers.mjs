@@ -1,0 +1,74 @@
+const URL_RE = /(?:https?:\/\/|www\.)\S+|\b[a-z0-9][a-z0-9-]+\.(?:com|net|org|io|co|me|ly|app|dev)(?:\/\S*)?/i;
+
+function valueAt(event, path) {
+  if (path === '$' || path === '') return event;
+  return String(path).split('.').reduce((value, key) => value == null ? undefined : value[key], event);
+}
+
+function conditionMatches(condition, event) {
+  if (!condition || typeof condition !== 'object') return true;
+  const actual = valueAt(event, condition.path || condition.field || '');
+  if (condition.exists !== undefined) return Boolean(actual !== undefined && actual !== null) === Boolean(condition.exists);
+  if (condition.regex !== undefined) {
+    try { return new RegExp(String(condition.regex), condition.flags || 'i').test(String(actual ?? '')); } catch { return false; }
+  }
+  if (condition.contains !== undefined) return String(actual ?? '').toLowerCase().includes(String(condition.contains).toLowerCase());
+  if (condition.in !== undefined && Array.isArray(condition.in)) return condition.in.map(String).includes(String(actual));
+  if (condition.equals !== undefined || condition.value !== undefined) return String(actual ?? '') === String(condition.equals ?? condition.value);
+  return true;
+}
+
+export function normalizeTriggerEvent({ message = null, inboundEvent = null, storedEvent = null } = {}) {
+  const source = message || inboundEvent || storedEvent || {};
+  const meta = source.meta || {};
+  const event = inboundEvent || storedEvent || {};
+  const text = String(source.text || event.summary || event.data?.text || '');
+  return {
+    id: source.messageId || event.eventId || event.id || null,
+    eventType: event.event || event.eventType || meta.socketEvent || 'messages.upsert',
+    socketEvent: event.socketEvent || meta.socketEvent || 'messages.upsert',
+    protocolType: event.protocolType || meta.protocolType || source.rawType || '',
+    operation: event.operation || '',
+    action: event.action || '',
+    subject: event.subject || '',
+    chatId: source.chatId || event.chatId || null,
+    actorJid: source.senderJid || event.actorJid || null,
+    actorName: meta.pushName || event.actorName || '',
+    text,
+    mediaKind: meta.mediaKind || event.data?.mediaKind || (meta.isMediaOnly ? 'other' : (text ? 'text' : 'other')),
+    rawType: source.rawType || event.data?.rawType || '',
+    fromSelf: Boolean(source.fromMe || source.key?.fromMe || meta.fromSelf || event.fromSelf),
+    isGroup: String(source.chatId || event.chatId || '').endsWith('@g.us'),
+    data: { ...event, ...(source && typeof source === 'object' ? source : {}) }
+  };
+}
+
+export function triggerMatches(trigger, event) {
+  if (!trigger?.enabled || !event || event.fromSelf) return false;
+  const type = String(trigger.eventType || '*').toLowerCase();
+  const actualTypes = [event.eventType, event.socketEvent, event.protocolType].filter(Boolean).map(v => String(v).toLowerCase());
+  if (type !== '*' && !actualTypes.includes(type) && !(type.endsWith('*') && actualTypes.some(v => v.startsWith(type.slice(0, -1))))) return false;
+  const conditions = Array.isArray(trigger.conditions) ? trigger.conditions : [];
+  return conditions.every(condition => conditionMatches(condition, event));
+}
+
+export function makeAntilinkTrigger() {
+  return {
+    eventType: 'messages.upsert',
+    conditions: [{ path: 'text', regex: URL_RE.source, flags: 'i' }],
+    actions: [
+      { type: 'operation', operation: 'delete_message', messageId: '{{messageId}}' },
+      { type: 'send_text', text: 'Links are not allowed here.', quotedMessageId: '{{messageId}}' }
+    ],
+    description: 'Delete messages containing links and warn the sender.'
+  };
+}
+
+export function resolveTriggerTemplates(value, event) {
+  if (Array.isArray(value)) return value.map(item => resolveTriggerTemplates(item, event));
+  if (value && typeof value === 'object') return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, resolveTriggerTemplates(item, event)]));
+  if (typeof value !== 'string') return value;
+  return value.replace(/\{\{\s*([\w.]+)\s*\}\}/g, (_, path) => String(valueAt(event, path) ?? ''));
+}
+
+export { URL_RE };
