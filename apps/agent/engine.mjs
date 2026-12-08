@@ -669,7 +669,6 @@ const VALID_CHAT_ACCESS_ACTIONS = new Set([
 const VALID_QUICK_ACTION_ACTIONS = new Set(['list', 'find', 'inspect', 'run', 'create', 'edit', 'save', 'delete']);
 const VALID_SCHEDULE_ACTIONS = new Set(['create', 'list', 'pause', 'resume', 'cancel']);
 const VALID_TRIGGER_ACTIONS = new Set(['list', 'get', 'create', 'update', 'enable', 'disable', 'delete']);
-const VALID_TRIGGER_ACTION_TYPES = new Set(['send_text', 'operation', 'agent']);
 const VALID_SYSTEM_UPDATE_ACTIONS = new Set(['status', 'check', 'update', 'restart']);
 const VALID_DM_POLICIES = new Set(['all', 'allowlist', 'owners_only']);
 const VALID_GROUP_POLICIES = new Set(['all', 'allowlist', 'disabled']);
@@ -843,13 +842,6 @@ function validateStrictToolArguments(toolName, rawArgs, { liveWhatsappCapabiliti
     if (action === 'create' && (!args.name || !String(args.name).trim())) throw new AgentError('MODEL_PROPOSAL_INVALID', 'A trigger name is required.');
     if (args.conditions !== undefined && !Array.isArray(args.conditions)) throw new AgentError('MODEL_PROPOSAL_INVALID', 'Trigger conditions must be an array.');
     if (args.actions !== undefined && !Array.isArray(args.actions)) throw new AgentError('MODEL_PROPOSAL_INVALID', 'Trigger actions must be an array.');
-    if (Array.isArray(args.actions)) {
-      if (args.actions.length > 12) throw new AgentError('MODEL_PROPOSAL_INVALID', 'A trigger can contain at most 12 actions.');
-      for (const item of args.actions) {
-        if (!item || typeof item !== 'object' || !VALID_TRIGGER_ACTION_TYPES.has(String(item.type || ''))) throw new AgentError('MODEL_PROPOSAL_INVALID', 'Trigger actions must use send_text, operation, or agent.');
-        if (item.type === 'operation' && !['delete_message', 'react', 'edit_message', 'mark_read'].includes(String(item.operation || ''))) throw new AgentError('MODEL_PROPOSAL_INVALID', 'Trigger operation actions may only use delete_message, react, edit_message, or mark_read.');
-      }
-    }
     return args;
   }
   if (toolName === 'manage_system_update') {
@@ -4023,7 +4015,7 @@ Return strictly one JSON object:
 
     const isConsequential = (toolName === 'whatsapp_operation' && consequentialWaOps.has(op))
       || (toolName === 'manage_system_update' && ['update', 'restart'].includes(effectiveArgs?.action))
-      || ['run_command', 'run_python', 'write_file', 'manage_chat_access', 'manage_memory_links', 'manage_scheduled_task', 'manage_whatsapp_triggers', 'repair'].includes(toolName);
+      || ['run_command', 'run_python', 'write_file', 'manage_chat_access', 'manage_memory_links', 'manage_scheduled_task', 'repair'].includes(toolName);
 
     if (!allowModelCheck || !isConsequential || typeof this.provider?.complete !== 'function') {
       return { action: 'proceed', reason: 'checked' };
