@@ -842,3 +842,138 @@ test('workflow candidates retain exact successful arguments and remain pending f
   assert.equal(updated.lastErrorCode, 'STEP_BROKE');
   assert.equal(updated.repairSuggestion, 'Repair step one.');
 });
+
+test('CODY-adapted internal WhatsApp quick actions validate cleanly and execute in one shot', async t => {
+  const { dir, store } = await makeTempEnv(t);
+  const chatId = '120363025246125486@g.us';
+
+  const inspected = inspectQuickActions();
+  assert.deepEqual(inspected.errors, []);
+  const all = listQuickActions();
+  assert.equal(all.length >= 55, true);
+
+  const expectedCommands = [
+    '/tagall', '/hidetag', '/tagadmin', '/promote', '/demote', '/kick', '/add-member',
+    '/group-setting', '/group-requests', '/ginfo', '/invite', '/invite-info', '/join-group',
+    '/create-group', '/leave-group', '/setgpp', '/delgpp', '/setpp', '/delpp', '/setname',
+    '/bio', '/getbio', '/jid', '/block', '/unblock', '/blocklist', '/favorites', '/calllink',
+    '/privacy', '/pin', '/unpin', '/pinchat', '/clearchat', '/archive', '/mutechat', '/star',
+    '/react', '/editmsg', '/delmsg', '/poll', '/location', '/presence', '/tovv', '/resend',
+    '/poststory', '/gstatus', '/status-action', '/channel', '/community', '/report'
+  ];
+  for (const cmd of expectedCommands) {
+    assert.ok(getQuickAction(cmd), `Expected quick action ${cmd} to be registered`);
+  }
+
+  // Create dummy media for /tovv & /setgpp tests
+  const sampleImg = join(dir, 'sample.jpg');
+  await writeFile(sampleImg, Buffer.from([0xff, 0xd8, 0xff, 0xe0]));
+  store.recordInboundMedia({
+    conversationId: chatId,
+    messageId: 'IN-IMG-99',
+    senderId: 'whatsapp:15551112222',
+    kind: 'image',
+    fileName: 'sample.jpg',
+    mimetype: 'image/jpeg',
+    bytes: 4,
+    path: sampleImg,
+    downloaded: true
+  });
+
+  const executedOps = [];
+  const gateway = {
+    state: () => ({ state: 'paired', adapter: 'baileys', registered: true }),
+    capabilities: () => ['discover', 'send_text', 'send_media', 'group_metadata', 'group_update', 'group_requests', 'set_profile_picture', 'pin_message', 'chat_modify', 'resolve_jid', 'privacy_settings', 'group_status', 'status_post', 'newsletter_action', 'community_action', 'call_link'],
+    executeOperation: async op => {
+      executedOps.push(op);
+      if (op.operation === 'group_metadata') return { id: chatId, subject: 'Ops Group', size: 12, announceOnly: false, description: 'Team chat' };
+      if (op.operation === 'resolve_jid') return { kind: 'user', jid: '15553334444@s.whatsapp.net', lid: '777888@lid', phoneNumber: '15553334444' };
+      if (op.operation === 'privacy_settings') return { settings: { last: 'contacts', online: 'match_last_seen' } };
+      if (op.operation === 'group_update' && op.groupAction === 'invite_code') return { jid: chatId, code: 'INV77', inviteLink: 'https://chat.whatsapp.com/INV77' };
+      if (op.operation === 'call_link') return { type: 'video', url: 'https://call.whatsapp.com/video/TOK1' };
+      return { ok: true, operation: op.operation };
+    }
+  };
+
+  // Multi-word /tagall, /hidetag, /editmsg positional parsing checks
+  const parsedTag = parseBotLaunchCommand('/tagall Standup in 5 minutes!');
+  assert.equal(parsedTag.params.message, 'Standup in 5 minutes!');
+  const parsedEdit = parseBotLaunchCommand('/editmsg Updated line without typo');
+  assert.equal(parsedEdit.params.text, 'Updated line without typo');
+  const parsedGstatus = parseBotLaunchCommand('/gstatus Release candidate live!');
+  assert.equal(parsedGstatus.params.text, 'Release candidate live!');
+
+  const agent = new AgentRuntime({
+    store,
+    settings: baseSettings,
+    workspace: dir,
+    gateway,
+    provider: { async complete() { throw new Error('Direct slash command should bypass model provider'); } }
+  });
+
+  // Direct slash execution: /hidetag
+  const t1 = await agent.createTask({
+    goal: '/hidetag Quiet notice to all',
+    actorId: 'whatsapp:15559999999',
+    actorRole: 'owner',
+    conversationId: chatId,
+    screeningContext: { mode: 'quick_action', directQuickAction: parseBotLaunchCommand('/hidetag Quiet notice to all') }
+  });
+  await agent.running.get(t1.id);
+  assert.equal(store.getTask(t1.id).status, 'completed');
+  const hidetagSend = executedOps.find(o => o.operation === 'send_text');
+  assert.equal(hidetagSend.hidetag, true);
+  assert.deepEqual(hidetagSend.mentions, ['@all']);
+  assert.equal(hidetagSend.text, 'Quiet notice to all');
+
+  // Direct slash execution: /jid with lookup summary in final result
+  const t2 = await agent.createTask({
+    goal: '/jid 15553334444',
+    actorId: 'whatsapp:15559999999',
+    actorRole: 'owner',
+    conversationId: chatId,
+    screeningContext: { mode: 'quick_action', directQuickAction: parseBotLaunchCommand('/jid 15553334444') }
+  });
+  await agent.running.get(t2.id);
+  assert.match(store.getTask(t2.id).result, /Done — \/jid completed/);
+  assert.match(store.getTask(t2.id).result, /LID: 777888@lid/);
+
+  // Direct slash execution: /tovv pulls inbound media & sends viewOnce=true
+  const t3 = await agent.createTask({
+    goal: '/tovv latest Peek',
+    actorId: 'whatsapp:15559999999',
+    actorRole: 'owner',
+    conversationId: chatId,
+    screeningContext: { mode: 'quick_action', directQuickAction: parseBotLaunchCommand('/tovv latest Peek') }
+  });
+  await agent.running.get(t3.id);
+  const vvSend = executedOps.find(o => o.operation === 'send_media');
+  assert.equal(vvSend.viewOnce, true);
+  assert.equal(vvSend.path, sampleImg);
+  assert.equal(vvSend.caption, 'Peek');
+
+  // Direct slash execution: /gstatus text-only (no quoted media) omits path cleanly!
+  const t4 = await agent.createTask({
+    goal: '/gstatus Weekend vibe check',
+    actorId: 'whatsapp:15559999999',
+    actorRole: 'owner',
+    conversationId: chatId,
+    screeningContext: { mode: 'quick_action', directQuickAction: parseBotLaunchCommand('/gstatus Weekend vibe check') }
+  });
+  await agent.running.get(t4.id);
+  const gstOp = executedOps.find(o => o.operation === 'group_status');
+  assert.equal(gstOp.text, 'Weekend vibe check');
+  assert.equal(gstOp.path, undefined);
+
+  // Direct slash execution: /invite returns Invite URL in user-facing summary
+  const t5 = await agent.createTask({
+    goal: '/invite',
+    actorId: 'whatsapp:15559999999',
+    actorRole: 'owner',
+    conversationId: chatId,
+    screeningContext: { mode: 'quick_action', directQuickAction: parseBotLaunchCommand('/invite') }
+  });
+  await agent.running.get(t5.id);
+  assert.match(store.getTask(t5.id).result, /https:\/\/chat\.whatsapp\.com\/INV77/);
+});
+

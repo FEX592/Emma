@@ -705,17 +705,36 @@ export class BaileysAdapter {
     return found.message.message || found.message;
   }
 
+  getLatestMessageRecord(jid) {
+    if (!jid || typeof jid !== 'string') return null;
+    for (const [, stored] of [...this.recentMessages.entries()].reverse()) {
+      if (stored?.key?.id && stored.key.remoteJid === jid) {
+        return {
+          key: { ...stored.key, remoteJid: stored.key.remoteJid || jid },
+          message: stored.message || null
+        };
+      }
+    }
+    return null;
+  }
+
   resolveMessageRecord({ jid, messageId, fromMe = false, participant = undefined }) {
     if (!messageId || typeof messageId !== 'string') {
       throw Object.assign(new Error('A WhatsApp messageId is required.'), { code: 'WHATSAPP_MESSAGE_ID_REQUIRED' });
     }
-    const found = (jid && this.recentMessages.get(`${jid}:${messageId}`)) || this.recentMessages.get(`id:${messageId}`);
+    const trimmed = messageId.trim();
+    if (['latest', 'recent', 'last', 'quoted', 'current'].includes(trimmed.toLowerCase())) {
+      const latest = this.getLatestMessageRecord(jid);
+      if (latest) return latest;
+      throw Object.assign(new Error('No recent cached message was found in this chat yet. Pass a specific messageId or reply to a message.'), { code: 'WHATSAPP_MESSAGE_ID_REQUIRED' });
+    }
+    const found = (jid && this.recentMessages.get(`${jid}:${trimmed}`)) || this.recentMessages.get(`id:${trimmed}`);
     if (found) {
       return {
         key: {
           ...found.key,
           remoteJid: found.key?.remoteJid || jid,
-          id: messageId,
+          id: trimmed,
           ...(participant && !found.key?.participant ? { participant } : {})
         },
         message: found.message || null
@@ -724,7 +743,7 @@ export class BaileysAdapter {
     return {
       key: {
         remoteJid: jid,
-        id: messageId,
+        id: trimmed,
         fromMe: Boolean(fromMe),
         ...(participant ? { participant } : {})
       },
@@ -1102,7 +1121,7 @@ export class BaileysAdapter {
       }));
   }
 
-  resolveMentions(jid, text, explicitMentions = []) {
+  resolveMentions(jid, text, explicitMentions = [], { hidetag = false } = {}) {
     const botUser = jidUser(this.sock?.user?.id || this.authState?.creds?.me?.id || '');
     const botLid = jidUser(this.sock?.user?.lid || this.authState?.creds?.me?.lid || '');
     const isSelfJid = candidate => {
@@ -1111,9 +1130,10 @@ export class BaileysAdapter {
     };
 
     const candidates = new Map();
-    const addCandidate = (candidateJid, name = '') => {
+    const addCandidate = (candidateJid, name = '', admin = null) => {
       if (typeof candidateJid !== 'string' || !candidateJid.includes('@') || isSelfJid(candidateJid)) return;
-      const existing = candidates.get(candidateJid) || { jid: candidateJid, user: jidUser(candidateJid), names: new Set() };
+      const existing = candidates.get(candidateJid) || { jid: candidateJid, user: jidUser(candidateJid), names: new Set(), admin: admin || null };
+      if (admin && !existing.admin) existing.admin = admin;
       const resolvedName = name || this.lookupName(candidateJid);
       if (resolvedName) existing.names.add(resolvedName);
       const pn = this.lidToPhone.get(candidateJid);
@@ -1121,9 +1141,10 @@ export class BaileysAdapter {
       candidates.set(candidateJid, existing);
     };
 
-    for (const p of this.groupParticipants.get(jid)?.values() || []) {
-      addCandidate(p.id, p.name);
-      if (p.lid && p.lid !== p.id && !candidates.has(p.id)) addCandidate(p.lid, p.name);
+    const groupParticipantList = [...(this.groupParticipants.get(jid)?.values() || [])];
+    for (const p of groupParticipantList) {
+      addCandidate(p.id, p.name, p.admin || null);
+      if (p.lid && p.lid !== p.id && !candidates.has(p.id)) addCandidate(p.lid, p.name, p.admin || null);
     }
     for (const [knownJid, knownName] of this.jidNames.entries()) {
       if (knownJid.includes('@') && !knownJid.endsWith('@g.us')) {
@@ -1138,6 +1159,40 @@ export class BaileysAdapter {
 
     const resolvedJids = new Set();
     let wireText = String(text || '');
+
+    const collectAllGroupJids = () => {
+      const targets = [];
+      for (const p of groupParticipantList) {
+        if (p?.id && !isSelfJid(p.id)) targets.push(p.id);
+      }
+      if (!targets.length) {
+        const meta = this.getCachedGroupMetadata(jid);
+        for (const p of meta?.participants || []) {
+          const pJid = p?.id || p?.jid;
+          if (pJid && !isSelfJid(pJid)) targets.push(pJid);
+        }
+      }
+      return targets;
+    };
+
+    const collectAdminGroupJids = () => {
+      const targets = [];
+      for (const p of groupParticipantList) {
+        if (p?.id && (p.admin === 'admin' || p.admin === 'superadmin') && !isSelfJid(p.id)) {
+          targets.push(p.id);
+        }
+      }
+      if (!targets.length) {
+        const meta = this.getCachedGroupMetadata(jid);
+        for (const p of meta?.participants || []) {
+          const pJid = p?.id || p?.jid;
+          if (pJid && (p.admin === 'admin' || p.admin === 'superadmin') && !isSelfJid(pJid)) {
+            targets.push(pJid);
+          }
+        }
+      }
+      return targets;
+    };
 
     const resolveTarget = raw => {
       if (typeof raw !== 'string' || !raw.trim()) return null;
@@ -1169,7 +1224,25 @@ export class BaileysAdapter {
     };
 
     const explicitlyResolved = new Set();
-    for (const item of Array.isArray(explicitMentions) ? explicitMentions : []) {
+    const normalizedExplicit = Array.isArray(explicitMentions)
+      ? explicitMentions
+      : (typeof explicitMentions === 'string' && explicitMentions.trim() ? [explicitMentions] : []);
+    for (const item of normalizedExplicit) {
+      const normalizedSentinel = String(item || '').trim().toLowerCase();
+      if (['@all', 'all', '@everyone', 'everyone'].includes(normalizedSentinel)) {
+        for (const groupTarget of collectAllGroupJids()) {
+          resolvedJids.add(groupTarget);
+          explicitlyResolved.add(groupTarget);
+        }
+        continue;
+      }
+      if (['@admins', 'admins', '@admin', 'admin'].includes(normalizedSentinel)) {
+        for (const adminTarget of collectAdminGroupJids()) {
+          resolvedJids.add(adminTarget);
+          explicitlyResolved.add(adminTarget);
+        }
+        continue;
+      }
       const target = resolveTarget(item);
       if (target) {
         resolvedJids.add(target);
@@ -1203,8 +1276,8 @@ export class BaileysAdapter {
       }
     }
 
-    // If caller supplied explicit mentions without @tags in the message body, prepend native @user handles so WhatsApp highlights the tag.
-    if (explicitlyResolved.size > 0 && wireText.trim()) {
+    // If caller supplied explicit mentions without @tags in the message body, prepend native @user handles unless hidetag is requested.
+    if (!hidetag && explicitlyResolved.size > 0) {
       const missingTags = [];
       for (const targetJid of explicitlyResolved) {
         const user = jidUser(targetJid);
@@ -1213,7 +1286,7 @@ export class BaileysAdapter {
         }
       }
       if (missingTags.length > 0) {
-        wireText = `${missingTags.join(' ')} ${wireText}`;
+        wireText = wireText.trim() ? `${missingTags.join(' ')} ${wireText}` : missingTags.join(' ');
       }
     }
 
@@ -2600,16 +2673,22 @@ export class BaileysAdapter {
       cachedGroupMetadataCount: this.groupMetadataCache.size
     };
   }
-  async sendText(jid, text, { mentions = [], quotedMessageId = null, fromMe = false, participant = undefined, typing = true } = {}) {
+  async sendText(jid, text, { mentions = [], hidetag = false, quotedMessageId = null, fromMe = false, participant = undefined, typing = true } = {}) {
     if (!this.sock || this.status !== 'paired') throw Object.assign(new Error('Baileys session is not connected.'), { code: 'SESSION_NOT_PAIRED' });
     const guarded = guardOutboundText(scrubRawWhatsAppIds(String(text || '')));
     if (!guarded.ok) {
       throw Object.assign(new Error(`Blocked outbound internal/leaked content (${guarded.reason}).`), { code: 'OUTBOUND_LEAK_BLOCKED', details: { reason: guarded.reason } });
     }
-    if (typeof jid === 'string' && jid.endsWith('@g.us') && !this.groupParticipants.has(jid) && ((Array.isArray(mentions) && mentions.length) || /@\S/.test(guarded.text))) {
+    const hasMentionsInput = (Array.isArray(mentions) && mentions.length > 0) || (typeof mentions === 'string' && mentions.trim().length > 0);
+    const needsAllOrAdmins = (Array.isArray(mentions) ? mentions : [mentions]).some(m => ['@all', 'all', '@everyone', 'everyone', '@admins', 'admins', '@admin', 'admin'].includes(String(m || '').trim().toLowerCase()));
+    const needsGroupFetch = typeof jid === 'string' && jid.endsWith('@g.us') && (
+      !this.groupParticipants.has(jid)
+      || (needsAllOrAdmins && !this.getCachedGroupMetadata(jid))
+    );
+    if (needsGroupFetch && (hasMentionsInput || /@\S/.test(guarded.text))) {
       await this.fetchGroupParticipants(jid);
     }
-    const resolved = this.resolveMentions(jid, guarded.text, mentions);
+    const resolved = this.resolveMentions(jid, guarded.text, mentions, { hidetag: Boolean(hidetag) });
     const hasUrl = /https?:\/\/[^\s]+/i.test(resolved.wireText);
     const content = resolved.mentions.length || hasUrl
       ? { text: resolved.wireText, ...(resolved.mentions.length ? { mentions: resolved.mentions } : {}), ...(hasUrl ? { richPreview: true } : {}) }
@@ -2850,7 +2929,17 @@ export class BaileysAdapter {
     };
   }
 
-  async executeOperation({ operation, jid, text, mediaType, kind, path, caption = '', filename, fileName, mimetype, ptt = false, gifPlayback = false, asDocument = false, mentions = [], numbers, participantAction, socketArgs = [], query, limit, messageId, messageIds, quotedMessageId, emoji, fromMe = false, participant, groupAction, subject, description, setting, duration, question, options, values, selectableCount, latitude, longitude, name, address, state, download = false } = {}) {
+  async executeOperation(rawOpArgs = {}) {
+    const {
+      operation, jid, text, mediaType, kind, path, caption = '', filename, fileName, mimetype,
+      ptt = false, gifPlayback = false, asDocument = false, viewOnce = false, hidetag = false,
+      mentions = [], numbers, participants: participantList, participantAction, socketArgs = [],
+      query, limit, messageId, messageIds, quotedMessageId, emoji, fromMe = false, participant,
+      groupAction, subject, description, setting, duration, question, options, values, selectableCount,
+      latitude, longitude, name, address, state, download = false, hd = false,
+      unpin = false, star, chatAction, action, feature, value, inviteCode, code, link,
+      groupJid, backgroundColor, font, jids, privateName, privateEmoji, reason, status, bio, label, enabled
+    } = rawOpArgs || {};
     if (!this.sock || this.status !== 'paired') throw Object.assign(new Error('Baileys session is not connected.'), { code: 'SESSION_NOT_PAIRED' });
     const op = typeof operation === 'string' ? operation.trim() : '';
     if (!op || isPairingConnectionSocketMethodBlocked(op)) {
@@ -2862,10 +2951,78 @@ export class BaileysAdapter {
       );
     }
     const requireJid = () => { if (typeof jid !== 'string' || !jid.includes('@')) throw Object.assign(new Error('A WhatsApp JID is required.'), { code: 'WHATSAPP_JID_INVALID' }); return jid; };
+    const ownJid = () => identityJid(this.sock?.user?.id || this.authState?.creds?.me?.id || '');
+    const parseInviteCode = raw => {
+      const s = String(raw || '').trim();
+      if (!s) return '';
+      const chatMatch = s.match(/(?:chat\.whatsapp\.com|wa\.me)\/([A-Za-z0-9_-]+)/i);
+      if (chatMatch) return chatMatch[1];
+      const channelMatch = s.match(/whatsapp\.com\/channel\/([A-Za-z0-9_-]+)/i);
+      if (channelMatch) return channelMatch[1];
+      return s.split('?')[0].split('/').pop() || '';
+    };
+    const parseDurationSeconds = (val, defaultSec = 2592000) => {
+      if (typeof val === 'number' && Number.isFinite(val) && val >= 0) return val;
+      const raw = String(val || '').trim().toLowerCase();
+      if (!raw) return defaultSec;
+      const map = { '1h': 3600, '24h': 86400, '1d': 86400, '7d': 604800, '30d': 2592000, '90d': 7776000, 'off': 0, '0': 0 };
+      if (raw in map) return map[raw];
+      const num = Number(raw);
+      return Number.isFinite(num) && num >= 0 ? num : defaultSec;
+    };
+    const resolveUserList = async (items, groupContextJid = null) => {
+      const splitMulti = val => {
+        const raw = String(val || '').trim();
+        if (!raw) return [];
+        if (raw.includes(',')) return raw.split(',').map(x => x.trim()).filter(Boolean);
+        const spaceParts = raw.split(/\s+/).filter(Boolean);
+        if (spaceParts.length > 1 && spaceParts.every(part => part.includes('@') || /^@?\+?\d[\d().-]{5,}$/.test(part))) {
+          return spaceParts;
+        }
+        return [raw];
+      };
+      const list = Array.isArray(items)
+        ? items.flatMap(splitMulti)
+        : (typeof items === 'string' && items.trim() ? splitMulti(items) : []);
+      const resolved = [];
+      for (const item of list) {
+        const s = String(item || '').trim();
+        if (!s) continue;
+        if (s.includes('@')) {
+          resolved.push(identityJid(s));
+        } else {
+          const digits = s.replace(/\D/g, '');
+          if (digits.length >= 6 && /^@?\+?\d[\d\s().-]*$/.test(s)) {
+            resolved.push(digits);
+          } else {
+            const num = await this.resolvePhoneNumber(s, { groupJid: groupContextJid });
+            if (num) resolved.push(num);
+          }
+        }
+      }
+      return resolved;
+    };
+    const parseBoolFlag = (val, fallback = false) => {
+      if (val === undefined || val === null || val === '') return fallback;
+      if (typeof val === 'boolean') return val;
+      if (typeof val === 'number') return val !== 0;
+      const norm = String(val).trim().toLowerCase();
+      if (['false', '0', 'no', 'off', 'disable', 'disabled'].includes(norm)) return false;
+      if (['true', '1', 'yes', 'on', 'enable', 'enabled', 'hd', 'pin', 'star', 'hidetag', 'vv', 'viewonce'].includes(norm)) return true;
+      return fallback;
+    };
+    const isHidetag = parseBoolFlag(hidetag, false);
+    const isPtt = parseBoolFlag(ptt, false);
+    const isGifPlayback = parseBoolFlag(gifPlayback, false);
+    const isAsDocument = parseBoolFlag(asDocument, false);
+    const isViewOnceFlag = parseBoolFlag(viewOnce, false);
+    const isDownload = parseBoolFlag(download, false);
+    const isHd = parseBoolFlag(hd, false);
+    const isUnpinFlag = parseBoolFlag(unpin, false);
     if (op === 'discover') return this.capabilities();
     if (op === 'list_media') return this.listInboundMedia({ jid, kind: kind || mediaType, query, limit });
     if (op === 'pull_media') return this.pullInboundMedia({ jid, messageId, quotedMessageId, kind: kind || mediaType, query });
-    if (op === 'send_text') return this.sendText(requireJid(), String(text || ''), { mentions, quotedMessageId, fromMe, participant });
+    if (op === 'send_text') return this.sendText(requireJid(), String(text || ''), { mentions, hidetag: isHidetag, quotedMessageId, fromMe: parseBoolFlag(fromMe, false), participant });
     if (op === 'send_media' || op === 'send_file') {
       requireJid();
       if (typeof path !== 'string' || !path.trim()) throw Object.assign(new Error('A media or file path is required.'), { code: 'WHATSAPP_MEDIA_PATH_INVALID' });
@@ -2878,25 +3035,26 @@ export class BaileysAdapter {
       }
       const info = await stat(resolvedPath).catch(() => null);
       if (!info?.isFile()) throw Object.assign(new Error(`File not found at path: ${resolvedPath}`), { code: 'WHATSAPP_MEDIA_PATH_INVALID' });
-      const descriptor = inferMediaDescriptor(resolvedPath, mediaType, Boolean(asDocument) || operation === 'send_file' && !mediaType && !IMAGE_EXTENSIONS.has(extname(resolvedPath).toLowerCase()) && !VIDEO_EXTENSIONS.has(extname(resolvedPath).toLowerCase()) && !AUDIO_EXTENSIONS.has(extname(resolvedPath).toLowerCase()));
+      const descriptor = inferMediaDescriptor(resolvedPath, mediaType, isAsDocument || operation === 'send_file' && !mediaType && !IMAGE_EXTENSIONS.has(extname(resolvedPath).toLowerCase()) && !VIDEO_EXTENSIONS.has(extname(resolvedPath).toLowerCase()) && !AUDIO_EXTENSIONS.has(extname(resolvedPath).toLowerCase()));
       const effectiveType = descriptor.mediaType;
       const effectiveName = filename || fileName || descriptor.fileName;
       const effectiveMime = mimetype || descriptor.mimetype;
       const data = await readFile(resolvedPath);
       const content = { [effectiveType]: data };
+      const hasMediaMentions = (Array.isArray(mentions) && mentions.length > 0) || (typeof mentions === 'string' && mentions.trim().length > 0);
+      if (jid.endsWith('@g.us') && (hasMediaMentions || /@\S/.test(String(caption || ''))) && (!this.groupParticipants.has(jid) || !this.getCachedGroupMetadata(jid))) {
+        await this.fetchGroupParticipants(jid);
+      }
       if (caption) {
         const guardedCaption = guardOutboundText(scrubRawWhatsAppIds(String(caption)));
         if (!guardedCaption.ok) {
           throw Object.assign(new Error(`Blocked outbound internal/leaked caption (${guardedCaption.reason}).`), { code: 'OUTBOUND_LEAK_BLOCKED', details: { reason: guardedCaption.reason } });
         }
-        if (jid.endsWith('@g.us') && !this.groupParticipants.has(jid) && ((Array.isArray(mentions) && mentions.length) || /@\S/.test(guardedCaption.text))) {
-          await this.fetchGroupParticipants(jid);
-        }
-        const resolved = this.resolveMentions(jid, guardedCaption.text, mentions);
+        const resolved = this.resolveMentions(jid, guardedCaption.text, mentions, { hidetag: isHidetag });
         content.caption = resolved.wireText;
         if (resolved.mentions.length) content.mentions = resolved.mentions;
-      } else if (Array.isArray(mentions) && mentions.length) {
-        const resolved = this.resolveMentions(jid, '', mentions);
+      } else if (hasMediaMentions) {
+        const resolved = this.resolveMentions(jid, '', mentions, { hidetag: isHidetag });
         if (resolved.mentions.length) content.mentions = resolved.mentions;
       }
       if (effectiveType === 'document') {
@@ -2905,8 +3063,9 @@ export class BaileysAdapter {
       } else if (mimetype || descriptor.mimetype) {
         content.mimetype = effectiveMime;
       }
-      if (effectiveType === 'audio') content.ptt = Boolean(ptt);
-      if (effectiveType === 'video' && (gifPlayback || descriptor.isGif)) content.gifPlayback = true;
+      if (effectiveType === 'audio') content.ptt = isPtt;
+      if (effectiveType === 'video' && (isGifPlayback || descriptor.isGif)) content.gifPlayback = true;
+      if (isViewOnceFlag) content.viewOnce = true;
       const sendOptions = {};
       if (quotedMessageId) {
         const quotedRecord = this.resolveMessageRecord({ jid, messageId: quotedMessageId, fromMe, participant });
@@ -2930,7 +3089,7 @@ export class BaileysAdapter {
         messageId: sent?.key?.id || null,
         quotedMessageId: quotedMessageId || null,
         summary: `Sent ${isVoiceNoteOut ? 'voice note (audioMessage ptt)' : `${effectiveType}Message`}${effectiveName ? `: ${effectiveName}` : ''}`,
-        data: { mediaType: effectiveType, mimetype: effectiveMime, fileName: effectiveName, ptt: Boolean(content.ptt), gifPlayback: Boolean(content.gifPlayback) }
+        data: { mediaType: effectiveType, mimetype: effectiveMime, fileName: effectiveName, ptt: Boolean(content.ptt), gifPlayback: Boolean(content.gifPlayback), viewOnce: Boolean(content.viewOnce) }
       });
       this.appLogger?.waOut?.('Sent WhatsApp media/file', {
         chat: jid,
@@ -3064,14 +3223,22 @@ export class BaileysAdapter {
       if (!guardedTitle.ok) {
         throw Object.assign(new Error(`Blocked outbound internal/leaked poll (${guardedTitle.reason}).`), { code: 'OUTBOUND_LEAK_BLOCKED', details: { reason: guardedTitle.reason } });
       }
-      const pollValues = (Array.isArray(options) ? options : (Array.isArray(values) ? values : []))
+      const rawOptions = Array.isArray(options)
+        ? options
+        : (Array.isArray(values)
+          ? values
+          : (typeof options === 'string' && options.trim()
+            ? (options.includes('|') ? options.split('|') : options.split(','))
+            : []));
+      const pollValues = rawOptions
         .map(item => String(item || '').trim())
         .filter(Boolean);
       if (pollValues.length < 2) {
         throw Object.assign(new Error('Provide at least two poll options.'), { code: 'WHATSAPP_POLL_OPTIONS_INVALID' });
       }
-      const count = Number.isInteger(selectableCount) && selectableCount >= 1
-        ? Math.min(selectableCount, pollValues.length)
+      const parsedSelectable = Number(selectableCount);
+      const count = Number.isInteger(parsedSelectable) && parsedSelectable >= 1
+        ? Math.min(parsedSelectable, pollValues.length)
         : 1;
       const sent = await this.antiBan.schedule(
         { chatId: jid, kind: 'message', typing: false },
@@ -3176,13 +3343,15 @@ export class BaileysAdapter {
     }
     if (op === 'profile_picture') {
       const url = await this.sock.profilePictureUrl(requireJid(), 'image').catch(() => null);
-      return { url, ...(url && download ? { path: await cacheWhatsAppImage(url, this.mediaDir) } : {}) };
+      return { url, ...(url && isDownload ? { path: await cacheWhatsAppImage(url, this.mediaDir) } : {}) };
     }
     if (op === 'group_participants') {
       requireJid();
-      if (!Array.isArray(numbers) || !numbers.length) throw Object.assign(new Error('Provide participant phone numbers.'), { code: 'WHATSAPP_CONTACTS_REQUIRED' });
+      const rawInputs = Array.isArray(numbers) && numbers.length ? numbers : (Array.isArray(participantList) && participantList.length ? participantList : (typeof numbers === 'string' && numbers.trim() ? [numbers] : []));
+      if (!rawInputs.length) throw Object.assign(new Error('Provide participant phone numbers or JIDs.'), { code: 'WHATSAPP_CONTACTS_REQUIRED' });
       if (!['add', 'remove', 'promote', 'demote'].includes(participantAction)) throw Object.assign(new Error('Unsupported participant action.'), { code: 'WHATSAPP_GROUP_ACTION_INVALID' });
-      const cleanNumbers = numbers.map(value => String(value).replace(/\D/g, ''));
+      const cleanNumbers = await resolveUserList(rawInputs, jid);
+      if (!cleanNumbers.length) throw Object.assign(new Error('Could not resolve valid WhatsApp participant phone numbers or JIDs.'), { code: 'WHATSAPP_CONTACTS_REQUIRED' });
       const gpResult = await this.antiBan.schedule(
         { chatId: jid, kind: 'control' },
         async () => this.sock.groupParticipantsUpdate(jid, cleanNumbers, participantAction)
@@ -3194,7 +3363,7 @@ export class BaileysAdapter {
         operation: 'group_participants',
         action: participantAction,
         chatId: jid,
-        participants: cleanNumbers.map(n => ({ phoneNumber: n, name: this.lookupName(`${n}@s.whatsapp.net`) || `+${n}` })),
+        participants: cleanNumbers.map(n => ({ phoneNumber: n.replace(/\D/g, ''), name: this.lookupName(n.includes('@') ? n : `${n}@s.whatsapp.net`) || `+${n.replace(/\D/g, '')}` })),
         summary: `Updated group participants (${participantAction}) for ${cleanNumbers.length} member(s)`,
         data: { participantAction, count: cleanNumbers.length }
       });
@@ -3222,12 +3391,13 @@ export class BaileysAdapter {
         return { jid, action: 'setting', setting, accepted: true };
       }
       if (act === 'invite_code') {
-        return { jid, action: 'invite_code', code: await this.sock.groupInviteCode(jid) };
+        const invite = await this.sock.groupInviteCode(jid);
+        return { jid, action: 'invite_code', code: invite, inviteLink: invite ? `https://chat.whatsapp.com/${invite}` : null };
       }
       if (act === 'revoke_invite') {
         const nextCode = await this.antiBan.schedule({ chatId: jid, kind: 'control' }, async () => this.sock.groupRevokeInvite(jid));
         this.emitOutboundEvent({ event: 'outbound.group_update', socketEvent: 'groups.update', protocolType: 'groups.update.revoke_invite', operation: 'group_update', action: 'revoke_invite', chatId: jid, summary: 'Revoked and regenerated group invite link' });
-        return { jid, action: 'revoke_invite', code: nextCode };
+        return { jid, action: 'revoke_invite', code: nextCode, inviteLink: nextCode ? `https://chat.whatsapp.com/${nextCode}` : null };
       }
       if (act === 'leave') {
         await this.antiBan.schedule({ chatId: jid, kind: 'control' }, async () => this.sock.groupLeave(jid));
@@ -3235,27 +3405,491 @@ export class BaileysAdapter {
         return { jid, action: 'leave', accepted: true };
       }
       if (act === 'ephemeral') {
-        const seconds = Number.isFinite(Number(duration)) ? Number(duration) : 0;
+        const seconds = parseDurationSeconds(duration ?? setting, 0);
         await this.antiBan.schedule({ chatId: jid, kind: 'control' }, async () => this.sock.groupToggleEphemeral(jid, seconds));
         this.emitOutboundEvent({ event: 'outbound.group_update', socketEvent: 'groups.update', protocolType: 'groups.update.ephemeral', operation: 'group_update', action: 'ephemeral', chatId: jid, summary: `Updated disappearing messages duration to ${seconds}s`, data: { duration: seconds } });
         return { jid, action: 'ephemeral', duration: seconds, accepted: true };
       }
+      if (act === 'approval_mode') {
+        const mode = ['on', 'true', 'enable', 'enabled', '1'].includes(String(setting ?? enabled ?? value ?? '').trim().toLowerCase()) ? 'on' : 'off';
+        await this.antiBan.schedule({ chatId: jid, kind: 'control' }, async () => this.sock.groupJoinApprovalMode(jid, mode));
+        this.emitOutboundEvent({ event: 'outbound.group_update', socketEvent: 'groups.update', protocolType: 'groups.update.join_approval', operation: 'group_update', action: 'approval_mode', chatId: jid, summary: `Set group join approval mode to ${mode}`, data: { mode } });
+        return { jid, action: 'approval_mode', mode, accepted: true };
+      }
+      if (act === 'member_add_mode') {
+        const rawMode = String(setting ?? value ?? '').trim().toLowerCase();
+        const mode = ['all', 'all_member_add', 'members', 'anyone'].includes(rawMode) ? 'all_member_add' : 'admin_add';
+        await this.antiBan.schedule({ chatId: jid, kind: 'control' }, async () => this.sock.groupMemberAddMode(jid, mode));
+        this.emitOutboundEvent({ event: 'outbound.group_update', socketEvent: 'groups.update', protocolType: 'groups.update.member_add', operation: 'group_update', action: 'member_add_mode', chatId: jid, summary: `Set group member-add mode to ${mode}`, data: { mode } });
+        return { jid, action: 'member_add_mode', mode, accepted: true };
+      }
+      if (act === 'history') {
+        const enableHistory = enabled !== undefined && enabled !== ''
+          ? parseBoolFlag(enabled, true)
+          : !['off', 'false', 'disable', 'disabled', 'admins', '0'].includes(String(setting ?? value ?? 'on').trim().toLowerCase());
+        await this.antiBan.schedule({ chatId: jid, kind: 'control' }, async () => this.sock.toggleGroupHistory(jid, enableHistory));
+        this.emitOutboundEvent({ event: 'outbound.group_update', socketEvent: 'groups.update', protocolType: 'groups.update.history', operation: 'group_update', action: 'history', chatId: jid, summary: `Set group history sharing to ${enableHistory ? 'all_members' : 'admins_only'}`, data: { enabled: enableHistory } });
+        return { jid, action: 'history', enabled: enableHistory, accepted: true };
+      }
+      if (act === 'member_label') {
+        const memberLabel = String(label ?? text ?? value ?? '').trim().slice(0, 30);
+        await this.antiBan.schedule({ chatId: jid, kind: 'control' }, async () => this.sock.updateMemberLabel(jid, memberLabel));
+        this.emitOutboundEvent({ event: 'outbound.group_update', socketEvent: 'group.member-tag.update', protocolType: 'group.member_label', operation: 'group_update', action: 'member_label', chatId: jid, summary: memberLabel ? `Updated own member tag to "${memberLabel}"` : 'Cleared own member tag', data: { label: memberLabel } });
+        return { jid, action: 'member_label', label: memberLabel, accepted: true };
+      }
       throw Object.assign(new Error('Unsupported group_update action.'), { code: 'WHATSAPP_GROUP_ACTION_INVALID' });
+    }
+    if (op === 'group_create') {
+      const groupSubject = String(subject ?? name ?? text ?? '').trim();
+      if (!groupSubject) throw Object.assign(new Error('Provide a group subject/name.'), { code: 'WHATSAPP_GROUP_SUBJECT_REQUIRED' });
+      const rawMembers = Array.isArray(numbers) ? numbers : (Array.isArray(participantList) ? participantList : (typeof numbers === 'string' && numbers.trim() ? [numbers] : []));
+      const memberJids = (await resolveUserList(rawMembers)).map(entry => (entry.includes('@') ? entry : `${entry}@s.whatsapp.net`));
+      const created = await this.antiBan.schedule({ chatId: '_global', kind: 'control' }, async () => this.sock.groupCreate(groupSubject, memberJids));
+      if (created?.id) this.rememberGroupMetadata(created);
+      this.emitOutboundEvent({ event: 'outbound.group_create', socketEvent: 'groups.upsert', protocolType: 'groupCreate', operation: 'group_create', action: 'create', chatId: created?.id || null, subject: groupSubject, summary: `Created WhatsApp group "${groupSubject}"` });
+      return sanitizeSocketResult(created);
+    }
+    if (op === 'group_join') {
+      const cleanCode = parseInviteCode(inviteCode ?? code ?? link ?? query ?? text);
+      if (!cleanCode) throw Object.assign(new Error('Provide a valid WhatsApp group invite code or link.'), { code: 'WHATSAPP_INVITE_CODE_REQUIRED' });
+      const joinedJid = await this.antiBan.schedule({ chatId: '_global', kind: 'control' }, async () => this.sock.groupAcceptInvite(cleanCode));
+      this.emitOutboundEvent({ event: 'outbound.group_update', socketEvent: 'groups.upsert', protocolType: 'groupAcceptInvite', operation: 'group_join', action: 'join', chatId: typeof joinedJid === 'string' ? joinedJid : null, summary: `Joined group via invite code ${cleanCode}` });
+      return { joined: true, jid: joinedJid, code: cleanCode };
+    }
+    if (op === 'group_invite_info') {
+      const cleanCode = parseInviteCode(inviteCode ?? code ?? link ?? query ?? text);
+      if (!cleanCode) throw Object.assign(new Error('Provide a valid WhatsApp group invite code or link.'), { code: 'WHATSAPP_INVITE_CODE_REQUIRED' });
+      const info = await this.sock.groupGetInviteInfo(cleanCode);
+      if (info?.id) this.rememberGroupMetadata(info);
+      return sanitizeSocketResult(info);
+    }
+    if (op === 'group_requests') {
+      requireJid();
+      const reqAction = String(action || groupAction || 'list').trim().toLowerCase();
+      if (reqAction === 'list') {
+        const list = await this.sock.groupRequestParticipantsList(jid);
+        return { jid, count: Array.isArray(list) ? list.length : 0, requests: sanitizeSocketResult(list || []) };
+      }
+      if (reqAction === 'approve' || reqAction === 'reject') {
+        const rawInputs = Array.isArray(numbers) && numbers.length ? numbers : (Array.isArray(participantList) && participantList.length ? participantList : (typeof numbers === 'string' && numbers.trim() ? numbers : []));
+        let targetJids = (await resolveUserList(rawInputs, jid)).map(x => (x.includes('@') ? x : `${x}@s.whatsapp.net`));
+        if (!targetJids.length) {
+          const pending = await this.sock.groupRequestParticipantsList(jid);
+          targetJids = (Array.isArray(pending) ? pending : []).map(r => r?.jid || r?.id).filter(Boolean);
+        }
+        if (!targetJids.length) {
+          return { jid, action: reqAction, count: 0, participants: [], accepted: true, message: 'No pending group join requests.' };
+        }
+        const res = await this.antiBan.schedule({ chatId: jid, kind: 'control' }, async () => this.sock.groupRequestParticipantsUpdate(jid, targetJids, reqAction));
+        this.emitOutboundEvent({ event: 'outbound.group_join_request', socketEvent: 'group.join-request', protocolType: `group.join-request.${reqAction}`, operation: 'group_requests', action: reqAction, chatId: jid, summary: `${reqAction === 'approve' ? 'Approved' : 'Rejected'} ${targetJids.length} join request(s)` });
+        return { jid, action: reqAction, count: targetJids.length, participants: targetJids, result: sanitizeSocketResult(res), accepted: true };
+      }
+      throw Object.assign(new Error('Unsupported group_requests action. Use list, approve, or reject.'), { code: 'WHATSAPP_GROUP_ACTION_INVALID' });
+    }
+    if (op === 'set_profile_picture') {
+      const targetJid = (!jid || ['self', 'me'].includes(String(jid).trim().toLowerCase())) ? ownJid() : requireJid();
+      if (!targetJid) throw Object.assign(new Error('Own WhatsApp JID is unavailable.'), { code: 'WHATSAPP_JID_INVALID' });
+      if (typeof path !== 'string' || !path.trim()) throw Object.assign(new Error('An image file path is required.'), { code: 'WHATSAPP_MEDIA_PATH_INVALID' });
+      let resolvedPath = path;
+      if (/^https:\/\//i.test(path)) resolvedPath = await cacheWhatsAppImage(path, this.mediaDir);
+      const info = await stat(resolvedPath).catch(() => null);
+      if (!info?.isFile()) throw Object.assign(new Error(`Image file not found at path: ${path}`), { code: 'WHATSAPP_MEDIA_PATH_INVALID' });
+      const buf = await readFile(resolvedPath);
+      const dims = isHd ? { hd: true } : undefined;
+      await this.antiBan.schedule({ chatId: targetJid, kind: 'control' }, async () => (dims ? this.sock.updateProfilePicture(targetJid, buf, dims) : this.sock.updateProfilePicture(targetJid, buf)));
+      this.emitOutboundEvent({ event: 'outbound.profile_update', socketEvent: targetJid.endsWith('@g.us') ? 'groups.update' : 'contacts.update', protocolType: 'updateProfilePicture', operation: 'set_profile_picture', action: 'update_picture', chatId: targetJid, summary: `Updated profile picture (${isHd ? 'HD' : 'standard'})` });
+      return { jid: targetJid, updated: true, hd: isHd };
+    }
+    if (op === 'remove_profile_picture') {
+      const targetJid = (!jid || ['self', 'me'].includes(String(jid).trim().toLowerCase())) ? ownJid() : requireJid();
+      if (!targetJid) throw Object.assign(new Error('Own WhatsApp JID is unavailable.'), { code: 'WHATSAPP_JID_INVALID' });
+      await this.antiBan.schedule({ chatId: targetJid, kind: 'control' }, async () => this.sock.removeProfilePicture(targetJid));
+      this.emitOutboundEvent({ event: 'outbound.profile_update', socketEvent: targetJid.endsWith('@g.us') ? 'groups.update' : 'contacts.update', protocolType: 'removeProfilePicture', operation: 'remove_profile_picture', action: 'remove_picture', chatId: targetJid, summary: 'Removed profile picture' });
+      return { jid: targetJid, removed: true };
+    }
+    if (op === 'update_profile') {
+      const nextName = typeof name === 'string' && name.trim() ? name.trim() : null;
+      const nextBio = typeof (status ?? bio ?? text) === 'string' && String(status ?? bio ?? text).trim() ? String(status ?? bio ?? text).trim() : null;
+      if (!nextName && !nextBio) throw Object.assign(new Error('Provide name and/or status/bio text to update.'), { code: 'INPUT_INVALID' });
+      if (nextName) await this.antiBan.schedule({ chatId: '_global', kind: 'control' }, async () => this.sock.updateProfileName(nextName));
+      if (nextBio) await this.antiBan.schedule({ chatId: '_global', kind: 'control' }, async () => this.sock.updateProfileStatus(nextBio));
+      this.emitOutboundEvent({ event: 'outbound.profile_update', socketEvent: 'contacts.update', protocolType: 'updateProfile', operation: 'update_profile', action: 'update', summary: `Updated WhatsApp profile${nextName ? ` name="${nextName}"` : ''}${nextBio ? ' bio' : ''}` });
+      return { updated: true, ...(nextName ? { name: nextName } : {}), ...(nextBio ? { status: nextBio } : {}) };
+    }
+    if (op === 'resolve_jid') {
+      const rawTarget = String(query ?? jid ?? text ?? '').trim();
+      if (!rawTarget) return { jid: null, note: 'Provide a phone number, LID, group invite link, or run inside a chat.' };
+      if (rawTarget.includes('chat.whatsapp.com')) {
+        const invite = parseInviteCode(rawTarget);
+        const info = await this.sock.groupGetInviteInfo(invite);
+        return { kind: 'group', jid: info?.id || null, subject: info?.subject || null, inviteCode: invite };
+      }
+      if (rawTarget.includes('@g.us')) {
+        return { kind: 'group', jid: rawTarget, subject: this.getCachedGroupMetadata(rawTarget)?.subject || null };
+      }
+      const cleanToken = rawTarget.replace(/^@/, '').replace(/^https?:\/\/(?:www\.)?wa\.me\//i, '').split('?')[0];
+      const candidateJid = cleanToken.includes('@') ? identityJid(cleanToken) : (cleanToken.replace(/\D/g, '') ? `${cleanToken.replace(/\D/g, '')}@s.whatsapp.net` : '');
+      if (!candidateJid) throw Object.assign(new Error('Could not parse a phone number, JID, LID, or invite link.'), { code: 'WHATSAPP_JID_INVALID' });
+      let lid = candidateJid.endsWith('@lid') ? candidateJid : (this.phoneToLid.get(candidateJid) || null);
+      let phoneJid = canonicalPhoneJid(candidateJid) || this.lidToPhone.get(candidateJid) || null;
+      if (typeof this.sock.findUserId === 'function') {
+        const mapped = await this.sock.findUserId(candidateJid).catch(() => null);
+        if (mapped?.lid) lid = mapped.lid;
+        if (mapped?.phoneNumber) phoneJid = canonicalPhoneJid(mapped.phoneNumber) || mapped.phoneNumber;
+        if (lid && phoneJid) this.rememberLidPhoneMapping(lid, phoneJid);
+      }
+      const checkDigit = phoneJid ? jidUser(phoneJid) : (candidateJid.endsWith('@s.whatsapp.net') ? jidUser(candidateJid) : null);
+      const waCheck = checkDigit && typeof this.sock.onWhatsApp === 'function' ? await this.sock.onWhatsApp(checkDigit).catch(() => []) : [];
+      return {
+        kind: 'user',
+        jid: phoneJid || candidateJid,
+        ...(phoneJid ? { phoneJid, phoneNumber: jidUser(phoneJid) } : {}),
+        ...(lid ? { lid } : {}),
+        ...(Array.isArray(waCheck) && waCheck[0] ? { exists: Boolean(waCheck[0].exists), onWhatsAppJid: waCheck[0].jid } : {})
+      };
+    }
+    if (op === 'fetch_status') {
+      const hasNumbers = (Array.isArray(numbers) && numbers.length > 0) || (typeof numbers === 'string' && numbers.trim().length > 0);
+      const list = hasNumbers ? await resolveUserList(numbers, jid) : (jid ? [jid] : []);
+      const targets = list.map(item => (item.includes('@') ? item : `${item}@s.whatsapp.net`));
+      if (!targets.length) throw Object.assign(new Error('Provide jid or numbers to fetch About/status info.'), { code: 'WHATSAPP_JID_INVALID' });
+      const res = await this.sock.fetchStatus(...targets);
+      return { targets, statuses: sanitizeSocketResult(res) };
+    }
+    if (op === 'privacy_settings') {
+      const pAction = String(action || (feature ? 'set' : 'get')).trim().toLowerCase();
+      if (pAction === 'get' || (!feature && pAction !== 'set')) {
+        const settings = await this.sock.fetchPrivacySettings(true);
+        return { settings: sanitizeSocketResult(settings) };
+      }
+      const feat = String(feature || '').trim().toLowerCase().replace(/[\s-]+/g, '_');
+      const rawVal = String(value ?? setting ?? '').trim().toLowerCase();
+      if (!feat || !rawVal) throw Object.assign(new Error('Provide privacy feature and value.'), { code: 'INPUT_INVALID' });
+      const map = {
+        last_seen: 'updateLastSeenPrivacy',
+        lastseen: 'updateLastSeenPrivacy',
+        online: 'updateOnlinePrivacy',
+        profile_picture: 'updateProfilePicturePrivacy',
+        pfp: 'updateProfilePicturePrivacy',
+        profile: 'updateProfilePicturePrivacy',
+        status: 'updateStatusPrivacy',
+        groups_add: 'updateGroupsAddPrivacy',
+        groups: 'updateGroupsAddPrivacy',
+        groupadd: 'updateGroupsAddPrivacy',
+        read_receipts: 'updateReadReceiptsPrivacy',
+        readreceipts: 'updateReadReceiptsPrivacy',
+        calls: 'updateCallPrivacy',
+        call: 'updateCallPrivacy',
+        messages: 'updateMessagesPrivacy',
+        message: 'updateMessagesPrivacy',
+        link_previews: 'updateDisableLinkPreviewsPrivacy',
+        linkpreview: 'updateDisableLinkPreviewsPrivacy',
+        disappearing: 'updateDefaultDisappearingMode',
+        ephemeral: 'updateDefaultDisappearingMode'
+      };
+      const method = map[feat];
+      if (!method || typeof this.sock[method] !== 'function') {
+        throw Object.assign(new Error(`Unsupported or unavailable privacy feature "${feature}".`), { code: 'WHATSAPP_OPERATION_UNSUPPORTED' });
+      }
+      let argVal = rawVal;
+      if (method === 'updateDisableLinkPreviewsPrivacy') {
+        argVal = ['disable', 'disabled', 'true', 'on', '1', 'yes'].includes(rawVal);
+      } else if (method === 'updateDefaultDisappearingMode') {
+        argVal = parseDurationSeconds(rawVal, 0);
+      }
+      await this.antiBan.schedule({ chatId: '_global', kind: 'control' }, async () => this.sock[method](argVal));
+      this.emitOutboundEvent({ event: 'outbound.privacy_update', socketEvent: 'settings.update', protocolType: method, operation: 'privacy_settings', action: feat, summary: `Updated WhatsApp privacy ${feat} to ${argVal}` });
+      return { updated: true, feature: feat, method, value: argVal };
     }
     if (op === 'block_contact' || op === 'unblock_contact') {
       requireJid();
-      const action = op === 'block_contact' ? 'block' : 'unblock';
-      await this.antiBan.schedule({ chatId: jid, kind: 'control' }, async () => this.sock.updateBlockStatus(jid, action));
+      const act = op === 'block_contact' ? 'block' : 'unblock';
+      await this.antiBan.schedule({ chatId: jid, kind: 'control' }, async () => this.sock.updateBlockStatus(jid, act));
       this.emitOutboundEvent({
         event: 'outbound.blocklist',
         socketEvent: 'blocklist.update',
-        protocolType: `blocklist.${action}`,
+        protocolType: `blocklist.${act}`,
         operation: op,
-        action,
+        action: act,
         chatId: jid,
-        summary: `${action === 'block' ? 'Blocked' : 'Unblocked'} WhatsApp contact`
+        summary: `${act === 'block' ? 'Blocked' : 'Unblocked'} WhatsApp contact`
       });
-      return { jid, status: action === 'block' ? 'blocked' : 'unblocked', accepted: true };
+      return { jid, status: act === 'block' ? 'blocked' : 'unblocked', accepted: true };
+    }
+    if (op === 'blocklist') {
+      const blocked = await this.sock.fetchBlocklist();
+      const items = (Array.isArray(blocked) ? blocked : []).map(bJid => ({
+        jid: bJid,
+        name: this.lookupName(bJid) || null
+      }));
+      return { count: items.length, blocked: items };
+    }
+    if (op === 'favorites') {
+      const favAct = String(action || 'add').trim().toLowerCase();
+      const hasNumbers = (Array.isArray(numbers) && numbers.length > 0) || (typeof numbers === 'string' && numbers.trim().length > 0);
+      const hasJids = (Array.isArray(jids) && jids.length > 0) || (typeof jids === 'string' && jids.trim().length > 0);
+      const targets = (hasJids ? (Array.isArray(jids) ? jids : jids.split(/[,\s]+/).filter(Boolean)) : (hasNumbers ? await resolveUserList(numbers, jid) : (jid ? [jid] : [])))
+        .map(item => (item.includes('@') ? item : `${item}@s.whatsapp.net`));
+      if (!targets.length) throw Object.assign(new Error('Provide jids or numbers for favorites.'), { code: 'WHATSAPP_JID_INVALID' });
+      const res = favAct === 'remove' ? await this.sock.removeFromFavorites(targets) : await this.sock.addToFavorites(targets);
+      return { action: favAct === 'remove' ? 'remove' : 'add', jids: targets, result: sanitizeSocketResult(res), accepted: true };
+    }
+    if (op === 'pin_message') {
+      requireJid();
+      const record = this.resolveMessageRecord({ jid, messageId, fromMe: parseBoolFlag(fromMe, false), participant });
+      const shouldUnpin = isUnpinFlag || String(action || '').trim().toLowerCase() === 'unpin';
+      const timeSec = shouldUnpin ? undefined : parseDurationSeconds(duration, 2592000);
+      const pinPayload = shouldUnpin ? { pin: record.key, type: 0 } : { pin: record.key, type: 1, time: timeSec };
+      const sent = await this.antiBan.schedule({ chatId: jid, kind: 'control' }, async () => this.sock.sendMessage(jid, pinPayload));
+      this.emitOutboundEvent({ event: 'outbound.pin_message', socketEvent: 'messages.update', protocolType: 'pinInChatMessage', operation: 'pin_message', action: shouldUnpin ? 'unpin' : 'pin', chatId: jid, targetMessageId: record.key.id, summary: shouldUnpin ? `Unpinned message ${record.key.id}` : `Pinned message ${record.key.id} for ${timeSec}s` });
+      return { jid, targetMessageId: record.key.id, pinned: !shouldUnpin, ...(shouldUnpin ? {} : { duration: timeSec }), messageId: sent?.key?.id || null, accepted: true };
+    }
+    if (op === 'star_message') {
+      requireJid();
+      const record = this.resolveMessageRecord({ jid, messageId, fromMe: parseBoolFlag(fromMe, false), participant });
+      const shouldStar = star !== undefined && star !== '' ? parseBoolFlag(star, true) : String(action || '').trim().toLowerCase() !== 'unstar';
+      await this.antiBan.schedule({ chatId: jid, kind: 'control' }, async () => this.sock.star(jid, [{ id: record.key.id, fromMe: Boolean(record.key.fromMe) }], shouldStar));
+      this.emitOutboundEvent({ event: 'outbound.star', socketEvent: 'messages.update', protocolType: 'star', operation: 'star_message', action: shouldStar ? 'star' : 'unstar', chatId: jid, targetMessageId: record.key.id, summary: `${shouldStar ? 'Starred' : 'Unstarred'} message ${record.key.id}` });
+      return { jid, targetMessageId: record.key.id, starred: shouldStar, accepted: true };
+    }
+    if (op === 'chat_modify') {
+      requireJid();
+      const act = String(chatAction || action || '').trim().toLowerCase();
+      const latest = messageId ? this.resolveMessageRecord({ jid, messageId, fromMe, participant }) : (this.getLatestMessageRecord(jid) || { key: { remoteJid: jid, id: 'latest', fromMe: false }, message: null });
+      const ts = Number(latest?.message?.messageTimestamp || Math.floor(Date.now() / 1000));
+      const lastMessages = [{ key: latest.key, messageTimestamp: Number.isFinite(ts) ? ts : Math.floor(Date.now() / 1000) }];
+      let mod;
+      if (act === 'clear' || act === 'wipe') mod = { clear: true, lastMessages };
+      else if (act === 'pin') mod = { pin: true };
+      else if (act === 'unpin') mod = { pin: false };
+      else if (act === 'archive') mod = { archive: true, lastMessages };
+      else if (act === 'unarchive') mod = { archive: false, lastMessages };
+      else if (act === 'mute') mod = ['off', 'unmute', '0', 'false'].includes(String(duration ?? '').trim().toLowerCase()) ? { mute: null } : { mute: parseDurationSeconds(duration, 8 * 3600) * 1000 };
+      else if (act === 'unmute') mod = { mute: null };
+      else if (act === 'mark_read') mod = { markRead: true, lastMessages };
+      else if (act === 'mark_unread') mod = { markRead: false, lastMessages };
+      else throw Object.assign(new Error(`Unsupported chat_modify action "${act}". Use clear, pin, unpin, archive, unarchive, mute, unmute, mark_read, or mark_unread.`), { code: 'WHATSAPP_OPERATION_UNSUPPORTED' });
+      await this.antiBan.schedule({ chatId: jid, kind: 'control' }, async () => this.sock.chatModify(mod, jid));
+      this.emitOutboundEvent({ event: 'outbound.chat_modify', socketEvent: 'chats.update', protocolType: `chatModify.${act}`, operation: 'chat_modify', action: act, chatId: jid, summary: `Modified chat (${act})` });
+      return { jid, action: act, accepted: true };
+    }
+    if (op === 'group_status') {
+      requireJid();
+      const content = {};
+      if (path && typeof path === 'string' && path.trim()) {
+        let resolvedPath = path;
+        if (/^https:\/\//i.test(path)) resolvedPath = await cacheWhatsAppImage(path, this.mediaDir);
+        const info = await stat(resolvedPath).catch(() => null);
+        if (!info?.isFile()) throw Object.assign(new Error(`Media file not found at path: ${path}`), { code: 'WHATSAPP_MEDIA_PATH_INVALID' });
+        const desc = inferMediaDescriptor(resolvedPath, mediaType);
+        const buf = await readFile(resolvedPath);
+        content[desc.mediaType] = buf;
+        if (desc.mediaType === 'audio') { content.mimetype = mimetype || desc.mimetype; content.ptt = Boolean(ptt); }
+        if (desc.mediaType === 'video' && (gifPlayback || desc.isGif)) content.gifPlayback = true;
+        if (desc.mediaType === 'document') { content.fileName = fileName || desc.fileName; content.mimetype = mimetype || desc.mimetype; }
+        if (caption || text) {
+          const guarded = guardOutboundText(scrubRawWhatsAppIds(String(caption || text)));
+          if (!guarded.ok) throw Object.assign(new Error(`Blocked outbound leaked caption (${guarded.reason}).`), { code: 'OUTBOUND_LEAK_BLOCKED' });
+          content.caption = guarded.text;
+        }
+      } else {
+        const guarded = guardOutboundText(scrubRawWhatsAppIds(String(text || caption || '')));
+        if (!guarded.ok) throw Object.assign(new Error(`Provide text or a media path for group status (${guarded.reason}).`), { code: 'OUTBOUND_LEAK_BLOCKED' });
+        content.text = guarded.text;
+      }
+      if (privateName || privateEmoji) {
+        content.private = { ...(privateName ? { name: String(privateName) } : {}), ...(privateEmoji ? { emoji: String(privateEmoji) } : {}) };
+      }
+      const sent = await this.antiBan.schedule({ chatId: jid, kind: 'message', typing: false }, async () => (
+        typeof this.sock.sendGroupStatus === 'function'
+          ? this.sock.sendGroupStatus(jid, content)
+          : this.sock.sendMessage(jid, { groupStatusMessage: content })
+      ));
+      if (sent?.key?.id) this.rememberMessageKey({ ...sent.key, fromMe: true }, sent, jid);
+      this.emitOutboundEvent({ event: 'outbound.group_status', socketEvent: 'messages.upsert', protocolType: 'groupStatusMessage', operation: 'group_status', action: 'send', chatId: jid, messageId: sent?.key?.id || null, summary: 'Posted WhatsApp group status' });
+      return { jid, messageId: sent?.key?.id || null, accepted: true };
+    }
+    if (op === 'status_post') {
+      const audience = new Set();
+      for (const rawJ of Array.isArray(jids) ? jids : []) {
+        const norm = canonicalPhoneJid(rawJ) || (String(rawJ).includes('@') ? identityJid(rawJ) : null);
+        if (norm) audience.add(norm);
+      }
+      for (const known of this.jidNames.keys()) {
+        const pn = canonicalPhoneJid(known);
+        if (pn) audience.add(pn);
+      }
+      for (const pn of this.lidToPhone.values()) {
+        const norm = canonicalPhoneJid(pn);
+        if (norm) audience.add(norm);
+      }
+      const me = ownJid();
+      if (me) audience.add(me);
+      const statusJidList = [...audience];
+      const content = {};
+      if (path && typeof path === 'string' && path.trim()) {
+        let resolvedPath = path;
+        if (/^https:\/\//i.test(path)) resolvedPath = await cacheWhatsAppImage(path, this.mediaDir);
+        const info = await stat(resolvedPath).catch(() => null);
+        if (!info?.isFile()) throw Object.assign(new Error(`Media file not found at path: ${path}`), { code: 'WHATSAPP_MEDIA_PATH_INVALID' });
+        const desc = inferMediaDescriptor(resolvedPath, mediaType);
+        content[desc.mediaType] = await readFile(resolvedPath);
+        if (desc.mediaType === 'audio') { content.mimetype = mimetype || desc.mimetype; content.ptt = Boolean(ptt); }
+        if (desc.mediaType === 'video' && (gifPlayback || desc.isGif)) content.gifPlayback = true;
+        if (caption || text) {
+          const guarded = guardOutboundText(scrubRawWhatsAppIds(String(caption || text)));
+          if (!guarded.ok) throw Object.assign(new Error(`Blocked outbound leaked caption (${guarded.reason}).`), { code: 'OUTBOUND_LEAK_BLOCKED' });
+          content.caption = guarded.text;
+        }
+      } else {
+        const guarded = guardOutboundText(scrubRawWhatsAppIds(String(text || caption || '')));
+        if (!guarded.ok) throw Object.assign(new Error(`Provide text or a media path for status (${guarded.reason}).`), { code: 'OUTBOUND_LEAK_BLOCKED' });
+        content.text = guarded.text;
+      }
+      const sendOpts = {
+        ...(statusJidList.length ? { statusJidList } : {}),
+        ...(backgroundColor ? { backgroundColor: String(backgroundColor) } : {}),
+        ...(Number.isInteger(font) ? { font } : {})
+      };
+      const sent = await this.antiBan.schedule({ chatId: 'status@broadcast', kind: 'message', typing: false }, async () => (
+        typeof this.sock.sendStatus === 'function'
+          ? this.sock.sendStatus(content, sendOpts)
+          : this.sock.sendMessage('status@broadcast', content, sendOpts)
+      ));
+      this.emitOutboundEvent({ event: 'outbound.status_post', socketEvent: 'messages.upsert', protocolType: 'status@broadcast', operation: 'status_post', action: 'post', chatId: 'status@broadcast', messageId: sent?.key?.id || null, summary: 'Posted WhatsApp story/status update', data: { audienceCount: statusJidList.length } });
+      return { messageId: sent?.key?.id || null, audienceCount: statusJidList.length, accepted: true };
+    }
+    if (op === 'status_action') {
+      const act = String(action || 'view').trim().toLowerCase();
+      const targetJid = jid || 'status@broadcast';
+      const record = this.resolveMessageRecord({ jid: targetJid, messageId, fromMe, participant });
+      const statusTarget = record.message || { key: record.key };
+      if (act === 'like') {
+        const r = await this.sock.likeStatus(statusTarget, String(emoji || '❤️'));
+        return { action: 'like', messageId: record.key.id, result: sanitizeSocketResult(r), accepted: true };
+      }
+      if (act === 'view') {
+        const r = await this.sock.viewStatus(statusTarget);
+        return { action: 'view', messageId: record.key.id, result: sanitizeSocketResult(r), accepted: true };
+      }
+      if (act === 'comment') {
+        const r = await this.sock.commentStatus(statusTarget, String(text || caption || ''));
+        return { action: 'comment', messageId: record.key.id, result: sanitizeSocketResult(r), accepted: true };
+      }
+      if (act === 'like_group') {
+        const r = await this.sock.likeGroupStatus(statusTarget, String(emoji || '🔥'));
+        return { action: 'like_group', messageId: record.key.id, result: sanitizeSocketResult(r), accepted: true };
+      }
+      if (act === 'view_group') {
+        const r = await this.sock.viewGroupStatus(statusTarget);
+        return { action: 'view_group', messageId: record.key.id, result: sanitizeSocketResult(r), accepted: true };
+      }
+      throw Object.assign(new Error('Unsupported status_action. Use view, like, comment, view_group, or like_group.'), { code: 'WHATSAPP_OPERATION_UNSUPPORTED' });
+    }
+    if (op === 'call_link') {
+      const media = String(mediaType || kind || 'video').trim().toLowerCase() === 'audio' ? 'audio' : 'video';
+      const token = await this.sock.createCallLink(media, undefined);
+      const url = token ? `https://call.whatsapp.com/${media === 'audio' ? 'voice' : 'video'}/${token}` : null;
+      this.emitOutboundEvent({ event: 'outbound.call_link', socketEvent: 'call', protocolType: 'call.link_create', operation: 'call_link', action: media, summary: `Created WhatsApp ${media} call link` });
+      return { type: media, token: token || null, url, accepted: Boolean(token) };
+    }
+    if (op === 'newsletter_action') {
+      const act = String(action || 'info').trim().toLowerCase();
+      if (act === 'create') {
+        const chName = String(name || subject || text || '').trim();
+        if (!chName) throw Object.assign(new Error('Provide a channel/newsletter name.'), { code: 'INPUT_INVALID' });
+        const created = await this.sock.newsletterCreate(chName, typeof description === 'string' ? description : '');
+        this.emitOutboundEvent({ event: 'outbound.newsletter', socketEvent: 'newsletter-settings.update', protocolType: 'newsletterCreate', operation: 'newsletter_action', action: 'create', chatId: created?.id || null, summary: `Created WhatsApp channel "${chName}"` });
+        return sanitizeSocketResult(created);
+      }
+      if (act === 'subscribed' || act === 'list') {
+        return { channels: sanitizeSocketResult(await this.sock.newsletterSubscribed()) };
+      }
+      if (act === 'info') {
+        const cleanInvite = parseInviteCode(inviteCode || code || link || '');
+        if (cleanInvite && (!jid || !jid.endsWith('@newsletter'))) {
+          return sanitizeSocketResult(await this.sock.newsletterMetadata('invite', cleanInvite));
+        }
+        return sanitizeSocketResult(await this.sock.newsletterMetadata('jid', requireJid()));
+      }
+      const chJid = requireJid();
+      if (act === 'follow') { await this.sock.newsletterFollow(chJid); return { jid: chJid, action: 'follow', accepted: true }; }
+      if (act === 'unfollow') { await this.sock.newsletterUnfollow(chJid); return { jid: chJid, action: 'unfollow', accepted: true }; }
+      if (act === 'mute') { await this.sock.newsletterMute(chJid); return { jid: chJid, action: 'mute', accepted: true }; }
+      if (act === 'unmute') { await this.sock.newsletterUnmute(chJid); return { jid: chJid, action: 'unmute', accepted: true }; }
+      if (act === 'update') {
+        if (name || subject) await this.sock.newsletterUpdateName(chJid, String(name || subject));
+        if (typeof description === 'string') await this.sock.newsletterUpdateDescription(chJid, description);
+        return { jid: chJid, action: 'update', accepted: true };
+      }
+      if (act === 'react') {
+        await this.sock.newsletterReactMessage(chJid, String(messageId || ''), String(emoji ?? ''));
+        return { jid: chJid, action: 'react', messageId, emoji: emoji || '', accepted: true };
+      }
+      if (act === 'post') {
+        const content = path
+          ? { [inferMediaDescriptor(path, mediaType).mediaType]: await readFile(path), ...(caption || text ? { caption: String(caption || text) } : {}) }
+          : { text: String(text || caption || '') };
+        const sent = await this.sock.sendMessage(chJid, content);
+        return { jid: chJid, action: 'post', messageId: sent?.key?.id || null, accepted: true };
+      }
+      throw Object.assign(new Error(`Unsupported newsletter_action "${act}".`), { code: 'WHATSAPP_OPERATION_UNSUPPORTED' });
+    }
+    if (op === 'community_action') {
+      const act = String(action || 'list').trim().toLowerCase();
+      if (act === 'list') {
+        return { communities: sanitizeSocketResult(await this.sock.communityFetchAllParticipating()) };
+      }
+      if (act === 'create') {
+        const title = String(subject || name || text || '').trim();
+        if (!title) throw Object.assign(new Error('Provide a community name/subject.'), { code: 'INPUT_INVALID' });
+        const created = await this.sock.communityCreate(title, String(description || ''));
+        return sanitizeSocketResult(created);
+      }
+      const cJid = requireJid();
+      if (act === 'info') return sanitizeSocketResult(await this.sock.communityMetadata(cJid));
+      if (act === 'linked_groups') return { jid: cJid, groups: sanitizeSocketResult(await this.sock.communityFetchLinkedGroups(cJid)) };
+      if (act === 'invite_code') return { jid: cJid, code: await this.sock.communityInviteCode(cJid) };
+      if (act === 'leave') { await this.sock.communityLeave(cJid); return { jid: cJid, action: 'leave', accepted: true }; }
+      if (act === 'update_subject') { await this.sock.communityUpdateSubject(cJid, String(subject || text || '')); return { jid: cJid, action: 'update_subject', accepted: true }; }
+      if (act === 'update_description') { await this.sock.communityUpdateDescription(cJid, String(description || text || '')); return { jid: cJid, action: 'update_description', accepted: true }; }
+      if (act === 'link_group') {
+        const targetGroup = groupJid || query;
+        if (!targetGroup || !String(targetGroup).includes('@g.us')) throw Object.assign(new Error('Provide groupJid to link.'), { code: 'WHATSAPP_JID_INVALID' });
+        await this.sock.communityLinkGroup(targetGroup, cJid);
+        return { jid: cJid, groupJid: targetGroup, action: 'link_group', accepted: true };
+      }
+      if (act === 'unlink_group') {
+        const targetGroup = groupJid || query;
+        if (!targetGroup || !String(targetGroup).includes('@g.us')) throw Object.assign(new Error('Provide groupJid to unlink.'), { code: 'WHATSAPP_JID_INVALID' });
+        await this.sock.communityUnlinkGroup(targetGroup, cJid);
+        return { jid: cJid, groupJid: targetGroup, action: 'unlink_group', accepted: true };
+      }
+      if (act === 'create_group') {
+        const title = String(subject || name || '').trim();
+        const memberJids = (await resolveUserList(numbers || participantList || [])).map(x => (x.includes('@') ? x : `${x}@s.whatsapp.net`));
+        return sanitizeSocketResult(await this.sock.communityCreateGroup(title, memberJids, cJid));
+      }
+      if (act === 'participants') {
+        const memberJids = (await resolveUserList(numbers || participantList || [], cJid)).map(x => (x.includes('@') ? x : `${x}@s.whatsapp.net`));
+        const pAct = participantAction || 'add';
+        return sanitizeSocketResult(await this.sock.communityParticipantsUpdate(cJid, memberJids, pAct));
+      }
+      throw Object.assign(new Error(`Unsupported community_action "${act}".`), { code: 'WHATSAPP_OPERATION_UNSUPPORTED' });
+    }
+    if (op === 'report_whatsapp') {
+      requireJid();
+      const repReason = String(reason || 'spam').trim().toLowerCase();
+      if (messageId) {
+        const r = await this.sock.reportMessage(jid, messageId, repReason, participant || jid);
+        return { reported: true, kind: 'message', jid, messageId, reason: repReason, result: sanitizeSocketResult(r) };
+      }
+      if (jid.endsWith('@g.us')) {
+        const r = await this.sock.reportGroup(jid, []);
+        return { reported: true, kind: 'group', jid, reason: repReason, result: sanitizeSocketResult(r) };
+      }
+      const r = await this.sock.reportUser(jid, repReason);
+      return { reported: true, kind: 'user', jid, reason: repReason, result: sanitizeSocketResult(r) };
     }
     const callable = this.resolveSocketCallable(op);
     if (callable) {

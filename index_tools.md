@@ -79,40 +79,44 @@ Voice delivery is native to EMMA's final reply (`delivery: "voice"`), never a to
   - Arguments: `{ action: "status"|"check"|"update"|"restart" (required), remote?: string, branch?: string, allowDirty?: boolean, restart?: boolean (default true) }`
 
 ### 6. Live WhatsApp Gateway (`whatsapp_operation`)
-- **`whatsapp_operation`** — Dispatched through EMMA's gateway guard (`apps/agent/engine.mjs` + `apps/gateway/baileys.mjs`). Supports all 26 store/convenience operations plus **any live raw Baileys/`plogme@2.2.20` socket method** (including nested sub-object paths such as `signalRepository.encryptMessage`) except pairing and connection-lifecycle methods.
-  - Core arguments: `{ operation: string (required — store/convenience op OR any live raw Baileys socket method except pairing/connection lifecycle), jid?: string, event?: string, direction?: "inbound"|"outbound", actionableOnly?: boolean, query?: string, limit?: integer (1–50), text?: string, mediaType?: "image"|"video"|"audio"|"document"|"sticker", kind?: "image"|"video"|"audio"|"document"|"sticker", mediaId?: string, path?: string, caption?: string, filename?: string, mimetype?: string, ptt?: boolean, gifPlayback?: boolean, asDocument?: boolean, mentions?: string[], messageId?: string, messageIds?: string[], quotedMessageId?: string, priority?: "high"|"normal"|"low"|"muted", reason?: string, emoji?: string, fromMe?: boolean, participant?: string, groupAction?: "subject"|"description"|"setting"|"invite_code"|"revoke_invite"|"leave"|"ephemeral", subject?: string, description?: string, setting?: "announcement"|"not_announcement"|"locked"|"unlocked", duration?: integer (>=0), question?: string, options?: string[], selectableCount?: integer (>=1), latitude?: number, longitude?: number, name?: string, address?: string, state?: "available"|"unavailable"|"composing"|"recording"|"paused", numbers?: string[], participantAction?: "add"|"remove"|"promote"|"demote", socketArgs?: string[] }`
+- **`whatsapp_operation`** — Dispatched through EMMA's gateway guard (`apps/agent/engine.mjs` + `apps/gateway/baileys.mjs`). Supports all store/convenience operations plus **any live raw Baileys/`plogme@2.2.20` socket method** (including nested sub-object paths such as `signalRepository.encryptMessage`) except pairing and connection-lifecycle methods.
+  - Core arguments: `{ operation: string (required — store/convenience op OR any live raw Baileys socket method except pairing/connection lifecycle), jid?: string, event?: string, direction?: "inbound"|"outbound", actionableOnly?: boolean, query?: string, limit?: integer (1–50), text?: string, mediaType?: "image"|"video"|"audio"|"document"|"sticker", kind?: "image"|"video"|"audio"|"document"|"sticker", mediaId?: string, path?: string, caption?: string, filename?: string, mimetype?: string, ptt?: boolean, gifPlayback?: boolean, asDocument?: boolean, viewOnce?: boolean, hidetag?: boolean, hd?: boolean, download?: boolean, unpin?: boolean, star?: boolean, enabled?: boolean, action?: string, chatAction?: string, feature?: string, value?: string, inviteCode?: string, code?: string, link?: string, groupJid?: string, backgroundColor?: string, privateName?: string, privateEmoji?: string, status?: string, bio?: string, label?: string, mentions?: string[], jids?: string[], messageId?: string, messageIds?: string[], quotedMessageId?: string, priority?: "high"|"normal"|"low"|"muted", reason?: string, emoji?: string, fromMe?: boolean, participant?: string, groupAction?: "subject"|"description"|"setting"|"invite_code"|"revoke_invite"|"leave"|"ephemeral"|"approval_mode"|"member_add_mode"|"history"|"member_label", subject?: string, description?: string, setting?: string, duration?: string, question?: string, options?: string[], selectableCount?: integer (>=1), latitude?: number, longitude?: number, name?: string, address?: string, state?: "available"|"unavailable"|"composing"|"recording"|"paused", numbers?: string[], participants?: string[], participantAction?: "add"|"remove"|"promote"|"demote", socketArgs?: string[] }`
   - `socketArgs` accepts stringified positional arguments: JSON objects/arrays (`"{...}"`, `"[...]"`), booleans (`"true"`, `"false"`), `"null"`, serialized Node Buffers (`{"type":"Buffer","data":[...]}`), or plain strings.
 
-#### Verified Store & Gateway Convenience Operations (26 total)
+#### Verified Store & Gateway Convenience Operations
 - **Capability inspection**:
   - `discover` — Lists all currently supported & live-callable operations for the paired socket.
 - **Messaging & targeted replies**:
-  - `send_text` — Send text to `jid` (supports `mentions` and `quotedMessageId`, including `"previous"` for EMMA's prior sent message or `"current"` for the trigger message). *Do not use on the current chat when emitting a `final` reply—return `final` directly (with optional `"messages":[...]` for connected follow-ups).*
-  - `send_media` / `send_file` — Send an existing image, video, audio file (`ptt: true` strictly when forwarding an existing inbound/workspace audio file—**never** for EMMA's own spoken replies, which use `{"type":"final","delivery":"voice",...}` with zero tool calls), sticker, or document from `path` (auto-detects `mediaType`, `mimetype`, `fileName`; supports `caption`, `mentions`, `quotedMessageId`, `gifPlayback`, `asDocument`).
+  - `send_text` — Send text to `jid` (supports `mentions` including `@all`/`@admins`, `hidetag`, and `quotedMessageId`). *Do not use on the current chat when emitting a `final` reply—return `final` directly.*
+  - `send_media` / `send_file` — Send an existing image, video, audio file (`ptt: true` strictly when forwarding an existing inbound/workspace audio file—**never** for EMMA's own spoken replies), sticker, or document from `path` (supports `caption`, `mentions`, `hidetag`, `viewOnce`, `quotedMessageId`, `gifPlayback`, `asDocument`).
   - `react` — React to `messageId` with `emoji` (`""` removes reaction).
   - `edit_message` — Edit EMMA's own prior text message (`messageId`, `text`).
   - `delete_message` — Delete/revoke a message (`messageId`).
+  - `pin_message` — Pin or unpin (`unpin: true`) a message in chat (`messageId`, `duration`).
+  - `star_message` — Star or unstar (`star: false` / `action: "unstar"`) a message (`messageId`).
+  - `chat_modify` — Apply chat state changes (`chatAction`: `"clear"|"pin"|"unpin"|"archive"|"unarchive"|"mute"|"unmute"|"mark_read"|"mark_unread"`, optional `duration`).
   - `mark_read` — Mark `messageId` or `messageIds` as read.
-  - `send_poll` — Send a poll (`question`, `options` with >=2 items, optional `selectableCount`).
+  - `send_poll` — Send a poll (`question`, `options`, optional `selectableCount`).
   - `send_location` — Send GPS coordinates (`latitude`, `longitude`, optional `name`, `address`).
   - `send_presence` — Update presence (`state`: `"available"|"unavailable"|"composing"|"recording"|"paused"`).
+  - `status_post` / `group_status` / `status_action` — Post personal stories (`status@broadcast`), post group status updates, or view/like/comment on status updates.
 - **Inbound media pulling (SQLite media index & gateway cache)**:
-  - `list_media` — List recently received inbound attachments (`jid`, `kind`, `query`, `limit`) without manually hunting through folders.
-  - `pull_media` — Pull a specific or latest inbound attachment by `mediaId`, `messageId` (`"quoted"` for the quoted reply's attachment, `"current"` for trigger, or omit for latest), `kind`, `query`, or `jid`, returning path, metadata, text preview, and auto-attaching inline media into context.
+  - `list_media` — List recently received inbound attachments (`jid`, `kind`, `query`, `limit`).
+  - `pull_media` — Pull a specific or latest inbound attachment by `mediaId`, `messageId` (`"quoted"`, `"quoted_only"`, `"current"`, `"latest"`), `kind`, `query`, or `jid`.
 - **Inbound/outbound events, reading priorities & chat history (SQLite store)**:
-  - `list_events` — Inspect persisted inbound AND outbound WhatsApp events with exact `direction` (`"inbound"` received vs `"outbound"` sent), `socketEvent`, `protocolType`, and `operation` (group joins/leaves/promotions, join requests, calls, reactions, edits, deletes, receipts, presence, and EMMA outbound messages/voice notes; filters by `event`, `direction`, `jid`, `actionableOnly`, `limit`). Mutating `whatsapp_operation` sends also return `outboundEvent` metadata.
+  - `list_events` — Inspect persisted inbound AND outbound WhatsApp events (`event`, `direction`, `jid`, `actionableOnly`, `limit`).
   - `read_chat_history` — Read buffered messages from `jid` (or current chat) and mark them read.
-  - `set_reading_priority` — Set chat priority (`priority`: `"high"|"normal"|"low"|"muted"`, optional `reason`).
-  - `get_reading_priorities` — List tracked chat priorities and unread counts.
-- **Groups & contacts**:
-  - `find_group` — Fuzzy search groups by name (`query`, `limit`).
-  - `list_groups` — List joined groups (names & sizes only, optional `query`, `limit`).
-  - `group_metadata` — Fetch group subject, description, owner, announce flag, and up to 50 participants.
+  - `set_reading_priority` / `get_reading_priorities` — Set or inspect tracked chat priorities and unread counts.
+- **Groups, channels, communities, identity, privacy & contacts**:
+  - `find_group` / `list_groups` / `group_metadata` — Search, list, or inspect group metadata.
+  - `group_create` / `group_join` / `group_invite_info` — Create a group, join via invite link/code, or inspect invite link metadata.
   - `group_participants` — Update members (`numbers`, `participantAction`: `"add"|"remove"|"promote"|"demote"`).
-  - `group_update` — Update group (`groupAction`: `"subject"|"description"|"setting"|"invite_code"|"revoke_invite"|"leave"|"ephemeral"`; when `"setting"`, `setting` must be `"announcement"|"not_announcement"|"locked"|"unlocked"`).
-  - `contact_lookup` — Check phone numbers via `onWhatsApp` (`numbers`).
-  - `profile_picture` — Fetch profile picture URL for `jid`.
-  - `block_contact` / `unblock_contact` — Block or unblock a contact JID.
+  - `group_requests` — Manage join approval requests (`action`: `"list"|"approve"|"reject"`, optional `numbers`).
+  - `group_update` — Update group (`groupAction`: `"subject"|"description"|"setting"|"invite_code"|"revoke_invite"|"leave"|"ephemeral"|"approval_mode"|"member_add_mode"|"history"|"member_label"`).
+  - `contact_lookup` / `resolve_jid` / `fetch_status` — Verify WhatsApp numbers, resolve JID ↔ PN ↔ LID ↔ invite links, or fetch About/status text.
+  - `profile_picture` / `set_profile_picture` / `remove_profile_picture` / `update_profile` — Fetch, set (`hd` optional), or remove user/group profile pictures, or update own display name/status bio.
+  - `privacy_settings` / `block_contact` / `unblock_contact` / `blocklist` / `favorites` / `call_link` / `report_whatsapp` — Read/update WhatsApp privacy settings, manage blocklist/favorites, create call links, or send reports.
+  - `newsletter_action` / `community_action` — Manage WhatsApp channels/newsletters and communities.
 
 ### 7. Quick Actions & Self-Learning 1-Shot Launch Codes (`quick_action`)
 - **`quick_action`** — Find, list, inspect, run, create, edit, or delete reusable parameterized slash commands (`quick-actions/*.md`, indexed in `quick-actions/index.md`) that combine `skills/`, `sockets/`, `whatsapp_operation`, inbound media, memory, and shell/Python steps.
@@ -131,7 +135,7 @@ Use `operation: "<exactMethodName>"` (or dotted sub-path such as `"signalReposit
 
 ### Strictly Unsupported & Blocked (Never Attempt)
 - **Pairing & connection lifecycle ONLY (hard-blocked)**: `requestPairingCode`, `fetchQRCode`, `pairingCode`, `requestRegistrationCode`, `register`, `startFreshPairing`, `completePairing`, `waitForPairing`, `logout`, `end`, `connect`, `reconnect`, `disconnect`, `shutdown`, `ws`, `ev`, `authState`, `auth`, `saveCreds` (plus `__proto__`, `constructor`, `prototype`, case variants, and dotted paths inside them). These remain strictly owned by the gateway pairing/reconnect manager.
-- **Invented non-existent convenience aliases**: Do **not** invent unimplemented snake_case convenience names not listed above (e.g., `get_messages`, `ban_user`, `create_group`—use `groupCreate` via `socketArgs` instead, or `send_voice`—never call tools to speak or send EMMA's own voice notes; return `{"type":"final","delivery":"voice",...}` directly). Calling any method not actually present on the live paired socket will fail cleanly with `CAPABILITY_UNSUPPORTED` / `WHATSAPP_OPERATION_UNSUPPORTED`.
+- **Invented non-existent convenience aliases**: Do **not** invent unimplemented snake_case convenience names not listed above (e.g., `get_messages`, `ban_user`, `send_voice`—never call tools to speak or send EMMA's own voice notes; return `{"type":"final","delivery":"voice",...}` directly). Calling any method not actually present on the live paired socket will fail cleanly with `CAPABILITY_UNSUPPORTED` / `WHATSAPP_OPERATION_UNSUPPORTED`.
 
 ## Usage & Safety Rules
 - Always rely on observed tool outputs before claiming results.

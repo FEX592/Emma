@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { BaileysAdapter, typingDelayMs } from '../apps/gateway/baileys.mjs';
@@ -1112,3 +1112,194 @@ test('sendText includes richPreview when sending messages with links, and docume
 
   await fixture.adapter.shutdown();
 });
+
+test('gateway executes CODY internal WhatsApp operations cleanly (tags, profile/group pics, pins, chatModify, requests, privacy, JID/LID, statuses, channels, communities, call links)', async t => {
+  const calls = [];
+  const home = await mkdtemp(join(tmpdir(), 'emma-baileys-cody-'));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const events = new Events();
+  const groupJid = '120363025246125486@g.us';
+  const adminJid = '15551112222@s.whatsapp.net';
+  const memberJid = '15553334444@s.whatsapp.net';
+  const botJid = '15550000001@s.whatsapp.net';
+
+  const mockSock = {
+    user: { id: botJid },
+    ev: { on: (name, fn) => events.on(name, fn), removeAllListeners: () => {} },
+    end: () => {},
+    sendPresenceUpdate: async () => {},
+    sendMessage: async (jid, content, opts) => {
+      calls.push({ m: 'sendMessage', jid, content, opts });
+      return { key: { id: `SENT-${calls.length}`, remoteJid: jid, fromMe: true } };
+    },
+    groupMetadata: async jid => ({
+      id: jid,
+      subject: 'CODY Lab',
+      owner: adminJid,
+      participants: [
+        { id: botJid, admin: 'admin' },
+        { id: adminJid, admin: 'superadmin' },
+        { id: memberJid, admin: null }
+      ]
+    }),
+    groupCreate: async (subject, members) => { calls.push({ m: 'groupCreate', subject, members }); return { id: '99999@g.us', subject, participants: [] }; },
+    groupAcceptInvite: async code => { calls.push({ m: 'groupAcceptInvite', code }); return groupJid; },
+    groupGetInviteInfo: async code => { calls.push({ m: 'groupGetInviteInfo', code }); return { id: groupJid, subject: 'CODY Lab', size: 3 }; },
+    groupInviteCode: async () => 'INVITE999',
+    groupRequestParticipantsList: async () => [{ jid: '15556667777@s.whatsapp.net' }],
+    groupRequestParticipantsUpdate: async (jid, list, act) => { calls.push({ m: 'groupRequestParticipantsUpdate', jid, list, act }); return [{ status: '200' }]; },
+    groupJoinApprovalMode: async (jid, mode) => { calls.push({ m: 'groupJoinApprovalMode', jid, mode }); },
+    groupMemberAddMode: async (jid, mode) => { calls.push({ m: 'groupMemberAddMode', jid, mode }); },
+    toggleGroupHistory: async (jid, enabled) => { calls.push({ m: 'toggleGroupHistory', jid, enabled }); },
+    updateMemberLabel: async (jid, label) => { calls.push({ m: 'updateMemberLabel', jid, label }); },
+    updateProfilePicture: async (jid, buf, dims) => { calls.push({ m: 'updateProfilePicture', jid, size: buf.length, dims }); },
+    removeProfilePicture: async jid => { calls.push({ m: 'removeProfilePicture', jid }); },
+    updateProfileName: async name => { calls.push({ m: 'updateProfileName', name }); },
+    updateProfileStatus: async status => { calls.push({ m: 'updateProfileStatus', status }); },
+    findUserId: async q => ({ lid: '777888999@lid', phoneNumber: '15553334444@s.whatsapp.net', q }),
+    onWhatsApp: async num => [{ exists: true, jid: `${num}@s.whatsapp.net` }],
+    fetchStatus: async (...targets) => targets.map(jid => ({ jid, status: 'Active bio' })),
+    fetchPrivacySettings: async () => ({ last: 'contacts', online: 'match_last_seen' }),
+    updateLastSeenPrivacy: async val => { calls.push({ m: 'updateLastSeenPrivacy', val }); },
+    fetchBlocklist: async () => ['15559998888@s.whatsapp.net'],
+    addToFavorites: async jids => { calls.push({ m: 'addToFavorites', jids }); return { ok: true }; },
+    removeFromFavorites: async jids => { calls.push({ m: 'removeFromFavorites', jids }); return { ok: true }; },
+    star: async (jid, keys, star) => { calls.push({ m: 'star', jid, keys, star }); },
+    chatModify: async (mod, jid) => { calls.push({ m: 'chatModify', mod, jid }); },
+    sendGroupStatus: async (jid, content) => { calls.push({ m: 'sendGroupStatus', jid, content }); return { key: { id: 'GST-1' } }; },
+    sendStatus: async (content, opts) => { calls.push({ m: 'sendStatus', content, opts }); return { key: { id: 'ST-1' } }; },
+    likeStatus: async (target, emoji) => { calls.push({ m: 'likeStatus', target, emoji }); return { ok: true }; },
+    createCallLink: async media => { calls.push({ m: 'createCallLink', media }); return 'CALLTOK123'; },
+    newsletterSubscribed: async () => [{ id: '120363999@newsletter', name: 'Updates' }],
+    newsletterCreate: async (name, desc) => ({ id: '120363888@newsletter', name, desc }),
+    communityFetchAllParticipating: async () => ({ '123@g.us': { id: '123@g.us', subject: 'Builders' } }),
+    communityMetadata: async jid => ({ id: jid, subject: 'Builders' }),
+    reportUser: async (jid, reason) => { calls.push({ m: 'reportUser', jid, reason }); return { ok: true }; }
+  };
+
+  const adapter = new BaileysAdapter({
+    home,
+    authStateLoader: async () => ({ state: { creds: { registered: true, me: { id: botJid } }, keys: {} }, saveCreds: async () => {} }),
+    socketFactory: () => mockSock,
+    versionFetcher: async () => ({ version: [2, 3000, 1030000000] })
+  });
+  await adapter.initialize();
+  await adapter.connect();
+  adapter.status = 'paired';
+
+  // Populate recent message cache so 'quoted'/'latest' lookups work
+  adapter.rememberMessageKey({ remoteJid: groupJid, id: 'MSG-LATEST-1', fromMe: false }, { key: { remoteJid: groupJid, id: 'MSG-LATEST-1', fromMe: false }, message: { conversation: 'hi' }, messageTimestamp: 1700000000 }, groupJid);
+
+  // @all visible + @all hidetag + @admins
+  await adapter.executeOperation({ operation: 'send_text', jid: groupJid, text: 'Standup', mentions: ['@all'], hidetag: 'false' });
+  const visAll = calls.at(-1);
+  assert.deepEqual(visAll.content.mentions.sort(), [adminJid, memberJid].sort());
+  assert.match(visAll.content.text, /@15551112222/);
+  assert.match(visAll.content.text, /Standup$/);
+
+  await adapter.executeOperation({ operation: 'send_text', jid: groupJid, text: 'Silent ping', mentions: ['@all'], hidetag: true });
+  const silentAll = calls.at(-1);
+  assert.equal(silentAll.content.text, 'Silent ping');
+  assert.deepEqual(silentAll.content.mentions.sort(), [adminJid, memberJid].sort());
+
+  await adapter.executeOperation({ operation: 'send_text', jid: groupJid, text: 'Admins check', mentions: ['@admins'] });
+  assert.deepEqual(calls.at(-1).content.mentions, [adminJid]);
+
+  // Image file for profile pic + viewOnce media
+  const imgFile = join(home, 'avatar.jpg');
+  await writeFile(imgFile, Buffer.from([0xff, 0xd8, 0xff, 0xe0]));
+  const hdSet = await adapter.executeOperation({ operation: 'set_profile_picture', jid: groupJid, path: imgFile, hd: 'true' });
+  assert.equal(hdSet.hd, true);
+  assert.deepEqual(calls.at(-1), { m: 'updateProfilePicture', jid: groupJid, size: 4, dims: { hd: true } });
+
+  const stdSet = await adapter.executeOperation({ operation: 'set_profile_picture', path: imgFile, hd: 'false' });
+  assert.equal(stdSet.jid, botJid);
+  assert.equal(stdSet.hd, false);
+  assert.equal(calls.at(-1).dims, undefined);
+
+  await adapter.executeOperation({ operation: 'remove_profile_picture', jid: 'self' });
+  assert.deepEqual(calls.at(-1), { m: 'removeProfilePicture', jid: botJid });
+
+  await adapter.executeOperation({ operation: 'send_media', jid: groupJid, path: imgFile, viewOnce: 'true', caption: 'Secret' });
+  assert.equal(calls.at(-1).content.viewOnce, true);
+
+  await adapter.executeOperation({ operation: 'send_poll', jid: groupJid, question: 'Lunch?', options: 'Tacos|Pizza|Sushi', selectableCount: '2' });
+  assert.deepEqual(calls.at(-1).content.poll, { name: 'Lunch?', values: ['Tacos', 'Pizza', 'Sushi'], selectableCount: 2 });
+
+  // Group lifecycle, extended settings, requests, JID resolver, privacy, pins, stars, chatModify
+  await adapter.executeOperation({ operation: 'group_create', subject: 'New Squad', numbers: '15551112222,15553334444' });
+  assert.equal(calls.at(-1).members.length, 2);
+
+  const joined = await adapter.executeOperation({ operation: 'group_join', inviteCode: 'https://chat.whatsapp.com/ABC123XYZ' });
+  assert.equal(joined.code, 'ABC123XYZ');
+
+  const invInfo = await adapter.executeOperation({ operation: 'group_invite_info', inviteCode: 'https://chat.whatsapp.com/ABC123XYZ' });
+  assert.equal(invInfo.subject, 'CODY Lab');
+
+  await adapter.executeOperation({ operation: 'group_update', jid: groupJid, groupAction: 'approval_mode', setting: 'on' });
+  assert.deepEqual(calls.at(-1), { m: 'groupJoinApprovalMode', jid: groupJid, mode: 'on' });
+
+  await adapter.executeOperation({ operation: 'group_update', jid: groupJid, groupAction: 'member_add_mode', setting: 'all_member_add' });
+  assert.deepEqual(calls.at(-1), { m: 'groupMemberAddMode', jid: groupJid, mode: 'all_member_add' });
+
+  await adapter.executeOperation({ operation: 'group_update', jid: groupJid, groupAction: 'history', enabled: 'false' });
+  assert.deepEqual(calls.at(-1), { m: 'toggleGroupHistory', jid: groupJid, enabled: false });
+
+  await adapter.executeOperation({ operation: 'group_update', jid: groupJid, groupAction: 'member_label', label: 'Core Dev' });
+  assert.deepEqual(calls.at(-1), { m: 'updateMemberLabel', jid: groupJid, label: 'Core Dev' });
+
+  const reqList = await adapter.executeOperation({ operation: 'group_requests', jid: groupJid, action: 'list' });
+  assert.equal(reqList.count, 1);
+  await adapter.executeOperation({ operation: 'group_requests', jid: groupJid, action: 'approve' });
+  assert.deepEqual(calls.at(-1).list, ['15556667777@s.whatsapp.net']);
+
+  await adapter.executeOperation({ operation: 'update_profile', name: 'EMMA Pro', status: 'Online' });
+  assert.equal(calls.some(c => c.m === 'updateProfileName' && c.name === 'EMMA Pro'), true);
+  assert.equal(calls.some(c => c.m === 'updateProfileStatus' && c.status === 'Online'), true);
+
+  const resolved = await adapter.executeOperation({ operation: 'resolve_jid', query: 'https://wa.me/15553334444' });
+  assert.equal(resolved.phoneNumber, '15553334444');
+  assert.equal(resolved.lid, '777888999@lid');
+
+  const privGet = await adapter.executeOperation({ operation: 'privacy_settings' });
+  assert.equal(privGet.settings.last, 'contacts');
+  await adapter.executeOperation({ operation: 'privacy_settings', feature: 'last_seen', value: 'none' });
+  assert.deepEqual(calls.at(-1), { m: 'updateLastSeenPrivacy', val: 'none' });
+
+  const blk = await adapter.executeOperation({ operation: 'blocklist' });
+  assert.equal(blk.count, 1);
+  await adapter.executeOperation({ operation: 'favorites', action: 'add', numbers: '15553334444' });
+  assert.deepEqual(calls.at(-1).jids, ['15553334444@s.whatsapp.net']);
+
+  adapter.rememberMessageKey({ remoteJid: groupJid, id: 'MSG-LATEST-1', fromMe: false }, { key: { remoteJid: groupJid, id: 'MSG-LATEST-1', fromMe: false }, message: { conversation: 'hi' }, messageTimestamp: 1700000000 }, groupJid);
+  await adapter.executeOperation({ operation: 'pin_message', jid: groupJid, messageId: 'latest', duration: '24h' });
+  assert.deepEqual(calls.at(-1).content, { pin: { remoteJid: groupJid, id: 'MSG-LATEST-1', fromMe: false }, type: 1, time: 86400 });
+
+  await adapter.executeOperation({ operation: 'star_message', jid: groupJid, messageId: 'quoted', action: 'star' });
+  assert.deepEqual(calls.at(-1), { m: 'star', jid: groupJid, keys: [{ id: 'MSG-LATEST-1', fromMe: false }], star: true });
+
+  await adapter.executeOperation({ operation: 'chat_modify', jid: groupJid, chatAction: 'clear' });
+  assert.equal(calls.at(-1).mod.clear, true);
+  await adapter.executeOperation({ operation: 'chat_modify', jid: groupJid, chatAction: 'mute', duration: 'off' });
+  assert.deepEqual(calls.at(-1).mod, { mute: null });
+
+  await adapter.executeOperation({ operation: 'group_status', jid: groupJid, text: 'Release live!' });
+  assert.equal(calls.at(-1).content.text, 'Release live!');
+  await adapter.executeOperation({ operation: 'status_post', text: 'Morning!', backgroundColor: '#112233' });
+  assert.equal(calls.at(-1).opts.backgroundColor, '#112233');
+  await adapter.executeOperation({ operation: 'status_action', jid: groupJid, messageId: 'latest', action: 'like', emoji: '🔥' });
+  assert.equal(calls.at(-1).emoji, '🔥');
+
+  const callLink = await adapter.executeOperation({ operation: 'call_link', mediaType: 'audio' });
+  assert.equal(callLink.url, 'https://call.whatsapp.com/voice/CALLTOK123');
+
+  const channels = await adapter.executeOperation({ operation: 'newsletter_action', action: 'subscribed' });
+  assert.equal(channels.channels.length, 1);
+  const communities = await adapter.executeOperation({ operation: 'community_action', action: 'list' });
+  assert.equal(Boolean(communities.communities['123@g.us']), true);
+  await adapter.executeOperation({ operation: 'report_whatsapp', jid: memberJid, reason: 'spam' });
+  assert.deepEqual(calls.at(-1), { m: 'reportUser', jid: memberJid, reason: 'spam' });
+
+  await adapter.shutdown();
+});
+
