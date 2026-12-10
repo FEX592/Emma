@@ -10,7 +10,8 @@ import { createLogger } from './lib/logger.mjs';
 import { redact, safeError, newSessionSecret, cookieValue, constantTimeEqual } from './lib/security.mjs';
 import { recoverStoredSettings, validateSettings, DEFAULT_PAIRING_SETTINGS, validatePairingSettings, DEFAULT_CHAT_ACCESS, normalizeGroupJid, validateChatAccess } from './lib/settings.mjs';
 import { SECRET_KEYS, secretStatuses, setSecret, unsetSecret } from './lib/env.mjs';
-import { AgentRuntime } from '../agent/engine.mjs';
+import { AgentRuntime, executeTool } from '../agent/engine.mjs';
+import { executeDirectWhatsAppTriggerAction } from '../agent/fast-dispatch.mjs';
 import { TTSProvider } from '../agent/tts.mjs';
 import { guardOutboundText } from '../agent/outbound-guard.mjs';
 import { ChatSelector, describeInboundMessageEvent, evaluateChatAccess, isGroupJid, phoneNumberFromJid } from '../agent/chat-selector.mjs';
@@ -159,6 +160,7 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
     onShutdownRequested: onRestartRequested
   });
   let agent;
+  let scheduler;
   const activeRepliesByChat = new Map();
   const currentGroupReplyAllowed = chatId => {
     if (!isGroupJid(chatId)) return { allowed: true, reason: 'not_group' };
@@ -352,7 +354,7 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
   let closingPromise = null;
   const runWhatsAppTriggers = async ({ message = null, event = null } = {}) => {
     const normalized = normalizeTriggerEvent({ message, inboundEvent: event });
-    if (!normalized.id || normalized.fromSelf || !normalized.chatId) return [];
+    if (!normalized.id || normalized.fromSelf || !normalized.chatId) return { matched: [], bypassedAgent: false };
     const ownerNumbers = store.getSetting('whatsapp.allowedNumbers') || [];
     const ownerActorIds = new Set([
       'local-owner',
@@ -362,19 +364,48 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
       .filter(trigger => ownerActorIds.has(trigger.ownerActorId));
     const claimKey = `${String(normalized.chatId).slice(0, 80)}:${String(normalized.id).slice(0, 95)}`;
     const matched = [];
+    let bypassedAgent = false;
     for (const trigger of triggers) {
       if (!triggerMatches(trigger, normalized) || !store.claimWhatsAppTriggerEvent(trigger.id, claimKey)) continue;
       matched.push(trigger.name);
+      if (trigger.bypassAgent) bypassedAgent = true;
       for (const originalAction of trigger.actions || []) {
         const action = resolveTriggerTemplates(originalAction, { ...normalized, messageId: normalized.id });
         try {
-          if (action.type === 'send_text' && selectedAdapter?.executeOperation) {
-            await selectedAdapter.executeOperation({ operation: 'send_text', jid: normalized.chatId, text: String(action.text || '').slice(0, 4000), quotedMessageId: action.quotedMessageId || undefined });
-          } else if (action.type === 'operation' && selectedAdapter?.executeOperation) {
-            const allowed = new Set(['delete_message', 'react', 'edit_message', 'mark_read']);
-            if (allowed.has(action.operation)) await selectedAdapter.executeOperation({ ...action, operation: action.operation, jid: normalized.chatId, messageId: action.messageId || normalized.id });
-          } else if (action.type === 'agent' && agent) {
-            const task = await agent.createTask({ goal: `${String(action.instruction || trigger.description || trigger.name).slice(0, 4000)}\nLive WhatsApp trigger payload: ${JSON.stringify(normalized).slice(0, 8000)}`, actorId: trigger.ownerActorId, actorRole: 'owner', conversationId: normalized.chatId, triggerMessageId: normalized.id, autoTaskAck: false, inboundEvent: event || normalized, initialMessage: { role: 'user', content: String(action.instruction || trigger.name) } });
+          const direct = await executeDirectWhatsAppTriggerAction({
+            action,
+            trigger,
+            normalizedEvent: normalized,
+            store,
+            gateway: selectedAdapter,
+            scheduler,
+            updater,
+            settings,
+            logger: appLogger,
+            workspace: actualAgentRoot,
+            home: actualHome,
+            repoRoot,
+            capabilities: capabilityActivation.tools,
+            executeTool,
+            deterministicStepCheck: (toolName, toolArgs, ctx) => agent?.deterministicToolCheck?.(toolName, toolArgs, {
+              actorId: ctx?.actorId || trigger.ownerActorId,
+              actorRole: ctx?.actorRole || 'owner',
+              conversationId: ctx?.conversationId || normalized.chatId,
+              goal: ctx?.goal || trigger.name,
+              screeningContext: { fastDirectOwnerAction: true }
+            })
+          });
+          if (!direct.handled && (action.type === 'agent' || action.type === 'create_task') && agent) {
+            const task = await agent.createTask({
+              goal: `${String(action.instruction || trigger.description || trigger.name).slice(0, 4000)}\nLive WhatsApp trigger payload: ${JSON.stringify(normalized).slice(0, 8000)}`,
+              actorId: trigger.ownerActorId,
+              actorRole: 'owner',
+              conversationId: normalized.chatId,
+              triggerMessageId: normalized.id,
+              autoTaskAck: false,
+              inboundEvent: event || normalized,
+              initialMessage: { role: 'user', content: String(action.instruction || trigger.name) }
+            });
             const running = agent.running.get(task.id);
             if (running) await running.catch(() => {});
           }
@@ -383,8 +414,8 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
         }
       }
     }
-    if (matched.length) appLogger.route('WhatsApp triggers matched', { chat: normalized.chatId, triggers: matched });
-    return matched;
+    if (matched.length) appLogger.route('WhatsApp triggers matched', { chat: normalized.chatId, triggers: matched, bypassedAgent });
+    return { matched, bypassedAgent };
   };
   const processInbound = async message => {
     if (shuttingDown) return;
@@ -494,7 +525,7 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
       attachments: message?.meta?.attachments || [],
       messageId: message.messageId
     });
-    await runWhatsAppTriggers({ message });
+    const triggerResult = await runWhatsAppTriggers({ message });
     if (!agent || !selectedAdapter?.sendText) return;
     for (const att of message?.meta?.attachments || []) {
       if (!att?.path) continue;
@@ -528,6 +559,12 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
       }
     }
     store.setChatPriority?.(message.chatId, { lastMessageAt: new Date().toISOString(), incrementUnread: true });
+    if (triggerResult?.bypassedAgent) {
+      updateInbound('completed');
+      selector.noteProcessedMessage(message.messageId);
+      appLogger.route('Bypassed chat screening and agent loop after direct trigger execution', { chat: message.chatId, triggers: triggerResult.matched });
+      return;
+    }
 
     const missingProviderReason = !agentProvider
       ? (!hasProviderCredential(settings)
@@ -983,9 +1020,12 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
       }
     }
 
-    await runWhatsAppTriggers({ event });
-    if (!event.actionable) {
+    const triggerResult = await runWhatsAppTriggers({ event });
+    if (triggerResult?.bypassedAgent || !event.actionable) {
       updateEventInbound('completed');
+      if (triggerResult?.bypassedAgent) {
+        appLogger.route('Bypassed event screening and agent loop after direct trigger execution', { chat: event.chatId, event: event.event, triggers: triggerResult.matched });
+      }
       return;
     }
     if (!agent || !selectedAdapter?.sendText) return;
@@ -1368,9 +1408,24 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
   }
   agent = new AgentRuntime({ store, settings, workspace: actualAgentRoot, provider: agentProvider, gateway: selectedAdapter, updater, repoRoot, home: actualHome, capabilities: capabilityActivation.tools, reviewResponses, logger: appLogger });
   agent.recordGatewayConnectionState?.(selectedAdapter.state?.().state);
-  const scheduler = new ScheduledTaskService({
+  scheduler = new ScheduledTaskService({
     store,
     agent,
+    gateway: selectedAdapter,
+    workspace: actualAgentRoot,
+    home: actualHome,
+    repoRoot,
+    updater,
+    settings,
+    capabilities: capabilityActivation.tools,
+    executeTool,
+    deterministicToolCheck: (toolName, toolArgs, ctx) => agent?.deterministicToolCheck?.(toolName, toolArgs, {
+      actorId: ctx?.actorId || 'local-owner',
+      actorRole: ctx?.actorRole || 'owner',
+      conversationId: ctx?.conversationId || 'local-dashboard',
+      goal: ctx?.goal || '',
+      screeningContext: { fastDirectOwnerAction: true }
+    }),
     sendReply: (chatId, text, options) => sendSafeReply(chatId, text, options?.taskId || options?.dedupeKey, options),
     logger: appLogger
   });
@@ -1506,6 +1561,7 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
         const ttsSettingsChanged = ['voiceEnabled', 'ttsProvider', 'ttsModel', 'ttsEndpoint', 'ttsVoice', 'ttsLanguage', 'ttsEncoding', 'ttsSampleRateHz'].some(key => settings[key] !== next[key]);
         settings = next;
         agent.settings = settings; agent.provider.settings = settings;
+        scheduler.settings = settings;
         if (ttsSettingsChanged) agent.clearVoiceDeliveryFeedback?.();
         store.setSetting('runtime', next);
         store.setSetting('runtimeUpdatedAt', new Date().toISOString());

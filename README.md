@@ -23,13 +23,15 @@ The Rust core, authenticated IPC, independent supervisor, isolated generated-cod
 
 The current build includes:
 
-- An autonomous-agent loop with typed model proposals and observable task traces.
-- OpenAI, Anthropic, and custom OpenAI-compatible provider adapters.
+- An autonomous-agent loop with typed model proposals and observable task traces, alongside a **fast non-agentic execution engine** for quick actions (`/command`), WhatsApp triggers, and scheduled tasks that execute deterministically without LLM loop overhead.
+- OpenAI, Anthropic, and custom OpenAI-compatible provider adapters (including NVIDIA NIM).
 - SQLite persistence for settings, tasks, messages, traces, diagnostics, and audit events.
 - Direct filesystem and shell access throughout the environment visible to EMMA's Linux/proot process; production configures the agent root as `/`.
 - Tools for filesystem and shell execution within the process-visible filesystem. There is no bubblewrap layer or fixed agent-step ceiling; tool access is scoped by actor role and owner-configured chat setting. Shell commands have a 120-second default timeout, a 10-minute maximum, and bounded captured output so runaway commands cannot hold the agent forever.
 - A Python 3 execution tool using the same process permissions, timeouts, and output bounds as shell execution.
-- Durable owner-managed one-time reminders and recurring five-field cron tasks with IANA time zones; SQLite persistence survives restarts. Scheduled work runs as an owner task through the normal agent loop and uses current chat settings, actor-scoped memory, tools, task traces, and reply delivery.
+- Durable owner-managed one-time reminders and recurring five-field cron tasks with IANA time zones; SQLite persistence survives restarts. Scheduled work runs either as a fast direct action (`actionType`: `send_text`, `quick_action`, `operation`, `tool`, or `/command` under `auto`) or as an owner agent task through the normal LLM loop when `actionType="agent"` reasoning is required.
+- **WhatsApp identity separation**: Explicitly distinguishes EMMA's own paired second WhatsApp number (`selfIdentity()`) from the Owner's allowed phone number(s) (`whatsapp.allowedNumbers`) and other contacts (`isSelf` vs `isOwner`).
+- **Fast WhatsApp event triggers**: Durable per-chat or global automations supporting exact or wildcard event types, rich dotted-field conditions, and direct non-agentic actions (`send_text`, `send_media`, `operation`, `quick_action`, `tool`) with `bypassAgent: true` (automatic on `preset="antilink"`) to skip chat screening and the conversational agent loop completely.
 - Iterative model/tool turns, with automatic continuation after plan proposals.
 - Optional concise WhatsApp progress updates for meaningful milestones.
 - Dynamically preloaded `skills/` and `sockets/` references on each model call; the two directories remain separate.

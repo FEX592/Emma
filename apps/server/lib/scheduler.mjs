@@ -1,6 +1,7 @@
 import { CronExpressionParser } from 'cron-parser';
 import { DEFAULT_CHAT_ACCESS, normalizeGroupJid, validateChatAccess } from './settings.mjs';
 import { isGroupJid, phoneNumberFromJid } from '../../agent/chat-selector.mjs';
+import { inferScheduleExecution, executeFastScheduledAction } from '../../agent/fast-dispatch.mjs';
 
 const MAX_GOAL_LENGTH = 4000;
 const MAX_FUTURE_MS = 5 * 366 * 24 * 60 * 60 * 1000;
@@ -36,18 +37,42 @@ function validateRunAt(value, now = Date.now()) {
 }
 
 export class ScheduledTaskService {
-  constructor({ store, agent, sendReply = null, logger = null, pollMs = 10_000 } = {}) {
+  constructor({
+    store,
+    agent,
+    sendReply = null,
+    logger = null,
+    pollMs = 10_000,
+    gateway = null,
+    workspace = null,
+    home = null,
+    repoRoot = null,
+    updater = null,
+    settings = null,
+    capabilities = [],
+    executeTool = null,
+    deterministicToolCheck = null
+  } = {}) {
     this.store = store;
     this.agent = agent;
     this.sendReply = sendReply;
     this.logger = logger;
     this.pollMs = Math.max(1_000, pollMs);
+    this.gateway = gateway;
+    this.workspace = workspace;
+    this.home = home;
+    this.repoRoot = repoRoot;
+    this.updater = updater;
+    this.settings = settings;
+    this.capabilities = Array.isArray(capabilities) ? capabilities : [];
+    this.executeTool = executeTool;
+    this.deterministicToolCheck = deterministicToolCheck;
     this.timer = null;
     this.running = false;
     this.closed = false;
   }
 
-  create({ ownerActorId, conversationId, goal, runAt = null, cronExpression = null, timezone = 'UTC' }) {
+  create({ ownerActorId, conversationId, goal, runAt = null, cronExpression = null, timezone = 'UTC', actionType = 'auto', actionPayload = null }) {
     const cleanGoal = String(goal || '').trim();
     if (!ownerActorId || !conversationId || !cleanGoal || cleanGoal.length > MAX_GOAL_LENGTH) {
       throw new TypeError(`A destination, owner, and task description of 1–${MAX_GOAL_LENGTH} characters are required.`);
@@ -57,7 +82,22 @@ export class ScheduledTaskService {
     const nextRunAt = cronExpression
       ? nextCronRun(cronExpression, tz)
       : validateRunAt(runAt);
-    return this.store.createScheduledTask({ ownerActorId, conversationId, goal: cleanGoal, cronExpression: cronExpression ? String(cronExpression).trim() : null, timezone: tz, nextRunAt });
+    const inferred = inferScheduleExecution({
+      goal: cleanGoal,
+      actionType,
+      actionPayload,
+      workspace: this.workspace || this.agent?.workspace || null
+    });
+    return this.store.createScheduledTask({
+      ownerActorId,
+      conversationId,
+      goal: cleanGoal,
+      cronExpression: cronExpression ? String(cronExpression).trim() : null,
+      timezone: tz,
+      nextRunAt,
+      actionType: inferred.actionType,
+      actionPayload: inferred.actionPayload
+    });
   }
 
   list(ownerActorId) {
@@ -122,31 +162,68 @@ export class ScheduledTaskService {
     try {
       const destinationCheck = this.destinationAllowed(schedule.conversationId);
       if (!destinationCheck.allowed) throw Object.assign(new Error(`Current owner chat settings block this scheduled destination (${destinationCheck.reason}).`), { code: 'SCHEDULE_DESTINATION_BLOCKED' });
-      task = await this.agent.createTask({
-        goal: `Scheduled task (schedule ${schedule.id}, due ${schedule.nextRunAt}). Follow the saved owner chat settings and the normal EMMA task, memory, and tool rules. Task: ${schedule.goal}`,
-        actorId: schedule.ownerActorId,
-        actorRole: 'owner',
-        conversationId: schedule.conversationId,
-        autoTaskAck: false
+
+      const resolvedExecuteTool = this.executeTool || (async (toolName, toolArgs, opts) => {
+        const mod = await import('../../agent/engine.mjs');
+        return mod.executeTool(toolName, toolArgs, opts);
       });
-      await this.agent.running.get(task.id)?.catch(() => {});
-      task = this.store.getTask(task.id);
-      if (!task || task.status !== 'completed') {
-        const details = task ? this.store.getTaskFailure(task.id) : null;
-        throw new Error(details?.message || `Agent task ended with status ${task?.status || 'unknown'}.`);
-      }
-      if (task.resultType !== 'no_reply' && String(task.result || '').trim() && schedule.conversationId !== 'local-dashboard') {
-        const delivery = await this.sendReply?.(schedule.conversationId, task.result, {
-          dedupeKey: `scheduled:${schedule.id}:${schedule.nextRunAt}`,
-          taskId: task.id,
-          kind: 'scheduled'
+      const resolvedGuard = this.deterministicToolCheck || ((toolName, toolArgs, ctx) => (
+        this.agent?.deterministicToolCheck?.(toolName, toolArgs, {
+          ...ctx,
+          screeningContext: { fastDirectOwnerAction: true }
+        })
+      ));
+
+      const fastResult = await executeFastScheduledAction({
+        schedule,
+        workspace: this.workspace || this.agent?.workspace || null,
+        store: this.store,
+        gateway: this.gateway || this.agent?.gateway || null,
+        scheduler: this,
+        updater: this.updater || this.agent?.updater || null,
+        settings: this.settings || this.agent?.settings || null,
+        logger: this.logger,
+        home: this.home || this.agent?.home || null,
+        repoRoot: this.repoRoot || this.agent?.repoRoot || process.cwd(),
+        capabilities: this.capabilities?.length ? this.capabilities : (this.agent?.capabilities || []),
+        sendReply: this.sendReply,
+        executeTool: resolvedExecuteTool,
+        deterministicToolCheck: resolvedGuard
+      });
+
+      if (fastResult?.handled) {
+        this.logger?.route?.('Executed fast direct scheduled action', {
+          scheduleId: schedule.id,
+          actionType: fastResult.actionType,
+          chat: schedule.conversationId
         });
-        if (delivery?.ok === false) throw new Error('The scheduled result could not be delivered to WhatsApp.');
+      } else {
+        task = await this.agent.createTask({
+          goal: `Scheduled task (schedule ${schedule.id}, due ${schedule.nextRunAt}). Follow the saved owner chat settings and the normal EMMA task, memory, and tool rules. Task: ${schedule.goal}`,
+          actorId: schedule.ownerActorId,
+          actorRole: 'owner',
+          conversationId: schedule.conversationId,
+          autoTaskAck: false
+        });
+        await this.agent.running.get(task.id)?.catch(() => {});
+        task = this.store.getTask(task.id);
+        if (!task || task.status !== 'completed') {
+          const details = task ? this.store.getTaskFailure(task.id) : null;
+          throw new Error(details?.message || `Agent task ended with status ${task?.status || 'unknown'}.`);
+        }
+        if (task.resultType !== 'no_reply' && String(task.result || '').trim() && schedule.conversationId !== 'local-dashboard') {
+          const delivery = await this.sendReply?.(schedule.conversationId, task.result, {
+            dedupeKey: `scheduled:${schedule.id}:${schedule.nextRunAt}`,
+            taskId: task.id,
+            kind: 'scheduled'
+          });
+          if (delivery?.ok === false) throw new Error('The scheduled result could not be delivered to WhatsApp.');
+        }
       }
     } catch (error) {
       failure = String(error?.message || error).slice(0, 500);
-      this.logger?.error?.('SCHEDULER', 'Scheduled agent task failed.', { scheduleId: schedule.id, taskId: task?.id, error: failure });
-      this.store.diagnostic({ level: 'error', code: 'SCHEDULED_TASK_FAILED', summary: 'A scheduled EMMA task failed.', correlationId: task?.id || schedule.id, details: { scheduleId: schedule.id, error: failure } });
+      this.logger?.error?.('SCHEDULER', 'Scheduled task failed.', { scheduleId: schedule.id, taskId: task?.id, actionType: schedule.actionType, error: failure });
+      this.store.diagnostic({ level: 'error', code: 'SCHEDULED_TASK_FAILED', summary: 'A scheduled EMMA task failed.', correlationId: task?.id || schedule.id, details: { scheduleId: schedule.id, actionType: schedule.actionType, error: failure } });
     }
 
     let nextRunAt = null;

@@ -79,6 +79,7 @@ export function makeAntilinkTrigger() {
       { type: 'operation', operation: 'delete_message', messageId: '{{messageId}}' },
       { type: 'send_text', text: 'Links are not allowed here.', quotedMessageId: '{{messageId}}' }
     ],
+    bypassAgent: true,
     description: 'Delete messages containing links and warn the sender.'
   };
 }

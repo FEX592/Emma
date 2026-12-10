@@ -407,6 +407,13 @@ export class Store {
       operation: 'TEXT',
       message_id: 'TEXT'
     });
+    this.ensureColumns('scheduled_tasks', {
+      action_type: "TEXT NOT NULL DEFAULT 'auto'",
+      action_payload: 'TEXT'
+    });
+    this.ensureColumns('whatsapp_triggers', {
+      bypass_agent: 'INTEGER NOT NULL DEFAULT 0'
+    });
     this.db.exec('CREATE INDEX IF NOT EXISTS whatsapp_events_dir_created ON whatsapp_events(direction, created_at DESC);');
   }
 
@@ -616,21 +623,38 @@ export class Store {
     return rows.map(row => this.formatTaskRow(row, { includeCheckpoint: Boolean(opts.includeCheckpoint) }));
   }
 
-  createScheduledTask({ ownerActorId, conversationId, goal, cronExpression = null, timezone = 'UTC', nextRunAt }) {
+  createScheduledTask({ ownerActorId, conversationId, goal, cronExpression = null, timezone = 'UTC', nextRunAt, actionType = 'auto', actionPayload = null }) {
     const id = crypto.randomUUID(); const now = new Date().toISOString();
-    this.db.prepare(`INSERT INTO scheduled_tasks(id,owner_actor_id,conversation_id,goal,cron_expression,timezone,next_run_at,status,created_at,updated_at)
-      VALUES(?,?,?,?,?,?,?,'active',?,?)`).run(id, ownerActorId, conversationId, goal, cronExpression, timezone, nextRunAt, now, now);
-    this.audit({ action: 'agent.schedule.create', correlationId: id, details: { ownerActorId, conversationId, goalLength: goal.length, recurring: Boolean(cronExpression) } });
+    const safeType = ['auto', 'send_text', 'quick_action', 'operation', 'tool', 'agent'].includes(String(actionType || 'auto').toLowerCase())
+      ? String(actionType || 'auto').toLowerCase()
+      : 'auto';
+    const payloadJson = actionPayload && typeof actionPayload === 'object' ? JSON.stringify(actionPayload).slice(0, 20_000) : null;
+    this.db.prepare(`INSERT INTO scheduled_tasks(id,owner_actor_id,conversation_id,goal,cron_expression,timezone,next_run_at,action_type,action_payload,status,created_at,updated_at)
+      VALUES(?,?,?,?,?,?,?,?,?,'active',?,?)`).run(id, ownerActorId, conversationId, goal, cronExpression, timezone, nextRunAt, safeType, payloadJson, now, now);
+    this.audit({ action: 'agent.schedule.create', correlationId: id, details: { ownerActorId, conversationId, goalLength: goal.length, recurring: Boolean(cronExpression), actionType: safeType } });
     return this.getScheduledTask(id, ownerActorId);
   }
 
+  #formatScheduledTask(row) {
+    if (!row) return null;
+    let parsedPayload = null;
+    if (row.actionPayload) {
+      try { parsedPayload = JSON.parse(row.actionPayload); } catch { parsedPayload = null; }
+    }
+    return {
+      ...row,
+      actionType: row.actionType || 'auto',
+      actionPayload: parsedPayload
+    };
+  }
+
   getScheduledTask(id, ownerActorId) {
-    const row = this.db.prepare(`SELECT id,owner_actor_id AS ownerActorId,conversation_id AS conversationId,goal,cron_expression AS cronExpression,timezone,next_run_at AS nextRunAt,status,last_run_at AS lastRunAt,last_task_id AS lastTaskId,last_error AS lastError,created_at AS createdAt,updated_at AS updatedAt FROM scheduled_tasks WHERE id=? AND owner_actor_id=?`).get(id, ownerActorId);
-    return row || null;
+    const row = this.db.prepare(`SELECT id,owner_actor_id AS ownerActorId,conversation_id AS conversationId,goal,cron_expression AS cronExpression,timezone,next_run_at AS nextRunAt,action_type AS actionType,action_payload AS actionPayload,status,last_run_at AS lastRunAt,last_task_id AS lastTaskId,last_error AS lastError,created_at AS createdAt,updated_at AS updatedAt FROM scheduled_tasks WHERE id=? AND owner_actor_id=?`).get(id, ownerActorId);
+    return this.#formatScheduledTask(row);
   }
 
   listScheduledTasks(ownerActorId, limit = 50) {
-    return this.db.prepare(`SELECT id,owner_actor_id AS ownerActorId,conversation_id AS conversationId,goal,cron_expression AS cronExpression,timezone,next_run_at AS nextRunAt,status,last_run_at AS lastRunAt,last_task_id AS lastTaskId,last_error AS lastError,created_at AS createdAt,updated_at AS updatedAt FROM scheduled_tasks WHERE owner_actor_id=? ORDER BY next_run_at LIMIT ?`).all(ownerActorId, Math.max(1, Math.min(100, limit)));
+    return this.db.prepare(`SELECT id,owner_actor_id AS ownerActorId,conversation_id AS conversationId,goal,cron_expression AS cronExpression,timezone,next_run_at AS nextRunAt,action_type AS actionType,action_payload AS actionPayload,status,last_run_at AS lastRunAt,last_task_id AS lastTaskId,last_error AS lastError,created_at AS createdAt,updated_at AS updatedAt FROM scheduled_tasks WHERE owner_actor_id=? ORDER BY next_run_at LIMIT ?`).all(ownerActorId, Math.max(1, Math.min(100, limit))).map(r => this.#formatScheduledTask(r));
   }
 
   updateScheduledTask(id, ownerActorId, patch = {}) {
@@ -644,9 +668,9 @@ export class Store {
   }
 
   claimDueScheduledTasks(now = new Date().toISOString(), limit = 10) {
-    const due = this.db.prepare(`SELECT id,owner_actor_id AS ownerActorId,conversation_id AS conversationId,goal,cron_expression AS cronExpression,timezone,next_run_at AS nextRunAt FROM scheduled_tasks WHERE status='active' AND next_run_at<=? ORDER BY next_run_at LIMIT ?`).all(now, Math.max(1, Math.min(50, limit)));
+    const due = this.db.prepare(`SELECT id,owner_actor_id AS ownerActorId,conversation_id AS conversationId,goal,cron_expression AS cronExpression,timezone,next_run_at AS nextRunAt,action_type AS actionType,action_payload AS actionPayload FROM scheduled_tasks WHERE status='active' AND next_run_at<=? ORDER BY next_run_at LIMIT ?`).all(now, Math.max(1, Math.min(50, limit)));
     const claim = this.db.prepare(`UPDATE scheduled_tasks SET status='running',updated_at=? WHERE id=? AND status='active' AND next_run_at<=?`);
-    return due.filter(row => claim.run(now, row.id, now).changes === 1);
+    return due.filter(row => claim.run(now, row.id, now).changes === 1).map(r => this.#formatScheduledTask(r));
   }
 
   listRunningScheduledTasks() {
@@ -1607,11 +1631,39 @@ export class Store {
       .all(Math.max(1, Math.min(50, limit))).map(row => ({ ref: row.id.slice(0, 8), goal: String(row.goal).slice(0, 200), errorCode: row.errorCode, at: row.updatedAt, failure: this.getTaskFailure(row.id) }));
   }
 
-  taskDiagnosis(refOrId, traceLimit = 40) {
+  taskDiagnosis(refOrId, traceLimit = 80) {
     const id = this.findTask(refOrId); if (!id) return null;
     const task = this.getTask(id);
-    const traces = this.listTaskTraces(id).slice(-traceLimit).map(trace => ({ event: trace.event, at: trace.createdAt, details: JSON.stringify(trace.details).slice(0, 500) }));
-    return { ref: id.slice(0, 8), goal: task.goal, status: task.status, errorCode: task.errorCode, failure: this.getTaskFailure(id), result: task.result ? String(task.result).slice(0, 500) : null, traces };
+    const allTraces = this.listTaskTraces(id);
+    const traces = allTraces.slice(-traceLimit).map(trace => ({ event: trace.event, at: trace.createdAt, details: JSON.stringify(trace.details).slice(0, 700) }));
+    const subtasks = this.db.prepare('SELECT id,title,status,error_code AS errorCode,progress_pct AS progressPct FROM tasks WHERE parent_task_id=? ORDER BY created_at ASC LIMIT 30')
+      .all(id).map(row => ({ id: row.id, ref: row.id.slice(0, 8), title: row.title, status: row.status, errorCode: row.errorCode, progressPct: row.progressPct }));
+    const inboundRecord = this.db.prepare('SELECT conversation_id AS conversationId,message_id AS messageId,status,attempts,last_error AS lastError,updated_at AS updatedAt FROM inbound_messages WHERE task_id=? ORDER BY updated_at DESC LIMIT 1').get(id) || null;
+    const messages = this.listTaskMessages(id).slice(-20).map(m => ({ role: m.role, content: String(m.content || '').slice(0, 400), createdAt: m.createdAt }));
+    const reviewTraces = allTraces.filter(t => t.event.startsWith('task.review_') || t.event.startsWith('guardrail.') || t.event === 'tool.rethink_blocked').slice(-12);
+    return {
+      id,
+      ref: id.slice(0, 8),
+      title: task.title,
+      goal: task.goal,
+      conversationId: task.conversationId,
+      actorId: task.actorId,
+      actorRole: task.actorRole,
+      parentTaskId: task.parentTaskId || null,
+      status: task.status,
+      progressPct: task.progressPct ?? 0,
+      errorCode: task.errorCode,
+      failure: this.getTaskFailure(id),
+      checkpoint: task.checkpoint || null,
+      result: task.result ? String(task.result).slice(0, 500) : null,
+      createdAt: task.createdAt,
+      updatedAt: task.updatedAt,
+      subtasks,
+      inboundRecord,
+      messages,
+      reviewTraces,
+      traces
+    };
   }
 
   // Tasks left queued/running by a crash cannot resume safely in-place. Paused/cancelled tasks remain preserved!
@@ -1648,6 +1700,68 @@ export class Store {
       throw error;
     }
     return stuck.length;
+  }
+
+  recoverInboundQueue() {
+    if (!this.db) return { recovered: 0 };
+    const now = new Date().toISOString();
+    const res1 = this.db.prepare(`
+      UPDATE inbound_messages
+      SET status='retryable',
+          last_error=COALESCE(last_error, 'Released stale processing lock whose task is no longer running.'),
+          updated_at=?
+      WHERE status IN ('processing','task_created')
+        AND (task_id IS NULL OR task_id NOT IN (SELECT id FROM tasks WHERE status IN ('queued','running')))
+    `).run(now);
+    const res2 = this.db.prepare(`
+      UPDATE whatsapp_events
+      SET handled=0
+      WHERE id IN (
+        SELECT message_id FROM inbound_messages WHERE status='retryable' AND updated_at=?
+      )
+    `).run(now);
+    return { recovered: res1.changes || 0, eventsRequeued: res2.changes || 0 };
+  }
+
+  systemStats() {
+    if (!this.db) return null;
+    const countBy = (sql) => {
+      const out = {};
+      for (const row of this.db.prepare(sql).all()) out[row.k || 'unknown'] = row.c;
+      return out;
+    };
+    const scalar = (sql, fallback = 0) => this.db.prepare(sql).get()?.c ?? fallback;
+    const journalMode = this.db.prepare('PRAGMA journal_mode').get()?.journal_mode || null;
+    const pageCount = this.db.prepare('PRAGMA page_count').get()?.page_count || 0;
+    const pageSize = this.db.prepare('PRAGMA page_size').get()?.page_size || 0;
+    const wedgedInbound = scalar(`
+      SELECT COUNT(*) AS c FROM inbound_messages
+      WHERE status IN ('processing','task_created')
+        AND (task_id IS NULL OR task_id NOT IN (SELECT id FROM tasks WHERE status IN ('queued','running')))
+    `);
+    const scheduled = this.db.prepare(`SELECT status, COUNT(*) AS c FROM scheduled_tasks GROUP BY status`).all();
+    const failingSchedules = this.db.prepare(`SELECT id,goal,last_error AS lastError,next_run_at AS nextRunAt,status FROM scheduled_tasks WHERE last_error IS NOT NULL AND last_error != '' ORDER BY updated_at DESC LIMIT 10`).all();
+    const triggersTotal = scalar('SELECT COUNT(*) AS c FROM whatsapp_triggers');
+    const triggersEnabled = scalar('SELECT COUNT(*) AS c FROM whatsapp_triggers WHERE enabled=1');
+    const triggersGlobal = scalar("SELECT COUNT(*) AS c FROM whatsapp_triggers WHERE conversation_id='*'");
+    return {
+      journalMode,
+      estimatedBytes: pageCount * pageSize,
+      tasks: countBy('SELECT status AS k, COUNT(*) AS c FROM tasks GROUP BY status'),
+      inboundMessages: countBy('SELECT status AS k, COUNT(*) AS c FROM inbound_messages GROUP BY status'),
+      wedgedInbound,
+      whatsappEvents: scalar('SELECT COUNT(*) AS c FROM whatsapp_events'),
+      unhandledEvents: scalar('SELECT COUNT(*) AS c FROM whatsapp_events WHERE handled=0'),
+      triggers: { total: triggersTotal, enabled: triggersEnabled, global: triggersGlobal },
+      schedules: {
+        byStatus: Object.fromEntries(scheduled.map(r => [r.status, r.c])),
+        failing: failingSchedules.map(s => ({ id: s.id, goal: String(s.goal || '').slice(0, 120), lastError: s.lastError, nextRunAt: s.nextRunAt, status: s.status }))
+      },
+      inboundMedia: scalar('SELECT COUNT(*) AS c FROM inbound_media'),
+      adaptiveLessons: scalar('SELECT COUNT(*) AS c FROM agent_lessons'),
+      diagnostics: scalar('SELECT COUNT(*) AS c FROM diagnostics'),
+      auditEvents: scalar('SELECT COUNT(*) AS c FROM audit_events')
+    };
   }
 
   integrityCheck() {
@@ -2091,16 +2205,16 @@ export class Store {
     }));
   }
 
-  createWhatsAppTrigger({ ownerActorId, conversationId = '*', scope = null, name, description = '', eventType = '*', conditions = [], actions = [], enabled = true } = {}) {
+  createWhatsAppTrigger({ ownerActorId, conversationId = '*', scope = null, name, description = '', eventType = '*', conditions = [], actions = [], enabled = true, bypassAgent = false } = {}) {
     const resolvedConvId = scope === 'global' ? '*' : (conversationId || '*');
     if (!this.db || !ownerActorId || !resolvedConvId || !name) throw new Error('ownerActorId, conversationId, and name are required');
     const id = crypto.randomUUID();
     const now = new Date().toISOString();
     this.db.prepare(`INSERT INTO whatsapp_triggers
-      (id, owner_actor_id, conversation_id, name, description, event_type, conditions_json, actions_json, enabled, created_at, updated_at)
-      VALUES(?,?,?,?,?,?,?,?,?,?,?)`).run(id, String(ownerActorId), String(resolvedConvId), String(name).trim().slice(0, 100),
+      (id, owner_actor_id, conversation_id, name, description, event_type, conditions_json, actions_json, enabled, bypass_agent, created_at, updated_at)
+      VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`).run(id, String(ownerActorId), String(resolvedConvId), String(name).trim().slice(0, 100),
       String(description || '').slice(0, 500), String(eventType || '*').slice(0, 100), JSON.stringify(conditions || []).slice(0, 20_000),
-      JSON.stringify(actions || []).slice(0, 20_000), enabled ? 1 : 0, now, now);
+      JSON.stringify(actions || []).slice(0, 20_000), enabled ? 1 : 0, bypassAgent ? 1 : 0, now, now);
     return this.getWhatsAppTrigger(id);
   }
 
@@ -2150,9 +2264,9 @@ export class Store {
     const nextConvId = patch.scope === 'global'
       ? '*'
       : (patch.conversationId ? String(patch.conversationId) : current.conversationId);
-    this.db.prepare(`UPDATE whatsapp_triggers SET conversation_id=?, name=?, description=?, event_type=?, conditions_json=?, actions_json=?, enabled=?, updated_at=? WHERE id=?`)
+    this.db.prepare(`UPDATE whatsapp_triggers SET conversation_id=?, name=?, description=?, event_type=?, conditions_json=?, actions_json=?, enabled=?, bypass_agent=?, updated_at=? WHERE id=?`)
       .run(nextConvId, String(next.name).slice(0, 100), String(next.description || '').slice(0, 500), String(next.eventType || '*').slice(0, 100),
-        JSON.stringify(next.conditions || []).slice(0, 20_000), JSON.stringify(next.actions || []).slice(0, 20_000), next.enabled ? 1 : 0, new Date().toISOString(), String(id));
+        JSON.stringify(next.conditions || []).slice(0, 20_000), JSON.stringify(next.actions || []).slice(0, 20_000), next.enabled ? 1 : 0, next.bypassAgent ? 1 : 0, new Date().toISOString(), String(id));
     return this.getWhatsAppTrigger(id);
   }
 
@@ -2168,7 +2282,7 @@ export class Store {
     const parse = (value, fallback) => { try { return JSON.parse(value || ''); } catch { return fallback; } };
     return { id: row.id, ownerActorId: row.owner_actor_id, scope: row.conversation_id === '*' ? 'global' : 'chat', conversationId: row.conversation_id, name: row.name,
       description: row.description || '', eventType: row.event_type || '*', conditions: parse(row.conditions_json, []), actions: parse(row.actions_json, []),
-      enabled: Boolean(row.enabled), createdAt: row.created_at, updatedAt: row.updated_at };
+      enabled: Boolean(row.enabled), bypassAgent: Boolean(row.bypass_agent), createdAt: row.created_at, updatedAt: row.updated_at };
   }
 
   close() {

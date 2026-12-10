@@ -807,6 +807,65 @@ export class BaileysAdapter {
   state() { return { state: this.status, adapter: this.kind, liveIntegration: true, registered: Boolean(this.authState?.creds?.registered), lastErrorCode: this.lastErrorCode }; }
   emitState() { this.onState?.(this.state()); }
 
+  selfIdentity() {
+    const rawJid = this.sock?.user?.id || this.authState?.creds?.me?.id || '';
+    const rawLid = this.sock?.user?.lid || this.authState?.creds?.me?.lid || '';
+    const botJid = rawJid ? identityJid(rawJid) : null;
+    const botNumber = botJid ? (jidUser(botJid) || null) : null;
+    const botLid = rawLid ? identityJid(rawLid) : null;
+    const rawName = this.sock?.user?.name || this.authState?.creds?.me?.name || null;
+    const botName = typeof rawName === 'string' && rawName.trim() ? rawName.trim() : null;
+    return { botJid, botNumber, botLid, botName };
+  }
+
+  diagnosticSnapshot() {
+    const antiBan = this.antiBan && typeof this.antiBan.snapshot === 'function'
+      ? this.antiBan.snapshot()
+      : undefined;
+    const identity = this.selfIdentity();
+    return {
+      ...this.state(),
+      ...identity,
+      stopped: Boolean(this.stopped),
+      connecting: Boolean(this.connecting),
+      pendingPairing: Boolean(this.pendingPairing),
+      socketReady: Boolean(this.sock),
+      hasSendMessage: typeof this.sock?.sendMessage === 'function',
+      hasBotIdentity: Boolean(identity.botJid),
+      reconnectAttempt: Number(this.reconnectAttempt || 0),
+      pairingRetries: Number(this.pairingRetries || 0),
+      pendingCredSaves: this.pendingCredSaves?.size || 0,
+      browserProfile: this.browserProfile || null,
+      waVersion: Array.isArray(this.waVersion) ? this.waVersion : null,
+      preferIPv4: Boolean(this.preferIPv4),
+      caches: {
+        lidToPhone: this.lidToPhone?.size || 0,
+        phoneToLid: this.phoneToLid?.size || 0,
+        jidNames: this.jidNames?.size || 0,
+        groupParticipants: this.groupParticipants?.size || 0,
+        groupMetadataCache: this.groupMetadataCache?.size || 0,
+        recentMessages: this.recentMessages?.size || 0,
+        sentMessageIds: this.sentMessageIds?.size || 0,
+        readMessageIds: this.readMessageIds?.size || 0,
+        recentEventKeys: this.recentEventKeys?.size || 0,
+        presences: this.presences?.size || 0
+      },
+      ...(antiBan ? { antiBan } : {})
+    };
+  }
+
+  clearTransientCaches() {
+    const cleared = {
+      groupMetadataCache: this.groupMetadataCache?.size || 0,
+      recentEventKeys: this.recentEventKeys?.size || 0,
+      presences: this.presences?.size || 0
+    };
+    this.groupMetadataCache?.clear?.();
+    this.recentEventKeys?.clear?.();
+    this.presences?.clear?.();
+    return cleared;
+  }
+
   recordContactName(jid, name) {
     if (typeof jid !== 'string' || !jid.includes('@') || typeof name !== 'string') return;
     const clean = name.replace(/[\r\n]+/g, ' ').trim().slice(0, 80);

@@ -117,14 +117,45 @@ export function formatPrettyLog({ level = 'info', tag = 'INFO', title = '', fiel
   return `${lines.join('\n')}\n`;
 }
 
-export function createLogger({ level, stream = process.stdout, colors } = {}) {
+export function createLogger({ level, stream = process.stdout, colors, maxHistory = 400 } = {}) {
   const resolvedLevel = resolveLogLevel(level);
   const minRank = LEVELS[resolvedLevel] ?? LEVELS.info;
   const useColor = shouldUseColor(colors, stream);
+  const historyLimit = Number.isInteger(maxHistory) && maxHistory > 0 ? Math.min(2000, maxHistory) : 400;
+  const history = [];
+  const levelCounts = { debug: 0, info: 0, warn: 0, error: 0 };
+  const tagCounts = Object.create(null);
+
+  const sanitizeFields = fields => {
+    if (!fields || typeof fields !== 'object') return null;
+    const out = {};
+    for (const [key, value] of Object.entries(fields)) {
+      if (value === undefined || value === null || value === '') continue;
+      out[redact(String(key))] = cleanScalar(value, 220);
+    }
+    return Object.keys(out).length ? out : null;
+  };
 
   const emit = (lvl, tag, title, fields = null, body = '') => {
-    if ((LEVELS[lvl] ?? LEVELS.info) < minRank) return false;
-    const formatted = formatPrettyLog({ level: lvl, tag, title, fields, body, color: useColor });
+    const rank = LEVELS[lvl] ?? LEVELS.info;
+    const timestamp = new Date();
+    if (resolvedLevel !== 'silent') {
+      const safeFields = sanitizeFields(fields);
+      history.push({
+        at: timestamp.toISOString(),
+        level: lvl,
+        tag: String(tag || 'INFO'),
+        title: cleanScalar(title, 220),
+        ...(safeFields ? { fields: safeFields } : {}),
+        ...(body && String(body).trim() ? { body: cleanScalar(body, 260) } : {})
+      });
+      if (history.length > historyLimit) history.shift();
+      if (Object.hasOwn(levelCounts, lvl)) levelCounts[lvl] += 1;
+      const safeTag = String(tag || 'INFO');
+      tagCounts[safeTag] = (tagCounts[safeTag] || 0) + 1;
+    }
+    if (rank < minRank) return false;
+    const formatted = formatPrettyLog({ level: lvl, tag, title, fields, body, color: useColor, timestamp });
     try {
       stream?.write?.(formatted);
     } catch {}
@@ -134,6 +165,35 @@ export function createLogger({ level, stream = process.stdout, colors } = {}) {
   const logger = {
     level: resolvedLevel,
     isEnabled: lvl => (LEVELS[lvl] ?? LEVELS.info) >= minRank,
+    recent: ({ level: filterLevel = null, tag: filterTag = null, query = null, limit = 30 } = {}) => {
+      const minFilterRank = filterLevel && Object.hasOwn(LEVELS, String(filterLevel).toLowerCase())
+        ? LEVELS[String(filterLevel).toLowerCase()]
+        : 0;
+      const normalizedTag = filterTag ? String(filterTag).trim().toUpperCase() : null;
+      const q = query ? String(query).trim().toLowerCase() : null;
+      const cap = Math.max(1, Math.min(200, Number.isInteger(limit) ? limit : 30));
+      const matched = [];
+      for (let i = history.length - 1; i >= 0 && matched.length < cap; i -= 1) {
+        const entry = history[i];
+        if ((LEVELS[entry.level] ?? 0) < minFilterRank) continue;
+        if (normalizedTag && entry.tag !== normalizedTag) continue;
+        if (q) {
+          const hay = `${entry.tag} ${entry.title} ${entry.body || ''} ${entry.fields ? JSON.stringify(entry.fields) : ''}`.toLowerCase();
+          if (!hay.includes(q)) continue;
+        }
+        matched.push(entry);
+      }
+      return matched;
+    },
+    stats: () => ({
+      level: resolvedLevel,
+      buffered: history.length,
+      capacity: historyLimit,
+      levelCounts: { ...levelCounts },
+      tagCounts: { ...tagCounts },
+      oldestAt: history[0]?.at || null,
+      newestAt: history.at(-1)?.at || null
+    }),
     debug: (tag, title, fields, body) => emit('debug', tag, title, fields, body),
     info: (tag, title, fields, body) => emit('info', tag, title, fields, body),
     warn: (tag, title, fields, body) => emit('warn', tag, title, fields, body),
@@ -151,7 +211,7 @@ export function createLogger({ level, stream = process.stdout, colors } = {}) {
     // Pino-compatible child adapter for Baileys/plogme so library logs are pretty, redacted, and noise-filtered.
     asBaileysLogger() {
       const makeLevelFn = (lvl) => (...args) => {
-        if ((LEVELS[lvl] ?? LEVELS.info) < minRank) return;
+        if ((LEVELS[lvl] ?? LEVELS.info) < minRank && lvl !== 'error' && lvl !== 'warn') return;
         let obj = null;
         let msg = '';
         for (const arg of args) {
