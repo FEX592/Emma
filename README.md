@@ -2,22 +2,22 @@
 
 EMMA is a local-first WhatsApp agent with a private local control dashboard. The Node.js runtime uses persistent task, memory, and episode storage; preloads `skills/` and `sockets/` references; and connects to WhatsApp through the live `plogme` gateway. Every eligible new inbound text notification is screened by the configured model only after persisted DM/group access and mute rules pass. The model decides whether a useful reply or action is warranted; owner-defined access and group-reading rules are enforced before screening. Non-owner tools follow the owner-configured `chat` or `full` setting. The dashboard does not submit or approve tasks.
 
-EMMA is designed around a larger hybrid architecture:
+EMMA runs as a unified Node.js architecture:
 
 ```text
 WhatsApp / local dashboard
           |
           v
-  Node.js gateway  --->  authenticated local IPC  --->  Rust core
-          |                                             |
-   live socket ownership                    agent, identity, tasks, memory
+   Node.js server  --->  standalone triggers & scheduler  --->  SQLite state
+          |                                                          |
+   live gateway socket                              agent runtime, identity, memory
           |
-   dynamic gateway operations
+   hardware-adaptive parallel pools (JS/Python workers)
           |
    dedicated Linux/proot environment
 ```
 
-The Rust core, authenticated IPC, independent supervisor, isolated generated-code workers, and voice remain future work. Persistent semantic memories and completed-task episodes are implemented in SQLite. The live WhatsApp transport is owned by the Node gateway; live account operation still requires pairing and has not been validated by mocked tests.
+Persistent semantic memories and completed-task episodes are implemented in SQLite. The live WhatsApp transport is owned by the Node gateway; live account operation still requires pairing and has not been validated by mocked tests.
 
 ## Current capabilities
 
@@ -359,8 +359,6 @@ emma/
 ├── public/                 dashboard client
 ├── tests/                  automated tests
 ├── scripts/                install and health helpers
-├── ARCHITECTURE.md         ownership and process boundaries
-├── plan.md                 implementation plan
 └── TODO.md                 delivery checklist
 ```
 
@@ -399,23 +397,22 @@ When adding an integration or capability:
 4. Expose gateway methods through a discoverable operation interface; keep the raw socket owned by the gateway.
 5. Validate model proposal shapes and test success/failure behavior.
 6. Avoid claiming the application is a security boundary; document actual environment limits.
-7. Update `README.md`, `ARCHITECTURE.md`, `plan.md`, and `TODO.md` when behavior changes.
+7. Update `README.md` and `TODO.md` when behavior changes.
 8. Never commit credentials, auth state, private runtime files, or unreviewed dependencies.
 
 ## Roadmap
 
 The remaining major milestones are:
 
-1. Add Rust core process ownership for agent orchestration and durable task state.
-2. Add trusted identity aliases for phone-number JIDs and LIDs.
-3. Add native Google and NVIDIA provider adapters.
-4. Add selective conversation history and memory scopes.
-5. Add isolated workers with host-appropriate resource and network restrictions.
-6. Add independent supervision, restart recovery, diagnostics, and controlled repair.
-7. Add voice and persona as capabilities and presentation layers.
+1. Add trusted identity aliases for phone-number JIDs and LIDs.
+2. Add native Google and NVIDIA provider adapters.
+3. Add selective conversation history and memory scopes.
+4. Add isolated workers with host-appropriate resource and network restrictions.
+5. Add independent supervision, restart recovery, diagnostics, and controlled repair.
+6. Add voice and persona as capabilities and presentation layers.
 
 Each milestone must be tested and documented before it is described as complete.
 
 ## Project status
 
-EMMA is a functioning local autonomous-agent foundation with a required live WhatsApp transport, persistent memory, and episode retrieval. Rust/IPC, trusted identity enrollment, OS-level worker isolation, supervision, and voice remain incomplete. Gateway tests use mocks and do not verify live WhatsApp account behavior.
+EMMA is a functioning local autonomous-agent foundation with a required live WhatsApp transport, persistent memory, and episode retrieval. Trusted identity enrollment, OS-level worker isolation, supervision, and voice remain incomplete. Gateway tests use mocks and do not verify live WhatsApp account behavior.

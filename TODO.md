@@ -8,4 +8,4 @@
 - [x] **Reliability and loop prevention:** Persist inbound/outbound message state, atomically claim inbound IDs, deduplicate acknowledgements/progress/final/failure deliveries, retry only retryable outbound failures, bound shell execution, validate generic socket targets, and prevent untrusted screening notes from becoming pinned authority. The full suite passes after these changes.
 - [x] **Verification:** Add focused tests for unrestricted runtime behavior, memory persistence and episode retrieval, dynamic reference loading, strict gateway operations, and mocked gateway operations. Full suite passes locally; live account pairing remains separate validation.
 - [ ] **Live WhatsApp validation:** Pair a real target device/account and verify runtime behavior; mocks alone cannot establish live functionality.
-- [ ] **Future architecture:** Rust core, authenticated IPC, independent supervisor, isolated workers, broader identity continuity, and voice remain unimplemented.
+- [ ] **Future architecture:** Independent supervisor, isolated workers, broader identity continuity, and voice remain unimplemented.
