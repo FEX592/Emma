@@ -71,8 +71,31 @@ export class ScheduledTaskService {
     this.deterministicToolCheck = deterministicToolCheck;
     this.hardware = hardware || getDefaultHardwareCoordinator();
     this.timer = null;
+    this.started = false;
+    this.unsubscribeStore = null;
     this.running = false;
     this.closed = false;
+  }
+
+  rescheduleTimer() {
+    if (this.timer) {
+      clearTimeout(this.timer);
+      this.timer = null;
+    }
+    if (!this.started || this.closed) return;
+    let waitMs = this.pollMs;
+    const nextIso = this.store.getNextScheduledRunAt?.();
+    if (nextIso) {
+      const nextMs = Date.parse(nextIso);
+      if (Number.isFinite(nextMs)) {
+        waitMs = Math.max(0, Math.min(this.pollMs, nextMs - Date.now()));
+      }
+    }
+    this.timer = setTimeout(() => {
+      this.timer = null;
+      this.tick().catch(error => this.logger?.error?.('SCHEDULER', 'Scheduled-task polling failed.', { error: error?.message }));
+    }, waitMs);
+    this.timer.unref?.();
   }
 
   create({ ownerActorId, conversationId, goal, runAt = null, cronExpression = null, timezone = 'UTC', actionType = 'auto', actionPayload = null }) {
@@ -91,7 +114,7 @@ export class ScheduledTaskService {
       actionPayload,
       workspace: this.workspace || this.agent?.workspace || null
     });
-    return this.store.createScheduledTask({
+    const created = this.store.createScheduledTask({
       ownerActorId,
       conversationId,
       goal: cleanGoal,
@@ -101,6 +124,8 @@ export class ScheduledTaskService {
       actionType: inferred.actionType,
       actionPayload: inferred.actionPayload
     });
+    this.rescheduleTimer();
+    return created;
   }
 
   list(ownerActorId) {
@@ -112,23 +137,32 @@ export class ScheduledTaskService {
     if (!id) throw new TypeError('Provide the schedule ID to manage.');
     const current = this.store.getScheduledTask(id, ownerActorId);
     if (!current) throw Object.assign(new Error('That schedule was not found for this owner.'), { code: 'SCHEDULE_NOT_FOUND' });
-    if (action === 'cancel') return this.store.updateScheduledTask(id, ownerActorId, { status: 'cancelled' });
+    if (action === 'cancel') {
+      const updated = this.store.updateScheduledTask(id, ownerActorId, { status: 'cancelled' });
+      this.rescheduleTimer();
+      return updated;
+    }
     if (action === 'pause') {
       if (current.status === 'running') throw new TypeError('A schedule cannot be paused while its task is already running.');
-      return this.store.updateScheduledTask(id, ownerActorId, { status: 'paused' });
+      const updated = this.store.updateScheduledTask(id, ownerActorId, { status: 'paused' });
+      this.rescheduleTimer();
+      return updated;
     }
     if (action === 'resume') {
       if (current.status !== 'paused') throw new TypeError('Only paused schedules can be resumed.');
       const nextRunAt = current.cronExpression
         ? nextCronRun(current.cronExpression, current.timezone)
         : (Date.parse(current.nextRunAt) > Date.now() ? current.nextRunAt : new Date().toISOString());
-      return this.store.updateScheduledTask(id, ownerActorId, { status: 'active', nextRunAt, lastError: null });
+      const updated = this.store.updateScheduledTask(id, ownerActorId, { status: 'active', nextRunAt, lastError: null });
+      this.rescheduleTimer();
+      return updated;
     }
     throw new TypeError('Use list, create, cancel, pause, or resume.');
   }
 
   async start() {
-    if (this.timer || this.closed) return;
+    if (this.started || this.closed) return;
+    this.started = true;
     const interrupted = this.store.listRunningScheduledTasks();
     for (const item of interrupted) {
       if (item.cronExpression) {
@@ -142,8 +176,11 @@ export class ScheduledTaskService {
       }
     }
     if (interrupted.length) this.logger?.warn?.('SCHEDULER', 'Recovered interrupted schedules; missed occurrences were not replayed.', { count: interrupted.length });
-    this.timer = setInterval(() => { this.tick().catch(error => this.logger?.error?.('SCHEDULER', 'Scheduled-task polling failed.', { error: error?.message })); }, this.pollMs);
-    this.timer.unref?.();
+    this.unsubscribeStore = this.store.onChange?.(topic => {
+      if (topic === 'schedule' && this.started && !this.closed && !this.running) {
+        this.rescheduleTimer();
+      }
+    }) || null;
     await this.tick();
   }
 
@@ -159,6 +196,9 @@ export class ScheduledTaskService {
       }
     } finally {
       this.running = false;
+      if (this.started && !this.closed) {
+        this.rescheduleTimer();
+      }
     }
   }
 
@@ -276,8 +316,11 @@ export class ScheduledTaskService {
 
   async close() {
     this.closed = true;
-    if (this.timer) clearInterval(this.timer);
+    this.started = false;
+    if (this.timer) clearTimeout(this.timer);
     this.timer = null;
+    this.unsubscribeStore?.();
+    this.unsubscribeStore = null;
     if (this.running) {
       const endAt = Date.now() + 1500;
       while (this.running && Date.now() < endAt) await new Promise(resolve => setTimeout(resolve, 20));

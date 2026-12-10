@@ -1458,6 +1458,42 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
   if (pendingWhatsAppRestartNotice && selectedAdapter.state?.().state === 'paired') {
     maybeSendRestartCompletionNotice().catch(() => {});
   }
+  const sseClients = new Set();
+  const ssePending = new Map();
+  const writeSseFrame = (event, data = {}) => {
+    if (sseClients.size === 0 || shuttingDown) return;
+    const frame = `event: ${event}\ndata: ${JSON.stringify({ ...data, at: Date.now() })}\n\n`;
+    for (const client of [...sseClients]) {
+      try {
+        client.res.write(frame);
+      } catch {
+        clearInterval(client.heartbeat);
+        sseClients.delete(client);
+      }
+    }
+  };
+  const broadcastSse = (event, data = {}) => {
+    if (sseClients.size === 0 || shuttingDown) return;
+    if (ssePending.has(event)) return;
+    const timer = setTimeout(() => {
+      const payload = ssePending.get(event)?.data || data;
+      ssePending.delete(event);
+      writeSseFrame(event, payload);
+    }, 60);
+    timer.unref?.();
+    ssePending.set(event, { timer, data });
+  };
+  const unsubscribeStoreSse = store.onChange?.((topic, payload) => {
+    if (topic === 'pairing') {
+      broadcastSse('pairing', payload || {});
+    } else if (topic === 'settings') {
+      broadcastSse('status', payload || {});
+      broadcastSse('sessions', payload || {});
+    } else if (topic === 'task' || topic === 'schedule' || topic === 'message') {
+      broadcastSse('activity', { topic, ...(payload || {}) });
+    }
+  }) || null;
+
   const server = httpCreateServer(async (req, res) => {
     const correlationId = randomUUID();
     try {
@@ -1474,10 +1510,38 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
         if (!constantTimeEqual(cookie, localSession)) return send(res, 403, { error: { code: 'LOCAL_SESSION_REQUIRED', summary: 'Open the dashboard first.' } });
       }
       if (req.method === 'GET' && url.pathname === '/api/health') return send(res, 200, { ok: true, service: 'emma-control-plane', version: '0.1.0', storage: 'sqlite', pairingAdapter: pairing.adapter.kind, liveIntegration: Boolean(pairing.adapter.liveIntegration), host, port, remoteBindWarning: remote });
+      if (isApi && req.method === 'GET' && url.pathname === '/api/events') {
+        if (shuttingDown) return send(res, 503, { error: { code: 'SERVER_CLOSING', summary: 'Server is shutting down.' } });
+        res.writeHead(200, {
+          'content-type': 'text/event-stream; charset=utf-8',
+          'cache-control': 'no-cache, no-transform',
+          connection: 'keep-alive',
+          'x-accel-buffering': 'no',
+          'x-content-type-options': 'nosniff',
+          'referrer-policy': 'no-referrer'
+        });
+        res.write(`event: ready\ndata: ${JSON.stringify({ ok: true, at: Date.now() })}\n\n`);
+        const heartbeat = setInterval(() => {
+          try { res.write(': ping\n\n'); } catch {
+            clearInterval(heartbeat);
+            sseClients.delete(client);
+          }
+        }, 25_000);
+        heartbeat.unref?.();
+        const client = { res, heartbeat };
+        sseClients.add(client);
+        const cleanupClient = () => {
+          clearInterval(heartbeat);
+          sseClients.delete(client);
+        };
+        req.once('close', cleanupClient);
+        res.once('close', cleanupClient);
+        return;
+      }
       if (isApi && req.method === 'GET' && url.pathname === '/api/status') {
         const ownerNumberCount = (store.getSetting('whatsapp.allowedNumbers') || []).length;
         const hwSnapshot = hardware.snapshotSync();
-        return send(res, 200, { service: 'healthy', pairing: pairing.state(), settingsUpdatedAt: store.getSetting('runtimeUpdatedAt') || null, ownerNumberCount, allowedNumberCount: ownerNumberCount, hardware: { cpu: hwSnapshot.cpu, gpu: hwSnapshot.gpu, memory: hwSnapshot.memory, disk: hwSnapshot.disk, parallel: hwSnapshot.profile }, capabilities: [{ id: 'whatsapp.pair', availability: 'live', effects: ['whatsapp-account-link', 'whatsapp-messaging'] }, { id: 'whatsapp.agent', availability: 'owner-controlled', effects: ['autonomous-replies-under-owner-control'] }, { id: 'provider.configure', availability: 'settings-only' }], warnings: ['With zero owner numbers configured, WhatsApp access is locked. Once an owner is set, EMMA manages conversations under owner control.', 'WhatsApp auth state stays on this machine and is never returned by the API.', remote ? 'Remote bind is enabled; do not expose this server publicly.' : null].filter(Boolean) });
+        return send(res, 200, { service: 'healthy', pairing: pairing.state(), settingsUpdatedAt: store.getSetting('runtimeUpdatedAt') || null, ownerNumberCount, allowedNumberCount: ownerNumberCount, hardware: { cpu: hwSnapshot.cpu, gpu: hwSnapshot.gpu, memory: hwSnapshot.memory, disk: hwSnapshot.disk, parallel: hwSnapshot.profile, workerPools: hardware.workerPoolStats?.() || null }, capabilities: [{ id: 'whatsapp.pair', availability: 'live', effects: ['whatsapp-account-link', 'whatsapp-messaging'] }, { id: 'whatsapp.agent', availability: 'owner-controlled', effects: ['autonomous-replies-under-owner-control'] }, { id: 'provider.configure', availability: 'settings-only' }], warnings: ['With zero owner numbers configured, WhatsApp access is locked. Once an owner is set, EMMA manages conversations under owner control.', 'WhatsApp auth state stays on this machine and is never returned by the API.', remote ? 'Remote bind is enabled; do not expose this server publicly.' : null].filter(Boolean) });
       }
       if (isApi && req.method === 'GET' && url.pathname === '/api/whatsapp/allowlist') return send(res, 200, { numbers: store.getSetting('whatsapp.allowedNumbers') || [], maxNumbers: MAX_ALLOWED_NUMBERS });
       if (isApi && req.method === 'PUT' && url.pathname === '/api/whatsapp/allowlist') {
@@ -1703,6 +1767,14 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
   const close = ({ forceTimeoutMs = 3000 } = {}) => {
     if (closingPromise) return closingPromise;
     shuttingDown = true;
+    unsubscribeStoreSse?.();
+    for (const pending of ssePending.values()) clearTimeout(pending.timer);
+    ssePending.clear();
+    for (const client of [...sseClients]) {
+      clearInterval(client.heartbeat);
+      try { client.res.end(); } catch {}
+    }
+    sseClients.clear();
     closingPromise = (async () => {
       const closeServer = new Promise(resolveClose => {
         let settled = false;

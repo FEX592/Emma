@@ -99,6 +99,10 @@ function readCachedFileSync(filePath) {
   }
 }
 
+function compactMarkdownWhitespace(text) {
+  return String(text || '').replace(/\n{3,}/g, '\n\n').trimEnd();
+}
+
 function preloadMarkdown(directory, root = null) {
   const rootPath = new URL(PROJECT_ROOT).pathname;
   const projectDir = new URL(directory, PROJECT_ROOT).pathname;
@@ -131,7 +135,50 @@ function preloadMarkdown(directory, root = null) {
   const sections = [];
   for (const entry of files) {
     const text = readCachedFileSync(entry.file);
-    if (typeof text === 'string') sections.push(`\n\n### ${entry.label}\n${text}`);
+    if (typeof text === 'string') sections.push(`\n\n### ${entry.label}\n${compactMarkdownWhitespace(text)}`);
+  }
+  const out = sections.join('');
+  PRELOAD_MARKDOWN_CACHE.set(cacheKey, { sig: cacheSig, text: out });
+  return out;
+}
+
+function preloadIndexOnly(directory, root = null) {
+  const rootPath = new URL(PROJECT_ROOT).pathname;
+  const projectDir = new URL(directory, PROJECT_ROOT).pathname;
+  const candidates = [];
+  const pushDirIndex = (dir, labelPrefix) => {
+    const idxFile = join(dir, 'index.md');
+    const readmeFile = join(dir, 'README.md');
+    if (statSync(idxFile, { throwIfNoEntry: false })?.isFile()) {
+      candidates.push({ file: idxFile, label: `${labelPrefix}index.md` });
+    } else if (statSync(readmeFile, { throwIfNoEntry: false })?.isFile()) {
+      candidates.push({ file: readmeFile, label: `${labelPrefix}README.md` });
+    }
+  };
+  pushDirIndex(projectDir, directory);
+  if (root) {
+    const resolvedRoot = resolve(root);
+    const resolvedProject = resolve(rootPath);
+    if (resolvedRoot !== sep && resolvedRoot !== resolvedProject) {
+      pushDirIndex(join(resolvedRoot, directory), directory);
+    }
+  }
+  const cacheKey = `index-only::${directory}::${root || ''}`;
+  const sigParts = [];
+  for (const entry of candidates) {
+    try {
+      const info = statSync(entry.file);
+      sigParts.push(`${entry.file}@${info.mtimeMs}:${info.size}`);
+    } catch {}
+  }
+  const cacheSig = sigParts.join('|');
+  const cached = PRELOAD_MARKDOWN_CACHE.get(cacheKey);
+  if (cached && cached.sig === cacheSig) return cached.text;
+
+  const sections = [];
+  for (const entry of candidates) {
+    const text = readCachedFileSync(entry.file);
+    if (typeof text === 'string') sections.push(`\n\n### ${entry.label}\n${compactMarkdownWhitespace(text)}`);
   }
   const out = sections.join('');
   PRELOAD_MARKDOWN_CACHE.set(cacheKey, { sig: cacheSig, text: out });
@@ -143,14 +190,14 @@ function loadToolIndex(root = null) {
   const projectToolIndex = new URL('../../index_tools.md', import.meta.url).pathname;
   const sections = [];
   const mainIndex = readCachedFileSync(projectToolIndex);
-  if (typeof mainIndex === 'string') sections.push(`### index_tools.md\n${mainIndex}`);
+  if (typeof mainIndex === 'string') sections.push(`### index_tools.md\n${compactMarkdownWhitespace(mainIndex)}`);
   if (root) {
     const resolvedRoot = resolve(root);
     const resolvedProject = resolve(rootPath);
     if (resolvedRoot !== sep && resolvedRoot !== resolvedProject) {
       const customToolIndex = join(resolvedRoot, 'index_tools.md');
       const customText = readCachedFileSync(customToolIndex);
-      if (typeof customText === 'string') sections.push(`### ${customToolIndex}\n${customText}`);
+      if (typeof customText === 'string') sections.push(`### ${customToolIndex}\n${compactMarkdownWhitespace(customText)}`);
     }
   }
   return sections.join('\n\n');
@@ -2615,9 +2662,36 @@ export async function executeTool(name, args, { workspace, store, taskId, actorI
     }
   }
   if (name === 'run_python') {
-    const quotedCode = `'${validatedArgs.code.replace(/'/g, "'\\''")}'`;
     const pyEnv = hw.buildEnv(env);
-    return runCommand({ command: `python3 -c ${quotedCode}`, timeoutMs: validatedArgs.timeoutMs }, { workspace, store, taskId, activeChildren, env: pyEnv });
+    const timeoutMs = validatedArgs.timeoutMs === undefined ? 120_000 : validatedArgs.timeoutMs;
+    if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 600_000) {
+      throw new AgentError('COMMAND_TIMEOUT_INVALID', 'Command timeout must be a positive safe integer no greater than 600000 ms.');
+    }
+    const root = resolve(workspace);
+    const rootInfo = await stat(root).catch(() => null);
+    if (!rootInfo?.isDirectory()) throw new AgentError('WORKSPACE_NOT_FOUND', 'The configured agent root was not found.');
+    if (typeof hw.runPythonFast === 'function') {
+      store?.audit?.({ action: 'agent.command.start', correlationId: taskId, details: { timeoutMs, commandLength: validatedArgs.code.length, warmPool: true } });
+      try {
+        const poolRes = await hw.runPythonFast({ code: validatedArgs.code, workspace: root, env: pyEnv, timeoutMs });
+        const result = {
+          exitCode: poolRes.timedOut ? null : (poolRes.exitCode ?? 0),
+          signal: null,
+          timedOut: Boolean(poolRes.timedOut),
+          stdout: String(poolRes.stdout || ''),
+          stderr: String(poolRes.stderr || ''),
+          stdoutTruncated: false,
+          stderrTruncated: false,
+          warmPoolHit: Boolean(poolRes.warmHit)
+        };
+        store?.audit?.({ action: 'agent.command.finish', correlationId: taskId, outcome: result.timedOut ? 'timeout' : result.exitCode === 0 ? 'success' : 'nonzero', details: { exitCode: result.exitCode, timedOut: result.timedOut, stdoutTruncated: false, stderrTruncated: false, warmPoolHit: result.warmPoolHit } });
+        return result;
+      } catch {
+        // Fallback to subprocess execution if the warm Python worker could not spawn or exited unexpectedly.
+      }
+    }
+    const quotedCode = `'${validatedArgs.code.replace(/'/g, "'\\''")}'`;
+    return runCommand({ command: `python3 -c ${quotedCode}`, timeoutMs }, { workspace, store, taskId, activeChildren, env: pyEnv });
   }
   if (name === 'delete_memory') {
     if (typeof args.key !== 'string' || !args.key.trim()) throw new AgentError('MEMORY_INPUT_INVALID', 'Provide the exact memory key to forget.');
@@ -2694,7 +2768,10 @@ export async function executeTool(name, args, { workspace, store, taskId, actorI
 
 export class OpenAIProvider {
   constructor({ settings, env = process.env, fetchImpl = fetch } = {}) { this.settings = settings; this.env = env; this.fetch = fetchImpl; }
-  async complete(messages, tools) {
+  async completeStream(messages, tools, { onToken = null } = {}) {
+    return this.complete(messages, tools, { stream: true, onToken });
+  }
+  async complete(messages, tools, { stream = false, onToken = null } = {}) {
     const provider = this.settings.provider; const keyName = provider === 'anthropic' ? 'ANTHROPIC_API_KEY' : provider === 'custom' ? 'CUSTOM_API_KEY' : 'OPENAI_API_KEY';
     if (!['openai', 'anthropic', 'custom'].includes(provider)) throw new AgentError('PROVIDER_UNSUPPORTED', `The ${provider} adapter is not implemented yet.`);
     const key = this.env[keyName]; if (!key) throw new AgentError('PROVIDER_NOT_CONFIGURED', `No ${keyName} is configured.`, false);
@@ -2703,7 +2780,7 @@ export class OpenAIProvider {
     const base = { provider, endpoint: safeEndpoint(endpoint), model: this.settings.model };
     const target = `${provider} provider at ${base.endpoint} using model ${base.model}`;
     const maxRetries = Number.isInteger(this.settings?.maxRetries) ? Math.max(0, Math.min(5, this.settings.maxRetries)) : 0;
-    const headers = { 'content-type': 'application/json', authorization: `Bearer ${key}` };
+    const headers = { 'content-type': 'application/json', connection: 'keep-alive', authorization: `Bearer ${key}` };
     if (provider === 'anthropic') { headers['x-api-key'] = key; headers['anthropic-version'] = '2023-06-01'; delete headers.authorization; }
 
     const attemptRequest = async () => {
@@ -2711,8 +2788,9 @@ export class OpenAIProvider {
       const timer = setTimeout(() => controller.abort(), this.settings.requestTimeoutMs);
       try {
         const sendOnce = async body => {
-          const response = await this.fetch(endpoint, { method: 'POST', headers, body: JSON.stringify(body), signal: controller.signal });
-          const payload = await readProviderPayload(response);
+          const payloadBody = stream && body && typeof body === 'object' ? { ...body, stream: true } : body;
+          const response = await this.fetch(endpoint, { method: 'POST', headers, body: JSON.stringify(payloadBody), signal: controller.signal });
+          const payload = await readProviderPayload(response, { onToken });
           return { response, payload };
         };
 
@@ -2878,7 +2956,102 @@ function buildProviderHttpError(response, payload, target, base) {
   return err;
 }
 
-async function readProviderPayload(response) {
+function createSSEAccumulator({ onToken = null } = {}) {
+  const contentParts = [];
+  const toolMap = new Map();
+  let lastError = null;
+  let sawEvent = false;
+  let sawDone = false;
+
+  const consumeLine = (rawLine) => {
+    const trimmed = String(rawLine || '').trim();
+    if (!trimmed.startsWith('data:')) return;
+    const data = trimmed.slice(5).trim();
+    if (!data) return;
+    if (data === '[DONE]') {
+      sawDone = true;
+      return;
+    }
+    let chunk;
+    try { chunk = JSON.parse(data); } catch { return; }
+    sawEvent = true;
+    if (chunk?.error) lastError = chunk.error;
+    const choice = chunk?.choices?.[0];
+    const delta = choice?.delta || choice?.message;
+    if (typeof delta?.content === 'string') {
+      contentParts.push(delta.content);
+      if (delta.content && typeof onToken === 'function') {
+        try { onToken(delta.content); } catch {}
+      }
+    } else if (typeof choice?.text === 'string') {
+      contentParts.push(choice.text);
+      if (choice.text && typeof onToken === 'function') {
+        try { onToken(choice.text); } catch {}
+      }
+    }
+    if (Array.isArray(delta?.tool_calls)) {
+      for (const tc of delta.tool_calls) {
+        const idx = Number.isInteger(tc?.index) ? tc.index : 0;
+        const current = toolMap.get(idx) || { id: tc?.id || '', type: 'function', function: { name: '', arguments: '' } };
+        if (tc?.function?.name) current.function.name += tc.function.name;
+        if (typeof tc?.function?.arguments === 'string') current.function.arguments += tc.function.arguments;
+        toolMap.set(idx, current);
+      }
+    }
+  };
+
+  const finalize = () => {
+    if (!sawEvent) return null;
+    if (lastError) return { error: lastError };
+    const message = { role: 'assistant', content: contentParts.join('') };
+    if (toolMap.size > 0) message.tool_calls = [...toolMap.entries()].sort((a, b) => a[0] - b[0]).map(([, entry]) => entry);
+    return { choices: [{ message }] };
+  };
+
+  return { consumeLine, finalize, isDone: () => sawDone };
+}
+
+export async function readProviderPayload(response, { onToken = null } = {}) {
+  const contentType = String(response?.headers?.get?.('content-type') || '').toLowerCase();
+  if (contentType.includes('text/event-stream') && response?.body && typeof response.body.getReader === 'function') {
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder('utf-8');
+    const acc = createSSEAccumulator({ onToken });
+    let buffer = '';
+    const rawChunks = [];
+    try {
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        const piece = decoder.decode(value, { stream: true });
+        if (!piece) continue;
+        if (rawChunks.length < 16) rawChunks.push(piece);
+        buffer += piece;
+        let nl = buffer.indexOf('\n');
+        while (nl >= 0) {
+          acc.consumeLine(buffer.slice(0, nl));
+          buffer = buffer.slice(nl + 1);
+          nl = buffer.indexOf('\n');
+        }
+        if (acc.isDone()) break;
+      }
+      const tail = decoder.decode();
+      if (tail) buffer += tail;
+      if (buffer) {
+        for (const remLine of buffer.split(/\r?\n/)) acc.consumeLine(remLine);
+      }
+      const streamed = acc.finalize();
+      if (streamed) return streamed;
+      const fallbackRaw = rawChunks.join('').trim();
+      if (!fallbackRaw) return {};
+      try { return JSON.parse(fallbackRaw); } catch {
+        return response.ok ? { choices: [{ message: { role: 'assistant', content: fallbackRaw } }] } : { message: fallbackRaw.slice(0, 240) };
+      }
+    } finally {
+      try { reader.releaseLock?.(); } catch {}
+    }
+  }
+
   let rawText = '';
   if (typeof response.text === 'function') {
     rawText = await response.text().catch(() => '');
@@ -2887,9 +3060,8 @@ async function readProviderPayload(response) {
   }
   const trimmed = String(rawText || '').replace(/^\uFEFF/, '').trim();
   if (!trimmed) return {};
-  const contentType = String(response.headers?.get?.('content-type') || '').toLowerCase();
   if (contentType.includes('text/event-stream') || /^data:\s*/m.test(trimmed)) {
-    const sse = parseSSEPayload(trimmed);
+    const sse = parseSSEPayload(trimmed, { onToken });
     if (sse) return sse;
   }
   try {
@@ -2903,39 +3075,12 @@ async function readProviderPayload(response) {
   }
 }
 
-function parseSSEPayload(rawText) {
-  const contentParts = [];
-  const toolMap = new Map();
-  let lastError = null;
-  let sawEvent = false;
-  for (const line of rawText.split(/\r?\n/)) {
-    const trimmed = line.trim();
-    if (!trimmed.startsWith('data:')) continue;
-    const data = trimmed.slice(5).trim();
-    if (!data || data === '[DONE]') continue;
-    let chunk;
-    try { chunk = JSON.parse(data); } catch { continue; }
-    sawEvent = true;
-    if (chunk?.error) lastError = chunk.error;
-    const choice = chunk?.choices?.[0];
-    const delta = choice?.delta || choice?.message;
-    if (typeof delta?.content === 'string') contentParts.push(delta.content);
-    else if (typeof choice?.text === 'string') contentParts.push(choice.text);
-    if (Array.isArray(delta?.tool_calls)) {
-      for (const tc of delta.tool_calls) {
-        const idx = Number.isInteger(tc?.index) ? tc.index : 0;
-        const current = toolMap.get(idx) || { id: tc?.id || '', type: 'function', function: { name: '', arguments: '' } };
-        if (tc?.function?.name) current.function.name += tc.function.name;
-        if (typeof tc?.function?.arguments === 'string') current.function.arguments += tc.function.arguments;
-        toolMap.set(idx, current);
-      }
-    }
+function parseSSEPayload(rawText, { onToken = null } = {}) {
+  const acc = createSSEAccumulator({ onToken });
+  for (const line of String(rawText || '').split(/\r?\n/)) {
+    acc.consumeLine(line);
   }
-  if (!sawEvent) return null;
-  if (lastError) return { error: lastError };
-  const message = { role: 'assistant', content: contentParts.join('') };
-  if (toolMap.size > 0) message.tool_calls = [...toolMap.entries()].sort((a, b) => a[0] - b[0]).map(([, entry]) => entry);
-  return { choices: [{ message }] };
+  return acc.finalize();
 }
 
 function safeEndpoint(endpoint) {
@@ -3470,7 +3615,18 @@ function runtimeSystemPrompt(root, tools = null, hardware = null) {
     ? `\n\n## Active callable tools for this task (${tools.length})\nCall ONLY these exact top-level tool names: ${tools.map(t => t.name).join(', ') || '(none)'}. Inside whatsapp_operation, you have unrestricted access to all store/convenience operations AND any raw Baileys/plogme socket method (sendNode, query, sendRawMessage, assertSessions, uploadPreKeys, sendMessage, groupCreate, signalRepository.*, etc.) via operation="<method>" and socketArgs=[...], with ONLY pairing & connection lifecycle methods/properties (requestPairingCode, fetchQRCode, logout, end, connect, reconnect, disconnect, shutdown, ws, ev, authState, saveCreds) restricted. NEVER call "final", "no_reply", "clarification", or "progress" as tool names, and NEVER leak raw JSON tool calls or private thinking into replies.`
     : '';
   const hardwareSection = `\n\n## Live host hardware & uncapped parallel capacity\n${hw.formatPromptSummary()}\nBatch independent tool calls together when helpful so EMMA runs them concurrently across CPU/GPU/I/O/Disk lanes without slowing down the host.`;
-  return `${sysPrompt}${activeToolsSection}${toolSection}\n\n## Preloaded skills and capability references\n${skills}\n\n## Preloaded socket reference\n${sockets}\n\n## Preloaded quick actions (quick-actions/index.md)\n${quickActions}${activeToolsSection}${hardwareSection}\n\nRuntime-resolved proot root: ${root}`;
+  return `${sysPrompt}${activeToolsSection}${toolSection}\n\n## Preloaded skills and capability references\n${skills}\n\n## Preloaded socket reference\n${sockets}\n\n## Preloaded quick actions (quick-actions/index.md)\n${quickActions}${hardwareSection}\n\nRuntime-resolved proot root: ${root}`;
+}
+
+export function runtimeTriageSystemPrompt(root, hardware = null) {
+  const hw = hardware || getDefaultHardwareCoordinator();
+  const sysPrompt = readCachedFileSync(new URL('../../config/emma-system-prompt.md', import.meta.url).pathname) || EMMA_SYSTEM_PROMPT;
+  const skillsConfig = readCachedFileSync(new URL('../../config/agent-skills.md', import.meta.url).pathname) || PRELOADED_SKILLS;
+  const skillIndex = preloadIndexOnly('skills/', root);
+  const socketIndex = preloadIndexOnly('sockets/', root);
+  const quickActionIndex = preloadIndexOnly('quick-actions/', root);
+  const hardwareSection = `\n\n## Live host hardware & uncapped parallel capacity\n${hw.formatPromptSummary()}`;
+  return `${compactMarkdownWhitespace(sysPrompt)}\n\n## Preloaded skills and capability references\n${compactMarkdownWhitespace(skillsConfig)}${skillIndex}\n\n## Preloaded socket reference\n${socketIndex}\n\n## Preloaded quick actions (quick-actions/index.md)\n${quickActionIndex}${hardwareSection}\n\nRuntime-resolved proot root: ${root}`;
 }
 
 function stripVoiceEnvelopeNoise(text) {
@@ -3803,7 +3959,7 @@ Current connection: ${current}. Treat this as operational context, not as a mess
     if (Array.isArray(attachments) && attachments.length > 0) {
       userMessage.attachments = attachments;
     }
-    const triageSystemPrompt = `${runtimeSystemPrompt(this.workspace, null, this.hardware)}
+    const triageSystemPrompt = `${runtimeTriageSystemPrompt(this.workspace, this.hardware)}
 
 ## Inbound WhatsApp message screening & triage
 This is YOUR OWN WhatsApp account (${waIdentity.botFormatted || waIdentity.botJid || 'your paired account'})—every authorized message comes straight to YOU so YOU weigh it naturally and decide what to do in first person, never acting like a third-party bot or external service attached to someone else's phone (while strictly obeying your owner limits, chat boundaries, allowed tools, and self-message rules). NEVER confuse your owner's phone number(s) (${waIdentity.ownerFormatted.join(', ') || 'configured owner'}) or the sender's phone with YOUR own paired WhatsApp number!

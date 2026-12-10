@@ -34,13 +34,57 @@ export const MEMORY_KINDS = ['preference', 'rule', 'fact', 'person', 'project', 
 export const GLOBAL_ACTOR = 'global';
 
 export class Store {
+  #stmtCache = new Map();
+  #diagInsertCount = 0;
+  #convPruneCounters = new Map();
+  #changeListeners = new Set();
+
   constructor(dbPath) {
     this.dbPath = dbPath;
     this.db = null;
   }
 
+  onChange(listener) {
+    if (typeof listener !== 'function') return () => {};
+    this.#changeListeners.add(listener);
+    return () => this.#changeListeners.delete(listener);
+  }
+
+  #emitChange(topic, payload = null) {
+    for (const listener of this.#changeListeners) {
+      try { listener(topic, payload); } catch {}
+    }
+  }
+
+  stmt(sql) {
+    if (!this.db) throw new Error('Database is not open.');
+    let cached = this.#stmtCache.get(sql);
+    if (cached) return cached;
+    cached = this.db.prepare(sql);
+    if (this.#stmtCache.size >= 512) {
+      const oldest = this.#stmtCache.keys().next().value;
+      if (oldest !== undefined) this.#stmtCache.delete(oldest);
+    }
+    this.#stmtCache.set(sql, cached);
+    return cached;
+  }
+
+  transaction(fn) {
+    if (!this.db) throw new Error('Database is not open.');
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const result = fn();
+      this.db.exec('COMMIT');
+      return result;
+    } catch (error) {
+      try { this.db.exec('ROLLBACK'); } catch {}
+      throw error;
+    }
+  }
+
   async open() {
     await mkdir(dirname(this.dbPath), { recursive: true, mode: 0o700 });
+    this.#stmtCache.clear();
     this.db = new DatabaseSync(this.dbPath);
     const totalMemMb = Math.max(256, Math.round(os.totalmem() / (1024 * 1024)));
     // Scale SQLite cache & mmap proportionally to system RAM so DB reads/writes stay hyper-fast without starving low-RAM hosts.
@@ -436,46 +480,52 @@ export class Store {
   }
 
   getSetting(key) {
-    const row = this.db.prepare('SELECT value_json FROM settings WHERE key = ?').get(key);
+    const row = this.stmt('SELECT value_json FROM settings WHERE key = ?').get(key);
     return row ? JSON.parse(row.value_json) : undefined;
   }
 
   setSetting(key, value) {
-    this.db.prepare(`INSERT INTO settings(key,value_json,updated_at) VALUES(?,?,?)
+    this.stmt(`INSERT INTO settings(key,value_json,updated_at) VALUES(?,?,?)
       ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json, updated_at=excluded.updated_at`)
       .run(key, JSON.stringify(value), new Date().toISOString());
+    this.#emitChange('settings', { key });
   }
 
   getSettings() {
-    return Object.fromEntries(this.db.prepare('SELECT key,value_json FROM settings ORDER BY key').all()
+    return Object.fromEntries(this.stmt('SELECT key,value_json FROM settings ORDER BY key').all()
       .map(row => [row.key, JSON.parse(row.value_json)]));
   }
 
   getPairing() {
-    return this.db.prepare('SELECT state,mode,updated_at AS updatedAt,session_hint AS sessionHint,last_error_code AS lastErrorCode FROM pairing_state WHERE singleton=1').get();
+    return this.stmt('SELECT state,mode,updated_at AS updatedAt,session_hint AS sessionHint,last_error_code AS lastErrorCode FROM pairing_state WHERE singleton=1').get();
   }
 
   setPairing({ state, mode = 'baileys', sessionHint = null, lastErrorCode = null }) {
-    this.db.prepare(`UPDATE pairing_state SET state=?,mode=?,updated_at=?,session_hint=?,last_error_code=? WHERE singleton=1`)
+    this.stmt(`UPDATE pairing_state SET state=?,mode=?,updated_at=?,session_hint=?,last_error_code=? WHERE singleton=1`)
       .run(state, mode, new Date().toISOString(), sessionHint ? redact(sessionHint) : null, lastErrorCode);
+    this.#emitChange('pairing', { state, mode });
   }
 
   diagnostic({ level = 'info', code, summary, correlationId = null, details = {} }) {
     const id = crypto.randomUUID();
     const safeDetails = Object.fromEntries(Object.entries(details).map(([k, v]) => [redact(k), redact(v)]));
-    this.db.prepare(`INSERT INTO diagnostics(id,created_at,level,code,summary,correlation_id,details_json) VALUES(?,?,?,?,?,?,?)`)
+    this.stmt(`INSERT INTO diagnostics(id,created_at,level,code,summary,correlation_id,details_json) VALUES(?,?,?,?,?,?,?)`)
       .run(id, new Date().toISOString(), level, redact(code), redact(summary), correlationId, JSON.stringify(safeDetails));
-    this.db.prepare(`DELETE FROM diagnostics WHERE id NOT IN (SELECT id FROM diagnostics ORDER BY created_at DESC LIMIT 300)`).run();
+    this.#diagInsertCount += 1;
+    if (this.#diagInsertCount >= 25) {
+      this.#diagInsertCount = 0;
+      this.stmt(`DELETE FROM diagnostics WHERE id NOT IN (SELECT id FROM diagnostics ORDER BY created_at DESC LIMIT 300)`).run();
+    }
     return id;
   }
 
   listDiagnostics(limit = 100) {
-    return this.db.prepare('SELECT id,created_at AS createdAt,level,code,summary,correlation_id AS correlationId,details_json AS detailsJson FROM diagnostics ORDER BY created_at DESC LIMIT ?')
+    return this.stmt('SELECT id,created_at AS createdAt,level,code,summary,correlation_id AS correlationId,details_json AS detailsJson FROM diagnostics ORDER BY created_at DESC LIMIT ?')
       .all(Math.max(1, Math.min(300, limit))).map(row => ({ ...row, details: JSON.parse(row.detailsJson), detailsJson: undefined }));
   }
 
   audit({ action, outcome = 'success', correlationId = null, details = {} }) {
-    this.db.prepare(`INSERT INTO audit_events(id,created_at,action,outcome,correlation_id,details_json) VALUES(?,?,?,?,?,?)`)
+    this.stmt(`INSERT INTO audit_events(id,created_at,action,outcome,correlation_id,details_json) VALUES(?,?,?,?,?,?)`)
       .run(crypto.randomUUID(), new Date().toISOString(), redact(action), redact(outcome), correlationId,
         JSON.stringify(Object.fromEntries(Object.entries(details).map(([k, v]) => [redact(k), redact(v)]))));
   }
@@ -541,7 +591,7 @@ export class Store {
     if (parentTaskId) {
       resolvedParent = this.findTask(parentTaskId) || (this.getTask(parentTaskId)?.id || null);
     }
-    this.db.prepare(`
+    this.stmt(`
       INSERT INTO tasks(id,conversation_id,actor_id,actor_role,goal,status,title,priority,parent_task_id,progress_pct,tags_json,notes_json,control_signal,due_at,checkpoint_json,created_at,updated_at)
       VALUES(?,?,?,?,?,?,?,?,?,?,?,'[]','none',?,?,?,?)
     `).run(
@@ -553,11 +603,12 @@ export class Store {
     try {
       this.addTaskTrace({ taskId: id, event: 'task.created', details: { goal: String(goal).slice(0, 300), priority: safePriority, actorId, conversationId } });
     } catch {}
+    this.#emitChange('task', { id, status: safeStatus });
     return this.getTask(id);
   }
 
   getTask(id) {
-    const row = this.db.prepare(`
+    const row = this.stmt(`
       SELECT id,conversation_id AS conversationId,actor_id AS actorId,actor_role AS actorRole,goal,status,
              title,priority,parent_task_id AS parentTaskId,progress_pct AS progressPct,progress_note AS progressNote,
              tags_json AS tagsJson,notes_json AS notesJson,control_signal AS controlSignal,due_at AS dueAt,
@@ -647,9 +698,10 @@ export class Store {
       ? String(actionType || 'auto').toLowerCase()
       : 'auto';
     const payloadJson = actionPayload && typeof actionPayload === 'object' ? JSON.stringify(actionPayload).slice(0, 20_000) : null;
-    this.db.prepare(`INSERT INTO scheduled_tasks(id,owner_actor_id,conversation_id,goal,cron_expression,timezone,next_run_at,action_type,action_payload,status,created_at,updated_at)
+    this.stmt(`INSERT INTO scheduled_tasks(id,owner_actor_id,conversation_id,goal,cron_expression,timezone,next_run_at,action_type,action_payload,status,created_at,updated_at)
       VALUES(?,?,?,?,?,?,?,?,?,'active',?,?)`).run(id, ownerActorId, conversationId, goal, cronExpression, timezone, nextRunAt, safeType, payloadJson, now, now);
     this.audit({ action: 'agent.schedule.create', correlationId: id, details: { ownerActorId, conversationId, goalLength: goal.length, recurring: Boolean(cronExpression), actionType: safeType } });
+    this.#emitChange('schedule', { id });
     return this.getScheduledTask(id, ownerActorId);
   }
 
@@ -667,12 +719,17 @@ export class Store {
   }
 
   getScheduledTask(id, ownerActorId) {
-    const row = this.db.prepare(`SELECT id,owner_actor_id AS ownerActorId,conversation_id AS conversationId,goal,cron_expression AS cronExpression,timezone,next_run_at AS nextRunAt,action_type AS actionType,action_payload AS actionPayload,status,last_run_at AS lastRunAt,last_task_id AS lastTaskId,last_error AS lastError,created_at AS createdAt,updated_at AS updatedAt FROM scheduled_tasks WHERE id=? AND owner_actor_id=?`).get(id, ownerActorId);
+    const row = this.stmt(`SELECT id,owner_actor_id AS ownerActorId,conversation_id AS conversationId,goal,cron_expression AS cronExpression,timezone,next_run_at AS nextRunAt,action_type AS actionType,action_payload AS actionPayload,status,last_run_at AS lastRunAt,last_task_id AS lastTaskId,last_error AS lastError,created_at AS createdAt,updated_at AS updatedAt FROM scheduled_tasks WHERE id=? AND owner_actor_id=?`).get(id, ownerActorId);
     return this.#formatScheduledTask(row);
   }
 
   listScheduledTasks(ownerActorId, limit = 50) {
-    return this.db.prepare(`SELECT id,owner_actor_id AS ownerActorId,conversation_id AS conversationId,goal,cron_expression AS cronExpression,timezone,next_run_at AS nextRunAt,action_type AS actionType,action_payload AS actionPayload,status,last_run_at AS lastRunAt,last_task_id AS lastTaskId,last_error AS lastError,created_at AS createdAt,updated_at AS updatedAt FROM scheduled_tasks WHERE owner_actor_id=? ORDER BY next_run_at LIMIT ?`).all(ownerActorId, Math.max(1, Math.min(100, limit))).map(r => this.#formatScheduledTask(r));
+    return this.stmt(`SELECT id,owner_actor_id AS ownerActorId,conversation_id AS conversationId,goal,cron_expression AS cronExpression,timezone,next_run_at AS nextRunAt,action_type AS actionType,action_payload AS actionPayload,status,last_run_at AS lastRunAt,last_task_id AS lastTaskId,last_error AS lastError,created_at AS createdAt,updated_at AS updatedAt FROM scheduled_tasks WHERE owner_actor_id=? ORDER BY next_run_at LIMIT ?`).all(ownerActorId, Math.max(1, Math.min(100, limit))).map(r => this.#formatScheduledTask(r));
+  }
+
+  getNextScheduledRunAt() {
+    const row = this.stmt(`SELECT MIN(next_run_at) AS nextRunAt FROM scheduled_tasks WHERE status='active'`).get();
+    return row?.nextRunAt || null;
   }
 
   updateScheduledTask(id, ownerActorId, patch = {}) {
@@ -681,30 +738,35 @@ export class Store {
     for (const [key, column] of Object.entries(map)) if (Object.hasOwn(patch, key)) { fields.push(`${column}=?`); values.push(patch[key]); }
     if (!fields.length) return this.getScheduledTask(id, ownerActorId);
     fields.push('updated_at=?'); values.push(new Date().toISOString(), id, ownerActorId);
-    this.db.prepare(`UPDATE scheduled_tasks SET ${fields.join(',')} WHERE id=? AND owner_actor_id=?`).run(...values);
+    this.stmt(`UPDATE scheduled_tasks SET ${fields.join(',')} WHERE id=? AND owner_actor_id=?`).run(...values);
+    this.#emitChange('schedule', { id });
     return this.getScheduledTask(id, ownerActorId);
   }
 
   claimDueScheduledTasks(now = new Date().toISOString(), limit = 64) {
     const cleanLimit = Math.max(1, Math.min(1000, Number(limit) || 64));
-    const due = this.db.prepare(`SELECT id,owner_actor_id AS ownerActorId,conversation_id AS conversationId,goal,cron_expression AS cronExpression,timezone,next_run_at AS nextRunAt,action_type AS actionType,action_payload AS actionPayload FROM scheduled_tasks WHERE status='active' AND next_run_at<=? ORDER BY next_run_at LIMIT ?`).all(now, cleanLimit);
-    const claim = this.db.prepare(`UPDATE scheduled_tasks SET status='running',updated_at=? WHERE id=? AND status='active' AND next_run_at<=?`);
-    return due.filter(row => claim.run(now, row.id, now).changes === 1).map(r => this.#formatScheduledTask(r));
+    return this.transaction(() => {
+      const due = this.stmt(`SELECT id,owner_actor_id AS ownerActorId,conversation_id AS conversationId,goal,cron_expression AS cronExpression,timezone,next_run_at AS nextRunAt,action_type AS actionType,action_payload AS actionPayload FROM scheduled_tasks WHERE status='active' AND next_run_at<=? ORDER BY next_run_at LIMIT ?`).all(now, cleanLimit);
+      if (!due.length) return [];
+      const claim = this.stmt(`UPDATE scheduled_tasks SET status='running',updated_at=? WHERE id=? AND status='active' AND next_run_at<=?`);
+      return due.filter(row => claim.run(now, row.id, now).changes === 1).map(r => this.#formatScheduledTask(r));
+    });
   }
 
   listRunningScheduledTasks() {
-    return this.db.prepare(`SELECT id,owner_actor_id AS ownerActorId,cron_expression AS cronExpression,timezone,next_run_at AS nextRunAt FROM scheduled_tasks WHERE status='running'`).all();
+    return this.stmt(`SELECT id,owner_actor_id AS ownerActorId,cron_expression AS cronExpression,timezone,next_run_at AS nextRunAt FROM scheduled_tasks WHERE status='running'`).all();
   }
 
   recoverScheduledTask(id, ownerActorId, { status, nextRunAt = null, error = 'EMMA restarted during the previous scheduled run; the occurrence was skipped to avoid duplicate actions.' }) {
-    this.db.prepare(`UPDATE scheduled_tasks SET status=?,next_run_at=COALESCE(?,next_run_at),last_error=?,updated_at=? WHERE id=? AND owner_actor_id=? AND status='running'`)
+    this.stmt(`UPDATE scheduled_tasks SET status=?,next_run_at=COALESCE(?,next_run_at),last_error=?,updated_at=? WHERE id=? AND owner_actor_id=? AND status='running'`)
       .run(status, nextRunAt, error, new Date().toISOString(), id, ownerActorId);
     return this.getScheduledTask(id, ownerActorId);
   }
 
   finishScheduledTask(id, ownerActorId, { status, nextRunAt = null, taskId = null, error = null, ranAt = new Date().toISOString() }) {
-    this.db.prepare(`UPDATE scheduled_tasks SET status=?,next_run_at=COALESCE(?,next_run_at),last_run_at=?,last_task_id=?,last_error=?,updated_at=? WHERE id=? AND owner_actor_id=? AND status='running'`)
+    this.stmt(`UPDATE scheduled_tasks SET status=?,next_run_at=COALESCE(?,next_run_at),last_run_at=?,last_task_id=?,last_error=?,updated_at=? WHERE id=? AND owner_actor_id=? AND status='running'`)
       .run(status, nextRunAt, ranAt, taskId, error ? String(error).slice(0, 500) : null, new Date().toISOString(), id, ownerActorId);
+    this.#emitChange('schedule', { id, status });
     return this.getScheduledTask(id, ownerActorId);
   }
 
@@ -733,7 +795,7 @@ export class Store {
     };
     const nextPatch = { ...patch };
     if (nextPatch.status === 'running' && !Object.hasOwn(nextPatch, 'startedAt')) {
-      const existing = this.db.prepare('SELECT started_at AS startedAt FROM tasks WHERE id=?').get(id);
+      const existing = this.stmt('SELECT started_at AS startedAt FROM tasks WHERE id=?').get(id);
       if (existing && !existing.startedAt) nextPatch.startedAt = now;
     }
     if (['completed', 'failed', 'cancelled'].includes(nextPatch.status) && !Object.hasOwn(nextPatch, 'completedAt')) {
@@ -756,7 +818,8 @@ export class Store {
     }
     if (!fields.length) return this.getTask(id);
     fields.push('updated_at=?'); values.push(now, id);
-    this.db.prepare(`UPDATE tasks SET ${fields.join(',')} WHERE id=?`).run(...values);
+    this.stmt(`UPDATE tasks SET ${fields.join(',')} WHERE id=?`).run(...values);
+    this.#emitChange('task', { id, status: nextPatch.status });
     return this.getTask(id);
   }
 
@@ -982,16 +1045,16 @@ export class Store {
   }
 
   getTaskFailure(id) {
-    const row = this.db.prepare(`SELECT details_json AS detailsJson FROM task_traces WHERE task_id=? AND event='task.failed' ORDER BY created_at DESC LIMIT 1`).get(id);
+    const row = this.stmt(`SELECT details_json AS detailsJson FROM task_traces WHERE task_id=? AND event='task.failed' ORDER BY created_at DESC LIMIT 1`).get(id);
     if (!row) return null;
     const { code, message, ...details } = JSON.parse(row.detailsJson);
     return { code, message, details };
   }
 
-  addTaskMessage({ taskId, role, content }) { this.db.prepare(`INSERT INTO task_messages(id,task_id,role,content,created_at) VALUES(?,?,?,?,?)`).run(crypto.randomUUID(), taskId, role, String(content), new Date().toISOString()); }
-  listTaskMessages(taskId) { return this.db.prepare(`SELECT role,content,created_at AS createdAt FROM task_messages WHERE task_id=? ORDER BY created_at ASC LIMIT 100`).all(taskId); }
-  addTaskTrace({ taskId, stepId = null, event, details = {} }) { this.db.prepare(`INSERT INTO task_traces(id,task_id,step_id,event,details_json,created_at) VALUES(?,?,?,?,?,?)`).run(crypto.randomUUID(), taskId, stepId, event, JSON.stringify(Object.fromEntries(Object.entries(details).map(([k, v]) => [redact(k), redact(v)]))), new Date().toISOString()); }
-  listTaskTraces(taskId) { return this.db.prepare(`SELECT id,step_id AS stepId,event,details_json AS detailsJson,created_at AS createdAt FROM task_traces WHERE task_id=? ORDER BY created_at ASC LIMIT 200`).all(taskId).map(row => ({ ...row, details: JSON.parse(row.detailsJson), detailsJson: undefined })); }
+  addTaskMessage({ taskId, role, content }) { this.stmt(`INSERT INTO task_messages(id,task_id,role,content,created_at) VALUES(?,?,?,?,?)`).run(crypto.randomUUID(), taskId, role, String(content), new Date().toISOString()); }
+  listTaskMessages(taskId) { return this.stmt(`SELECT role,content,created_at AS createdAt FROM task_messages WHERE task_id=? ORDER BY created_at ASC LIMIT 100`).all(taskId); }
+  addTaskTrace({ taskId, stepId = null, event, details = {} }) { this.stmt(`INSERT INTO task_traces(id,task_id,step_id,event,details_json,created_at) VALUES(?,?,?,?,?,?)`).run(crypto.randomUUID(), taskId, stepId, event, JSON.stringify(Object.fromEntries(Object.entries(details).map(([k, v]) => [redact(k), redact(v)]))), new Date().toISOString()); }
+  listTaskTraces(taskId) { return this.stmt(`SELECT id,step_id AS stepId,event,details_json AS detailsJson,created_at AS createdAt FROM task_traces WHERE task_id=? ORDER BY created_at ASC LIMIT 200`).all(taskId).map(row => ({ ...row, details: JSON.parse(row.detailsJson), detailsJson: undefined })); }
 
   recordWorkflowCandidate({ taskId, actorId, conversationId = null, goal, workflow, status = 'pending' }) {
     if (!taskId || !actorId || !goal || !workflow || typeof workflow !== 'object') return null;
@@ -1485,9 +1548,16 @@ export class Store {
     const conv = String(conversationId).slice(0, 200);
     const safeType = String(messageType || 'text').slice(0, 40);
     const safeMetadata = metadata && typeof metadata === 'object' ? JSON.stringify(redactMetadata({ ...metadata, attachments })) : (attachments?.length ? JSON.stringify(redactMetadata({ attachments })) : null);
-    this.db.prepare(`INSERT INTO conversation_messages(id,conversation_id,sender_id,sender_name,sender_role,role,content,message_type,metadata_json,message_id,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)`)
+    this.stmt(`INSERT INTO conversation_messages(id,conversation_id,sender_id,sender_name,sender_role,role,content,message_type,metadata_json,message_id,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)`)
       .run(id, conv, String(senderId || 'unknown').slice(0, 160), senderName ? redact(String(senderName).slice(0, 80)) : null, String(senderRole || 'user').slice(0, 40), String(role || 'user').slice(0, 20), redact(content).slice(0, 2000), safeType, safeMetadata, messageId ? String(messageId).slice(0, 120) : null, new Date().toISOString());
-    this.db.prepare(`DELETE FROM conversation_messages WHERE conversation_id=? AND id NOT IN (SELECT id FROM conversation_messages WHERE conversation_id=? ORDER BY created_at DESC LIMIT 250)`).run(conv, conv);
+    const count = (this.#convPruneCounters.get(conv) || 0) + 1;
+    if (count >= 20) {
+      this.#convPruneCounters.set(conv, 0);
+      this.stmt(`DELETE FROM conversation_messages WHERE conversation_id=? AND id NOT IN (SELECT id FROM conversation_messages WHERE conversation_id=? ORDER BY created_at DESC LIMIT 250)`).run(conv, conv);
+    } else {
+      this.#convPruneCounters.set(conv, count);
+    }
+    this.#emitChange('message', { conversationId: conv, role });
     return id;
   }
 
@@ -1496,16 +1566,16 @@ export class Store {
     const conv = String(conversationId).slice(0, 200);
     const msg = String(messageId).slice(0, 120);
     const now = new Date().toISOString();
-    const insert = this.db.prepare(`INSERT OR IGNORE INTO inbound_messages(conversation_id,message_id,status,attempts,created_at,updated_at) VALUES(?,?,?,?,?,?)`)
+    const insert = this.stmt(`INSERT OR IGNORE INTO inbound_messages(conversation_id,message_id,status,attempts,created_at,updated_at) VALUES(?,?,?,?,?,?)`)
       .run(conv, msg, 'processing', 1, now, now);
-    const row = this.db.prepare('SELECT conversation_id AS conversationId,message_id AS messageId,status,attempts,task_id AS taskId,updated_at AS updatedAt FROM inbound_messages WHERE conversation_id=? AND message_id=?')
+    const row = this.stmt('SELECT conversation_id AS conversationId,message_id AS messageId,status,attempts,task_id AS taskId,updated_at AS updatedAt FROM inbound_messages WHERE conversation_id=? AND message_id=?')
       .get(conv, msg);
     if (!row) return { claimed: false };
     const staleProcessing = row.status === 'processing' && (Date.now() - (Date.parse(row.updatedAt) || 0)) >= Math.max(30_000, staleAfterMs);
     if (insert.changes !== 1 && (row.status === 'retryable' || staleProcessing) && Number(row.attempts || 0) < maxAttempts) {
-      this.db.prepare('UPDATE inbound_messages SET status=?,attempts=attempts+1,updated_at=? WHERE conversation_id=? AND message_id=?')
+      this.stmt('UPDATE inbound_messages SET status=?,attempts=attempts+1,updated_at=? WHERE conversation_id=? AND message_id=?')
         .run('processing', now, conv, msg);
-        return { claimed: true, ...this.db.prepare('SELECT conversation_id AS conversationId,message_id AS messageId,status,attempts,task_id AS taskId,updated_at AS updatedAt FROM inbound_messages WHERE conversation_id=? AND message_id=?').get(conv, msg) };
+      return { claimed: true, ...this.stmt('SELECT conversation_id AS conversationId,message_id AS messageId,status,attempts,task_id AS taskId,updated_at AS updatedAt FROM inbound_messages WHERE conversation_id=? AND message_id=?').get(conv, msg) };
     }
     if (insert.changes !== 1) return { claimed: false, ...row };
     return { claimed: true, ...row };
@@ -1513,7 +1583,7 @@ export class Store {
 
   getInboundMessage(conversationId, messageId) {
     if (!conversationId || !messageId) return null;
-    return this.db.prepare('SELECT conversation_id AS conversationId,message_id AS messageId,status,attempts,task_id AS taskId,last_error AS lastError,created_at AS createdAt,updated_at AS updatedAt FROM inbound_messages WHERE conversation_id=? AND message_id=?')
+    return this.stmt('SELECT conversation_id AS conversationId,message_id AS messageId,status,attempts,task_id AS taskId,last_error AS lastError,created_at AS createdAt,updated_at AS updatedAt FROM inbound_messages WHERE conversation_id=? AND message_id=?')
       .get(String(conversationId).slice(0, 200), String(messageId).slice(0, 120)) || null;
   }
 
@@ -1521,7 +1591,7 @@ export class Store {
     if (!conversationId || !messageId) return null;
     const valid = new Set(['processing', 'task_created', 'completed', 'ignored', 'retryable', 'needs_attention']);
     const next = valid.has(status) ? status : 'retryable';
-    return this.db.prepare(`UPDATE inbound_messages SET status=?,task_id=COALESCE(?,task_id),last_error=?,updated_at=? WHERE conversation_id=? AND message_id=?`)
+    return this.stmt(`UPDATE inbound_messages SET status=?,task_id=COALESCE(?,task_id),last_error=?,updated_at=? WHERE conversation_id=? AND message_id=?`)
       .run(next, taskId, error ? redact(String(error).slice(0, 300)) : null, new Date().toISOString(), String(conversationId).slice(0, 200), String(messageId).slice(0, 120));
   }
 
@@ -1529,12 +1599,12 @@ export class Store {
     if (!dedupeKey || !conversationId) return { claimed: true, status: 'untracked' };
     const key = String(dedupeKey).slice(0, 300);
     const now = new Date().toISOString();
-    const insert = this.db.prepare(`INSERT OR IGNORE INTO outbound_messages(dedupe_key,conversation_id,inbound_message_id,task_id,kind,status,attempts,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?)`)
+    const insert = this.stmt(`INSERT OR IGNORE INTO outbound_messages(dedupe_key,conversation_id,inbound_message_id,task_id,kind,status,attempts,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?)`)
       .run(key, String(conversationId).slice(0, 200), inboundMessageId ? String(inboundMessageId).slice(0, 120) : null, taskId ? String(taskId).slice(0, 120) : null, String(kind).slice(0, 40), 'delivering', 1, now, now);
-    let row = this.db.prepare('SELECT dedupe_key AS dedupeKey,status,attempts,sent_message_id AS sentMessageId FROM outbound_messages WHERE dedupe_key=?').get(key);
+    let row = this.stmt('SELECT dedupe_key AS dedupeKey,status,attempts,sent_message_id AS sentMessageId FROM outbound_messages WHERE dedupe_key=?').get(key);
     if (insert.changes !== 1 && row?.status === 'retryable' && Number(row.attempts || 0) < 3) {
-      this.db.prepare('UPDATE outbound_messages SET status=?,attempts=attempts+1,updated_at=? WHERE dedupe_key=?').run('delivering', now, key);
-      row = this.db.prepare('SELECT dedupe_key AS dedupeKey,status,attempts,sent_message_id AS sentMessageId FROM outbound_messages WHERE dedupe_key=?').get(key);
+      this.stmt('UPDATE outbound_messages SET status=?,attempts=attempts+1,updated_at=? WHERE dedupe_key=?').run('delivering', now, key);
+      row = this.stmt('SELECT dedupe_key AS dedupeKey,status,attempts,sent_message_id AS sentMessageId FROM outbound_messages WHERE dedupe_key=?').get(key);
       return { claimed: true, ...row };
     }
     return { claimed: Boolean(row && insert.changes === 1), ...row };
@@ -1543,13 +1613,13 @@ export class Store {
   finishOutbound({ dedupeKey, status = 'sent', sentMessageId = null, error = null }) {
     if (!dedupeKey) return null;
     const next = status === 'sent' ? 'sent' : 'retryable';
-    return this.db.prepare('UPDATE outbound_messages SET status=?,sent_message_id=COALESCE(?,sent_message_id),last_error=?,updated_at=? WHERE dedupe_key=?')
+    return this.stmt('UPDATE outbound_messages SET status=?,sent_message_id=COALESCE(?,sent_message_id),last_error=?,updated_at=? WHERE dedupe_key=?')
       .run(next, sentMessageId ? String(sentMessageId).slice(0, 120) : null, error ? redact(String(error).slice(0, 300)) : null, new Date().toISOString(), String(dedupeKey).slice(0, 300));
   }
 
   listConversationMessages(conversationId, { limit = 20, maxChars = 6000 } = {}) {
     if (!conversationId) return [];
-    const rows = this.db.prepare(`SELECT sender_id AS senderId,sender_name AS senderName,sender_role AS senderRole,role,content,message_type AS messageType,metadata_json AS metadataJson,message_id AS messageId,created_at AS createdAt
+    const rows = this.stmt(`SELECT sender_id AS senderId,sender_name AS senderName,sender_role AS senderRole,role,content,message_type AS messageType,metadata_json AS metadataJson,message_id AS messageId,created_at AS createdAt
       FROM conversation_messages WHERE conversation_id=? ORDER BY created_at DESC LIMIT ?`)
       .all(String(conversationId).slice(0, 200), Math.max(1, Math.min(50, limit))).reverse();
     const selected = [];
@@ -1573,7 +1643,7 @@ export class Store {
          FROM conversation_messages WHERE conversation_id=? AND message_id=? ORDER BY created_at DESC LIMIT 1`
       : `SELECT sender_id AS senderId,sender_name AS senderName,sender_role AS senderRole,role,content,message_type AS messageType,metadata_json AS metadataJson,message_id AS messageId,created_at AS createdAt
          FROM conversation_messages WHERE message_id=? ORDER BY created_at DESC LIMIT 1`;
-    const row = (conv ? this.db.prepare(sql).get(conv, idStr) : this.db.prepare(sql).get(idStr)) || null;
+    const row = (conv ? this.stmt(sql).get(conv, idStr) : this.stmt(sql).get(idStr)) || null;
     if (row) { row.metadata = row.metadataJson ? JSON.parse(row.metadataJson) : null; delete row.metadataJson; }
     return row;
   }
@@ -1585,7 +1655,7 @@ export class Store {
 
   getChatPriority(chatId) {
     if (!chatId) return { chatId: '', priority: 'normal', reason: null, unreadCount: 0, lastMessageAt: null, lastReadAt: null, updatedAt: null };
-    const row = this.db.prepare(`
+    const row = this.stmt(`
       SELECT chat_id AS chatId, priority, reason, unread_count AS unreadCount, last_message_at AS lastMessageAt, last_read_at AS lastReadAt, updated_at AS updatedAt
       FROM chat_reading_priorities WHERE chat_id=?
     `).get(String(chatId).slice(0, 200));
@@ -1605,7 +1675,7 @@ export class Store {
     const nextUnread = markRead ? 0 : Math.max(0, (current.unreadCount || 0) + (incrementUnread ? 1 : 0));
     const nextLastMsg = lastMessageAt !== undefined ? lastMessageAt : current.lastMessageAt;
     const nextLastRead = markRead ? now : current.lastReadAt;
-    this.db.prepare(`
+    this.stmt(`
       INSERT INTO chat_reading_priorities(chat_id, priority, reason, unread_count, last_message_at, last_read_at, updated_at)
       VALUES(?,?,?,?,?,?,?)
       ON CONFLICT(chat_id) DO UPDATE SET
@@ -1746,30 +1816,30 @@ export class Store {
     if (!this.db) return null;
     const countBy = (sql) => {
       const out = {};
-      for (const row of this.db.prepare(sql).all()) out[row.k || 'unknown'] = row.c;
+      for (const row of this.stmt(sql).all()) out[row.k || 'unknown'] = row.c;
       return out;
     };
-    const scalar = (sql, fallback = 0) => this.db.prepare(sql).get()?.c ?? fallback;
-    const journalMode = this.db.prepare('PRAGMA journal_mode').get()?.journal_mode || null;
-    const synchronous = this.db.prepare('PRAGMA synchronous').get()?.synchronous ?? null;
-    const tempStore = this.db.prepare('PRAGMA temp_store').get()?.temp_store ?? null;
-    const cacheSize = this.db.prepare('PRAGMA cache_size').get()?.cache_size ?? null;
-    const mmapSize = this.db.prepare('PRAGMA mmap_size').get()?.mmap_size ?? null;
-    const pageCount = this.db.prepare('PRAGMA page_count').get()?.page_count || 0;
-    const pageSize = this.db.prepare('PRAGMA page_size').get()?.page_size || 0;
+    const scalar = (sql, fallback = 0) => this.stmt(sql).get()?.c ?? fallback;
+    const journalMode = this.stmt('PRAGMA journal_mode').get()?.journal_mode || null;
+    const synchronous = this.stmt('PRAGMA synchronous').get()?.synchronous ?? null;
+    const tempStore = this.stmt('PRAGMA temp_store').get()?.temp_store ?? null;
+    const cacheSize = this.stmt('PRAGMA cache_size').get()?.cache_size ?? null;
+    const mmapSize = this.stmt('PRAGMA mmap_size').get()?.mmap_size ?? null;
+    const pageCount = this.stmt('PRAGMA page_count').get()?.page_count || 0;
+    const pageSize = this.stmt('PRAGMA page_size').get()?.page_size || 0;
     const wedgedInbound = scalar(`
       SELECT COUNT(*) AS c FROM inbound_messages
       WHERE status IN ('processing','task_created')
         AND (task_id IS NULL OR task_id NOT IN (SELECT id FROM tasks WHERE status IN ('queued','running')))
     `);
-    const scheduled = this.db.prepare(`SELECT status, COUNT(*) AS c FROM scheduled_tasks GROUP BY status`).all();
-    const failingSchedules = this.db.prepare(`SELECT id,goal,last_error AS lastError,next_run_at AS nextRunAt,status FROM scheduled_tasks WHERE last_error IS NOT NULL AND last_error != '' ORDER BY updated_at DESC LIMIT 10`).all();
+    const scheduled = this.stmt(`SELECT status, COUNT(*) AS c FROM scheduled_tasks GROUP BY status`).all();
+    const failingSchedules = this.stmt(`SELECT id,goal,last_error AS lastError,next_run_at AS nextRunAt,status FROM scheduled_tasks WHERE last_error IS NOT NULL AND last_error != '' ORDER BY updated_at DESC LIMIT 10`).all();
     const triggersTotal = scalar('SELECT COUNT(*) AS c FROM whatsapp_triggers');
     const triggersEnabled = scalar('SELECT COUNT(*) AS c FROM whatsapp_triggers WHERE enabled=1');
     const triggersGlobal = scalar("SELECT COUNT(*) AS c FROM whatsapp_triggers WHERE conversation_id='*'");
     return {
       journalMode,
-      tuning: { journalMode, synchronous, tempStore, cacheSize, mmapSize },
+      tuning: { journalMode, synchronous, tempStore, cacheSize, mmapSize, preparedStatements: this.#stmtCache.size },
       estimatedBytes: pageCount * pageSize,
       tasks: countBy('SELECT status AS k, COUNT(*) AS c FROM tasks GROUP BY status'),
       inboundMessages: countBy('SELECT status AS k, COUNT(*) AS c FROM inbound_messages GROUP BY status'),
@@ -2244,7 +2314,7 @@ export class Store {
 
   getWhatsAppTrigger(id) {
     if (!this.db || !id) return null;
-    const row = this.db.prepare('SELECT * FROM whatsapp_triggers WHERE id=?').get(String(id));
+    const row = this.stmt('SELECT * FROM whatsapp_triggers WHERE id=?').get(String(id));
     return row ? this.#formatWhatsAppTrigger(row) : null;
   }
 
@@ -2278,7 +2348,7 @@ export class Store {
       }
     }
     if (!includeDisabled) where.push('enabled=1');
-    return this.db.prepare(`SELECT * FROM whatsapp_triggers ${where.length ? `WHERE ${where.join(' AND ')}` : ''} ORDER BY CASE WHEN conversation_id='*' THEN 1 ELSE 0 END, created_at`).all(...params).map(row => this.#formatWhatsAppTrigger(row));
+    return this.stmt(`SELECT * FROM whatsapp_triggers ${where.length ? `WHERE ${where.join(' AND ')}` : ''} ORDER BY CASE WHEN conversation_id='*' THEN 1 ELSE 0 END, created_at`).all(...params).map(row => this.#formatWhatsAppTrigger(row));
   }
 
   updateWhatsAppTrigger(id, patch = {}) {
@@ -2288,17 +2358,17 @@ export class Store {
     const nextConvId = patch.scope === 'global'
       ? '*'
       : (patch.conversationId ? String(patch.conversationId) : current.conversationId);
-    this.db.prepare(`UPDATE whatsapp_triggers SET conversation_id=?, name=?, description=?, event_type=?, conditions_json=?, actions_json=?, enabled=?, bypass_agent=?, updated_at=? WHERE id=?`)
+    this.stmt(`UPDATE whatsapp_triggers SET conversation_id=?, name=?, description=?, event_type=?, conditions_json=?, actions_json=?, enabled=?, bypass_agent=?, updated_at=? WHERE id=?`)
       .run(nextConvId, String(next.name).slice(0, 100), String(next.description || '').slice(0, 500), String(next.eventType || '*').slice(0, 100),
         JSON.stringify(next.conditions || []).slice(0, 20_000), JSON.stringify(next.actions || []).slice(0, 20_000), next.enabled ? 1 : 0, next.bypassAgent ? 1 : 0, new Date().toISOString(), String(id));
     return this.getWhatsAppTrigger(id);
   }
 
-  deleteWhatsAppTrigger(id) { return Boolean(this.db?.prepare('DELETE FROM whatsapp_triggers WHERE id=?').run(String(id)).changes); }
+  deleteWhatsAppTrigger(id) { return Boolean(this.db && this.stmt('DELETE FROM whatsapp_triggers WHERE id=?').run(String(id)).changes); }
 
   claimWhatsAppTriggerEvent(triggerId, eventId) {
     if (!this.db || !triggerId || !eventId) return false;
-    try { this.db.prepare('INSERT INTO whatsapp_trigger_runs(trigger_id,event_id,created_at) VALUES(?,?,?)').run(String(triggerId), String(eventId).slice(0, 180), new Date().toISOString()); return true; }
+    try { this.stmt('INSERT INTO whatsapp_trigger_runs(trigger_id,event_id,created_at) VALUES(?,?,?)').run(String(triggerId), String(eventId).slice(0, 180), new Date().toISOString()); return true; }
     catch (error) { if (error?.code === 'SQLITE_CONSTRAINT_PRIMARYKEY' || /UNIQUE constraint/i.test(error?.message || '')) return false; throw error; }
   }
 
@@ -2310,6 +2380,9 @@ export class Store {
   }
 
   close() {
+    this.#stmtCache.clear();
+    this.#convPruneCounters.clear();
+    this.#changeListeners.clear();
     try { this.db?.exec('PRAGMA wal_checkpoint(TRUNCATE);'); } catch {}
     try { this.db?.close(); } catch {}
     this.db = null;

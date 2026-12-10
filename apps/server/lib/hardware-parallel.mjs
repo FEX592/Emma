@@ -3,6 +3,7 @@ import { execFile } from 'node:child_process';
 import { readFile, readdir, statfs } from 'node:fs/promises';
 import { dirname, resolve } from 'node:path';
 import { monitorEventLoopDelay } from 'node:perf_hooks';
+import { WarmPythonPool, JsWorkerPool } from './worker-pool.mjs';
 
 const MB = 1024 * 1024;
 const GB = 1024 * MB;
@@ -816,8 +817,29 @@ export function createHardwareCoordinator({
     return `CPU: ${snap.cpu.cores} cores (${snap.cpu.arch}, ${snap.cpu.tier}, ${snap.cpu.model}, load=${snap.cpu.load1m}) | GPU: ${gpuText} | RAM: ${snap.memory.availableMb}/${snap.memory.totalMb} MB free | Disk: ${diskText} | Dynamic uncapped workers right now -> I/O=${snap.profile.lanes.io}, CPU=${snap.profile.lanes.cpu}, Disk=${snap.profile.lanes.disk}, GPU=${snap.profile.lanes.gpu} (pressure=${snap.profile.pressure.level}${snap.profile.pressure.reasons.length ? `: ${snap.profile.pressure.reasons.join(',')}` : ''})`;
   }
 
+  let pythonPool = null;
+  let jsPool = null;
+
+  function ensurePythonPool() {
+    if (!pythonPool) {
+      pythonPool = new WarmPythonPool({ hardware: coordinatorApi });
+    }
+    return pythonPool;
+  }
+
+  function ensureJsPool() {
+    if (!jsPool) {
+      jsPool = new JsWorkerPool({ hardware: coordinatorApi });
+    }
+    return jsPool;
+  }
+
   function close() {
     try { loopHistogram?.disable?.(); } catch {}
+    try { pythonPool?.close(); } catch {}
+    try { jsPool?.close(); } catch {}
+    pythonPool = null;
+    jsPool = null;
     while (waiters.length) {
       const w = waiters.shift();
       w.aborted = true;
@@ -825,7 +847,7 @@ export function createHardwareCoordinator({
     logger?.info?.('SYSTEM', 'Hardware parallel coordinator closed');
   }
 
-  return {
+  const coordinatorApi = {
     snapshot: collectSnapshot,
     snapshotSync,
     acquire,
@@ -836,9 +858,17 @@ export function createHardwareCoordinator({
       const snap = snapshotSync();
       return buildHardwareRuntimeEnv(baseEnv, snap, snap.profile);
     },
+    runPythonFast: (opts) => ensurePythonPool().execute(opts),
+    runCpuTask: (op, payload, opts) => ensureJsPool().run(op, payload, opts),
+    workerPoolStats: () => ({
+      python: pythonPool ? pythonPool.stats() : { activeWorkers: 0, idleWorkers: 0, maxWorkers: snapshotSync().profile.lanes.cpu, totalExecuted: 0, totalWarmHits: 0 },
+      js: jsPool ? jsPool.stats() : { activeWorkers: 0, idleWorkers: 0, maxWorkers: snapshotSync().profile.lanes.cpu, totalExecuted: 0 }
+    }),
     activeCounts: () => ({ ...activeByLane }),
     close
   };
+
+  return coordinatorApi;
 }
 
 let sharedCoordinator = null;

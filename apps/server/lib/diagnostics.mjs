@@ -328,7 +328,8 @@ export async function runDiagnostics(args = {}, {
         memory: hwSnapshot.memory,
         disk: hwSnapshot.disk,
         parallel: hwSnapshot.profile,
-        activeWorkers: hwSnapshot.active
+        activeWorkers: hwSnapshot.active,
+        workerPools: hw.workerPoolStats?.() || null
       },
       database: store?.integrityCheck?.() || null,
       storageStats: store?.systemStats?.() || null,

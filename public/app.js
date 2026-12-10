@@ -983,6 +983,41 @@ $('#current-time').textContent = new Date().toLocaleDateString(undefined, { week
 
 navigateTo(routeFromHash(), { updateHash: !location.hash });
 await Promise.all([refreshStatus(), refreshSessions(), refreshAllowlist(), refreshSettings(), refreshSecrets(), refreshActivity(), refreshUpdateStatus()]);
-setInterval(refreshStatus, 8000);
-setInterval(refreshSessions, 15000);
-setInterval(refreshActivity, 8000);
+
+let sseOpen = false;
+const refreshCoalesce = new Map();
+function scheduleRefresh(key, fn, delayMs = 60) {
+  if (refreshCoalesce.has(key)) return;
+  refreshCoalesce.set(key, setTimeout(() => {
+    refreshCoalesce.delete(key);
+    fn().catch(() => {});
+  }, delayMs));
+}
+
+if (typeof EventSource === 'function') {
+  const es = new EventSource('/api/events');
+  es.addEventListener('ready', () => { sseOpen = true; });
+  es.onopen = () => { sseOpen = true; };
+  es.onerror = () => { sseOpen = false; };
+  es.addEventListener('status', () => {
+    scheduleRefresh('status', () => Promise.all([refreshStatus(), refreshSettings()]));
+  });
+  es.addEventListener('pairing', () => {
+    scheduleRefresh('pairing', () => Promise.all([refreshStatus(), refreshSessions()]));
+  });
+  es.addEventListener('sessions', () => {
+    scheduleRefresh('sessions', () => Promise.all([refreshSessions(), refreshStatus()]));
+  });
+  es.addEventListener('activity', () => {
+    scheduleRefresh('activity', refreshActivity);
+  });
+}
+
+let pollTick = 0;
+setInterval(() => {
+  pollTick += 1;
+  if (sseOpen && pollTick % 6 !== 0) return;
+  refreshStatus();
+  refreshActivity();
+  if (pollTick % 2 === 0) refreshSessions();
+}, 8000);

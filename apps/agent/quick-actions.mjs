@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { mkdir, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
-import { existsSync, readdirSync, readFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { join, resolve, sep } from 'node:path';
 import { getDefaultHardwareCoordinator, inferHardwareLane } from '../server/lib/hardware-parallel.mjs';
 
@@ -298,10 +298,27 @@ export function resolveWritableQuickActionsDir(workspace = null) {
     : join(resolvedWs, 'quick-actions');
 }
 
+const QUICK_ACTION_DIR_CACHE = new Map();
+
+export function invalidateQuickActionsCache(workspace = null) {
+  if (!workspace) {
+    QUICK_ACTION_DIR_CACHE.clear();
+    return;
+  }
+  const resolvedWs = resolve(workspace);
+  const wsDir = join(resolvedWs, 'quick-actions');
+  for (const key of QUICK_ACTION_DIR_CACHE.keys()) {
+    if (key.includes(resolvedWs) || key.includes(wsDir)) {
+      QUICK_ACTION_DIR_CACHE.delete(key);
+    }
+  }
+}
+
 export function inspectQuickActions(workspace = null) {
-  const bySlug = new Map();
-  const errors = [];
-  for (const { dir, source } of quickActionDirs(workspace)) {
+  const dirs = quickActionDirs(workspace);
+  const cacheKey = dirs.map(d => `${d.source}:${d.dir}`).join('|');
+  const fileManifest = [];
+  for (const { dir, source } of dirs) {
     let entries = [];
     try {
       entries = readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));
@@ -314,21 +331,39 @@ export function inspectQuickActions(workspace = null) {
       if (lower === 'index.md' || lower === 'readme.md') continue;
       const fullPath = join(dir, entry.name);
       try {
-        const text = readFileSync(fullPath, 'utf8');
-        const parsed = parseQuickActionMarkdown(text, { filePath: fullPath, source });
-        if (parsed) bySlug.set(parsed.slug, parsed);
-        else errors.push({ code: 'QUICK_ACTION_PARSE_FAILED', message: `Missing quick-action JSON block in ${fullPath}.`, filePath: fullPath, source });
-      } catch (error) {
-        errors.push({
-          code: error?.code || 'QUICK_ACTION_DISCOVERY_FAILED',
-          message: error?.message || 'Quick action could not be loaded.',
-          filePath: fullPath,
-          source
-        });
+        const info = statSync(fullPath);
+        fileManifest.push({ fullPath, source, sig: `${fullPath}@${info.mtimeMs}:${info.size}` });
+      } catch {
+        fileManifest.push({ fullPath, source, sig: `${fullPath}@missing` });
       }
     }
   }
-  return { actions: [...bySlug.values()].sort((a, b) => a.slug.localeCompare(b.slug)), errors };
+  const cacheSig = fileManifest.map(item => item.sig).join('|');
+  const cached = QUICK_ACTION_DIR_CACHE.get(cacheKey);
+  if (cached && cached.sig === cacheSig) {
+    return cached.value;
+  }
+
+  const bySlug = new Map();
+  const errors = [];
+  for (const { fullPath, source } of fileManifest) {
+    try {
+      const text = readFileSync(fullPath, 'utf8');
+      const parsed = parseQuickActionMarkdown(text, { filePath: fullPath, source });
+      if (parsed) bySlug.set(parsed.slug, parsed);
+      else errors.push({ code: 'QUICK_ACTION_PARSE_FAILED', message: `Missing quick-action JSON block in ${fullPath}.`, filePath: fullPath, source });
+    } catch (error) {
+      errors.push({
+        code: error?.code || 'QUICK_ACTION_DISCOVERY_FAILED',
+        message: error?.message || 'Quick action could not be loaded.',
+        filePath: fullPath,
+        source
+      });
+    }
+  }
+  const result = { actions: [...bySlug.values()].sort((a, b) => a.slug.localeCompare(b.slug)), errors };
+  QUICK_ACTION_DIR_CACHE.set(cacheKey, { sig: cacheSig, value: result });
+  return result;
 }
 
 export function listQuickActions(workspace = null, { strict = true } = {}) {
@@ -446,6 +481,7 @@ export async function saveQuickAction(rawDefinition, { workspace = null, overwri
     await writeFile(tmp, markdown, { encoding: 'utf8', mode: 0o600 });
     await rename(tmp, filePath);
     const indexPath = await syncQuickActionsIndex(targetDir, { lock: false });
+    invalidateQuickActionsCache(workspace || targetDir);
     return { saved: true, slug: def.slug, command: def.command, filePath, indexPath, definition: def };
   });
 }
@@ -459,6 +495,7 @@ export async function deleteQuickAction(nameOrCommand, { workspace = null } = {}
     if (!exists) return { deleted: false, slug };
     await rm(filePath, { force: true });
     const indexPath = await syncQuickActionsIndex(targetDir, { lock: false });
+    invalidateQuickActionsCache(workspace || targetDir);
     return { deleted: true, slug, indexPath };
   });
 }
