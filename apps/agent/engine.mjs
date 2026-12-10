@@ -3725,7 +3725,17 @@ Current connection: ${current}. Treat this as operational context, not as a mess
       lastMessageWasSelf: lastMessageWasSelf ? true : undefined,
       quotedText: quotedText || undefined,
       chatPriority: chatPriority || undefined,
-      participants: Array.isArray(participants) && participants.length ? participants.map(p => ({ name: p.name, phoneNumber: p.phoneNumber || undefined })).filter(p => p.name || p.phoneNumber).slice(0, 30) : undefined,
+      participants: Array.isArray(participants) && participants.length
+        ? participants.map(p => {
+            const pDigits = String(p?.phoneNumber || p?.user || '').replace(/\D/g, '');
+            return {
+              name: p.name,
+              phoneNumber: p.phoneNumber || undefined,
+              ...(pDigits && waIdentity.botNumber && pDigits === waIdentity.botNumber ? { isSelf: true } : {}),
+              ...(pDigits && waIdentity.ownerNumbers.includes(pDigits) ? { isOwner: true } : {})
+            };
+          }).filter(p => p.name || p.phoneNumber).slice(0, 30)
+        : undefined,
       recentTranscript: Array.isArray(transcript) ? annotateTranscriptSelfMarkers(transcript.slice(-8)) : undefined,
       mayStartAgentTask: Boolean(mayStartAgentTask) || true
     };

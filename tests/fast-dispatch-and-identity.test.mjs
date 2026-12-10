@@ -100,21 +100,24 @@ test('WhatsApp identity strictly separates EMMA paired second number from owner 
 
   await agent.screenInboundMessage({
     chatId: `${ownerNumber}@s.whatsapp.net`,
+    text: 'What number are you on vs me?',
     senderName: 'Owner First',
     senderNumber: ownerNumber,
-    ownerNumbers: [ownerNumber],
+    isOwner: true,
     policy: { dmPolicy: 'all', groupPolicy: 'all', groupReadMode: 'adaptive' },
-    transcriptContent: 'What number are you on vs me?',
     transcript: [],
     participants: [
       { phoneNumber: botNumber, name: 'EMMA Second' },
       { phoneNumber: ownerNumber, name: 'Owner First' }
     ]
   });
-  assert.match(capturedScreenPrompt, new RegExp(`EMMA's own paired WhatsApp account: \\+${botNumber}`));
-  assert.match(capturedScreenPrompt, new RegExp(`Owner's WhatsApp number\\(s\\): \\+${ownerNumber}`));
-  assert.match(capturedScreenPrompt, /\[SELF \(EMMA\)\]/);
-  assert.match(capturedScreenPrompt, /\[OWNER\]/);
+  assert.match(capturedScreenPrompt, new RegExp(`This is YOUR OWN WhatsApp account \\(\\+${botNumber}\\)`));
+  assert.match(capturedScreenPrompt, new RegExp(`NEVER confuse your owner's phone number\\(s\\) \\(\\+${ownerNumber}\\)`));
+  assert.match(capturedScreenPrompt, new RegExp(`"emmaOwnNumber":"\\+${botNumber}"`));
+  assert.match(capturedScreenPrompt, new RegExp(`"ownerNumbers":\\["\\+${ownerNumber}"\\]`));
+  assert.match(capturedScreenPrompt, /"currentSpeakerIsOwner":true/);
+  assert.match(capturedScreenPrompt, /"isSelf":true/);
+  assert.match(capturedScreenPrompt, /"isOwner":true/);
 
   const task = await agent.createTask({
     goal: 'Confirm who owns which WhatsApp number.',
@@ -129,10 +132,11 @@ test('WhatsApp identity strictly separates EMMA paired second number from owner 
   const running = agent.running.get(task.id);
   if (running) await running;
   const joinedTaskPrompt = capturedTaskPrompts.join('\n');
-  assert.match(joinedTaskPrompt, new RegExp(`EMMA's own paired WhatsApp account: .*\\+${botNumber}`));
-  assert.match(joinedTaskPrompt, new RegExp(`Owner's WhatsApp number\\(s\\): .*\\+${ownerNumber}`));
-  assert.match(joinedTaskPrompt, /EMMA Second \[SELF \(EMMA\)\]: \+15559990002/);
-  assert.match(joinedTaskPrompt, /Owner First \[OWNER\]: \+15551110001/);
+  assert.match(joinedTaskPrompt, new RegExp(`"emmaOwnNumber":"\\+${botNumber}"`));
+  assert.match(joinedTaskPrompt, new RegExp(`"ownerNumbers":\\["\\+${ownerNumber}"\\]`));
+  assert.match(joinedTaskPrompt, /"isOwnerPhone":true,"isEmmaSelfPhone":false/);
+  assert.match(joinedTaskPrompt, /"name":"EMMA Second","admin":null,"isSelf":true/);
+  assert.match(joinedTaskPrompt, /"name":"Owner First","admin":null,"isOwner":true/);
 });
 
 test('direct slash quick action tasks execute via fast-dispatch without calling _run() or any LLM provider', async t => {
@@ -349,7 +353,11 @@ test('fast WhatsApp triggers run direct quick_action, send_media, tool, and bypa
 
   assert.equal(ops.some(o => o.operation === 'send_text' && o.text === 'Welcome 15554445555 🔥'), true);
   assert.equal(ops.some(o => o.operation === 'send_media' && o.path === welcomeImg && o.caption === 'Welcome banner'), true);
-  assert.equal(app.store.searchMemory(`chat:${groupJid}`, { query: '15554445555' }).some(m => m.key === 'last.joiner' && m.content === '15554445555'), true);
+  assert.equal(
+    app.store.searchMemory(`whatsapp:${ownerNumber}`, '15554445555', { scope: 'chat', conversationId: groupJid })
+      .some(m => m.key === 'last.joiner' && m.content === '15554445555'),
+    true
+  );
   assert.equal(selectorCalls, 0);
   assert.equal(llmCalls, 0);
   assert.equal(app.store.listTasks().length, 0);

@@ -569,7 +569,11 @@ function getByDotPath(obj, pathStr) {
   return cur;
 }
 
-const RUNTIME_CONTEXT_KEYS = new Set(['chatId', 'actorId', 'actorRole', 'triggerMessageId', 'quotedMessageId']);
+const RUNTIME_CONTEXT_KEYS = new Set([
+  'chatId', 'actorId', 'actorRole', 'triggerMessageId', 'quotedMessageId',
+  'actorNumber', 'actorJid', 'actorName', 'senderNumber', 'senderJid',
+  'action', 'subject', 'eventType', 'mediaKind', 'text'
+]);
 
 export function resolveQuickActionParams(definition, rawParams = {}, runtimeContext = {}) {
   const resolved = {};
