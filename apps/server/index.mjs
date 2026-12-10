@@ -1,10 +1,16 @@
 import dns from 'node:dns';
 import net from 'node:net';
+import os from 'node:os';
 import { mkdir, chmod } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { loadPrivateEnv } from './lib/env.mjs';
 import { createLogger, installSignalLogFilter } from './lib/logger.mjs';
 import { createApp } from './server.mjs';
+
+if (!process.env.UV_THREADPOOL_SIZE) {
+  const cpuCount = typeof os.availableParallelism === 'function' ? os.availableParallelism() : (os.cpus().length || 4);
+  process.env.UV_THREADPOOL_SIZE = String(Math.min(128, Math.max(8, cpuCount * 2)));
+}
 
 const appLogger = createLogger();
 installSignalLogFilter(appLogger);

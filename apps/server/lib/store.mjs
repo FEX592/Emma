@@ -1,3 +1,4 @@
+import os from 'node:os';
 import { mkdir, chmod } from 'node:fs/promises';
 import { dirname } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -41,7 +42,24 @@ export class Store {
   async open() {
     await mkdir(dirname(this.dbPath), { recursive: true, mode: 0o700 });
     this.db = new DatabaseSync(this.dbPath);
-    this.db.exec('PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=3000;');
+    const totalMemMb = Math.max(256, Math.round(os.totalmem() / (1024 * 1024)));
+    // Scale SQLite cache & mmap proportionally to system RAM so DB reads/writes stay hyper-fast without starving low-RAM hosts.
+    const cacheSizeKb = Math.min(131072, Math.max(16384, Math.round(totalMemMb * 4)));
+    const mmapSizeBytes = totalMemMb >= 4096
+      ? 268_435_456
+      : totalMemMb >= 1024
+        ? 134_217_728
+        : 33_554_432;
+    this.db.exec(`
+      PRAGMA journal_mode=WAL;
+      PRAGMA synchronous=NORMAL;
+      PRAGMA temp_store=MEMORY;
+      PRAGMA cache_size=-${cacheSizeKb};
+      PRAGMA mmap_size=${mmapSizeBytes};
+      PRAGMA wal_autocheckpoint=1000;
+      PRAGMA foreign_keys=ON;
+      PRAGMA busy_timeout=5000;
+    `);
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS settings (
         key TEXT PRIMARY KEY,
@@ -667,8 +685,9 @@ export class Store {
     return this.getScheduledTask(id, ownerActorId);
   }
 
-  claimDueScheduledTasks(now = new Date().toISOString(), limit = 10) {
-    const due = this.db.prepare(`SELECT id,owner_actor_id AS ownerActorId,conversation_id AS conversationId,goal,cron_expression AS cronExpression,timezone,next_run_at AS nextRunAt,action_type AS actionType,action_payload AS actionPayload FROM scheduled_tasks WHERE status='active' AND next_run_at<=? ORDER BY next_run_at LIMIT ?`).all(now, Math.max(1, Math.min(50, limit)));
+  claimDueScheduledTasks(now = new Date().toISOString(), limit = 64) {
+    const cleanLimit = Math.max(1, Math.min(1000, Number(limit) || 64));
+    const due = this.db.prepare(`SELECT id,owner_actor_id AS ownerActorId,conversation_id AS conversationId,goal,cron_expression AS cronExpression,timezone,next_run_at AS nextRunAt,action_type AS actionType,action_payload AS actionPayload FROM scheduled_tasks WHERE status='active' AND next_run_at<=? ORDER BY next_run_at LIMIT ?`).all(now, cleanLimit);
     const claim = this.db.prepare(`UPDATE scheduled_tasks SET status='running',updated_at=? WHERE id=? AND status='active' AND next_run_at<=?`);
     return due.filter(row => claim.run(now, row.id, now).changes === 1).map(r => this.#formatScheduledTask(r));
   }
@@ -1732,6 +1751,10 @@ export class Store {
     };
     const scalar = (sql, fallback = 0) => this.db.prepare(sql).get()?.c ?? fallback;
     const journalMode = this.db.prepare('PRAGMA journal_mode').get()?.journal_mode || null;
+    const synchronous = this.db.prepare('PRAGMA synchronous').get()?.synchronous ?? null;
+    const tempStore = this.db.prepare('PRAGMA temp_store').get()?.temp_store ?? null;
+    const cacheSize = this.db.prepare('PRAGMA cache_size').get()?.cache_size ?? null;
+    const mmapSize = this.db.prepare('PRAGMA mmap_size').get()?.mmap_size ?? null;
     const pageCount = this.db.prepare('PRAGMA page_count').get()?.page_count || 0;
     const pageSize = this.db.prepare('PRAGMA page_size').get()?.page_size || 0;
     const wedgedInbound = scalar(`
@@ -1746,6 +1769,7 @@ export class Store {
     const triggersGlobal = scalar("SELECT COUNT(*) AS c FROM whatsapp_triggers WHERE conversation_id='*'");
     return {
       journalMode,
+      tuning: { journalMode, synchronous, tempStore, cacheSize, mmapSize },
       estimatedBytes: pageCount * pageSize,
       tasks: countBy('SELECT status AS k, COUNT(*) AS c FROM tasks GROUP BY status'),
       inboundMessages: countBy('SELECT status AS k, COUNT(*) AS c FROM inbound_messages GROUP BY status'),

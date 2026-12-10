@@ -6,6 +6,7 @@ import { redact } from './security.mjs';
 import { DEFAULT_CHAT_ACCESS, validateChatAccess } from './settings.mjs';
 import { capabilityStatus } from './capabilities.mjs';
 import { inspectQuickActions } from '../../agent/quick-actions.mjs';
+import { getDefaultHardwareCoordinator } from './hardware-parallel.mjs';
 
 export function resolveProviderSecretKey(provider, settings = null, env = process.env) {
   const p = String(provider || settings?.provider || 'openai').trim().toLowerCase();
@@ -100,8 +101,10 @@ export async function runDiagnostics(args = {}, {
   workspace = null,
   home = null,
   repoRoot = process.cwd(),
-  capabilities = []
+  capabilities = [],
+  hardware = null
 } = {}) {
+  const hw = hardware || getDefaultHardwareCoordinator();
   const scope = String(args.scope || '').trim();
   const limit = Number.isInteger(args.limit) ? Math.max(1, Math.min(50, args.limit)) : 12;
 
@@ -294,7 +297,7 @@ export async function runDiagnostics(args = {}, {
   }
 
   if (scope === 'self_test') {
-    return runSystemSelfTest({ repoRoot, workspace, store, gateway, settings, env, capabilities, logger });
+    return runSystemSelfTest({ repoRoot, workspace, store, gateway, settings, env, capabilities, logger, hardware: hw });
   }
 
   if (scope === 'system') {
@@ -303,6 +306,7 @@ export async function runDiagnostics(args = {}, {
     const ttsStatus = resolveTtsSecretStatus(settings, env);
     const memUsage = process.memoryUsage();
     const healthSummary = collectSubsystemIssues({ store, gateway, settings, env, workspace, repoRoot });
+    const hwSnapshot = await hw.snapshot().catch(() => hw.snapshotSync());
     return {
       whatsapp: gateway?.diagnosticSnapshot?.() || gateway?.state?.() || { state: 'no gateway' },
       provider: {
@@ -317,6 +321,14 @@ export async function runDiagnostics(args = {}, {
         model: settings?.ttsModel || null,
         endpointConfigured: Boolean(settings?.ttsEndpoint),
         keyConfigured: ttsStatus.keyConfigured
+      },
+      hardware: {
+        cpu: hwSnapshot.cpu,
+        gpu: hwSnapshot.gpu,
+        memory: hwSnapshot.memory,
+        disk: hwSnapshot.disk,
+        parallel: hwSnapshot.profile,
+        activeWorkers: hwSnapshot.active
       },
       database: store?.integrityCheck?.() || null,
       storageStats: store?.systemStats?.() || null,
@@ -350,16 +362,20 @@ export function runSystemSelfTest({
   settings = null,
   env = process.env,
   capabilities = [],
-  logger = null
+  logger = null,
+  hardware = null
 } = {}) {
+  const hw = hardware || getDefaultHardwareCoordinator();
   const checks = [];
   const criticalFiles = [
     'apps/server/server.mjs',
     'apps/server/lib/store.mjs',
+    'apps/server/lib/hardware-parallel.mjs',
     'apps/server/lib/diagnostics.mjs',
     'apps/agent/engine.mjs',
     'apps/agent/task-review.mjs',
     'apps/agent/quick-actions.mjs',
+    'apps/agent/fast-dispatch.mjs',
     'apps/gateway/baileys.mjs',
     'config/emma-system-prompt.md',
     'index_tools.md'
@@ -422,10 +438,18 @@ export function runSystemSelfTest({
     });
   }
 
+  const hwSnap = hw.snapshotSync();
   return {
     ok: checks.every(c => c.ok) && issues.filter(i => i.severity === 'critical' || i.severity === 'high').length === 0,
     checkedAt: new Date().toISOString(),
     checks,
+    hardware: {
+      cpu: hwSnap.cpu,
+      gpu: hwSnap.gpu,
+      memory: hwSnap.memory,
+      disk: hwSnap.disk,
+      parallel: hwSnap.profile
+    },
     capabilitiesLoaded: Array.isArray(capabilities) ? capabilities.length : 0,
     logStats: logger?.stats?.() || null,
     issues,

@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { mkdir, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { join, resolve, sep } from 'node:path';
+import { getDefaultHardwareCoordinator, inferHardwareLane } from '../server/lib/hardware-parallel.mjs';
 
 export const QUICK_ACTIONS_PROJECT_DIR = new URL('../../quick-actions/', import.meta.url).pathname;
 
@@ -678,6 +679,47 @@ export function buildQuickActionProcessEnv(params = {}, stepResults = {}, baseEn
   return env;
 }
 
+export function collectStepDependencies(step, earlierSteps = []) {
+  const deps = new Set();
+  const earlierAliases = new Set(earlierSteps.map(s => s.alias));
+  if (Array.isArray(step?.dependsOn)) {
+    for (const ref of step.dependsOn) {
+      const clean = String(ref || '').trim();
+      if (earlierAliases.has(clean)) deps.add(clean);
+    }
+  }
+  const scan = value => {
+    if (typeof value === 'string') {
+      let match;
+      TEMPLATE_INLINE_RE.lastIndex = 0;
+      while ((match = TEMPLATE_INLINE_RE.exec(value)) !== null) {
+        const expr = match[1];
+        if (expr.startsWith('steps.')) {
+          const alias = expr.slice('steps.'.length).split('.')[0];
+          if (earlierAliases.has(alias)) deps.add(alias);
+        }
+      }
+      // If a shell/python step explicitly inspects EMMA_QA_STEPS_JSON, treat prior steps as upstream dependencies.
+      if (['run_command', 'run_python'].includes(step?.tool) && value.includes('EMMA_QA_STEPS_JSON')) {
+        for (const prior of earlierSteps) deps.add(prior.alias);
+      }
+      return;
+    }
+    if (Array.isArray(value)) {
+      value.forEach(scan);
+      return;
+    }
+    if (value && typeof value === 'object') {
+      Object.values(value).forEach(scan);
+    }
+  };
+  scan(step?.arguments || {});
+  if (step?.sequential === true && earlierSteps.length > 0) {
+    deps.add(earlierSteps[earlierSteps.length - 1].alias);
+  }
+  return deps;
+}
+
 export async function runQuickAction({
   nameOrCommand,
   params = {},
@@ -689,7 +731,8 @@ export async function runQuickAction({
   idempotencyKey = null,
   actorId = null,
   conversationId = null,
-  taskId = null
+  taskId = null,
+  hardware = null
 } = {}) {
   if (typeof executeStep !== 'function') {
     throw new QuickActionError('QUICK_ACTION_RUNNER_INVALID', 'An executeStep handler is required to run a quick action.');
@@ -711,6 +754,7 @@ export async function runQuickAction({
     throw new QuickActionError('QUICK_ACTION_NOT_FOUND', `Quick action "${nameOrCommand}" was not found.`);
   }
 
+  const hw = hardware || getDefaultHardwareCoordinator();
   const resolvedParams = resolveQuickActionParams(definition, mergedParams, runtimeContext);
   const startedAt = Date.now();
   const executionId = runId || randomUUID();
@@ -724,47 +768,126 @@ export async function runQuickAction({
     throw new QuickActionError('QUICK_ACTION_ALREADY_RUNNING', `Quick action "${definition.command}" is already running for this request.`, { runId: claim.runId });
   }
   const stepResults = {};
-  const stepsLog = [];
+  const stepsLog = new Array(definition.steps.length);
   let lastResult = null;
   let failedStep = null;
 
   try {
-    for (let i = 0; i < definition.steps.length; i += 1) {
-      const step = definition.steps[i];
-      const optionalVars = new Set((definition.parameters || [])
-        .filter(param => !param.required && (param.default === undefined || param.default === ''))
-        .map(param => param.name));
-      let stepArgs;
-      try {
-        stepArgs = resolveStepTemplates(step.arguments || {}, resolvedParams, stepResults, {
-          shellSafe: step.tool === 'run_command',
-          optionalVars
-        });
-      } catch (stepError) {
-        failedStep = { stepIndex: i, alias: step.alias, tool: step.tool, code: stepError?.code || 'QUICK_ACTION_TEMPLATE_UNRESOLVED', message: stepError?.message || 'Step template could not be resolved.' };
-        throw Object.assign(stepError, { details: { ...(stepError.details || {}), stepIndex: i, alias: step.alias, tool: step.tool } });
-      }
-      const stepEnv = ['run_command', 'run_python'].includes(step.tool)
-        ? buildQuickActionProcessEnv(resolvedParams, stepResults)
-        : undefined;
-      try {
-        const result = await executeStep(step.tool, stepArgs, {
-          alias: step.alias,
-          stepIndex: i,
-          definition,
-          env: stepEnv
-        });
-        stepResults[step.alias] = result;
-        lastResult = result;
-        stepsLog.push({ alias: step.alias, tool: step.tool, ok: true, result });
-      } catch (stepError) {
-        if (step.optional) {
-          stepResults[step.alias] = { ok: false, skipped: true, error: stepError?.code || stepError?.message || 'OPTIONAL_STEP_FAILED' };
-          stepsLog.push({ alias: step.alias, tool: step.tool, ok: false, skipped: true, error: stepError?.message || 'failed' });
-          continue;
+    const optionalVars = new Set((definition.parameters || [])
+      .filter(param => !param.required && (param.default === undefined || param.default === ''))
+      .map(param => param.name));
+    const nodes = definition.steps.map((step, stepIndex) => ({
+      step,
+      stepIndex,
+      deps: definition.sequential === true && stepIndex > 0
+        ? new Set([definition.steps[stepIndex - 1].alias])
+        : collectStepDependencies(step, definition.steps.slice(0, stepIndex))
+    }));
+    const completedAliases = new Set();
+    const pending = [...nodes];
+
+    while (pending.length > 0) {
+      const ready = [];
+      for (let idx = pending.length - 1; idx >= 0; idx -= 1) {
+        const node = pending[idx];
+        let depsMet = true;
+        for (const dep of node.deps) {
+          if (!completedAliases.has(dep)) {
+            depsMet = false;
+            break;
+          }
         }
-        failedStep = { stepIndex: i, alias: step.alias, tool: step.tool, code: stepError?.code || 'QUICK_ACTION_STEP_FAILED', message: stepError?.message || 'Step failed.' };
-        throw stepError;
+        if (depsMet) {
+          ready.unshift(node);
+          pending.splice(idx, 1);
+        }
+      }
+      if (ready.length === 0) {
+        const blocked = pending[0];
+        throw new QuickActionError(
+          'QUICK_ACTION_DEPENDENCY_CYCLE',
+          `Quick action "${definition.command}" has an unresolvable step dependency at "${blocked.step.alias}".`,
+          { stepIndex: blocked.stepIndex, alias: blocked.step.alias }
+        );
+      }
+
+      const settledWave = await hw.runParallelSettled(
+        ready,
+        async node => {
+          const { step, stepIndex } = node;
+          let stepArgs;
+          try {
+            stepArgs = resolveStepTemplates(step.arguments || {}, resolvedParams, stepResults, {
+              shellSafe: step.tool === 'run_command',
+              optionalVars
+            });
+          } catch (stepError) {
+            throw Object.assign(stepError, {
+              _qaStepFailure: {
+                stepIndex,
+                alias: step.alias,
+                tool: step.tool,
+                code: stepError?.code || 'QUICK_ACTION_TEMPLATE_UNRESOLVED',
+                message: stepError?.message || 'Step template could not be resolved.'
+              },
+              details: { ...(stepError.details || {}), stepIndex, alias: step.alias, tool: step.tool }
+            });
+          }
+          const stepEnv = ['run_command', 'run_python'].includes(step.tool)
+            ? hw.buildEnv(buildQuickActionProcessEnv(resolvedParams, stepResults))
+            : undefined;
+          const result = await executeStep(step.tool, stepArgs, {
+            alias: step.alias,
+            stepIndex,
+            definition,
+            env: stepEnv
+          });
+          return { node, result };
+        },
+        {
+          laneForItem: node => inferHardwareLane(node.step.tool, node.step.arguments)
+        }
+      );
+
+      let firstFailureError = null;
+      for (let i = 0; i < ready.length; i += 1) {
+        const node = ready[i];
+        const { step, stepIndex } = node;
+        const outcome = settledWave[i];
+        if (outcome.status === 'fulfilled') {
+          const { result } = outcome.value;
+          stepResults[step.alias] = result;
+          completedAliases.add(step.alias);
+          stepsLog[stepIndex] = { alias: step.alias, tool: step.tool, ok: true, result };
+        } else {
+          const stepError = outcome.reason;
+          if (step.optional && !stepError?._qaStepFailure) {
+            stepResults[step.alias] = { ok: false, skipped: true, error: stepError?.code || stepError?.message || 'OPTIONAL_STEP_FAILED' };
+            completedAliases.add(step.alias);
+            stepsLog[stepIndex] = { alias: step.alias, tool: step.tool, ok: false, skipped: true, error: stepError?.message || 'failed' };
+          } else if (!firstFailureError) {
+            failedStep = stepError?._qaStepFailure || {
+              stepIndex,
+              alias: step.alias,
+              tool: step.tool,
+              code: stepError?.code || 'QUICK_ACTION_STEP_FAILED',
+              message: stepError?.message || 'Step failed.'
+            };
+            if (stepError && typeof stepError === 'object' && '_qaStepFailure' in stepError) {
+              delete stepError._qaStepFailure;
+            }
+            firstFailureError = stepError;
+          }
+        }
+      }
+      if (firstFailureError) throw firstFailureError;
+    }
+
+    const finalEntries = stepsLog.filter(Boolean);
+    for (let idx = finalEntries.length - 1; idx >= 0; idx -= 1) {
+      if (finalEntries[idx].ok) {
+        lastResult = finalEntries[idx].result;
+        break;
       }
     }
     const durationMs = Date.now() - startedAt;
@@ -778,7 +901,7 @@ export async function runQuickAction({
       command: definition.command,
       durationMs,
       params: resolvedParams,
-      steps: stepsLog,
+      steps: finalEntries,
       stepResults,
       finalResult: lastResult,
       stats

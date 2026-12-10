@@ -2,6 +2,7 @@ import { CronExpressionParser } from 'cron-parser';
 import { DEFAULT_CHAT_ACCESS, normalizeGroupJid, validateChatAccess } from './settings.mjs';
 import { isGroupJid, phoneNumberFromJid } from '../../agent/chat-selector.mjs';
 import { inferScheduleExecution, executeFastScheduledAction } from '../../agent/fast-dispatch.mjs';
+import { getDefaultHardwareCoordinator } from './hardware-parallel.mjs';
 
 const MAX_GOAL_LENGTH = 4000;
 const MAX_FUTURE_MS = 5 * 366 * 24 * 60 * 60 * 1000;
@@ -51,7 +52,8 @@ export class ScheduledTaskService {
     settings = null,
     capabilities = [],
     executeTool = null,
-    deterministicToolCheck = null
+    deterministicToolCheck = null,
+    hardware = null
   } = {}) {
     this.store = store;
     this.agent = agent;
@@ -67,6 +69,7 @@ export class ScheduledTaskService {
     this.capabilities = Array.isArray(capabilities) ? capabilities : [];
     this.executeTool = executeTool;
     this.deterministicToolCheck = deterministicToolCheck;
+    this.hardware = hardware || getDefaultHardwareCoordinator();
     this.timer = null;
     this.running = false;
     this.closed = false;
@@ -148,8 +151,12 @@ export class ScheduledTaskService {
     if (this.running || this.closed) return;
     this.running = true;
     try {
-      const due = this.store.claimDueScheduledTasks(new Date().toISOString(), 10);
-      for (const schedule of due) await this.execute(schedule);
+      const snap = await this.hardware.snapshot();
+      const batchLimit = Math.max(2, snap.profile.schedulerBatch);
+      const due = this.store.claimDueScheduledTasks(new Date().toISOString(), batchLimit);
+      if (due.length > 0) {
+        await this.hardware.runParallelSettled(due, schedule => this.execute(schedule), { lane: 'io' });
+      }
     } finally {
       this.running = false;
     }

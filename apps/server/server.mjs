@@ -19,6 +19,7 @@ import { ScheduledTaskService } from './lib/scheduler.mjs';
 import { SystemUpdater } from './lib/updater.mjs';
 import { activateCapabilities } from './lib/capabilities.mjs';
 import { normalizeTriggerEvent, triggerMatches, resolveTriggerTemplates } from './lib/whatsapp-triggers.mjs';
+import { createHardwareCoordinator } from './lib/hardware-parallel.mjs';
 
 const TYPES = { '.html':'text/html; charset=utf-8','.css':'text/css; charset=utf-8','.js':'text/javascript; charset=utf-8','.json':'application/json; charset=utf-8','.svg':'image/svg+xml' };
 const MAX_BODY = 16 * 1024;
@@ -143,7 +144,7 @@ function getRequestOrigin(req) {
   return `${proto}://${host}`;
 }
 
-export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'), publicDir = resolve('public'), host = '127.0.0.1', port = 3000, allowRemote = false, adapter, agentProvider = null, reviewResponses = !agentProvider, store: providedStore, chatSelector = null, updater: providedUpdater = null, onRestartRequested = null, logger = null, autoTaskAck = undefined, typingOptions = undefined } = {}) {
+export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'), publicDir = resolve('public'), host = '127.0.0.1', port = 3000, allowRemote = false, adapter, agentProvider = null, reviewResponses = !agentProvider, store: providedStore, chatSelector = null, updater: providedUpdater = null, hardware: providedHardware = null, onRestartRequested = null, logger = null, autoTaskAck = undefined, typingOptions = undefined } = {}) {
   const remote = !['127.0.0.1', '::1', 'localhost'].includes(host);
   if (remote && !allowRemote) throw new Error('Non-loopback bind refused. Set EMMA_ALLOW_REMOTE=1 only behind trusted authentication and TLS.');
   const actualHome = home || process.env.EMMA_HOME || resolve(process.env.HOME || '.', '.emma');
@@ -151,6 +152,8 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
   await mkdir(actualAgentRoot, { recursive: true, mode: 0o700 });
   const appLogger = logger || createLogger();
   const store = providedStore || await new Store(resolve(actualHome, 'data', 'emma.sqlite')).open();
+  const hardware = providedHardware || createHardwareCoordinator({ paths: [actualHome, actualAgentRoot, repoRoot], logger: appLogger });
+  await hardware.snapshot().catch(() => null);
   const selector = chatSelector || new ChatSelector({ appLogger, store });
   const updater = providedUpdater || new SystemUpdater({
     repoRoot,
@@ -347,8 +350,6 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
     }
   };
   const chatQueues = new Map();
-  const MAX_CONCURRENT_INBOUND_PER_CHAT = 3;
-  const MAX_CONCURRENT_INBOUND_TOTAL = 8;
   let activeInboundCount = 0;
   let shuttingDown = false;
   let closingPromise = null;
@@ -363,57 +364,76 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
     const triggers = store.listWhatsAppTriggers({ conversationId: normalized.chatId, includeGlobal: true, includeDisabled: false })
       .filter(trigger => ownerActorIds.has(trigger.ownerActorId));
     const claimKey = `${String(normalized.chatId).slice(0, 80)}:${String(normalized.id).slice(0, 95)}`;
-    const matched = [];
-    let bypassedAgent = false;
+    const claimedTriggers = [];
     for (const trigger of triggers) {
       if (!triggerMatches(trigger, normalized) || !store.claimWhatsAppTriggerEvent(trigger.id, claimKey)) continue;
-      matched.push(trigger.name);
-      if (trigger.bypassAgent) bypassedAgent = true;
-      for (const originalAction of trigger.actions || []) {
-        const action = resolveTriggerTemplates(originalAction, { ...normalized, messageId: normalized.id });
-        try {
-          const direct = await executeDirectWhatsAppTriggerAction({
-            action,
-            trigger,
-            normalizedEvent: normalized,
-            store,
-            gateway: selectedAdapter,
-            scheduler,
-            updater,
-            settings,
-            logger: appLogger,
-            workspace: actualAgentRoot,
-            home: actualHome,
-            repoRoot,
-            capabilities: capabilityActivation.tools,
-            executeTool,
-            deterministicStepCheck: (toolName, toolArgs, ctx) => agent?.deterministicToolCheck?.(toolName, toolArgs, {
-              actorId: ctx?.actorId || trigger.ownerActorId,
-              actorRole: ctx?.actorRole || 'owner',
-              conversationId: ctx?.conversationId || normalized.chatId,
-              goal: ctx?.goal || trigger.name,
-              screeningContext: { fastDirectOwnerAction: true }
-            })
-          });
-          if (!direct.handled && (action.type === 'agent' || action.type === 'create_task') && agent) {
-            const task = await agent.createTask({
-              goal: `${String(action.instruction || trigger.description || trigger.name).slice(0, 4000)}\nLive WhatsApp trigger payload: ${JSON.stringify(normalized).slice(0, 8000)}`,
-              actorId: trigger.ownerActorId,
-              actorRole: 'owner',
-              conversationId: normalized.chatId,
-              triggerMessageId: normalized.id,
-              autoTaskAck: false,
-              inboundEvent: event || normalized,
-              initialMessage: { role: 'user', content: String(action.instruction || trigger.name) }
-            });
-            const running = agent.running.get(task.id);
-            if (running) await running.catch(() => {});
-          }
-        } catch (error) {
-          appLogger.warn('TRIGGER', 'WhatsApp trigger action failed', { trigger: trigger.name, action: action.type, error: error.message });
-        }
-      }
+      claimedTriggers.push(trigger);
     }
+    if (!claimedTriggers.length) return { matched: [], bypassedAgent: false };
+
+    const matched = claimedTriggers.map(t => t.name);
+    const bypassedAgent = claimedTriggers.some(t => Boolean(t.bypassAgent));
+
+    const runSingleAction = async (trigger, originalAction) => {
+      const action = resolveTriggerTemplates(originalAction, { ...normalized, messageId: normalized.id });
+      try {
+        const direct = await executeDirectWhatsAppTriggerAction({
+          action,
+          trigger,
+          normalizedEvent: normalized,
+          store,
+          gateway: selectedAdapter,
+          scheduler,
+          updater,
+          settings,
+          logger: appLogger,
+          workspace: actualAgentRoot,
+          home: actualHome,
+          repoRoot,
+          capabilities: capabilityActivation.tools,
+          executeTool,
+          deterministicStepCheck: (toolName, toolArgs, ctx) => agent?.deterministicToolCheck?.(toolName, toolArgs, {
+            actorId: ctx?.actorId || trigger.ownerActorId,
+            actorRole: ctx?.actorRole || 'owner',
+            conversationId: ctx?.conversationId || normalized.chatId,
+            goal: ctx?.goal || trigger.name,
+            screeningContext: { fastDirectOwnerAction: true }
+          })
+        });
+        if (!direct.handled && (action.type === 'agent' || action.type === 'create_task') && agent) {
+          const task = await agent.createTask({
+            goal: `${String(action.instruction || trigger.description || trigger.name).slice(0, 4000)}\nLive WhatsApp trigger payload: ${JSON.stringify(normalized).slice(0, 8000)}`,
+            actorId: trigger.ownerActorId,
+            actorRole: 'owner',
+            conversationId: normalized.chatId,
+            triggerMessageId: normalized.id,
+            autoTaskAck: false,
+            inboundEvent: event || normalized,
+            initialMessage: { role: 'user', content: String(action.instruction || trigger.name) }
+          });
+          const running = agent.running.get(task.id);
+          if (running) await running.catch(() => {});
+        }
+      } catch (error) {
+        appLogger.warn('TRIGGER', 'WhatsApp trigger action failed', { trigger: trigger.name, action: action.type, error: error.message });
+      }
+    };
+
+    await hardware.runParallelSettled(
+      claimedTriggers,
+      async trigger => {
+        const actions = Array.isArray(trigger.actions) ? trigger.actions : [];
+        if (!actions.length) return;
+        const forceSequential = Boolean(trigger.sequential || actions.some(a => a?.sequential));
+        if (forceSequential || actions.length === 1) {
+          for (const action of actions) await runSingleAction(trigger, action);
+        } else {
+          await hardware.runParallelSettled(actions, action => runSingleAction(trigger, action), { lane: 'io' });
+        }
+      },
+      { lane: 'io' }
+    );
+
     if (matched.length) appLogger.route('WhatsApp triggers matched', { chat: normalized.chatId, triggers: matched, bypassedAgent });
     return { matched, bypassedAgent };
   };
@@ -941,12 +961,15 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
     }
   };
   const drainInboundQueues = () => {
+    const liveProfile = hardware.snapshotSync().profile;
+    const totalLimit = Math.max(1, liveProfile.inboundTotal);
+    const perChatLimit = Math.max(1, liveProfile.inboundPerChat);
     let madeProgress = true;
-    while (activeInboundCount < MAX_CONCURRENT_INBOUND_TOTAL && madeProgress) {
+    while (activeInboundCount < totalLimit && madeProgress) {
       madeProgress = false;
       for (const queue of chatQueues.values()) {
-        if (activeInboundCount >= MAX_CONCURRENT_INBOUND_TOTAL) break;
-        if (queue.active >= MAX_CONCURRENT_INBOUND_PER_CHAT || queue.pending.length === 0) continue;
+        if (activeInboundCount >= totalLimit) break;
+        if (queue.active >= perChatLimit || queue.pending.length === 0) continue;
         queue.pending.shift()();
         madeProgress = true;
       }
@@ -1406,7 +1429,7 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
       pendingWhatsAppRestartNotice = pendingRestart;
     }
   }
-  agent = new AgentRuntime({ store, settings, workspace: actualAgentRoot, provider: agentProvider, gateway: selectedAdapter, updater, repoRoot, home: actualHome, capabilities: capabilityActivation.tools, reviewResponses, logger: appLogger });
+  agent = new AgentRuntime({ store, settings, workspace: actualAgentRoot, provider: agentProvider, gateway: selectedAdapter, updater, hardware, repoRoot, home: actualHome, capabilities: capabilityActivation.tools, reviewResponses, logger: appLogger });
   agent.recordGatewayConnectionState?.(selectedAdapter.state?.().state);
   scheduler = new ScheduledTaskService({
     store,
@@ -1418,6 +1441,7 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
     updater,
     settings,
     capabilities: capabilityActivation.tools,
+    hardware,
     executeTool,
     deterministicToolCheck: (toolName, toolArgs, ctx) => agent?.deterministicToolCheck?.(toolName, toolArgs, {
       actorId: ctx?.actorId || 'local-owner',
@@ -1452,7 +1476,8 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
       if (req.method === 'GET' && url.pathname === '/api/health') return send(res, 200, { ok: true, service: 'emma-control-plane', version: '0.1.0', storage: 'sqlite', pairingAdapter: pairing.adapter.kind, liveIntegration: Boolean(pairing.adapter.liveIntegration), host, port, remoteBindWarning: remote });
       if (isApi && req.method === 'GET' && url.pathname === '/api/status') {
         const ownerNumberCount = (store.getSetting('whatsapp.allowedNumbers') || []).length;
-        return send(res, 200, { service: 'healthy', pairing: pairing.state(), settingsUpdatedAt: store.getSetting('runtimeUpdatedAt') || null, ownerNumberCount, allowedNumberCount: ownerNumberCount, capabilities: [{ id: 'whatsapp.pair', availability: 'live', effects: ['whatsapp-account-link', 'whatsapp-messaging'] }, { id: 'whatsapp.agent', availability: 'owner-controlled', effects: ['autonomous-replies-under-owner-control'] }, { id: 'provider.configure', availability: 'settings-only' }], warnings: ['With zero owner numbers configured, WhatsApp access is locked. Once an owner is set, EMMA manages conversations under owner control.', 'WhatsApp auth state stays on this machine and is never returned by the API.', remote ? 'Remote bind is enabled; do not expose this server publicly.' : null].filter(Boolean) });
+        const hwSnapshot = hardware.snapshotSync();
+        return send(res, 200, { service: 'healthy', pairing: pairing.state(), settingsUpdatedAt: store.getSetting('runtimeUpdatedAt') || null, ownerNumberCount, allowedNumberCount: ownerNumberCount, hardware: { cpu: hwSnapshot.cpu, gpu: hwSnapshot.gpu, memory: hwSnapshot.memory, disk: hwSnapshot.disk, parallel: hwSnapshot.profile }, capabilities: [{ id: 'whatsapp.pair', availability: 'live', effects: ['whatsapp-account-link', 'whatsapp-messaging'] }, { id: 'whatsapp.agent', availability: 'owner-controlled', effects: ['autonomous-replies-under-owner-control'] }, { id: 'provider.configure', availability: 'settings-only' }], warnings: ['With zero owner numbers configured, WhatsApp access is locked. Once an owner is set, EMMA manages conversations under owner control.', 'WhatsApp auth state stays on this machine and is never returned by the API.', remote ? 'Remote bind is enabled; do not expose this server publicly.' : null].filter(Boolean) });
       }
       if (isApi && req.method === 'GET' && url.pathname === '/api/whatsapp/allowlist') return send(res, 200, { numbers: store.getSetting('whatsapp.allowedNumbers') || [], maxNumbers: MAX_ALLOWED_NUMBERS });
       if (isApi && req.method === 'PUT' && url.pathname === '/api/whatsapp/allowlist') {
@@ -1721,10 +1746,11 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
         if (queueTimer) clearTimeout(queueTimer);
       }
       await selectedAdapter.shutdown?.();
+      hardware.close?.();
       store.close();
     })();
     return closingPromise;
   };
 
-  return { server, store, pairing, agent, scheduler, updater, chatSelector: selector, host, port, remote, agentRoot: actualAgentRoot, close };
+  return { server, store, pairing, agent, scheduler, updater, hardware, chatSelector: selector, host, port, remote, agentRoot: actualAgentRoot, close };
 }
