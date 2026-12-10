@@ -38,6 +38,7 @@ export class Store {
   #diagInsertCount = 0;
   #convPruneCounters = new Map();
   #changeListeners = new Set();
+  #triggerCache = null;
 
   constructor(dbPath) {
     this.dbPath = dbPath;
@@ -85,6 +86,7 @@ export class Store {
   async open() {
     await mkdir(dirname(this.dbPath), { recursive: true, mode: 0o700 });
     this.#stmtCache.clear();
+    this.#triggerCache = null;
     this.db = new DatabaseSync(this.dbPath);
     const totalMemMb = Math.max(256, Math.round(os.totalmem() / (1024 * 1024)));
     // Scale SQLite cache & mmap proportionally to system RAM so DB reads/writes stay hyper-fast without starving low-RAM hosts.
@@ -2299,6 +2301,18 @@ export class Store {
     }));
   }
 
+  #loadAllWhatsAppTriggers() {
+    if (!this.db) return [];
+    if (this.#triggerCache) return this.#triggerCache;
+    const rows = this.stmt(`SELECT * FROM whatsapp_triggers ORDER BY CASE WHEN conversation_id='*' THEN 1 ELSE 0 END, created_at`).all();
+    this.#triggerCache = rows.map(row => this.#formatWhatsAppTrigger(row));
+    return this.#triggerCache;
+  }
+
+  invalidateWhatsAppTriggerCache() {
+    this.#triggerCache = null;
+  }
+
   createWhatsAppTrigger({ ownerActorId, conversationId = '*', scope = null, name, description = '', eventType = '*', conditions = [], actions = [], enabled = true, bypassAgent = false } = {}) {
     const resolvedConvId = scope === 'global' ? '*' : (conversationId || '*');
     if (!this.db || !ownerActorId || !resolvedConvId || !name) throw new Error('ownerActorId, conversationId, and name are required');
@@ -2309,46 +2323,53 @@ export class Store {
       VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`).run(id, String(ownerActorId), String(resolvedConvId), String(name).trim().slice(0, 100),
       String(description || '').slice(0, 500), String(eventType || '*').slice(0, 100), JSON.stringify(conditions || []).slice(0, 20_000),
       JSON.stringify(actions || []).slice(0, 20_000), enabled ? 1 : 0, bypassAgent ? 1 : 0, now, now);
-    return this.getWhatsAppTrigger(id);
+    this.#triggerCache = null;
+    const created = this.getWhatsAppTrigger(id);
+    this.#emitChange('triggers', { action: 'create', id, conversationId: resolvedConvId });
+    return created;
   }
 
   getWhatsAppTrigger(id) {
     if (!this.db || !id) return null;
+    if (this.#triggerCache) {
+      const hit = this.#triggerCache.find(item => item.id === String(id));
+      if (hit) return { ...hit };
+    }
     const row = this.stmt('SELECT * FROM whatsapp_triggers WHERE id=?').get(String(id));
     return row ? this.#formatWhatsAppTrigger(row) : null;
   }
 
   listWhatsAppTriggers({ ownerActorId = null, conversationId = null, scope = null, includeGlobal = false, includeDisabled = true } = {}) {
     if (!this.db) return [];
-    const where = [], params = [];
-    if (ownerActorId) { where.push('owner_actor_id=?'); params.push(String(ownerActorId)); }
+    const all = this.#loadAllWhatsAppTriggers();
     const normScope = scope ? String(scope).trim().toLowerCase() : null;
-    if (normScope === 'global') {
-      where.push('conversation_id=?');
-      params.push('*');
-    } else if (normScope === 'chat') {
-      if (conversationId && conversationId !== '*') {
-        where.push('conversation_id=?');
-        params.push(String(conversationId));
-      } else {
-        where.push("conversation_id!='*'");
+    const ownerStr = ownerActorId ? String(ownerActorId) : null;
+    const convStr = conversationId ? String(conversationId) : null;
+    const filtered = [];
+    for (let i = 0; i < all.length; i += 1) {
+      const item = all[i];
+      if (!includeDisabled && !item.enabled) continue;
+      if (ownerStr && item.ownerActorId !== ownerStr) continue;
+      if (normScope === 'global') {
+        if (item.conversationId !== '*') continue;
+      } else if (normScope === 'chat') {
+        if (convStr && convStr !== '*') {
+          if (item.conversationId !== convStr) continue;
+        } else if (item.conversationId === '*') {
+          continue;
+        }
+      } else if (normScope === 'all') {
+        if (convStr && convStr !== '*' && item.conversationId !== convStr && item.conversationId !== '*') continue;
+      } else if (convStr) {
+        if (includeGlobal && convStr !== '*') {
+          if (item.conversationId !== convStr && item.conversationId !== '*') continue;
+        } else if (item.conversationId !== convStr) {
+          continue;
+        }
       }
-    } else if (normScope === 'all') {
-      if (conversationId && conversationId !== '*') {
-        where.push('(conversation_id=? OR conversation_id=?)');
-        params.push(String(conversationId), '*');
-      }
-    } else if (conversationId) {
-      if (includeGlobal && conversationId !== '*') {
-        where.push('(conversation_id=? OR conversation_id=?)');
-        params.push(String(conversationId), '*');
-      } else {
-        where.push('conversation_id=?');
-        params.push(String(conversationId));
-      }
+      filtered.push({ ...item });
     }
-    if (!includeDisabled) where.push('enabled=1');
-    return this.stmt(`SELECT * FROM whatsapp_triggers ${where.length ? `WHERE ${where.join(' AND ')}` : ''} ORDER BY CASE WHEN conversation_id='*' THEN 1 ELSE 0 END, created_at`).all(...params).map(row => this.#formatWhatsAppTrigger(row));
+    return filtered;
   }
 
   updateWhatsAppTrigger(id, patch = {}) {
@@ -2361,10 +2382,20 @@ export class Store {
     this.stmt(`UPDATE whatsapp_triggers SET conversation_id=?, name=?, description=?, event_type=?, conditions_json=?, actions_json=?, enabled=?, bypass_agent=?, updated_at=? WHERE id=?`)
       .run(nextConvId, String(next.name).slice(0, 100), String(next.description || '').slice(0, 500), String(next.eventType || '*').slice(0, 100),
         JSON.stringify(next.conditions || []).slice(0, 20_000), JSON.stringify(next.actions || []).slice(0, 20_000), next.enabled ? 1 : 0, next.bypassAgent ? 1 : 0, new Date().toISOString(), String(id));
-    return this.getWhatsAppTrigger(id);
+    this.#triggerCache = null;
+    const updated = this.getWhatsAppTrigger(id);
+    this.#emitChange('triggers', { action: 'update', id: String(id), conversationId: nextConvId });
+    return updated;
   }
 
-  deleteWhatsAppTrigger(id) { return Boolean(this.db && this.stmt('DELETE FROM whatsapp_triggers WHERE id=?').run(String(id)).changes); }
+  deleteWhatsAppTrigger(id) {
+    const deleted = Boolean(this.db && this.stmt('DELETE FROM whatsapp_triggers WHERE id=?').run(String(id)).changes);
+    if (deleted) {
+      this.#triggerCache = null;
+      this.#emitChange('triggers', { action: 'delete', id: String(id) });
+    }
+    return deleted;
+  }
 
   claimWhatsAppTriggerEvent(triggerId, eventId) {
     if (!this.db || !triggerId || !eventId) return false;
@@ -2381,6 +2412,7 @@ export class Store {
 
   close() {
     this.#stmtCache.clear();
+    this.#triggerCache = null;
     this.#convPruneCounters.clear();
     this.#changeListeners.clear();
     try { this.db?.exec('PRAGMA wal_checkpoint(TRUNCATE);'); } catch {}

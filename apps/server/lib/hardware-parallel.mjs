@@ -102,22 +102,24 @@ export async function probeDrmSysfs() {
   try {
     const entries = await readdir('/sys/class/drm');
     const cardNames = entries.filter(name => /^card\d+$/.test(name));
-    const devices = [];
-    for (const card of cardNames) {
+    if (!cardNames.length) return [];
+    const results = await Promise.all(cardNames.map(async card => {
       const base = `/sys/class/drm/${card}/device`;
       const vendorRaw = await readFile(`${base}/vendor`, 'utf8').catch(() => '');
       const vendorId = vendorRaw.trim().toLowerCase();
-      if (!vendorId) continue;
+      if (!vendorId) return null;
       const mapped = DRM_VENDOR_MAP.get(vendorId) || { vendor: vendorId, backend: 'drm', kind: 'integrated' };
-      const vramTotalRaw = await readFile(`${base}/mem_info_vram_total`, 'utf8').catch(() => '');
-      const vramUsedRaw = await readFile(`${base}/mem_info_vram_used`, 'utf8').catch(() => '');
+      const [vramTotalRaw, vramUsedRaw] = await Promise.all([
+        readFile(`${base}/mem_info_vram_total`, 'utf8').catch(() => ''),
+        readFile(`${base}/mem_info_vram_used`, 'utf8').catch(() => '')
+      ]);
       const vramTotalBytes = Number(vramTotalRaw.trim());
       const vramUsedBytes = Number(vramUsedRaw.trim());
       const vramTotalMb = Number.isFinite(vramTotalBytes) && vramTotalBytes > 0 ? Math.round(vramTotalBytes / MB) : 0;
       const vramFreeMb = Number.isFinite(vramTotalBytes) && vramTotalBytes > 0 && Number.isFinite(vramUsedBytes)
         ? Math.max(0, Math.round((vramTotalBytes - vramUsedBytes) / MB))
         : vramTotalMb;
-      devices.push({
+      return {
         card,
         vendor: mapped.vendor,
         backend: mapped.backend,
@@ -126,9 +128,9 @@ export async function probeDrmSysfs() {
         vramTotalMb,
         vramFreeMb,
         utilizationPct: null
-      });
-    }
-    return devices;
+      };
+    }));
+    return results.filter(Boolean);
   } catch {
     return [];
   }
@@ -255,9 +257,12 @@ export async function readDiskSpace(paths = [process.cwd()], { statfsProbe = nul
 
   const probed = [];
   if (typeof statfsProbe === 'function') {
-    for (const p of uniqueInputs) {
+    const resolved = await Promise.all(uniqueInputs.map(async p => {
       const stats = await statfsProbe(p).catch(() => null);
-      if (stats) probed.push({ path: p, stats });
+      return stats ? { path: p, stats } : null;
+    }));
+    for (const item of resolved) {
+      if (item) probed.push(item);
     }
   } else {
     const resolved = await Promise.all(uniqueInputs.map(p => resolveStatfsTarget(p)));
@@ -416,11 +421,16 @@ export function computeParallelProfile(snapshot = {}) {
   }
 
   // Dynamic uncapped I/O capacity: async network/API/DB tasks scale beyond physical cores
-  // scaled by CPU speed/arch, GPU offload offload headroom, RAM headroom, load, lag, and disk health.
-  const ioPerCoreMultiplier = (gpu.available ? 5 : 4) * archBonus;
+  // scaled by CPU speed/arch, GPU offload headroom, RAM headroom, load, lag, and disk health.
+  const ioPerCoreMultiplier = (gpu.available ? 8 : 6) * archBonus;
   const rawIoWorkers = Math.round(cores * ioPerCoreMultiplier * cpuLoadFactor * lagFactor * diskThrottleFactor);
   const minIo = usableRam >= 48 * MB && loadPerCore < 1.5 && diskStatus !== 'critical' ? Math.max(2, Math.min(cores, 4)) : 1;
   const ioBudget = Math.max(minIo, Math.min(memIoBudget, rawIoWorkers));
+
+  // Dedicated high-priority WhatsApp triggers lane: never contends with blocked agent turns or chat queues.
+  const triggersBudget = usableRam >= 48 * MB && loadPerCore < 1.8
+    ? Math.max(4, Math.min(Math.max(4, memIoBudget), ioBudget * 2))
+    : Math.max(2, ioBudget);
 
   // Dynamic uncapped Disk / Media worker capacity: governed by cores, RAM, and free disk space above reserve.
   const spacePerDiskWorker = 32 * MB;
@@ -433,9 +443,9 @@ export function computeParallelProfile(snapshot = {}) {
   // Inbound chat admission & scheduler batch scale proportionally to live hardware I/O capacity.
   const inboundTotal = ioBudget;
   const inboundPerChat = (usableRam >= 48 * MB && loadPerCore < 1.5 && diskStatus !== 'critical')
-    ? Math.max(2, Math.ceil(ioBudget * 0.5))
+    ? Math.max(2, Math.ceil(ioBudget * 0.75))
     : 1;
-  const schedulerBatch = Math.max(2, ioBudget * 2);
+  const schedulerBatch = Math.max(4, ioBudget * 3);
 
   const reasons = [];
   if (usableRam < 96 * MB) reasons.push('low_free_ram');
@@ -457,7 +467,8 @@ export function computeParallelProfile(snapshot = {}) {
       io: ioBudget,
       cpu: cpuBudget,
       gpu: gpuBudget,
-      disk: diskBudget
+      disk: diskBudget,
+      triggers: triggersBudget
     },
     inboundTotal,
     inboundPerChat,
@@ -505,6 +516,7 @@ export function buildHardwareRuntimeEnv(baseEnv = process.env, snapshot = null, 
   env.EMMA_PARALLEL_CPU = String(prof.lanes.cpu);
   env.EMMA_PARALLEL_GPU = String(prof.lanes.gpu);
   env.EMMA_PARALLEL_DISK = String(prof.lanes.disk);
+  env.EMMA_PARALLEL_TRIGGERS = String(prof.lanes.triggers || prof.lanes.io);
   return env;
 }
 
@@ -556,7 +568,7 @@ export function createHardwareCoordinator({
     refreshPromise: null
   };
 
-  const activeByLane = { io: 0, cpu: 0, gpu: 0, disk: 0 };
+  const activeByLane = { io: 0, cpu: 0, gpu: 0, disk: 0, triggers: 0 };
   const waiters = [];
 
   function sampleLoopLagMs() {
@@ -571,7 +583,9 @@ export function createHardwareCoordinator({
   async function collectSnapshot({ force = false } = {}) {
     const now = Date.now();
     if (!force && state.lastSnapshotAt > 0 && (now - state.lastSnapshotAt) < 1200 && state.staticCpu && state.lastMemory && state.lastDisk && state.staticGpu) {
-      const cpu = classifyCpu({ cpus: os.cpus(), ...(probes?.cpuOptions || {}) });
+      const cpu = typeof probes?.cpu === 'function'
+        ? state.staticCpu
+        : classifyCpu({ cpus: os.cpus(), ...(probes?.cpuOptions || {}) });
       const lag = sampleLoopLagMs();
       const snap = {
         cpu,
@@ -584,21 +598,42 @@ export function createHardwareCoordinator({
       return { ...snap, profile: computeParallelProfile(snap), active: { ...activeByLane } };
     }
 
-    const cpu = typeof probes?.cpu === 'function'
-      ? await probes.cpu()
-      : classifyCpu();
-    const memory = typeof probes?.memory === 'function'
-      ? await probes.memory()
-      : await readMemoryInfo({ readMeminfo: probes?.readMeminfo });
     const gpuStale = force || !state.staticGpu || (now - state.staticGpuAt) > (state.staticGpu?.available ? 5000 : 60_000);
-    const gpu = gpuStale
-      ? (typeof probes?.gpu === 'function'
-          ? await probes.gpu({ cpu, memory })
-          : await detectGpu({ cpu, memory, nvidiaProbe: probes?.nvidiaProbe, drmProbe: probes?.drmProbe }))
-      : state.staticGpu;
-    const disk = typeof probes?.disk === 'function'
-      ? await probes.disk(trackedPaths)
-      : await readDiskSpace(trackedPaths, { statfsProbe: probes?.statfsProbe });
+    const cpuPromise = Promise.resolve(
+      typeof probes?.cpu === 'function' ? probes.cpu() : classifyCpu()
+    );
+    const memoryPromise = Promise.resolve(
+      typeof probes?.memory === 'function'
+        ? probes.memory()
+        : readMemoryInfo({ readMeminfo: probes?.readMeminfo })
+    );
+    const diskPromise = Promise.resolve(
+      typeof probes?.disk === 'function'
+        ? probes.disk(trackedPaths)
+        : readDiskSpace(trackedPaths, { statfsProbe: probes?.statfsProbe })
+    );
+    const lagPromise = typeof probes?.eventLoopLagMs === 'function'
+      ? Promise.resolve(probes.eventLoopLagMs()).then(v => Number(v) || 0)
+      : Promise.resolve(sampleLoopLagMs());
+
+    let gpuPromise;
+    if (!gpuStale) {
+      gpuPromise = Promise.resolve(state.staticGpu);
+    } else if (typeof probes?.gpu === 'function') {
+      gpuPromise = Promise.all([cpuPromise, memoryPromise]).then(([cpu, memory]) => probes.gpu({ cpu, memory }));
+    } else {
+      gpuPromise = Promise.all([cpuPromise, memoryPromise]).then(([cpu, memory]) =>
+        detectGpu({ cpu, memory, nvidiaProbe: probes?.nvidiaProbe, drmProbe: probes?.drmProbe })
+      );
+    }
+
+    const [cpu, memory, gpu, disk, eventLoopLagMs] = await Promise.all([
+      cpuPromise,
+      memoryPromise,
+      gpuPromise,
+      diskPromise,
+      lagPromise
+    ]);
 
     state.staticCpu = cpu;
     if (gpuStale) {
@@ -608,10 +643,6 @@ export function createHardwareCoordinator({
     state.lastMemory = memory;
     state.lastDisk = disk;
     state.lastSnapshotAt = now;
-
-    const eventLoopLagMs = typeof probes?.eventLoopLagMs === 'function'
-      ? Number(await probes.eventLoopLagMs()) || 0
-      : sampleLoopLagMs();
 
     const snap = {
       cpu,
@@ -635,14 +666,16 @@ export function createHardwareCoordinator({
     const availableBytes = state.lastMemory?.availableBytes && (now - state.lastSnapshotAt) < 5000
       ? Math.max(freeBytes, state.lastMemory.availableBytes)
       : freeBytes;
-    const memory = {
-      totalBytes,
-      freeBytes,
-      availableBytes,
-      totalMb: Math.round(totalBytes / MB),
-      availableMb: Math.round(availableBytes / MB),
-      usedRatio: Number(clamp(1 - (availableBytes / totalBytes), 0, 1).toFixed(3))
-    };
+    const memory = state.lastMemory && (now - state.lastSnapshotAt) < 2500
+      ? state.lastMemory
+      : {
+          totalBytes,
+          freeBytes,
+          availableBytes,
+          totalMb: Math.round(totalBytes / MB),
+          availableMb: Math.round(availableBytes / MB),
+          usedRatio: Number(clamp(1 - (availableBytes / totalBytes), 0, 1).toFixed(3))
+        };
     const gpu = state.staticGpu || {
       available: process.platform === 'darwin' && process.arch === 'arm64',
       count: process.platform === 'darwin' && process.arch === 'arm64' ? 1 : 0,
@@ -676,38 +709,39 @@ export function createHardwareCoordinator({
     if (lane === 'gpu') {
       return profile.lanes.gpu > 0 ? profile.lanes.gpu : profile.lanes.cpu;
     }
+    if (lane === 'triggers') {
+      return Math.max(2, Number(profile.lanes?.triggers || profile.lanes?.io || 4));
+    }
     return Math.max(1, Number(profile.lanes?.[lane] || profile.lanes?.io || 1));
   }
 
   function drainWaiters() {
     if (!waiters.length) return;
     const snap = snapshotSync();
-    for (let i = 0; i < waiters.length; ) {
+    let writeIdx = 0;
+    for (let i = 0; i < waiters.length; i += 1) {
       const waiter = waiters[i];
-      if (waiter.aborted) {
-        waiters.splice(i, 1);
-        continue;
-      }
+      if (waiter.aborted) continue;
       const limit = laneLimit(snap.profile, waiter.lane);
       if (activeByLane[waiter.lane] < limit) {
-        waiters.splice(i, 1);
         activeByLane[waiter.lane] += 1;
         waiter.resolve(() => {
           activeByLane[waiter.lane] = Math.max(0, activeByLane[waiter.lane] - 1);
           drainWaiters();
         });
       } else {
-        i += 1;
+        waiters[writeIdx++] = waiter;
       }
     }
+    waiters.length = writeIdx;
   }
 
   async function acquire(lane = 'io', { requiredDiskBytes = 0, signal = null } = {}) {
-    const cleanLane = ['io', 'cpu', 'gpu', 'disk'].includes(lane) ? lane : 'io';
+    const cleanLane = ['io', 'cpu', 'gpu', 'disk', 'triggers'].includes(lane) ? lane : 'io';
     if (signal?.aborted) {
       throw Object.assign(new Error('Parallel task aborted before acquiring hardware slot.'), { code: 'TASK_ABORTED' });
     }
-    const snap = await collectSnapshot();
+    const snap = state.lastSnapshotAt > 0 ? snapshotSync() : await collectSnapshot();
     if (requiredDiskBytes > 0 && !snap.disk.unknown) {
       const reserve = snap.profile.diskSafetyFloorBytes || 0;
       if ((snap.disk.minAvailableBytes - requiredDiskBytes) < reserve) {
@@ -761,7 +795,7 @@ export function createHardwareCoordinator({
     const list = Array.isArray(items) ? items : [];
     if (list.length === 0) return [];
     const results = new Array(list.length);
-    const snap = await collectSnapshot();
+    const snap = state.lastSnapshotAt > 0 ? snapshotSync() : await collectSnapshot();
     const initialBudget = typeof laneForItem === 'function'
       ? Math.max(1, snap.profile.lanes.io)
       : laneLimit(snap.profile, lane);
@@ -814,7 +848,7 @@ export function createHardwareCoordinator({
     const diskText = snap.disk?.unknown
       ? 'unknown'
       : `${snap.disk.availableMb} MB free / ${snap.disk.totalMb} MB (${snap.profile.diskStatus})`;
-    return `CPU: ${snap.cpu.cores} cores (${snap.cpu.arch}, ${snap.cpu.tier}, ${snap.cpu.model}, load=${snap.cpu.load1m}) | GPU: ${gpuText} | RAM: ${snap.memory.availableMb}/${snap.memory.totalMb} MB free | Disk: ${diskText} | Dynamic uncapped workers right now -> I/O=${snap.profile.lanes.io}, CPU=${snap.profile.lanes.cpu}, Disk=${snap.profile.lanes.disk}, GPU=${snap.profile.lanes.gpu} (pressure=${snap.profile.pressure.level}${snap.profile.pressure.reasons.length ? `: ${snap.profile.pressure.reasons.join(',')}` : ''})`;
+    return `CPU: ${snap.cpu.cores} cores (${snap.cpu.arch}, ${snap.cpu.tier}, ${snap.cpu.model}, load=${snap.cpu.load1m}) | GPU: ${gpuText} | RAM: ${snap.memory.availableMb}/${snap.memory.totalMb} MB free | Disk: ${diskText} | Dynamic uncapped workers right now -> I/O=${snap.profile.lanes.io}, CPU=${snap.profile.lanes.cpu}, Disk=${snap.profile.lanes.disk}, Triggers=${snap.profile.lanes.triggers || snap.profile.lanes.io}, GPU=${snap.profile.lanes.gpu} (pressure=${snap.profile.pressure.level}${snap.profile.pressure.reasons.length ? `: ${snap.profile.pressure.reasons.join(',')}` : ''})`;
   }
 
   let pythonPool = null;
@@ -832,6 +866,17 @@ export function createHardwareCoordinator({
       jsPool = new JsWorkerPool({ hardware: coordinatorApi });
     }
     return jsPool;
+  }
+
+  function warmPools({ python = 0, js = 1 } = {}) {
+    const out = { python: 0, js: 0 };
+    if (python > 0) {
+      try { out.python = ensurePythonPool().warmUp(python); } catch {}
+    }
+    if (js > 0) {
+      try { out.js = ensureJsPool().warmUp(js); } catch {}
+    }
+    return out;
   }
 
   function close() {
@@ -860,6 +905,8 @@ export function createHardwareCoordinator({
     },
     runPythonFast: (opts) => ensurePythonPool().execute(opts),
     runCpuTask: (op, payload, opts) => ensureJsPool().run(op, payload, opts),
+    runCpuBatch: (op, items, opts) => ensureJsPool().runBatch(op, items, opts),
+    warmPools,
     workerPoolStats: () => ({
       python: pythonPool ? pythonPool.stats() : { activeWorkers: 0, idleWorkers: 0, maxWorkers: snapshotSync().profile.lanes.cpu, totalExecuted: 0, totalWarmHits: 0 },
       js: jsPool ? jsPool.stats() : { activeWorkers: 0, idleWorkers: 0, maxWorkers: snapshotSync().profile.lanes.cpu, totalExecuted: 0 }

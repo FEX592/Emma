@@ -3,6 +3,7 @@ import { DEFAULT_CHAT_ACCESS, normalizeGroupJid, validateChatAccess } from './se
 import { isGroupJid, phoneNumberFromJid } from '../../agent/chat-selector.mjs';
 import { inferScheduleExecution, executeFastScheduledAction } from '../../agent/fast-dispatch.mjs';
 import { getDefaultHardwareCoordinator } from './hardware-parallel.mjs';
+import { deterministicTriggerCheck, executeStandaloneTriggerTool } from './trigger-engine.mjs';
 
 const MAX_GOAL_LENGTH = 4000;
 const MAX_FUTURE_MS = 5 * 366 * 24 * 60 * 60 * 1000;
@@ -211,15 +212,24 @@ export class ScheduledTaskService {
       if (!destinationCheck.allowed) throw Object.assign(new Error(`Current owner chat settings block this scheduled destination (${destinationCheck.reason}).`), { code: 'SCHEDULE_DESTINATION_BLOCKED' });
 
       const resolvedExecuteTool = this.executeTool || (async (toolName, toolArgs, opts) => {
+        if (!this.agent) {
+          return executeStandaloneTriggerTool(toolName, toolArgs, { ...opts, hardware: this.hardware });
+        }
         const mod = await import('../../agent/engine.mjs');
         return mod.executeTool(toolName, toolArgs, opts);
       });
-      const resolvedGuard = this.deterministicToolCheck || ((toolName, toolArgs, ctx) => (
-        this.agent?.deterministicToolCheck?.(toolName, toolArgs, {
-          ...ctx,
-          screeningContext: { fastDirectOwnerAction: true }
-        })
-      ));
+      const resolvedGuard = this.deterministicToolCheck || ((toolName, toolArgs, ctx) => {
+        if (this.agent?.deterministicToolCheck) {
+          return this.agent.deterministicToolCheck(toolName, toolArgs, {
+            ...ctx,
+            screeningContext: { fastDirectOwnerAction: true }
+          });
+        }
+        return deterministicTriggerCheck(toolName, toolArgs, {
+          actorRole: ctx?.actorRole || 'owner',
+          gateway: this.gateway
+        });
+      });
 
       const fastResult = await executeFastScheduledAction({
         schedule,

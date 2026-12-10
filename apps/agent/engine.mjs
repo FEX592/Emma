@@ -2354,12 +2354,12 @@ export async function executeTool(name, args, { workspace, store, taskId, actorI
         limit: cap,
         allChats: !jid
       }) || [];
-      const existing = [];
-      for (const item of indexed) {
-        if (!item?.path) continue;
+      const checked = await Promise.all(indexed.map(async item => {
+        if (!item?.path) return null;
         const info = await stat(item.path).catch(() => null);
-        if (info?.isFile()) existing.push(item);
-      }
+        return info?.isFile() ? item : null;
+      }));
+      const existing = checked.filter(Boolean);
       if (existing.length > 0) {
         return {
           source: 'store_index',
@@ -4624,9 +4624,9 @@ Return strictly one JSON object:
 
     return { action: 'proceed', reason: 'checked', targetJid, selfReplyContext };
   }
-  async rethinkAction({ task, context, call, effectiveArgs = call?.arguments || {}, tools = [], liveCaps = null, allowModelCheck = this.rethinkActions } = {}) {
+  async rethinkAction({ task, context, call, effectiveArgs = call?.arguments || {}, tools = [], liveCaps = null, allowModelCheck = this.rethinkActions, precomputedDeterministic = null } = {}) {
     const toolName = String(call?.tool || '').trim();
-    const deterministic = this.deterministicToolCheck(toolName, effectiveArgs, { task, context, tools, liveCaps });
+    const deterministic = precomputedDeterministic || this.deterministicToolCheck(toolName, effectiveArgs, { task, context, tools, liveCaps });
     if (deterministic.action !== 'proceed') {
       return deterministic;
     }
@@ -5508,7 +5508,9 @@ Return strictly ONE JSON object:
       }
 
       enforceCurrentGroupPolicy();
-      const prepared = [];
+      const liveCaps = liveWhatsappCaps();
+      const candidates = [];
+      const blockedCalls = [];
       for (const call of uniqueCalls) {
         const signature = `${call.tool}:${safeJson(call.arguments)}`;
         repeated = signature === lastSignature ? repeated + 1 : 1; lastSignature = signature;
@@ -5538,49 +5540,85 @@ Return strictly ONE JSON object:
             effectiveArgs.quotedMessageId = context.triggerMessageId;
           }
         }
-        const rethink = await this.rethinkAction({
-          task,
-          context,
-          call,
-          effectiveArgs,
-          tools,
-          liveCaps: liveWhatsappCaps(),
-          allowModelCheck: !context.screeningContext?.directQuickAction && this.rethinkActions && actionRethinkRounds < 8
-        });
-        if (rethink.action !== 'proceed') {
-          if (rethink.deterministic) {
-            deterministicRethinkBlocks += 1;
-            totalDeterministicRethinkBlocks += 1;
-            const blockKey = `${signature}\u0000${rethink.reason || 'blocked'}`;
-            const blockCount = (blockedSigCounts.get(blockKey) || 0) + 1;
-            blockedSigCounts.set(blockKey, blockCount);
-            context.rethinkHistory.push({ step, tool: call.tool, reason: rethink.reason, feedback: rethink.feedback });
-            syncGuardrailState();
-            this.logger?.warn?.('AGENT', `Pre-action rethink blocked ${call.tool}`, { taskId: taskId.slice(0, 8), step, code: rethink.code, reason: rethink.reason });
-            this.store.addTaskTrace({ taskId, stepId, event: 'tool.rethink_blocked', details: { tool: call.tool, code: rethink.code || 'ACTION_RETHINK_BLOCKED', reason: rethink.reason, deterministic: true } });
-            if (deterministicRethinkBlocks >= MAX_CONSECUTIVE_TOOL_FAILURES || totalDeterministicRethinkBlocks >= 12 || blockCount >= 3) {
-              throw fail(new AgentError(rethink.code || 'ACTION_RETHINK_BLOCKED', rethink.feedback));
-            }
-          } else {
-            actionRethinkRounds += 1;
-            context.rethinkHistory.push({ step, tool: call.tool, reason: rethink.reason, feedback: rethink.feedback });
-            syncGuardrailState();
-            this.logger?.warn?.('AGENT', `Pre-action rethink blocked ${call.tool}`, { taskId: taskId.slice(0, 8), step, code: rethink.code, reason: rethink.reason });
-            this.store.addTaskTrace({ taskId, stepId, event: 'tool.rethink_blocked', details: { tool: call.tool, code: rethink.code || 'ACTION_RETHINK_BLOCKED', reason: rethink.reason, deterministic: false } });
+        const deterministic = this.deterministicToolCheck(call.tool, effectiveArgs, { task, context, tools, liveCaps });
+        if (deterministic.action !== 'proceed') {
+          deterministicRethinkBlocks += 1;
+          totalDeterministicRethinkBlocks += 1;
+          const blockKey = `${signature}\u0000${deterministic.reason || 'blocked'}`;
+          const blockCount = (blockedSigCounts.get(blockKey) || 0) + 1;
+          blockedSigCounts.set(blockKey, blockCount);
+          context.rethinkHistory.push({ step, tool: call.tool, reason: deterministic.reason, feedback: deterministic.feedback });
+          syncGuardrailState();
+          this.logger?.warn?.('AGENT', `Pre-action rethink blocked ${call.tool}`, { taskId: taskId.slice(0, 8), step, code: deterministic.code, reason: deterministic.reason });
+          this.store.addTaskTrace({ taskId, stepId, event: 'tool.rethink_blocked', details: { tool: call.tool, code: deterministic.code || 'ACTION_RETHINK_BLOCKED', reason: deterministic.reason, deterministic: true } });
+          if (deterministicRethinkBlocks >= MAX_CONSECUTIVE_TOOL_FAILURES || totalDeterministicRethinkBlocks >= 12 || blockCount >= 3) {
+            throw fail(new AgentError(deterministic.code || 'ACTION_RETHINK_BLOCKED', deterministic.feedback));
           }
-          context.messages.push({ role: 'system', content: rethink.feedback });
+          context.messages.push({ role: 'system', content: deterministic.feedback });
           context.toolResults.push({
             step,
             tool: call.tool,
             args: compactArgs(effectiveArgs),
-            result: { ok: false, blockedByRethink: true, code: rethink.code || 'ACTION_RETHINK_BLOCKED', reason: rethink.reason, message: rethink.feedback }
+            result: { ok: false, blockedByRethink: true, code: deterministic.code || 'ACTION_RETHINK_BLOCKED', reason: deterministic.reason, message: deterministic.feedback }
           });
-          return checkCooperativeControl('after_tool', { step, lastTool: call.tool });
+          blockedCalls.push(call);
+          continue;
         }
         deterministicRethinkBlocks = 0;
-        prepared.push({ call, effectiveArgs, signature });
+        candidates.push({ call, effectiveArgs, signature, deterministic });
       }
-      if (!prepared.length) return null;
+
+      const allowModelRethinkBatch = !context.screeningContext?.directQuickAction
+        && this.rethinkActions
+        && actionRethinkRounds < 8
+        && typeof this.provider?.complete === 'function';
+      const prepared = [];
+      if (candidates.length > 0) {
+        const modelChecks = allowModelRethinkBatch
+          ? await this.hardware.runParallelSettled(
+              candidates,
+              item => this.rethinkAction({
+                task,
+                context,
+                call: item.call,
+                effectiveArgs: item.effectiveArgs,
+                tools,
+                liveCaps,
+                allowModelCheck: true,
+                precomputedDeterministic: item.deterministic
+              }),
+              { lane: 'io' }
+            )
+          : candidates.map(() => ({ status: 'fulfilled', value: { action: 'proceed', reason: 'checked' } }));
+        for (let i = 0; i < candidates.length; i += 1) {
+          const item = candidates[i];
+          const rethink = modelChecks[i]?.status === 'fulfilled'
+            ? modelChecks[i].value
+            : { action: 'proceed', reason: 'rethink_fallback_proceed' };
+          if (rethink && rethink.action !== 'proceed') {
+            actionRethinkRounds += 1;
+            context.rethinkHistory.push({ step, tool: item.call.tool, reason: rethink.reason, feedback: rethink.feedback });
+            syncGuardrailState();
+            this.logger?.warn?.('AGENT', `Pre-action rethink blocked ${item.call.tool}`, { taskId: taskId.slice(0, 8), step, code: rethink.code, reason: rethink.reason });
+            this.store.addTaskTrace({ taskId, stepId, event: 'tool.rethink_blocked', details: { tool: item.call.tool, code: rethink.code || 'ACTION_RETHINK_BLOCKED', reason: rethink.reason, deterministic: false } });
+            context.messages.push({ role: 'system', content: rethink.feedback });
+            context.toolResults.push({
+              step,
+              tool: item.call.tool,
+              args: compactArgs(item.effectiveArgs),
+              result: { ok: false, blockedByRethink: true, code: rethink.code || 'ACTION_RETHINK_BLOCKED', reason: rethink.reason, message: rethink.feedback }
+            });
+            blockedCalls.push(item.call);
+            continue;
+          }
+          prepared.push({ call: item.call, effectiveArgs: item.effectiveArgs, signature: item.signature });
+        }
+      }
+      if (!prepared.length) {
+        return blockedCalls.length > 0
+          ? checkCooperativeControl('after_tool', { step, lastTool: blockedCalls[blockedCalls.length - 1].tool })
+          : null;
+      }
 
       await emitTaskAckIfNeeded();
       await maybeEmitAutoProgress(step, prepared[0].call);

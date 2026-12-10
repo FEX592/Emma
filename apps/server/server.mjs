@@ -11,15 +11,14 @@ import { redact, safeError, newSessionSecret, cookieValue, constantTimeEqual } f
 import { recoverStoredSettings, validateSettings, DEFAULT_PAIRING_SETTINGS, validatePairingSettings, DEFAULT_CHAT_ACCESS, normalizeGroupJid, validateChatAccess } from './lib/settings.mjs';
 import { SECRET_KEYS, secretStatuses, setSecret, unsetSecret } from './lib/env.mjs';
 import { AgentRuntime, executeTool } from '../agent/engine.mjs';
-import { executeDirectWhatsAppTriggerAction } from '../agent/fast-dispatch.mjs';
 import { TTSProvider } from '../agent/tts.mjs';
 import { guardOutboundText } from '../agent/outbound-guard.mjs';
 import { ChatSelector, describeInboundMessageEvent, evaluateChatAccess, isGroupJid, phoneNumberFromJid } from '../agent/chat-selector.mjs';
 import { ScheduledTaskService } from './lib/scheduler.mjs';
 import { SystemUpdater } from './lib/updater.mjs';
 import { activateCapabilities } from './lib/capabilities.mjs';
-import { normalizeTriggerEvent, triggerMatches, resolveTriggerTemplates } from './lib/whatsapp-triggers.mjs';
 import { createHardwareCoordinator } from './lib/hardware-parallel.mjs';
+import { createTriggerEngine } from './lib/trigger-engine.mjs';
 
 const TYPES = { '.html':'text/html; charset=utf-8','.css':'text/css; charset=utf-8','.js':'text/javascript; charset=utf-8','.json':'application/json; charset=utf-8','.svg':'image/svg+xml' };
 const MAX_BODY = 16 * 1024;
@@ -164,6 +163,9 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
   });
   let agent;
   let scheduler;
+  let selectedAdapter;
+  let settings;
+  let capabilityTools = [];
   const activeRepliesByChat = new Map();
   const currentGroupReplyAllowed = chatId => {
     if (!isGroupJid(chatId)) return { allowed: true, reason: 'not_group' };
@@ -353,97 +355,78 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
   let activeInboundCount = 0;
   let shuttingDown = false;
   let closingPromise = null;
-  const runWhatsAppTriggers = async ({ message = null, event = null } = {}) => {
-    const normalized = normalizeTriggerEvent({ message, inboundEvent: event });
-    if (!normalized.id || normalized.fromSelf || !normalized.chatId) return { matched: [], bypassedAgent: false };
-    const ownerNumbers = store.getSetting('whatsapp.allowedNumbers') || [];
-    const ownerActorIds = new Set([
-      'local-owner',
-      ...ownerNumbers.map(number => `whatsapp:${String(number).replace(/^\+/, '')}`)
-    ]);
-    const triggers = store.listWhatsAppTriggers({ conversationId: normalized.chatId, includeGlobal: true, includeDisabled: false })
-      .filter(trigger => ownerActorIds.has(trigger.ownerActorId));
-    const claimKey = `${String(normalized.chatId).slice(0, 80)}:${String(normalized.id).slice(0, 95)}`;
-    const claimedTriggers = [];
-    for (const trigger of triggers) {
-      if (!triggerMatches(trigger, normalized) || !store.claimWhatsAppTriggerEvent(trigger.id, claimKey)) continue;
-      claimedTriggers.push(trigger);
+
+  const triggerEngine = createTriggerEngine({
+    store,
+    getGateway: () => selectedAdapter,
+    getScheduler: () => scheduler,
+    getUpdater: () => updater,
+    getSettings: () => settings,
+    getCapabilities: () => capabilityTools,
+    workspace: actualAgentRoot,
+    home: actualHome,
+    repoRoot,
+    hardware,
+    logger: appLogger,
+    onAgentAction: async ({ trigger, action, normalized, event }) => {
+      if (!agent) return;
+      const task = await agent.createTask({
+        goal: `${String(action.instruction || trigger.description || trigger.name).slice(0, 4000)}\nLive WhatsApp trigger payload: ${JSON.stringify(normalized).slice(0, 8000)}`,
+        actorId: trigger.ownerActorId,
+        actorRole: 'owner',
+        conversationId: normalized.chatId,
+        triggerMessageId: normalized.id,
+        autoTaskAck: false,
+        inboundEvent: event || normalized,
+        initialMessage: { role: 'user', content: String(action.instruction || trigger.name) }
+      });
+      const running = agent.running.get(task.id);
+      if (running) await running.catch(() => {});
     }
-    if (!claimedTriggers.length) return { matched: [], bypassedAgent: false };
+  });
 
-    const matched = claimedTriggers.map(t => t.name);
-    const bypassedAgent = claimedTriggers.some(t => Boolean(t.bypassAgent));
-
-    const runSingleAction = async (trigger, originalAction) => {
-      const action = resolveTriggerTemplates(originalAction, { ...normalized, messageId: normalized.id });
-      try {
-        const direct = await executeDirectWhatsAppTriggerAction({
-          action,
-          trigger,
-          normalizedEvent: normalized,
-          store,
-          gateway: selectedAdapter,
-          scheduler,
-          updater,
-          settings,
-          logger: appLogger,
-          workspace: actualAgentRoot,
-          home: actualHome,
-          repoRoot,
-          capabilities: capabilityActivation.tools,
-          executeTool,
-          deterministicStepCheck: (toolName, toolArgs, ctx) => agent?.deterministicToolCheck?.(toolName, toolArgs, {
-            actorId: ctx?.actorId || trigger.ownerActorId,
-            actorRole: ctx?.actorRole || 'owner',
-            conversationId: ctx?.conversationId || normalized.chatId,
-            goal: ctx?.goal || trigger.name,
-            screeningContext: { fastDirectOwnerAction: true }
-          })
+  const persistInboundAttachments = (message, { actorId, senderName, isOwner }) => {
+    const atts = Array.isArray(message?.meta?.attachments) ? message.meta.attachments : [];
+    for (const att of atts) {
+      if (!att?.path) continue;
+      store.recordInboundMedia?.({
+        conversationId: message.chatId,
+        messageId: att.sourceMessageId || message.messageId,
+        senderId: actorId,
+        senderName,
+        kind: att.kind || message?.meta?.mediaKind || 'document',
+        fileName: att.fileName || null,
+        mimetype: att.mimetype || null,
+        bytes: att.bytes || 0,
+        path: att.path,
+        caption: message.text || null,
+        isViewOnce: Boolean(att.isViewOnce),
+        downloaded: att.downloaded !== false
+      });
+      if (isOwner && att.kind === 'sticker') {
+        store.addStickerPackItem?.({
+          ownerActorId: actorId,
+          slug: 'recent',
+          title: 'Recent Stickers',
+          description: 'Stickers EMMA has recently received from the owner.',
+          command: '/sticker pack=recent kind=sticker',
+          kind: 'sticker',
+          path: att.path,
+          fileName: att.fileName || null,
+          mimetype: att.mimetype || 'image/webp',
+          sourceMessageId: att.sourceMessageId || message.messageId
         });
-        if (!direct.handled && (action.type === 'agent' || action.type === 'create_task') && agent) {
-          const task = await agent.createTask({
-            goal: `${String(action.instruction || trigger.description || trigger.name).slice(0, 4000)}\nLive WhatsApp trigger payload: ${JSON.stringify(normalized).slice(0, 8000)}`,
-            actorId: trigger.ownerActorId,
-            actorRole: 'owner',
-            conversationId: normalized.chatId,
-            triggerMessageId: normalized.id,
-            autoTaskAck: false,
-            inboundEvent: event || normalized,
-            initialMessage: { role: 'user', content: String(action.instruction || trigger.name) }
-          });
-          const running = agent.running.get(task.id);
-          if (running) await running.catch(() => {});
-        }
-      } catch (error) {
-        appLogger.warn('TRIGGER', 'WhatsApp trigger action failed', { trigger: trigger.name, action: action.type, error: error.message });
       }
-    };
-
-    await hardware.runParallelSettled(
-      claimedTriggers,
-      async trigger => {
-        const actions = Array.isArray(trigger.actions) ? trigger.actions : [];
-        if (!actions.length) return;
-        const forceSequential = Boolean(trigger.sequential || actions.some(a => a?.sequential));
-        if (forceSequential || actions.length === 1) {
-          for (const action of actions) await runSingleAction(trigger, action);
-        } else {
-          await hardware.runParallelSettled(actions, action => runSingleAction(trigger, action), { lane: 'io' });
-        }
-      },
-      { lane: 'io' }
-    );
-
-    if (matched.length) appLogger.route('WhatsApp triggers matched', { chat: normalized.chatId, triggers: matched, bypassedAgent });
-    return { matched, bypassedAgent };
+    }
   };
-  const processInbound = async message => {
-    if (shuttingDown) return;
+
+  const preflightInboundMessage = async message => {
+    if (shuttingDown) return { skip: true };
     const senderNumber = (typeof selectedAdapter?.resolvePhoneNumber === 'function'
       ? await selectedAdapter.resolvePhoneNumber(message?.senderJid, { groupJid: isGroupJid(message?.chatId) ? message.chatId : null })
       : null) || phoneNumberFromJid(message?.senderJid);
     const isMediaOnly = Boolean(message?.meta?.isMediaOnly && message?.meta?.mediaKind);
-    if ((!message?.text && !isMediaOnly) || !message?.chatId) return;
+    if ((!message?.text && !isMediaOnly) || !message?.chatId) return { skip: true };
 
     const senderLidUser = message?.meta?.senderLid ? String(message.meta.senderLid).split('@')[0].split(':')[0] : null;
     const botNumber = message?.meta?.botNumber ? String(message.meta.botNumber).split('@')[0].split(':')[0] : null;
@@ -463,17 +446,17 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
         sender: senderNumber || message.senderJid,
         messageId: message?.messageId || undefined
       });
-      return;
+      return { skip: true };
     }
 
-    if (!isReplyDestination({ senderNumber, chatId: message.chatId })) return;
+    if (!isReplyDestination({ senderNumber, chatId: message.chatId })) return { skip: true };
 
     const ownerNumbers = store.getSetting('whatsapp.allowedNumbers') || [];
     const policy = chatAccessPolicy(store);
     const auth = evaluateChatAccess({ senderNumber, chatId: message.chatId, text: message.text || '', ownerNumbers, policy });
     if (!auth.allowed) {
       appLogger.route('Ignored unauthorized inbound message', { chat: message.chatId, sender: senderNumber || message.senderJid, reason: auth.reason });
-      return;
+      return { skip: true };
     }
 
     if (message?.messageId) {
@@ -481,7 +464,7 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
       const alreadyStored = Boolean(store.getConversationMessageById?.(message.chatId, message.messageId));
       if ((claim && !claim.claimed) || (!claim && alreadyStored)) {
         appLogger.route('Ignored duplicate inbound message', { chat: message.chatId, sender: senderNumber || message.senderJid, messageId: message.messageId });
-        return;
+        return { skip: true };
       }
     }
     const updateInbound = (status, taskId = null, error = null) => {
@@ -545,46 +528,58 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
       attachments: message?.meta?.attachments || [],
       messageId: message.messageId
     });
-    const triggerResult = await runWhatsAppTriggers({ message });
-    if (!agent || !selectedAdapter?.sendText) return;
-    for (const att of message?.meta?.attachments || []) {
-      if (!att?.path) continue;
-      store.recordInboundMedia?.({
-        conversationId: message.chatId,
-        messageId: att.sourceMessageId || message.messageId,
-        senderId: actorId,
-        senderName,
-        kind: att.kind || message?.meta?.mediaKind || 'document',
-        fileName: att.fileName || null,
-        mimetype: att.mimetype || null,
-        bytes: att.bytes || 0,
-        path: att.path,
-        caption: message.text || null,
-        isViewOnce: Boolean(att.isViewOnce),
-        downloaded: att.downloaded !== false
-      });
-      if (auth.role === 'owner' && att.kind === 'sticker') {
-        store.addStickerPackItem?.({
-          ownerActorId: actorId,
-          slug: 'recent',
-          title: 'Recent Stickers',
-          description: 'Stickers EMMA has recently received from the owner.',
-          command: '/sticker pack=recent kind=sticker',
-          kind: 'sticker',
-          path: att.path,
-          fileName: att.fileName || null,
-          mimetype: att.mimetype || 'image/webp',
-          sourceMessageId: att.sourceMessageId || message.messageId
-        });
-      }
-    }
+    persistInboundAttachments(message, { actorId, senderName, isOwner: auth.role === 'owner' });
     store.setChatPriority?.(message.chatId, { lastMessageAt: new Date().toISOString(), incrementUnread: true });
+
+    // Execute WhatsApp triggers independently in their own dedicated parallel lane, never stalled by agent/chatQueues.
+    const triggerResult = await triggerEngine.run({ message });
     if (triggerResult?.bypassedAgent) {
       updateInbound('completed');
       selector.noteProcessedMessage(message.messageId);
-      appLogger.route('Bypassed chat screening and agent loop after direct trigger execution', { chat: message.chatId, triggers: triggerResult.matched });
-      return;
+      appLogger.route('Bypassed chat screening and agent loop after standalone trigger execution', { chat: message.chatId, triggers: triggerResult.matched });
+      return { skip: true, triggerResult };
     }
+    if (!agent || !selectedAdapter?.sendText) {
+      updateInbound(triggerResult?.matched?.length ? 'completed' : 'ignored');
+      return { skip: true, triggerResult };
+    }
+
+    return {
+      skip: false,
+      senderNumber,
+      ownerNumbers,
+      policy,
+      auth,
+      updateInbound,
+      actorId,
+      senderName,
+      isGroup,
+      repliedToSelf,
+      effectiveQuotedText,
+      transcriptContent,
+      inboundMessageEvent,
+      triggerResult
+    };
+  };
+
+  const processInbound = async (message, preflight = null) => {
+    if (shuttingDown) return;
+    const ctx = preflight || await preflightInboundMessage(message);
+    if (!ctx || ctx.skip) return;
+    const {
+      senderNumber,
+      ownerNumbers,
+      policy,
+      auth,
+      updateInbound,
+      actorId,
+      senderName,
+      isGroup,
+      repliedToSelf,
+      effectiveQuotedText,
+      transcriptContent,
+      inboundMessageEvent
+    } = ctx;
 
     const missingProviderReason = !agentProvider
       ? (!hasProviderCredential(settings)
@@ -600,7 +595,7 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
         missingModelError = 'Model provider API key is not configured.';
       } else if (missingProviderReason === 'missing_endpoint') {
         appLogger.warn('MODEL', 'Custom provider endpoint missing — message not screened');
-        store.diagnostic({ level: 'warn', code: 'PROVIDER_ENDPOINT_NOT_CONFIGURED', summary: 'Custom provider endpoint is missing; inbound WhatsApp message was not processed.', correlationId: message?.messageId });
+        store.diagnostic({ level: 'warn', code: 'PROVIDER_ENDPOINT_NOT_CONFIGURED', summary: 'Custom model provider endpoint is missing; inbound WhatsApp message was not processed.', correlationId: message?.messageId });
         missingModelError = 'Custom model provider endpoint is not configured.';
       }
     };
@@ -960,14 +955,23 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
       if (typingKeepalive) clearInterval(typingKeepalive);
     }
   };
+  const PRIORITY_RANK = { high: 0, normal: 1, low: 2, muted: 3 };
   const drainInboundQueues = () => {
+    if (chatQueues.size === 0) return;
     const liveProfile = hardware.snapshotSync().profile;
     const totalLimit = Math.max(1, liveProfile.inboundTotal);
     const perChatLimit = Math.max(1, liveProfile.inboundPerChat);
+    const orderedQueues = chatQueues.size > 1
+      ? [...chatQueues.entries()].sort(([chatA], [chatB]) => {
+          const pA = PRIORITY_RANK[store.getChatPriority?.(chatA)?.priority || 'normal'] ?? 1;
+          const pB = PRIORITY_RANK[store.getChatPriority?.(chatB)?.priority || 'normal'] ?? 1;
+          return pA - pB;
+        }).map(([, q]) => q)
+      : [...chatQueues.values()];
     let madeProgress = true;
     while (activeInboundCount < totalLimit && madeProgress) {
       madeProgress = false;
-      for (const queue of chatQueues.values()) {
+      for (const queue of orderedQueues) {
         if (activeInboundCount >= totalLimit) break;
         if (queue.active >= perChatLimit || queue.pending.length === 0) continue;
         queue.pending.shift()();
@@ -975,8 +979,10 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
       }
     }
   };
-  const handleInbound = message => {
-    if (shuttingDown) return Promise.resolve();
+  const handleInbound = async message => {
+    if (shuttingDown) return;
+    const preflight = await preflightInboundMessage(message);
+    if (!preflight || preflight.skip || shuttingDown) return;
     const key = String(message?.chatId || 'default');
     let queue = chatQueues.get(key);
     if (!queue) {
@@ -988,7 +994,7 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
         queue.active += 1;
         activeInboundCount += 1;
         let work;
-        work = Promise.resolve().then(() => processInbound(message)).catch(error => {
+        work = Promise.resolve().then(() => processInbound(message, preflight)).catch(error => {
           if (message?.messageId) {
             const ledger = store.getInboundMessage?.(message.chatId, message.messageId);
             const traces = ledger?.taskId ? store.listTaskTraces?.(ledger.taskId) || [] : [];
@@ -1012,12 +1018,15 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
       drainInboundQueues();
     });
   };
-  const processInboundEvent = async event => {
-    if (!event || typeof event !== 'object') return;
+  const preflightInboundEvent = async event => {
+    if (!event || typeof event !== 'object') return { skip: true };
     try {
       store.recordWhatsAppEvent?.(event);
     } catch {}
-    if (shuttingDown || event.fromSelf || !event.chatId) return;
+    if (shuttingDown || event.fromSelf || !event.chatId) return { skip: true };
+    if (!event.actionable && !triggerEngine.hasMatchingTrigger({ event })) {
+      return { skip: true };
+    }
     const updateEventInbound = (status, taskId = null, error = null) => {
       if (!event.eventId) return;
       store.updateInboundMessage?.({ conversationId: event.chatId, messageId: event.eventId, status, taskId, error });
@@ -1032,26 +1041,44 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
     if (!auth.allowed) {
       appLogger.route('Ignored unauthorized inbound WhatsApp event', { chat: event.chatId, event: event.event, reason: auth.reason });
       store.markWhatsAppEventHandled?.(event.eventId, true);
-      return;
+      return { skip: true };
     }
 
     if (event.eventId) {
       const claim = store.claimInboundMessage?.({ conversationId: event.chatId, messageId: event.eventId });
       if (claim && !claim.claimed) {
         appLogger.route('Ignored duplicate inbound WhatsApp event', { chat: event.chatId, event: event.event, eventId: event.eventId });
-        return;
+        return { skip: true };
       }
     }
 
-    const triggerResult = await runWhatsAppTriggers({ event });
+    // Run event triggers independently on their dedicated lane, without waiting on chatQueues/agent.
+    const triggerResult = await triggerEngine.run({ event });
     if (triggerResult?.bypassedAgent || !event.actionable) {
       updateEventInbound('completed');
       if (triggerResult?.bypassedAgent) {
-        appLogger.route('Bypassed event screening and agent loop after direct trigger execution', { chat: event.chatId, event: event.event, triggers: triggerResult.matched });
+        appLogger.route('Bypassed event screening and agent loop after standalone trigger execution', { chat: event.chatId, event: event.event, triggers: triggerResult.matched });
       }
-      return;
+      return { skip: true, triggerResult };
     }
-    if (!agent || !selectedAdapter?.sendText) return;
+    if (!agent || !selectedAdapter?.sendText) {
+      updateEventInbound(triggerResult?.matched?.length ? 'completed' : 'ignored');
+      return { skip: true, triggerResult };
+    }
+    return {
+      skip: false,
+      ownerNumbers,
+      policy,
+      senderNumber,
+      auth,
+      updateEventInbound,
+      triggerResult
+    };
+  };
+  const processInboundEvent = async (event, preflight = null) => {
+    const ctx = preflight || await preflightInboundEvent(event);
+    if (!ctx || ctx.skip) return;
+    const { ownerNumbers, policy, senderNumber, auth, updateEventInbound } = ctx;
 
     const participants = [...(selectedAdapter.getChatParticipants?.(event.chatId) || [])];
     for (const p of Array.isArray(event.participants) ? event.participants : []) {
@@ -1283,24 +1310,10 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
       updateEventInbound(retryableProviderFailure && !toolCompleted ? 'retryable' : 'needs_attention', task.id, `Task failed (${current.errorCode || 'unknown'}).`);
     }
   };
-  const handleInboundEvent = event => {
-    if (!event || typeof event !== 'object') return Promise.resolve();
-    if (event.fromSelf || !event.chatId || shuttingDown) {
-      try { store.recordWhatsAppEvent?.(event); } catch {}
-      return Promise.resolve();
-    }
-    if (!event.actionable) {
-      const normalized = normalizeTriggerEvent({ inboundEvent: event });
-      const hasMatchingTrigger = Boolean(
-        normalized.id
-        && store.listWhatsAppTriggers({ conversationId: event.chatId, includeGlobal: true, includeDisabled: false })
-          .some(trigger => triggerMatches(trigger, normalized))
-      );
-      if (!hasMatchingTrigger) {
-        try { store.recordWhatsAppEvent?.(event); } catch {}
-        return Promise.resolve();
-      }
-    }
+  const handleInboundEvent = async event => {
+    if (!event || typeof event !== 'object' || shuttingDown) return;
+    const preflight = await preflightInboundEvent(event);
+    if (!preflight || preflight.skip || shuttingDown) return;
     const key = String(event.chatId || 'default');
     let queue = chatQueues.get(key);
     if (!queue) {
@@ -1312,7 +1325,7 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
         queue.active += 1;
         activeInboundCount += 1;
         let work;
-        work = Promise.resolve().then(() => processInboundEvent(event)).catch(error => {
+        work = Promise.resolve().then(() => processInboundEvent(event, preflight)).catch(error => {
           if (event?.eventId && event?.chatId) {
             const ledger = store.getInboundMessage?.(event.chatId, event.eventId);
             const traces = ledger?.taskId ? store.listTaskTraces?.(ledger.taskId) || [] : [];
@@ -1374,7 +1387,7 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
   };
   if (process.env.EMMA_WHATSAPP_MODE && process.env.EMMA_WHATSAPP_MODE !== 'live') throw new Error('Unsupported EMMA_WHATSAPP_MODE; remove it and use the live WhatsApp adapter.');
   const savedPairingSettings = pairingSettingsForStore(store);
-  const selectedAdapter = adapter || new BaileysAdapter({ home: actualHome, onMessage: message => handleInbound(message), onEvent: event => handleInboundEvent(event), onState: onGatewayState, appLogger, browserProfile: savedPairingSettings.deviceProfile });
+  selectedAdapter = adapter || new BaileysAdapter({ home: actualHome, onMessage: message => handleInbound(message), onEvent: event => handleInboundEvent(event), onState: onGatewayState, appLogger, browserProfile: savedPairingSettings.deviceProfile });
   if (!selectedAdapter.liveIntegration) throw new Error('A live WhatsApp adapter is required.');
   if (selectedAdapter.liveIntegration && selectedAdapter.onMessage !== undefined) selectedAdapter.onMessage = message => handleInbound(message);
   if (selectedAdapter.liveIntegration && selectedAdapter.onEvent !== undefined) selectedAdapter.onEvent = event => handleInboundEvent(event);
@@ -1386,7 +1399,7 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
   const envFile = resolve(actualHome, '.env');
   const configuredSettings = store.getSettings();
   const recoveredSettings = recoverStoredSettings(configuredSettings.runtime);
-  let settings = recoveredSettings.settings;
+  settings = recoveredSettings.settings;
   if (recoveredSettings.recovered) {
     const updatedAt = new Date().toISOString();
     store.setSetting('runtime', settings);
@@ -1400,6 +1413,7 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
   const interruptedTasks = store.sweepStuckTasks();
   if (interruptedTasks) store.diagnostic({ level: 'warn', code: 'TASK_INTERRUPTED', summary: `${interruptedTasks} task(s) were reconciled after restart: claims with no completed tools are retryable; tasks that may have side effects are preserved for review.` });
   const capabilityActivation = await activateCapabilities({ repoRoot, home: actualHome, logger: appLogger });
+  capabilityTools = capabilityActivation.tools;
   if (!capabilityActivation.ok) store.diagnostic({ level: 'warn', code: 'CAPABILITY_OVERLAY_REJECTED', summary: 'The Emma capabilities branch was not activated; the previous validated capability set remains active.' });
   const pendingRestart = store.getSetting('system.pendingUpdateRestart');
   if (pendingRestart && typeof pendingRestart === 'object') {
@@ -1800,6 +1814,7 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
       });
 
       await closeServer;
+      await triggerEngine.close({ timeoutMs: Math.min(800, Math.max(100, forceTimeoutMs)) });
       await scheduler.close();
       await agent.shutdown?.({ timeoutMs: Math.min(1500, Math.max(100, forceTimeoutMs)) });
       if (chatQueues.size > 0) {
@@ -1824,5 +1839,5 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
     return closingPromise;
   };
 
-  return { server, store, pairing, agent, scheduler, updater, hardware, chatSelector: selector, host, port, remote, agentRoot: actualAgentRoot, close };
+  return { server, store, pairing, agent, scheduler, triggerEngine, updater, hardware, chatSelector: selector, host, port, remote, agentRoot: actualAgentRoot, close };
 }

@@ -953,8 +953,8 @@ export class BaileysAdapter {
         } catch {}
       });
     }
-    for (let i = 0; i < pending.length; i += 20) {
-      await Promise.all(pending.slice(i, i + 20).map(resolve => resolve()));
+    for (let i = 0; i < pending.length; i += 40) {
+      await Promise.all(pending.slice(i, i + 40).map(resolve => resolve()));
     }
   }
 
@@ -1650,16 +1650,18 @@ export class BaileysAdapter {
       const chatId = rawPayload?.id || null;
       const action = String(rawPayload?.action || 'update').toLowerCase();
       const rawAuthor = rawPayload?.authorPn || rawPayload?.author || null;
-      const actorResolved = rawAuthor ? await this.resolveEventParticipant(
-        { id: rawPayload?.author || rawAuthor, phoneNumber: rawPayload?.authorPn },
-        { groupJid: chatId }
-      ) : null;
-      const participants = [];
-      for (const rawItem of Array.isArray(rawPayload?.participants) ? rawPayload.participants : []) {
-        const resolved = await this.resolveEventParticipant(rawItem, { groupJid: chatId });
-        if (resolved) participants.push(resolved);
-      }
-      const subject = await this.resolveGroupSubject(chatId);
+      const rawParticipantList = Array.isArray(rawPayload?.participants) ? rawPayload.participants : [];
+      const [actorResolved, resolvedParticipants, subject] = await Promise.all([
+        rawAuthor
+          ? this.resolveEventParticipant(
+              { id: rawPayload?.author || rawAuthor, phoneNumber: rawPayload?.authorPn },
+              { groupJid: chatId }
+            )
+          : Promise.resolve(null),
+        Promise.all(rawParticipantList.map(rawItem => this.resolveEventParticipant(rawItem, { groupJid: chatId }))),
+        this.resolveGroupSubject(chatId)
+      ]);
+      const participants = resolvedParticipants.filter(Boolean);
       const actorIsSelf = Boolean(actorResolved?.isSelf);
       const allSelf = participants.length > 0 && participants.every(p => p.isSelf);
       const fromSelf = (actorIsSelf && (participants.length === 0 || allSelf || ['add', 'remove', 'promote', 'demote'].includes(action)))
@@ -2083,17 +2085,21 @@ export class BaileysAdapter {
           try { return JSON.parse(item); } catch { return item; }
         });
         const actorRaw = first.participantPn || first.participant || key.participantPn || key.participant || null;
-        const actor = actorRaw ? await this.resolveEventParticipant(
-          { id: actorRaw, phoneNumber: first.participantPn || key.participantPn },
-          { groupJid: chatId?.endsWith('@g.us') ? chatId : null }
-        ) : null;
-        const participants = [];
-        for (const param of parsedParams) {
-          if (typeof param === 'string' && !param.includes('@') && !/^\+?\d{7,15}$/.test(param)) continue;
-          const resolved = await this.resolveEventParticipant(param, { groupJid: chatId?.endsWith('@g.us') ? chatId : null });
-          if (resolved) participants.push(resolved);
-        }
-        const subject = await this.resolveGroupSubject(chatId);
+        const stubGroupJid = chatId?.endsWith('@g.us') ? chatId : null;
+        const candidateParams = parsedParams.filter(
+          param => !(typeof param === 'string' && !param.includes('@') && !/^\+?\d{7,15}$/.test(param))
+        );
+        const [actor, resolvedStubParticipants, subject] = await Promise.all([
+          actorRaw
+            ? this.resolveEventParticipant(
+                { id: actorRaw, phoneNumber: first.participantPn || key.participantPn },
+                { groupJid: stubGroupJid }
+              )
+            : Promise.resolve(null),
+          Promise.all(candidateParams.map(param => this.resolveEventParticipant(param, { groupJid: stubGroupJid }))),
+          this.resolveGroupSubject(chatId)
+        ]);
+        const participants = resolvedStubParticipants.filter(Boolean);
         const fromSelf = Boolean(key.fromMe || actor?.isSelf || this.isSelfMessageId(key.id));
         const participantActionMap = {
           GROUP_PARTICIPANT_ADD: 'add',
@@ -2490,7 +2496,36 @@ export class BaileysAdapter {
     if (this.pendingContactHydrations.size) await Promise.allSettled([...this.pendingContactHydrations]);
     const botUser = jidUser(this.sock?.user?.id || this.authState?.creds?.me?.id || '');
     const botLid = jidUser(this.sock?.user?.lid || this.authState?.creds?.me?.lid || '');
-    for (const message of messages || []) {
+    const batch = Array.isArray(messages) ? messages : [];
+    const perChatOrder = new Map();
+    const messageSlots = batch.map(message => {
+      const key = message?.key || {};
+      const chatOrderKey = canonicalPhoneJid(key.remoteJidAlt) || key.remoteJid || '__default__';
+      let chatState = perChatOrder.get(chatOrderKey);
+      if (!chatState) {
+        chatState = { cursor: 0, slots: [] };
+        perChatOrder.set(chatOrderKey, chatState);
+      }
+      const slot = { ready: false, skipped: false, payload: null };
+      chatState.slots.push(slot);
+      return { message, slot, chatState };
+    });
+
+    const drainChatSlots = chatState => {
+      while (chatState.cursor < chatState.slots.length) {
+        const entry = chatState.slots[chatState.cursor];
+        if (!entry.ready) break;
+        chatState.cursor += 1;
+        if (!entry.skipped && entry.payload) {
+          Promise.resolve(this.onMessage?.(entry.payload)).catch(error =>
+            this.logger?.error?.({ errorCode: error?.code || 'INBOUND_HANDLER_FAILED' }, 'Inbound message handling failed')
+          );
+        }
+      }
+    };
+
+    await Promise.allSettled(messageSlots.map(async ({ message, slot, chatState }) => {
+      try {
       const shape = inspectWhatsAppMessageShape(message);
       const unwrapped = shape.unwrapped;
       const isViewOnce = shape.isViewOnce;
@@ -2557,7 +2592,10 @@ export class BaileysAdapter {
         && !NON_CONVERSATIONAL_MESSAGE_TYPES.has(shape.waMessageType)) {
         text = collectUserFacingMessageText(unwrapped) || `[WhatsApp ${humanizeMessageType(shape.waMessageType)} message received]`;
       }
-      if ((!text && !mediaKind) || !jid || isSelfSender) continue;
+      if ((!text && !mediaKind) || !jid || isSelfSender) {
+        slot.skipped = true;
+        return;
+      }
       this.antiBan.recordInbound(jid);
       const contextInfo = extractContextInfo(unwrapped);
       const mentionedJids = Array.isArray(contextInfo?.mentionedJid) ? contextInfo.mentionedJid : [];
@@ -2567,31 +2605,6 @@ export class BaileysAdapter {
       };
       const mentionedSelf = mentionedJids.some(isSelfMention);
       const mentionedOther = mentionedJids.some(item => !isSelfMention(item));
-
-      // Translate opaque WhatsApp @<lid/digits> mentions into readable @<Name> tokens for EMMA.
-      if (text && mentionedJids.length) {
-        if (jid.endsWith('@g.us')) await this.fetchGroupParticipants(jid);
-        for (const mJid of mentionedJids) {
-          const u = jidUser(mJid);
-          if (!u) continue;
-          const label = isSelfMention(mJid) ? 'EMMA' : this.lookupName(mJid);
-          if (label) {
-            text = text.replace(new RegExp(`@${escapeRegex(u)}\\b`, 'g'), `@${label}`);
-          }
-        }
-      }
-
-      const mentionedContacts = [];
-      for (const mentionedJid of mentionedJids.slice(0, 30)) {
-        if (isSelfMention(mentionedJid)) continue;
-        const phoneNumber = await this.resolvePhoneNumber(mentionedJid, { groupJid: jid.endsWith('@g.us') ? jid : null });
-        if (!phoneNumber) continue;
-        mentionedContacts.push({
-          name: this.lookupName(mentionedJid) || this.lookupName(`${phoneNumber}@s.whatsapp.net`) || '',
-          phoneNumber,
-          user: jidUser(mentionedJid) || ''
-        });
-      }
 
       const quotedMessageId = contextInfo?.stanzaId || '';
       const quotedParticipant = contextInfo?.participant || '';
@@ -2616,6 +2629,71 @@ export class BaileysAdapter {
         };
         this.rememberMessageKey(quotedWrapper.key, quotedWrapper, jid);
       }
+
+      const mentionsAndQuotedTask = async () => {
+        if (text && mentionedJids.length) {
+          if (jid.endsWith('@g.us')) await this.fetchGroupParticipants(jid);
+          for (const mJid of mentionedJids) {
+            const u = jidUser(mJid);
+            if (!u) continue;
+            const label = isSelfMention(mJid) ? 'EMMA' : this.lookupName(mJid);
+            if (label) {
+              text = text.replace(new RegExp(`@${escapeRegex(u)}\\b`, 'g'), `@${label}`);
+            }
+          }
+        }
+        const resolvedContacts = await Promise.all(
+          mentionedJids.slice(0, 30).map(async mentionedJid => {
+            if (isSelfMention(mentionedJid)) return null;
+            const phoneNumber = await this.resolvePhoneNumber(mentionedJid, { groupJid: jid.endsWith('@g.us') ? jid : null });
+            if (!phoneNumber) return null;
+            return {
+              name: this.lookupName(mentionedJid) || this.lookupName(`${phoneNumber}@s.whatsapp.net`) || '',
+              phoneNumber,
+              user: jidUser(mentionedJid) || ''
+            };
+          })
+        );
+        return resolvedContacts.filter(Boolean);
+      };
+
+      const attachmentsTask = async () => {
+        const downloadedAttachment = shape.mediaInfo
+          ? await this.extractInboundAttachment(message, unwrapped, mediaKind, { isViewOnce, mediaMessageKey: shape.mediaInfo.key })
+          : null;
+        const list = downloadedAttachment ? [downloadedAttachment] : [];
+        if (!downloadedAttachment && contextInfo?.quotedMessage) {
+          const quotedMsgContainer = {
+            key: {
+              remoteJid: jid,
+              id: quotedMessageId || randomUUID(),
+              fromMe: repliedToSelf,
+              ...(quotedParticipant ? { participant: quotedParticipant } : {})
+            },
+            message: contextInfo.quotedMessage
+          };
+          const quotedUnwrapped = unwrapMessage(quotedMsgContainer);
+          const quotedMediaInfo = extractMediaInfo(quotedUnwrapped);
+          const quotedMediaKind = extractMediaKind(quotedUnwrapped);
+          if (quotedMediaInfo) {
+            const quotedAttachment = await this.extractInboundAttachment(
+              quotedMsgContainer,
+              quotedUnwrapped,
+              quotedMediaKind,
+              { isViewOnce: isViewOnceMessage(quotedMsgContainer, quotedUnwrapped), mediaMessageKey: quotedMediaInfo.key }
+            );
+            if (quotedAttachment) {
+              quotedAttachment.fromQuotedMessage = true;
+              if (quotedMessageId) quotedAttachment.sourceMessageId = quotedMessageId;
+              list.push(quotedAttachment);
+            }
+          }
+        }
+        return list;
+      };
+
+      const [mentionedContacts, attachments] = await Promise.all([mentionsAndQuotedTask(), attachmentsTask()]);
+
       const quotedSenderName = repliedToSelf
         ? 'EMMA'
         : (quotedParticipant ? this.lookupName(quotedParticipant) : '');
@@ -2637,37 +2715,6 @@ export class BaileysAdapter {
         });
       }
       const fileName = unwrapped?.documentMessage?.fileName || '';
-      const downloadedAttachment = shape.mediaInfo
-        ? await this.extractInboundAttachment(message, unwrapped, mediaKind, { isViewOnce, mediaMessageKey: shape.mediaInfo.key })
-        : null;
-      const attachments = downloadedAttachment ? [downloadedAttachment] : [];
-      if (!downloadedAttachment && contextInfo?.quotedMessage) {
-        const quotedMsgContainer = {
-          key: {
-            remoteJid: jid,
-            id: quotedMessageId || randomUUID(),
-            fromMe: repliedToSelf,
-            ...(quotedParticipant ? { participant: quotedParticipant } : {})
-          },
-          message: contextInfo.quotedMessage
-        };
-        const quotedUnwrapped = unwrapMessage(quotedMsgContainer);
-        const quotedMediaInfo = extractMediaInfo(quotedUnwrapped);
-        const quotedMediaKind = extractMediaKind(quotedUnwrapped);
-        if (quotedMediaInfo) {
-          const quotedAttachment = await this.extractInboundAttachment(
-            quotedMsgContainer,
-            quotedUnwrapped,
-            quotedMediaKind,
-            { isViewOnce: isViewOnceMessage(quotedMsgContainer, quotedUnwrapped), mediaMessageKey: quotedMediaInfo.key }
-          );
-          if (quotedAttachment) {
-            quotedAttachment.fromQuotedMessage = true;
-            if (quotedMessageId) quotedAttachment.sourceMessageId = quotedMessageId;
-            attachments.push(quotedAttachment);
-          }
-        }
-      }
       const payload = { messageId: message.key.id || randomUUID(), chatId: jid, senderJid, text, timestamp: message.messageTimestamp || Math.floor(Date.now() / 1000), rawType: type };
       Object.defineProperty(payload, 'meta', {
         value: {
@@ -2696,8 +2743,15 @@ export class BaileysAdapter {
         },
         enumerable: false
       });
-      Promise.resolve(this.onMessage?.(payload)).catch(error => this.logger?.error?.({ errorCode: error?.code || 'INBOUND_HANDLER_FAILED' }, 'Inbound message handling failed'));
-    }
+      slot.payload = payload;
+      } catch (error) {
+        slot.skipped = true;
+        this.logger?.error?.({ errorCode: error?.code || 'INBOUND_PREP_FAILED', message: error?.message }, 'Inbound message preparation failed');
+      } finally {
+        slot.ready = true;
+        drainChatSlots(chatState);
+      }
+    }));
   }
 
   async startFreshPairing({ phoneNumber = '', method = 'code', deviceProfile = this.browserProfile } = {}) {
@@ -2951,17 +3005,16 @@ export class BaileysAdapter {
     const cap = Math.max(1, Math.min(50, Number.isInteger(limit) ? limit : 20));
     const kindFilter = String(kind || mediaType || '').trim().toLowerCase();
     const needle = String(query || '').trim().toLowerCase();
-    const items = [];
-    for (const entry of entries) {
-      if (!entry.isFile()) continue;
+    const items = (await Promise.all(entries.map(async entry => {
+      if (!entry.isFile()) return null;
       const fullPath = join(this.mediaDir, entry.name);
-      const info = await stat(fullPath).catch(() => null);
-      if (!info?.isFile()) continue;
       const cleanName = entry.name.replace(/^\d{10,}-[a-f0-9]{6,}-/i, '') || entry.name;
       const descriptor = inferMediaDescriptor(fullPath);
-      if (kindFilter && descriptor.mediaType !== kindFilter) continue;
-      if (needle && !cleanName.toLowerCase().includes(needle) && !entry.name.toLowerCase().includes(needle) && !descriptor.mimetype.toLowerCase().includes(needle)) continue;
-      items.push({
+      if (kindFilter && descriptor.mediaType !== kindFilter) return null;
+      if (needle && !cleanName.toLowerCase().includes(needle) && !entry.name.toLowerCase().includes(needle) && !descriptor.mimetype.toLowerCase().includes(needle)) return null;
+      const info = await stat(fullPath).catch(() => null);
+      if (!info?.isFile()) return null;
+      return {
         fileName: cleanName,
         storedName: entry.name,
         kind: descriptor.mediaType,
@@ -2971,8 +3024,8 @@ export class BaileysAdapter {
         downloaded: true,
         mtimeMs: info.mtimeMs,
         createdAt: new Date(info.mtimeMs).toISOString()
-      });
-    }
+      };
+    }))).filter(Boolean);
     items.sort((a, b) => b.mtimeMs - a.mtimeMs);
     const sliced = items.slice(0, cap).map(({ mtimeMs, ...rest }) => rest);
     return {

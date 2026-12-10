@@ -74,6 +74,28 @@ const OPS = {
     texts.map(text => JSON.parse(String(text))),
   jsonStringifyMany: ({ items = [] }) =>
     items.map(item => JSON.stringify(item)),
+  regexMatchMany: ({ items = [], texts = null, pattern = '', flags = 'i' }) => {
+    const re = new RegExp(String(pattern || ''), String(flags || 'i'));
+    const list = Array.isArray(texts) ? texts : items;
+    return list.map(item => {
+      re.lastIndex = 0;
+      return re.test(String(item ?? ''));
+    });
+  },
+  textScoreMany: ({ items = [], terms = [] }) => {
+    const cleanTerms = Array.isArray(terms)
+      ? terms.map(t => String(t || '').trim().toLowerCase()).filter(Boolean)
+      : [];
+    return items.map(item => {
+      const hay = String(item ?? '').toLowerCase();
+      if (!cleanTerms.length) return 0;
+      let score = 0;
+      for (const term of cleanTerms) {
+        if (hay.includes(term)) score += 1;
+      }
+      return score;
+    });
+  },
   evalTransform: ({ fnSource, input }) => {
     const fn = new Function('input', '"use strict"; return (' + fnSource + ')(input);');
     return fn(input);
@@ -312,6 +334,21 @@ export class WarmPythonPool {
     }
   }
 
+  warmUp(count = 1) {
+    if (this.closed) return 0;
+    const target = Math.min(this.maxWorkers(), Math.max(0, Math.floor(Number(count) || 0)));
+    let spawned = 0;
+    while (this.workers.size < target) {
+      const worker = this.#createWorker();
+      worker.busy = false;
+      this.#setRef(worker, false);
+      this.idleQueue.push(worker);
+      this.#scheduleIdleReap(worker);
+      spawned += 1;
+    }
+    return spawned;
+  }
+
   stats() {
     return {
       activeWorkers: this.workers.size,
@@ -489,6 +526,49 @@ export class JsWorkerPool {
     } finally {
       this.#release(wrapper);
     }
+  }
+
+  warmUp(count = 1) {
+    if (this.closed) return 0;
+    const target = Math.min(this.maxWorkers(), Math.max(0, Math.floor(Number(count) || 0)));
+    let spawned = 0;
+    while (this.workers.size < target) {
+      const wrapper = this.#spawnWorker();
+      wrapper.busy = false;
+      wrapper.thread.unref?.();
+      this.idleQueue.push(wrapper);
+      this.#scheduleIdleReap(wrapper);
+      spawned += 1;
+    }
+    return spawned;
+  }
+
+  async runBatch(op, items = [], { batchSize = null, timeoutMs = 15_000, extraPayload = {} } = {}) {
+    const list = Array.isArray(items) ? items : [];
+    if (list.length === 0) return [];
+    const workersCap = this.maxWorkers();
+    if (workersCap <= 1 || list.length <= 1) {
+      const key = op === 'jsonParseMany' ? 'texts' : 'items';
+      const single = await this.run(op, { ...extraPayload, [key]: list }, { timeoutMs });
+      return Array.isArray(single) ? single : [single];
+    }
+    const effectiveBatchSize = batchSize && Number(batchSize) > 0
+      ? Math.max(1, Math.floor(Number(batchSize)))
+      : Math.max(1, Math.ceil(list.length / workersCap));
+    const chunks = [];
+    for (let i = 0; i < list.length; i += effectiveBatchSize) {
+      chunks.push(list.slice(i, i + effectiveBatchSize));
+    }
+    const key = op === 'jsonParseMany' ? 'texts' : 'items';
+    const chunkResults = await Promise.all(
+      chunks.map(chunk => this.run(op, { ...extraPayload, [key]: chunk }, { timeoutMs }))
+    );
+    const merged = [];
+    for (const part of chunkResults) {
+      if (Array.isArray(part)) merged.push(...part);
+      else merged.push(part);
+    }
+    return merged;
   }
 
   stats() {
