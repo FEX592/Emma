@@ -1384,3 +1384,85 @@ test('requested voice notes never tool-call or send acks and deliver identically
   assert.equal(gatewayOps[0].mediaType, 'audio');
   assert.equal(gatewayOps[0].ptt, true);
 });
+
+test('global WhatsApp triggers run across multiple groups and events while obeying chat filters and deduplication', async t => {
+  const gatewayOps = [];
+  const provider = {
+    screenInbound: async () => ({ shouldReply: false, decision: 'ignore' }),
+    complete: async () => ({ type: 'final', text: 'Ignored' })
+  };
+  const { call, adapter, app } = await serve(t, { agentProvider: provider });
+  adapter.executeOperation = async args => {
+    gatewayOps.push(args);
+    return { ok: true, operation: args.operation };
+  };
+
+  const owner = '15551234567';
+  const dmJid = `${owner}@s.whatsapp.net`;
+  const groupA = '120363111111111111@g.us';
+  const groupB = '120363222222222222@g.us';
+  await call('/api/whatsapp/allowlist', { method: 'PUT', body: { numbers: [owner] } });
+
+  // Global antilink trigger created from local-dashboard (local-owner), scoped to groups only
+  app.store.createWhatsAppTrigger({
+    ownerActorId: 'local-owner',
+    scope: 'global',
+    name: 'global-group-antilink',
+    eventType: 'messages.upsert',
+    conditions: [
+      { path: 'isGroup', equals: true },
+      { path: 'text', regex: 'https?://', flags: 'i' }
+    ],
+    actions: [
+      { type: 'operation', operation: 'delete_message', messageId: '{{messageId}}' },
+      { type: 'send_text', text: 'Global rule: links blocked in {{chatId}}', quotedMessageId: '{{messageId}}' }
+    ]
+  });
+
+  // Global join-event reaction trigger created by WhatsApp owner
+  app.store.createWhatsAppTrigger({
+    ownerActorId: `whatsapp:${owner}`,
+    scope: 'global',
+    name: 'global-join-greet',
+    eventType: 'group-participants.update',
+    conditions: [{ path: 'action', equals: 'add' }],
+    actions: [{ type: 'send_text', text: 'Global welcome to {{subject}}!' }]
+  });
+
+  // 1. Links in Group A & Group B both trigger global antilink
+  await adapter.receive({ messageId: 'ga-1', chatId: groupA, senderJid: '15559990001@s.whatsapp.net', text: 'spam https://spam.example' });
+  await adapter.receive({ messageId: 'gb-1', chatId: groupB, senderJid: '15559990002@s.whatsapp.net', text: 'promo https://promo.example' });
+
+  // Duplicate delivery in Group A is deduplicated cleanly
+  await adapter.receive({ messageId: 'ga-1', chatId: groupA, senderJid: '15559990001@s.whatsapp.net', text: 'spam https://spam.example' });
+
+  // 2. Link in DM does NOT trigger because trigger filters isGroup=true
+  await adapter.receive({ messageId: 'dm-1', chatId: dmJid, senderJid: dmJid, text: 'check https://owner.example' });
+
+  const deletes = gatewayOps.filter(o => o.operation === 'delete_message');
+  assert.equal(deletes.length, 2);
+  assert.deepEqual(deletes.map(d => ({ jid: d.jid, messageId: d.messageId })), [
+    { jid: groupA, messageId: 'ga-1' },
+    { jid: groupB, messageId: 'gb-1' }
+  ]);
+  const warnings = gatewayOps.filter(o => o.operation === 'send_text' && o.text.startsWith('Global rule:'));
+  assert.equal(warnings.length, 2);
+
+  // 3. Global event trigger fires on group-participants.update in Group B
+  await adapter.onEvent({
+    eventId: 'gp-global-join-1',
+    event: 'group-participants.update',
+    socketEvent: 'group-participants.update',
+    chatId: groupB,
+    isGroup: true,
+    actorJid: `${owner}@s.whatsapp.net`,
+    actorNumber: owner,
+    action: 'add',
+    subject: 'Builders Guild',
+    summary: 'Sam joined Builders Guild',
+    actionable: false,
+    fromSelf: false
+  });
+  assert.equal(gatewayOps.some(o => o.operation === 'send_text' && o.jid === groupB && o.text === 'Global welcome to Builders Guild!'), true);
+});
+

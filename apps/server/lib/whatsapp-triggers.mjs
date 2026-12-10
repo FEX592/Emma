@@ -1,4 +1,5 @@
 const URL_RE = /(?:https?:\/\/|www\.)\S+|\b[a-z0-9][a-z0-9-]+\.(?:com|net|org|io|co|me|ly|app|dev)(?:\/\S*)?/i;
+export const GLOBAL_TRIGGER_SCOPE = '*';
 
 function valueAt(event, path) {
   if (path === '$' || path === '') return event;
@@ -8,13 +9,19 @@ function valueAt(event, path) {
 function conditionMatches(condition, event) {
   if (!condition || typeof condition !== 'object') return true;
   const actual = valueAt(event, condition.path || condition.field || '');
-  if (condition.exists !== undefined) return Boolean(actual !== undefined && actual !== null) === Boolean(condition.exists);
+  if (condition.exists !== undefined && (Boolean(actual !== undefined && actual !== null) !== Boolean(condition.exists))) return false;
   if (condition.regex !== undefined) {
-    try { return new RegExp(String(condition.regex), condition.flags || 'i').test(String(actual ?? '')); } catch { return false; }
+    try { if (!new RegExp(String(condition.regex), condition.flags || 'i').test(String(actual ?? ''))) return false; } catch { return false; }
   }
-  if (condition.contains !== undefined) return String(actual ?? '').toLowerCase().includes(String(condition.contains).toLowerCase());
-  if (condition.in !== undefined && Array.isArray(condition.in)) return condition.in.map(String).includes(String(actual));
-  if (condition.equals !== undefined || condition.value !== undefined) return String(actual ?? '') === String(condition.equals ?? condition.value);
+  if (condition.notRegex !== undefined) {
+    try { if (new RegExp(String(condition.notRegex), condition.flags || 'i').test(String(actual ?? ''))) return false; } catch { return false; }
+  }
+  if (condition.contains !== undefined && !String(actual ?? '').toLowerCase().includes(String(condition.contains).toLowerCase())) return false;
+  if (condition.notContains !== undefined && String(actual ?? '').toLowerCase().includes(String(condition.notContains).toLowerCase())) return false;
+  if (condition.in !== undefined && Array.isArray(condition.in) && !condition.in.map(String).includes(String(actual))) return false;
+  if (condition.notIn !== undefined && Array.isArray(condition.notIn) && condition.notIn.map(String).includes(String(actual))) return false;
+  if ((condition.equals !== undefined || condition.value !== undefined) && String(actual ?? '') !== String(condition.equals ?? condition.value)) return false;
+  if (condition.notEquals !== undefined && String(actual ?? '') === String(condition.notEquals)) return false;
   return true;
 }
 
@@ -22,6 +29,15 @@ export function normalizeTriggerEvent({ message = null, inboundEvent = null, sto
   const source = message || inboundEvent || storedEvent || {};
   const meta = source.meta || {};
   const event = inboundEvent || storedEvent || {};
+  const chatId = source.chatId || event.chatId || null;
+  const isGroup = Boolean(chatId && String(chatId).endsWith('@g.us'));
+  const chatType = event.chatType || (
+    isGroup ? 'group'
+      : (chatId === 'status@broadcast' ? 'broadcast'
+        : (String(chatId || '').endsWith('@newsletter') ? 'newsletter' : (chatId ? 'dm' : 'system')))
+  );
+  const actorJid = source.senderJid || event.actorJid || null;
+  const actorNumber = event.actorNumber || (typeof actorJid === 'string' ? actorJid.split('@')[0].split(':')[0].replace(/^\+/, '') : null);
   const text = String(source.text || event.summary || event.data?.text || '');
   return {
     id: source.messageId || event.eventId || event.id || null,
@@ -31,14 +47,17 @@ export function normalizeTriggerEvent({ message = null, inboundEvent = null, sto
     operation: event.operation || '',
     action: event.action || '',
     subject: event.subject || '',
-    chatId: source.chatId || event.chatId || null,
-    actorJid: source.senderJid || event.actorJid || null,
+    chatId,
+    chatType,
+    isGroup,
+    isDm: chatType === 'dm',
+    actorJid,
+    actorNumber,
     actorName: meta.pushName || event.actorName || '',
     text,
     mediaKind: meta.mediaKind || event.data?.mediaKind || (meta.isMediaOnly ? 'other' : (text ? 'text' : 'other')),
     rawType: source.rawType || event.data?.rawType || '',
     fromSelf: Boolean(source.fromMe || source.key?.fromMe || meta.fromSelf || event.fromSelf),
-    isGroup: String(source.chatId || event.chatId || '').endsWith('@g.us'),
     data: { ...event, ...(source && typeof source === 'object' ? source : {}) }
   };
 }

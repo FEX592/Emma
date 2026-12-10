@@ -977,3 +977,83 @@ test('CODY-adapted internal WhatsApp quick actions validate cleanly and execute 
   assert.match(store.getTask(t5.id).result, /https:\/\/chat\.whatsapp\.com\/INV77/);
 });
 
+test('expanded 500-command CODY quick actions register without collisions and execute end-to-end', async t => {
+  const { dir, store } = await makeTempEnv(t);
+  const chatId = '120363025246125486@g.us';
+
+  const inspected = inspectQuickActions();
+  assert.deepEqual(inspected.errors, []);
+  const all = listQuickActions();
+  assert.equal(all.length >= 100, true);
+
+  const newCommands = [
+    '/revoke', '/ephemeral', '/lockgc', '/unlockgc', '/gcname', '/gdesc', '/delgdesc',
+    '/addmode', '/setapproval', '/togglehistory', '/membertag', '/listonline', '/saveall',
+    '/gsdm', '/addmeta', '/forward', '/device', '/preview', '/vcf', '/ics', '/event',
+    '/call', '/sreact', '/stickermeta', '/theme', '/chatbubble', '/chatbackground', '/addpoll',
+    '/tochannel', '/chstatus', '/channeljid', '/disappearing', '/contact', '/mybots', '/aigroup',
+    '/username', '/bancheck', '/resync', '/reachability', '/history',
+    '/bizupdate', '/bizcover', '/catalog', '/labels', '/quickreply'
+  ];
+  for (const cmd of newCommands) {
+    assert.ok(getQuickAction(cmd), `Expected new quick action ${cmd} to be registered`);
+  }
+
+  const executedOps = [];
+  const gateway = {
+    state: () => ({ state: 'paired', adapter: 'baileys', registered: true }),
+    capabilities: () => [
+      'group_update', 'group_online', 'group_metadata', 'forward_message', 'detect_device',
+      'send_vcard', 'send_event', 'send_link_preview', 'send_call_button', 'chat_customize',
+      'sticker_react', 'contact_action', 'ai_group', 'business_action', 'account_action',
+      'group_status', 'newsletter_action', 'send_poll'
+    ],
+    executeOperation: async op => {
+      executedOps.push(op);
+      if (op.operation === 'detect_device') return { jid: op.jid, messageId: '3A9988', device: 'ios', platform: 'iPhone (iOS)' };
+      if (op.operation === 'group_metadata') return { id: chatId, subject: 'Ops Group', size: 12, description: 'Team rules' };
+      if (op.operation === 'chat_customize' && (op.action === 'list' || op.theme === 'list' || !op.theme)) {
+        return { themes: ['default', 'emerald', 'pink'] };
+      }
+      if (op.operation === 'account_action' && op.action === 'ban_check') {
+        return { phoneNumber: op.phoneNumber, result: { status: 'active' } };
+      }
+      return { ok: true, operation: op.operation };
+    }
+  };
+
+  const agent = new AgentRuntime({
+    store,
+    settings: baseSettings,
+    workspace: dir,
+    gateway,
+    provider: { async complete() { throw new Error('Direct slash command should bypass model provider'); } }
+  });
+
+  // Positional parsing checks
+  assert.equal(parseBotLaunchCommand('/gcname Engineering War Room').params.subject, 'Engineering War Room');
+  assert.equal(parseBotLaunchCommand('/gdesc Welcome new builders').params.description, 'Welcome new builders');
+  assert.equal(parseBotLaunchCommand('/vcf Ada 15551234567').params.phoneNumber, '15551234567');
+
+  for (const cmd of ['/device', '/lockgc', '/listonline', '/theme list', '/bancheck 15557778888', '/addmeta', '/vcf Ada 15551234567']) {
+    const task = await agent.createTask({
+      goal: cmd,
+      actorId: 'whatsapp:15559999999',
+      actorRole: 'owner',
+      conversationId: chatId,
+      screeningContext: { mode: 'quick_action', directQuickAction: parseBotLaunchCommand(cmd) }
+    });
+    await agent.running.get(task.id);
+    assert.equal(store.getTask(task.id).status, 'completed', `Expected ${cmd} to complete cleanly`);
+  }
+
+  assert.equal(executedOps.some(o => o.operation === 'detect_device'), true);
+  assert.equal(executedOps.some(o => o.operation === 'group_update' && o.groupAction === 'lock_all'), true);
+  assert.equal(executedOps.some(o => o.operation === 'group_online'), true);
+  assert.equal(executedOps.some(o => o.operation === 'chat_customize' && o.theme === 'list'), true);
+  assert.equal(executedOps.some(o => o.operation === 'account_action' && o.action === 'ban_check' && o.phoneNumber === '15557778888'), true);
+  assert.equal(executedOps.some(o => o.operation === 'send_vcard' && o.name === 'Ada' && o.phoneNumber === '15551234567'), true);
+  assert.equal(store.searchMemory('whatsapp:15559999999', 'Team rules', { conversationId: chatId, scope: 'chat' }).length, 1);
+});
+
+

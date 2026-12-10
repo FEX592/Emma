@@ -1303,3 +1303,210 @@ test('gateway executes CODY internal WhatsApp operations cleanly (tags, profile/
   await adapter.shutdown();
 });
 
+test('gateway executes expanded 500-command CODY/plogme operations (forwarding, device, online, vcard, events, themes, sticker react, AI, business, account)', async t => {
+  const calls = [];
+  const home = await mkdtemp(join(tmpdir(), 'emma-baileys-cody2-'));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const events = new Events();
+  const groupJid = '120363025246125486@g.us';
+  const dmJid = '15553334444@s.whatsapp.net';
+  const adminJid = '15551112222@s.whatsapp.net';
+  const botJid = '15550000001@s.whatsapp.net';
+  const chJid = '120363999@newsletter';
+
+  const mockSock = {
+    user: { id: botJid },
+    ev: { on: (name, fn) => events.on(name, fn), removeAllListeners: () => {} },
+    end: () => {},
+    sendPresenceUpdate: async () => {},
+    presenceSubscribe: async jid => { calls.push({ m: 'presenceSubscribe', jid }); },
+    sendMessage: async (jid, content, opts) => {
+      calls.push({ m: 'sendMessage', jid, content, opts });
+      return { key: { id: `SENT-${calls.length}`, remoteJid: jid, fromMe: true } };
+    },
+    relayMessage: async (jid, payload, opts) => {
+      calls.push({ m: 'relayMessage', jid, payload, opts });
+      return `RELAY-${calls.length}`;
+    },
+    groupMetadata: async jid => ({
+      id: jid,
+      subject: 'CODY Lab',
+      owner: adminJid,
+      participants: [
+        { id: adminJid, admin: 'superadmin', notify: 'Admin' },
+        { id: dmJid, admin: null, notify: 'Sam' }
+      ]
+    }),
+    groupSettingUpdate: async (jid, setting) => { calls.push({ m: 'groupSettingUpdate', jid, setting }); },
+    groupRevokeInvite: async jid => { calls.push({ m: 'groupRevokeInvite', jid }); return 'REVOKED123'; },
+    groupGetInviteInfo: async code => ({ id: groupJid, subject: 'CODY Lab', size: 2, code }),
+    sendGroupStatus: async (jid, content) => { calls.push({ m: 'sendGroupStatus', jid, content }); return { key: { id: 'GST-LINK-1' } }; },
+    newsletterMetadata: async (type, key) => ({ id: chJid, type, key, name: 'CODY Feed' }),
+    sendNewsletterStatus: async (jid, content) => { calls.push({ m: 'sendNewsletterStatus', jid, content }); return { key: { id: 'CHST-1' } }; },
+    newsletterUpdatePicture: async (jid, buf) => { calls.push({ m: 'newsletterUpdatePicture', jid, size: buf.length }); },
+    newsletterRemovePicture: async jid => { calls.push({ m: 'newsletterRemovePicture', jid }); },
+    newsletterFetchMessages: async (jid, count) => [{ key: { id: 'NL-1' }, jid, count }],
+    newsletterSubscribers: async jid => ({ jid, subscribers: 42 }),
+    newsletterLeave: async jid => { calls.push({ m: 'newsletterLeave', jid }); },
+    setGroupColorScheme: async (jid, id, opts) => { calls.push({ m: 'setGroupColorScheme', jid, id, opts }); return { ok: true }; },
+    setDirectChatColorScheme: async (jid, id, opts) => { calls.push({ m: 'setDirectChatColorScheme', jid, id, opts }); return { ok: true }; },
+    setGroupWallpaper: async (jid, img, opts) => { calls.push({ m: 'setGroupWallpaper', jid, img, opts }); return { ok: true }; },
+    resetGroupWallpaper: async (jid, opts) => { calls.push({ m: 'resetGroupWallpaper', jid, opts }); return { ok: true }; },
+    setDirectChatWallpaper: async (jid, img, opts) => { calls.push({ m: 'setDirectChatWallpaper', jid, img, opts }); return { ok: true }; },
+    resetDirectChatWallpaper: async (jid, opts) => { calls.push({ m: 'resetDirectChatWallpaper', jid, opts }); return { ok: true }; },
+    addOrEditContact: async (jid, payload) => { calls.push({ m: 'addOrEditContact', jid, payload }); return { ok: true }; },
+    removeContact: async jid => { calls.push({ m: 'removeContact', jid }); return { ok: true }; },
+    fetchDisappearingDuration: async jid => ({ jid, duration: 604800 }),
+    getBotListV2: async () => [{ jid: '867051314767696@bot', name: 'Meta AI' }],
+    getBotProfile: async id => ({ id, name: 'Meta AI' }),
+    aiGroupCreate: async (subject, bots) => ({ id: 'ai-grp-1@g.us', subject, bots }),
+    aiGroupMetadata: async jid => ({ id: jid, subject: 'AI Squad' }),
+    aiGroupAddBot: async (jid, bot) => ({ jid, bot, added: true }),
+    aiPrompt: async (jid, prompt) => ({ jid, prompt, replied: true }),
+    aiGroupLeave: async jid => { calls.push({ m: 'aiGroupLeave', jid }); },
+    getBusinessProfile: async jid => ({ jid, description: 'EMMA Biz' }),
+    updateBusinessProfile: async p => { calls.push({ m: 'updateBusinessProfile', p }); return { ok: true }; },
+    updateCoverPhoto: async buf => { calls.push({ m: 'updateCoverPhoto', size: buf.length }); return { ok: true }; },
+    removeCoverPhoto: async () => { calls.push({ m: 'removeCoverPhoto' }); return { ok: true }; },
+    getCatalog: async q => ({ data: [{ id: 'PROD-1', name: 'Widget' }], query: q }),
+    getCollections: async (jid, limit) => ({ collections: [{ id: 'COL-1', limit, jid }] }),
+    productCreate: async p => ({ id: 'PROD-NEW', ...p }),
+    addChatLabel: async (jid, labelId) => { calls.push({ m: 'addChatLabel', jid, labelId }); return { ok: true }; },
+    addOrEditQuickReply: async qr => { calls.push({ m: 'addOrEditQuickReply', qr }); return qr; },
+    getMyUsername: async () => ({ username: 'emma_bot' }),
+    checkUsername: async u => ({ username: u, available: true }),
+    setUsername: async u => ({ username: u, updated: true }),
+    checkStatusWA: async p => ({ phone: p, status: 'active' }),
+    checkNumberAvailable: async p => ({ phone: p, available: true }),
+    resyncAppState: async (cols, init) => { calls.push({ m: 'resyncAppState', cols, init }); },
+    fetchMessageHistory: async (count, oldest) => ({ count, oldest, synced: true }),
+    getReachabilitySettings: async () => ({ allowNonContacts: true }),
+    getStatusPrivacy: async () => ({ setting: 'contacts' }),
+    groupCall: async (jid, list, opts) => ({ jid, list, opts, started: true })
+  };
+
+  const adapter = new BaileysAdapter({
+    home,
+    authStateLoader: async () => ({ state: { creds: { registered: true, me: { id: botJid } }, keys: {} }, saveCreds: async () => {} }),
+    socketFactory: () => mockSock,
+    versionFetcher: async () => ({ version: [2, 3000, 1030000000] })
+  });
+  await adapter.initialize();
+  await adapter.connect();
+  adapter.status = 'paired';
+
+  // Img file fixture
+  const imgFile = join(home, 'wall.jpg');
+  await writeFile(imgFile, Buffer.from([0xff, 0xd8, 0xff, 0xe0]));
+
+  // Cache messages including a Lottie sticker message
+  adapter.rememberMessageKey(
+    { remoteJid: groupJid, id: '3EB0123456ABCDEF', fromMe: false },
+    { key: { remoteJid: groupJid, id: '3EB0123456ABCDEF', fromMe: false }, message: { conversation: 'Forward me' } },
+    groupJid
+  );
+  adapter.rememberMessageKey(
+    { remoteJid: groupJid, id: '3A9988776655', fromMe: false },
+    { key: { remoteJid: groupJid, id: '3A9988776655', fromMe: false }, message: { lottieStickerMessage: { url: 'https://mmg.whatsapp.net/s.webp', mimetype: 'application/was', fileSha256: Buffer.from([1, 2, 3]), isLottie: true } } },
+    groupJid
+  );
+
+  // 1. forward_message
+  const fwd = await adapter.executeOperation({ operation: 'forward_message', jid: groupJid, target: '15559990000', messageId: '3EB0123456ABCDEF' });
+  assert.equal(fwd.targetJid, '15559990000@s.whatsapp.net');
+  assert.equal(calls.at(-1).content.force, true);
+
+  // 2. detect_device across all platforms
+  assert.equal((await adapter.executeOperation({ operation: 'detect_device', jid: groupJid, messageId: '3EB0123456ABCDEF' })).device, 'web');
+  assert.equal((await adapter.executeOperation({ operation: 'detect_device', jid: groupJid, messageId: '3A9988776655' })).device, 'ios');
+  assert.equal((await adapter.executeOperation({ operation: 'detect_device', messageId: 'BAE51234567890' })).device, 'desktop');
+  assert.equal((await adapter.executeOperation({ operation: 'detect_device', messageId: 'A1B2C3D4E5F67890A1B2' })).device, 'android');
+
+  // 3. group_online with presence.update normalization
+  await adapter.normalizeSocketEvent('presence.update', { id: groupJid, presences: { [adminJid]: { lastKnownPresence: 'available' }, [dmJid]: { lastKnownPresence: 'unavailable' } } });
+  const onlineRes = await adapter.executeOperation({ operation: 'group_online', jid: groupJid });
+  assert.equal(onlineRes.onlineCount, 1);
+  assert.equal(onlineRes.awayCount, 1);
+  assert.equal(onlineRes.online[0].jid, adminJid);
+
+  // 4. send_vcard (contact card + exportGroup)
+  const vc = await adapter.executeOperation({ operation: 'send_vcard', jid: dmJid, name: 'Ada Lovelace', phoneNumber: '+15557776666', org: 'Engine' });
+  assert.equal(vc.displayName, 'Ada Lovelace');
+  assert.match(calls.at(-1).content.contacts.contacts[0].vcard, /ORG:Engine/);
+  const vcGroup = await adapter.executeOperation({ operation: 'send_vcard', jid: groupJid, exportGroup: true });
+  assert.equal(vcGroup.action, 'export_group');
+  assert.equal(vcGroup.count, 2);
+
+  // 5. send_event (native + .ics)
+  const evNative = await adapter.executeOperation({ operation: 'send_event', jid: groupJid, name: 'Deploy Sync', duration: '2h', address: 'HQ', callType: 'video' });
+  assert.equal(evNative.format, 'native');
+  assert.equal(calls.at(-1).content.event.call, 'video');
+  const evIcs = await adapter.executeOperation({ operation: 'send_event', jid: groupJid, asIcs: true, name: 'Standup', duration: '30m' });
+  assert.equal(evIcs.format, 'ics');
+  assert.equal(calls.at(-1).content.mimetype, 'text/calendar');
+
+  // 6. send_link_preview & send_call_button
+  const lp = await adapter.executeOperation({ operation: 'send_link_preview', jid: groupJid, url: 'https://emma.example/docs', title: 'Docs', path: imgFile });
+  assert.equal(lp.title, 'Docs');
+  assert.equal(Buffer.isBuffer(calls.at(-1).content.linkPreview.jpegThumbnail), true);
+  const cb = await adapter.executeOperation({ operation: 'send_call_button', jid: dmJid, phoneNumber: '15554443333', label: 'Ring Support' });
+  assert.equal(cb.label, 'Ring Support');
+  assert.equal(calls.at(-1).content.nativeFlow[0].call, '15554443333');
+
+  // 7. chat_customize (list, theme, bubble, wallpaper, wallpaper_reset)
+  const themeList = await adapter.executeOperation({ operation: 'chat_customize', theme: 'list' });
+  assert.equal(themeList.themes.includes('emerald'), true);
+  await adapter.executeOperation({ operation: 'chat_customize', jid: groupJid, action: 'theme', theme: 'emerald' });
+  assert.equal(calls.at(-1).id, 'Emerald@Minimal');
+  await adapter.executeOperation({ operation: 'chat_customize', jid: dmJid, action: 'bubble', bubble: '#1A73E8' });
+  assert.equal(calls.at(-1).content.chatTheme.solidColor, '0xFF1A73E8');
+  await adapter.executeOperation({ operation: 'chat_customize', jid: groupJid, action: 'wallpaper', path: imgFile, dimLevel: 40 });
+  assert.equal(calls.at(-1).m, 'setGroupWallpaper');
+  await adapter.executeOperation({ operation: 'chat_customize', jid: dmJid, action: 'wallpaper', url: 'reset' });
+  assert.equal(calls.at(-1).m, 'resetDirectChatWallpaper');
+
+  // 8. sticker_react (metadata + relay)
+  const sMeta = await adapter.executeOperation({ operation: 'sticker_react', jid: groupJid, messageId: '3A9988776655', action: 'metadata' });
+  assert.equal(sMeta.found, true);
+  assert.equal(sMeta.isLottie, true);
+  const sSent = await adapter.executeOperation({ operation: 'sticker_react', jid: groupJid, messageId: '3A9988776655', action: 'send', count: 2 });
+  assert.equal(sSent.count, 2);
+  assert.equal(calls.at(-1).payload.messageContextInfo.messageAssociation.associationType, 11);
+
+  // 9. group_update lock_all/unlock_all/revoke + send_poll extended + group_status link + newsletter link
+  await adapter.executeOperation({ operation: 'group_update', jid: groupJid, groupAction: 'lock_all' });
+  assert.equal(calls.some(c => c.m === 'groupSettingUpdate' && c.setting === 'announcement'), true);
+  assert.equal(calls.some(c => c.m === 'groupSettingUpdate' && c.setting === 'locked'), true);
+  await adapter.executeOperation({ operation: 'group_update', jid: groupJid, groupAction: 'unlock_all' });
+  assert.equal(calls.at(-1).setting, 'unlocked');
+  const rev = await adapter.executeOperation({ operation: 'group_update', jid: groupJid, groupAction: 'revoke' });
+  assert.equal(rev.code, 'REVOKED123');
+  await adapter.executeOperation({ operation: 'send_poll', jid: groupJid, question: 'Quiz?', options: 'One|Two', pollType: 'quiz', correctAnswer: '2', hideVoter: true, canAddOption: true, duration: '1h' });
+  assert.equal(calls.at(-1).content.poll.correctAnswer, 'Two');
+  assert.equal(calls.at(-1).content.poll.hideVoter, true);
+  const gstLink = await adapter.executeOperation({ operation: 'group_status', link: 'https://chat.whatsapp.com/ABC999', text: 'Via link!' });
+  assert.equal(gstLink.jid, groupJid);
+  await adapter.executeOperation({ operation: 'newsletter_action', action: 'status', link: 'https://whatsapp.com/channel/CH123', text: 'Channel blast!' });
+  assert.equal(calls.at(-1).m, 'sendNewsletterStatus');
+  assert.equal((await adapter.executeOperation({ operation: 'newsletter_action', action: 'subscribers', link: 'https://whatsapp.com/channel/CH123' })).subscribers, 42);
+
+  // 10. contact_action, ai_group, business_action, account_action
+  await adapter.executeOperation({ operation: 'contact_action', action: 'add', jid: dmJid, name: 'Sam' });
+  assert.equal(calls.at(-1).m, 'addOrEditContact');
+  assert.equal((await adapter.executeOperation({ operation: 'contact_action', action: 'disappearing', jid: dmJid })).duration.duration, 604800);
+  assert.equal((await adapter.executeOperation({ operation: 'ai_group', action: 'bots_list' })).bots.length, 1);
+  assert.equal((await adapter.executeOperation({ operation: 'ai_group', action: 'prompt', jid: groupJid, text: 'Summarize' })).replied, true);
+  await adapter.executeOperation({ operation: 'business_action', action: 'cover_set', url: imgFile });
+  assert.equal(calls.at(-1).m, 'updateCoverPhoto');
+  assert.equal((await adapter.executeOperation({ operation: 'business_action', action: 'catalog' })).data[0].id, 'PROD-1');
+  await adapter.executeOperation({ operation: 'business_action', action: 'chat_label_add', jid: dmJid, labelId: 'VIP' });
+  assert.equal(calls.at(-1).labelId, 'VIP');
+  assert.equal((await adapter.executeOperation({ operation: 'account_action', action: 'username_get' })).username, 'emma_bot');
+  assert.equal((await adapter.executeOperation({ operation: 'account_action', action: 'ban_check', phoneNumber: '+15558887777' })).result.status, 'active');
+  await adapter.executeOperation({ operation: 'account_action', action: 'resync' });
+  assert.equal(calls.at(-1).m, 'resyncAppState');
+
+  await adapter.shutdown();
+});
+
+

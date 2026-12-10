@@ -354,12 +354,16 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
     const normalized = normalizeTriggerEvent({ message, inboundEvent: event });
     if (!normalized.id || normalized.fromSelf || !normalized.chatId) return [];
     const ownerNumbers = store.getSetting('whatsapp.allowedNumbers') || [];
-    const ownerActorIds = ownerNumbers.map(number => `whatsapp:${String(number).replace(/^\+/, '')}`);
-    const triggers = store.listWhatsAppTriggers({ conversationId: normalized.chatId, includeDisabled: false })
-      .filter(trigger => ownerActorIds.includes(trigger.ownerActorId));
+    const ownerActorIds = new Set([
+      'local-owner',
+      ...ownerNumbers.map(number => `whatsapp:${String(number).replace(/^\+/, '')}`)
+    ]);
+    const triggers = store.listWhatsAppTriggers({ conversationId: normalized.chatId, includeGlobal: true, includeDisabled: false })
+      .filter(trigger => ownerActorIds.has(trigger.ownerActorId));
+    const claimKey = `${String(normalized.chatId).slice(0, 80)}:${String(normalized.id).slice(0, 95)}`;
     const matched = [];
     for (const trigger of triggers) {
-      if (!triggerMatches(trigger, normalized) || !store.claimWhatsAppTriggerEvent(trigger.id, normalized.id)) continue;
+      if (!triggerMatches(trigger, normalized) || !store.claimWhatsAppTriggerEvent(trigger.id, claimKey)) continue;
       matched.push(trigger.name);
       for (const originalAction of trigger.actions || []) {
         const action = resolveTriggerTemplates(originalAction, { ...normalized, messageId: normalized.id });
@@ -980,7 +984,11 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
     }
 
     await runWhatsAppTriggers({ event });
-    if (!event.actionable || !agent || !selectedAdapter?.sendText) return;
+    if (!event.actionable) {
+      updateEventInbound('completed');
+      return;
+    }
+    if (!agent || !selectedAdapter?.sendText) return;
 
     const participants = [...(selectedAdapter.getChatParticipants?.(event.chatId) || [])];
     for (const p of Array.isArray(event.participants) ? event.participants : []) {
@@ -1214,9 +1222,21 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
   };
   const handleInboundEvent = event => {
     if (!event || typeof event !== 'object') return Promise.resolve();
-    if (!event.actionable || event.fromSelf || !event.chatId || shuttingDown) {
+    if (event.fromSelf || !event.chatId || shuttingDown) {
       try { store.recordWhatsAppEvent?.(event); } catch {}
       return Promise.resolve();
+    }
+    if (!event.actionable) {
+      const normalized = normalizeTriggerEvent({ inboundEvent: event });
+      const hasMatchingTrigger = Boolean(
+        normalized.id
+        && store.listWhatsAppTriggers({ conversationId: event.chatId, includeGlobal: true, includeDisabled: false })
+          .some(trigger => triggerMatches(trigger, normalized))
+      );
+      if (!hasMatchingTrigger) {
+        try { store.recordWhatsAppEvent?.(event); } catch {}
+        return Promise.resolve();
+      }
     }
     const key = String(event.chatId || 'default');
     let queue = chatQueues.get(key);

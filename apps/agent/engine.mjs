@@ -6,6 +6,7 @@ import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } 
 import { DEFAULT_CHAT_ACCESS, normalizeGroupJid, policyForConversation, validateChatAccess } from '../server/lib/settings.mjs';
 import { UpdateError, coerceBool, isValidGitRef } from '../server/lib/updater.mjs';
 import { capabilityStatus, stageCapabilityTool } from '../server/lib/capabilities.mjs';
+import { makeAntilinkTrigger, GLOBAL_TRIGGER_SCOPE } from '../server/lib/whatsapp-triggers.mjs';
 import {
   EMMA_CORE_TOOLS,
   TOOL_ALIASES,
@@ -169,7 +170,7 @@ const FILE_TOOL_DEFINITIONS = [
   { name: 'run_command', description: 'Run any shell command directly as EMMA inside its existing dedicated Linux/proot environment. Use it to explore and operate that environment, manage packages/processes/services, run programs, and create or use scripts. No nested sandbox or command allowlist is applied. timeoutMs is optional; omit it for no timeout.', arguments: { type: 'object', required: ['command'], properties: { command: { type: 'string', minLength: 1 }, timeoutMs: { type: 'integer', minimum: 1 } } } },
   { name: 'run_python', description: 'Execute Python 3 code directly with the same EMMA environment, working directory, timeout, and output handling as run_command. Use for calculations, data processing, APIs, files, and automation scripts. The code runs with EMMA process permissions.', arguments: { type: 'object', required: ['code'], properties: { code: { type: 'string', minLength: 1, maxLength: 100000 }, timeoutMs: { type: 'integer', minimum: 1 } } } }
 ];
-const WHATSAPP_TOOL = { name: 'whatsapp_operation', description: 'Use the live WhatsApp gateway and EMMA\'s raw Baileys/plogme socket with full freedom (ONLY pairing and connection-lifecycle methods/properties such as requestPairingCode, fetchQRCode, logout, end, connect, reconnect, disconnect, shutdown, ws, ev, authState, saveCreds are restricted). Set operation to discover to inspect every live callable method on the connected socket. Supported store & convenience operations: list_events (inspect persisted inbound AND outbound WhatsApp events), list_media, pull_media, send_text (supports mentions array including @all/@admins, hidetag, @Name tags, and optional quotedMessageId), send_media / send_file (supports caption, mentions/@all/@admins, hidetag, viewOnce, ptt, gifPlayback, asDocument, quotedMessageId), react, edit_message, delete_message, mark_read, read_chat_history, set_reading_priority, get_reading_priorities, send_poll, send_location, send_presence, find_group, list_groups, group_metadata, group_update (subject|description|setting|invite_code|revoke_invite|leave|ephemeral|approval_mode|member_add_mode|history|member_label), group_create, group_join, group_invite_info, group_requests (list|approve|reject), contact_lookup, profile_picture, set_profile_picture, remove_profile_picture, update_profile, resolve_jid, fetch_status, privacy_settings, blocklist, favorites, pin_message, star_message, chat_modify (clear|pin|unpin|archive|unarchive|mute|unmute|mark_read|mark_unread), status_post, group_status, status_action, call_link, newsletter_action, community_action, report_whatsapp, group_participants (add|remove|promote|demote), block_contact, unblock_contact. For ANY raw Baileys/plogme socket method (including sendMessage, sendNode, query, sendRawMessage, assertSessions, uploadPreKeys, resyncAppState, chatModify, star, groupCreate, newsletterMetadata, communityMetadata, checkStatusWA, checkUsername, signalRepository.* methods, etc.), pass operation as the exact socket method name and positional args in socketArgs. Refer to groups and people by name unless raw IDs were explicitly requested.', arguments: { type: 'object', required: ['operation'], properties: { operation: { type: 'string', description: 'Store/gateway convenience operation or ANY live raw Baileys/plogme socket method name (excluding pairing/connection lifecycle methods).' }, event: { type: 'string' }, direction: { type: 'string', enum: ['inbound', 'outbound'] }, actionableOnly: { type: 'boolean' }, query: { type: 'string' }, limit: { type: 'integer', minimum: 1, maximum: 50 }, jid: { type: 'string' }, text: { type: 'string' }, mediaId: { type: 'string' }, kind: { type: 'string', enum: ['image', 'video', 'audio', 'document', 'sticker'] }, messageId: { type: 'string' }, messageIds: { type: 'array', items: { type: 'string' } }, quotedMessageId: { type: 'string' }, priority: { type: 'string', enum: ['high', 'normal', 'low', 'muted'] }, reason: { type: 'string' }, emoji: { type: 'string' }, fromMe: { type: 'boolean' }, participant: { type: 'string' }, mediaType: { type: 'string', enum: ['image', 'video', 'audio', 'document', 'sticker'] }, path: { type: 'string' }, caption: { type: 'string' }, filename: { type: 'string' }, mimetype: { type: 'string' }, ptt: { type: 'boolean' }, gifPlayback: { type: 'boolean' }, asDocument: { type: 'boolean' }, viewOnce: { type: 'boolean' }, hidetag: { type: 'boolean' }, hd: { type: 'boolean' }, download: { type: 'boolean' }, unpin: { type: 'boolean' }, star: { type: 'boolean' }, enabled: { type: 'boolean' }, action: { type: 'string' }, chatAction: { type: 'string' }, feature: { type: 'string' }, value: { type: 'string' }, inviteCode: { type: 'string' }, code: { type: 'string' }, link: { type: 'string' }, groupJid: { type: 'string' }, backgroundColor: { type: 'string' }, privateName: { type: 'string' }, privateEmoji: { type: 'string' }, status: { type: 'string' }, bio: { type: 'string' }, label: { type: 'string' }, mentions: { type: 'array', items: { type: 'string' } }, jids: { type: 'array', items: { type: 'string' } }, socketArgs: { type: 'array', items: { type: 'string' } }, numbers: { type: 'array', items: { type: 'string' } }, participants: { type: 'array', items: { type: 'string' } }, participantAction: { type: 'string', enum: ['add', 'remove', 'promote', 'demote'] }, groupAction: { type: 'string', enum: ['subject', 'description', 'setting', 'invite_code', 'revoke_invite', 'leave', 'ephemeral', 'approval_mode', 'member_add_mode', 'history', 'member_label'] }, subject: { type: 'string' }, description: { type: 'string' }, setting: { type: 'string', description: 'For group_update: announcement|not_announcement|locked|unlocked (setting), on|off (approval_mode/history), all_member_add|admin_add (member_add_mode), or 1d|7d|30d|off (ephemeral).' }, duration: { type: 'string', description: 'Duration seconds or string (e.g. 24h, 7d, 30d, 8h, off).' }, question: { type: 'string' }, options: { type: 'array', items: { type: 'string' } }, selectableCount: { type: 'integer', minimum: 1 }, latitude: { type: 'number' }, longitude: { type: 'number' }, name: { type: 'string' }, address: { type: 'string' }, state: { type: 'string', enum: ['available', 'unavailable', 'composing', 'recording', 'paused'] } } } };
+const WHATSAPP_TOOL = { name: 'whatsapp_operation', description: 'Use the live WhatsApp gateway and EMMA\'s raw Baileys/plogme socket with full freedom (ONLY pairing and connection-lifecycle methods/properties such as requestPairingCode, fetchQRCode, logout, end, connect, reconnect, disconnect, shutdown, ws, ev, authState, saveCreds are restricted). Set operation to discover to inspect every live callable method on the connected socket. Supported store & convenience operations: list_events (inspect persisted inbound AND outbound WhatsApp events), list_media, pull_media, send_text (supports mentions array including @all/@admins, hidetag, @Name tags, and optional quotedMessageId), send_media / send_file (supports caption, mentions/@all/@admins, hidetag, viewOnce, ptt, gifPlayback, asDocument, quotedMessageId), react, edit_message, delete_message, forward_message, detect_device, mark_read, read_chat_history, set_reading_priority, get_reading_priorities, send_poll (supports endDate, hideVoter, canAddOption, toAnnouncementGroup, pollType, correctAnswer), send_location, send_presence, send_vcard (single contact or exportGroup), send_event (native WhatsApp event or .ics calendar invite), send_link_preview, send_call_button, chat_customize (list|theme|bubble|wallpaper|wallpaper_reset), sticker_react (send|metadata), find_group, list_groups, group_metadata, group_online, group_update (subject|description|setting|lock_all|unlock_all|invite_code|revoke_invite|leave|ephemeral|approval_mode|member_add_mode|history|member_label), group_create, group_join, group_invite_info, group_requests (list|approve|reject), contact_lookup, contact_action (add|remove|disappearing), profile_picture, set_profile_picture, remove_profile_picture, update_profile, resolve_jid, fetch_status, privacy_settings, blocklist, favorites, pin_message, star_message, chat_modify (clear|pin|unpin|archive|unarchive|mute|unmute|mark_read|mark_unread), status_post, group_status, status_action, call_link, newsletter_action, community_action, ai_group, business_action, account_action, report_whatsapp, group_participants (add|remove|promote|demote), block_contact, unblock_contact. For ANY raw Baileys/plogme socket method (including sendMessage, sendNode, query, sendRawMessage, assertSessions, uploadPreKeys, resyncAppState, chatModify, star, groupCreate, newsletterMetadata, communityMetadata, checkStatusWA, checkUsername, signalRepository.* methods, etc.), pass operation as the exact socket method name and positional args in socketArgs. Refer to groups and people by name unless raw IDs were explicitly requested.', arguments: { type: 'object', required: ['operation'], properties: { operation: { type: 'string', description: 'Store/gateway convenience operation or ANY live raw Baileys/plogme socket method name (excluding pairing/connection lifecycle methods).' }, event: { type: 'string' }, direction: { type: 'string', enum: ['inbound', 'outbound'] }, actionableOnly: { type: 'boolean' }, query: { type: 'string' }, limit: { type: 'integer', minimum: 1, maximum: 50 }, jid: { type: 'string' }, target: { type: 'string' }, targetJid: { type: 'string' }, sourceJid: { type: 'string' }, text: { type: 'string' }, mediaId: { type: 'string' }, kind: { type: 'string', enum: ['image', 'video', 'audio', 'document', 'sticker'] }, messageId: { type: 'string' }, messageIds: { type: 'array', items: { type: 'string' } }, quotedMessageId: { type: 'string' }, priority: { type: 'string', enum: ['high', 'normal', 'low', 'muted'] }, reason: { type: 'string' }, emoji: { type: 'string' }, fromMe: { type: 'boolean' }, participant: { type: 'string' }, mediaType: { type: 'string', enum: ['image', 'video', 'audio', 'document', 'sticker'] }, path: { type: 'string' }, url: { type: 'string' }, title: { type: 'string' }, caption: { type: 'string' }, filename: { type: 'string' }, mimetype: { type: 'string' }, ptt: { type: 'boolean' }, gifPlayback: { type: 'boolean' }, asDocument: { type: 'boolean' }, asIcs: { type: 'boolean' }, exportGroup: { type: 'boolean' }, viewOnce: { type: 'boolean' }, hidetag: { type: 'boolean' }, hd: { type: 'boolean' }, download: { type: 'boolean' }, unpin: { type: 'boolean' }, star: { type: 'boolean' }, enabled: { type: 'boolean' }, action: { type: 'string' }, chatAction: { type: 'string' }, feature: { type: 'string' }, value: { type: 'string' }, inviteCode: { type: 'string' }, code: { type: 'string' }, link: { type: 'string' }, groupJid: { type: 'string' }, backgroundColor: { type: 'string' }, bubble: { type: 'string' }, theme: { type: 'string' }, dimLevel: { type: 'number' }, mode: { type: 'string' }, count: { type: 'integer', minimum: 1 }, privateName: { type: 'string' }, privateEmoji: { type: 'string' }, status: { type: 'string' }, bio: { type: 'string' }, label: { type: 'string' }, labelId: { type: 'string' }, shortcut: { type: 'string' }, phoneNumber: { type: 'string' }, email: { type: 'string' }, org: { type: 'string' }, username: { type: 'string' }, fullName: { type: 'string' }, notify: { type: 'string' }, botUser: { type: 'string' }, websites: { type: 'array', items: { type: 'string' } }, collections: { type: 'array', items: { type: 'string' } }, orderId: { type: 'string' }, token: { type: 'string' }, productId: { type: 'string' }, price: { type: 'number' }, currency: { type: 'string' }, chatBlocking: { type: 'boolean' }, allow: { type: 'boolean' }, allowNonContacts: { type: 'boolean' }, noticeId: { type: 'string' }, noticeVersion: { type: 'string' }, callId: { type: 'string' }, deviceJid: { type: 'string' }, startDate: { type: 'string' }, endDate: { type: 'string' }, callType: { type: 'string' }, isScheduleCall: { type: 'boolean' }, extraGuestsAllowed: { type: 'boolean' }, isCancelled: { type: 'boolean' }, hideVoter: { type: 'boolean' }, canAddOption: { type: 'boolean' }, toAnnouncementGroup: { type: 'boolean' }, pollType: { type: 'string' }, correctAnswer: { type: 'string' }, mentions: { type: 'array', items: { type: 'string' } }, jids: { type: 'array', items: { type: 'string' } }, socketArgs: { type: 'array', items: { type: 'string' } }, numbers: { type: 'array', items: { type: 'string' } }, participants: { type: 'array', items: { type: 'string' } }, participantAction: { type: 'string', enum: ['add', 'remove', 'promote', 'demote'] }, groupAction: { type: 'string', enum: ['subject', 'description', 'setting', 'lock_all', 'unlock_all', 'invite_code', 'revoke_invite', 'leave', 'ephemeral', 'approval_mode', 'member_add_mode', 'history', 'member_label'] }, subject: { type: 'string' }, description: { type: 'string' }, setting: { type: 'string', description: 'For group_update: announcement|not_announcement|locked|unlocked (setting), on|off (approval_mode/history), all_member_add|admin_add (member_add_mode), or 1d|7d|30d|off (ephemeral).' }, duration: { type: 'string', description: 'Duration seconds or string (e.g. 24h, 7d, 30d, 8h, off).' }, question: { type: 'string' }, options: { type: 'array', items: { type: 'string' } }, selectableCount: { type: 'integer', minimum: 1 }, latitude: { type: 'number' }, longitude: { type: 'number' }, name: { type: 'string' }, address: { type: 'string' }, state: { type: 'string', enum: ['available', 'unavailable', 'composing', 'recording', 'paused'] } } } };
 const MEMORY_TOOLS = [
   { name: 'save_memory', description: 'Remember a durable, non-secret fact across future tasks. Use a short stable key in the form topic.detail (reuse the key to correct it). scope: actor (this person), chat (shared within this group or DM conversation), or global (shared across all chats; owners only). kind: preference (how they want things done), rule (a standing instruction), fact, person, project, lesson (something learned from a mistake). Set importance 1-5 (5 = must never forget) and pinned=true for standing preferences/rules. Avoid temporary details and credentials.', arguments: { type: 'object', required: ['key', 'content'], properties: { key: { type: 'string', minLength: 1, maxLength: 80 }, content: { type: 'string', minLength: 1, maxLength: 2000 }, scope: { type: 'string', enum: ['actor', 'chat', 'global'] }, kind: { type: 'string', enum: ['preference', 'rule', 'fact', 'person', 'project', 'lesson'] }, importance: { type: 'integer', minimum: 1, maximum: 5 }, pinned: { type: 'boolean' } } } },
   { name: 'search_memory', description: "Search only this person's and global memories by default; never dump another person's or group memory. Use scope=chat for this conversation's shared memory, or about=<exact owner-linked person label> plus a specific query to fetch only relevant actor memories for that linked person. Empty queries never retrieve linked-person memories.", arguments: { type: 'object', properties: { query: { type: 'string', maxLength: 200 }, kind: { type: 'string', enum: ['preference', 'rule', 'fact', 'person', 'project', 'lesson'] }, scope: { type: 'string', enum: ['actor', 'chat', 'global'] }, about: { type: 'string', maxLength: 80, description: 'Exact label of a person explicitly linked by the owner in this chat; requires a specific non-empty query and returns only relevant memories for that person.' } } } },
@@ -282,7 +283,7 @@ const WORKSPACE_AGENT_TOOLS = [...FILE_TOOL_DEFINITIONS, ...MEMORY_TOOLS, TASK_M
 const STANDARD_AGENT_TOOLS = [...FILE_TOOL_DEFINITIONS, ...MEMORY_TOOLS, TASK_MANAGER_TOOL, ...DIAGNOSTIC_TOOLS, WHATSAPP_TOOL, QUICK_ACTION_TOOL, STICKER_PACK_TOOL];
 const MEMORY_LINK_TOOL = { name: 'manage_memory_links', description: 'Owner-only. Explicitly link/unlink a named person’s actor-scoped memories for the current chat, or list links. Linked people memory is never loaded automatically; search_memory must use the exact label and a specific query. Links are limited to the current conversation.', arguments: { type: 'object', required: ['action'], properties: { action: { type: 'string', enum: ['list', 'link', 'unlink'] }, personActorId: { type: 'string', maxLength: 160, description: 'Exact person actor ID, in whatsapp:<phone> form.' }, label: { type: 'string', maxLength: 80 } } } };
 const SCHEDULE_TOOL = { name: 'manage_scheduled_task', description: 'Owner-only durable scheduling. Create a one-time agent task with runAt as ISO-8601 including Z/UTC offset, or a recurring task with a standard five-field cronExpression and IANA timezone. The task runs through EMMA’s normal agent loop as the owner, with current actor memory, saved chat rules, tools, trace, and result delivery in the selected destination (defaults to this chat). Also list, pause, resume, or cancel schedules. Ask for clarification rather than guessing an ambiguous time or destination.', arguments: { type: 'object', required: ['action'], properties: { action: { type: 'string', enum: ['create', 'list', 'pause', 'resume', 'cancel'] }, id: { type: 'string' }, goal: { type: 'string', maxLength: 4000 }, runAt: { type: 'string', description: 'One-time execution time as ISO-8601 with explicit Z or UTC offset.' }, cronExpression: { type: 'string', description: 'Recurring cadence as a standard five-field cron expression.' }, timezone: { type: 'string', description: 'IANA time zone, e.g. Europe/London or America/New_York; defaults to UTC.' }, destination: { type: 'string', description: 'Optional WhatsApp phone number/JID or local-dashboard. Defaults to this conversation.' } } } };
-const WHATSAPP_TRIGGER_TOOL = { name: 'manage_whatsapp_triggers', description: 'Owner-only durable event automation for the current WhatsApp chat. Create named triggers that match any inbound message/media/event using eventType (exact, wildcard, or *), and conditions [{path, equals|contains|regex|exists|in}]. Actions are bounded: send_text, operation (delete_message/react/edit_message/mark_read), or agent (instruction runs as the owner in this chat with the live event payload). Use preset="antilink" for a link-deletion warning rule. Triggers ignore EMMA’s outbound events, are idempotent across duplicate delivery, and never run in another chat.', arguments: { type: 'object', required: ['action'], properties: { action: { type: 'string', enum: ['list', 'get', 'create', 'update', 'enable', 'disable', 'delete'] }, id: { type: 'string' }, name: { type: 'string' }, description: { type: 'string' }, eventType: { type: 'string', description: 'Exact socket/event/protocol type, prefix wildcard such as messages.*, or * for any inbound event.' }, conditions: { type: 'array', items: { type: 'object' } }, actions: { type: 'array', items: { type: 'object' } }, preset: { type: 'string', enum: ['antilink'] }, enabled: { type: 'boolean' } } } };
+const WHATSAPP_TRIGGER_TOOL = { name: 'manage_whatsapp_triggers', description: 'Owner-only durable event automation for a specific WhatsApp chat (scope="chat") or globally across all WhatsApp chats & events (scope="global"). Create named triggers that match any inbound message/media/event using eventType (exact, wildcard, or *), and conditions [{path, equals|notEquals|contains|notContains|regex|notRegex|exists|in|notIn}]. Global triggers fire in whichever chat received the event and can filter with conditions on chatId, chatType (group|dm|newsletter|broadcast), isGroup, isDm, actorJid, actorNumber, text, or mediaKind. Actions are bounded: send_text, operation (delete_message/react/edit_message/mark_read), or agent (instruction runs as the owner in the triggering chat with the live event payload). Use preset="antilink" for a bounded delete-and-warn rule. Triggers ignore EMMA’s outbound events and are idempotent across duplicate delivery.', arguments: { type: 'object', required: ['action'], properties: { action: { type: 'string', enum: ['list', 'get', 'create', 'update', 'enable', 'disable', 'delete'] }, id: { type: 'string' }, name: { type: 'string' }, scope: { type: 'string', enum: ['chat', 'global', 'all'], description: 'chat (current chat), global (all WhatsApp chats/events; default when on local-dashboard), or all (for list).' }, description: { type: 'string' }, eventType: { type: 'string', description: 'Exact socket/event/protocol type, prefix wildcard such as messages.*, or * for any inbound event.' }, conditions: { type: 'array', items: { type: 'object' } }, actions: { type: 'array', items: { type: 'object' } }, preset: { type: 'string', enum: ['antilink'] }, enabled: { type: 'boolean' } } } };
 const SYSTEM_UPDATE_TOOL = { name: 'manage_system_update', description: 'Owner-only self-update and restart manager. action="status" checks git branch, commit, working tree, and run.sh readiness; action="check" fetches upstream updates without restarting; action="update" runs git pull --ff-only, shuts down completely, and launches a detached ./run.sh restart (set restart=false only when asked not to restart); action="restart" triggers a clean complete shutdown and detached ./run.sh restart. Failures abort safely before exiting so EMMA stays online.', arguments: { type: 'object', required: ['action'], properties: { action: { type: 'string', enum: ['status', 'check', 'update', 'restart'] }, remote: { type: 'string', maxLength: 64 }, branch: { type: 'string', maxLength: 128 }, allowDirty: { type: 'boolean' }, restart: { type: 'boolean', description: 'For action="update", perform complete shutdown and detached ./run.sh restart afterward (default true).' } } } };
 const CAPABILITY_TOOL = { name: 'manage_capabilities', description: 'Owner-only capability branch manager. action="status" inspects the validated active overlay; action="stage_tool" validates and commits a new declarative capability tool to the isolated emma-capabilities branch. The tool is not activated until a fresh boot validates and atomically merges the branch overlay.', arguments: { type: 'object', required: ['action'], properties: { action: { type: 'string', enum: ['status', 'stage_tool'] }, manifest: { type: 'object', description: 'For stage_tool: name cap_lower_snake_case, description, object JSON-schema arguments, and a single-line command using EMMA_CAPABILITY_ARGS_JSON.' } } } };
 const TOOL_DEFINITIONS = [...STANDARD_AGENT_TOOLS, ACCESS_CONTROL_TOOL, MEMORY_LINK_TOOL, SCHEDULE_TOOL, WHATSAPP_TRIGGER_TOOL, SYSTEM_UPDATE_TOOL, CAPABILITY_TOOL];
@@ -657,7 +658,7 @@ function looksLikeProposalObject(value) {
 const VALID_WHATSAPP_PRIORITIES = new Set(['high', 'normal', 'low', 'muted']);
 const VALID_WHATSAPP_MEDIA_TYPES = new Set(['image', 'video', 'audio', 'document', 'sticker']);
 const VALID_PARTICIPANT_ACTIONS = new Set(['add', 'remove', 'promote', 'demote']);
-const VALID_GROUP_UPDATE_ACTIONS = new Set(['subject', 'description', 'setting', 'invite_code', 'revoke_invite', 'leave', 'ephemeral', 'approval_mode', 'member_add_mode', 'history', 'member_label']);
+const VALID_GROUP_UPDATE_ACTIONS = new Set(['subject', 'description', 'setting', 'lock_all', 'unlock_all', 'invite_code', 'revoke_invite', 'leave', 'ephemeral', 'approval_mode', 'member_add_mode', 'history', 'member_label']);
 const VALID_GROUP_SETTINGS = new Set(['announcement', 'not_announcement', 'locked', 'unlocked']);
 const VALID_PRESENCE_STATES = new Set(['available', 'unavailable', 'composing', 'recording', 'paused']);
 const VALID_DIAGNOSE_SCOPES = new Set(['recent_failures', 'task', 'system']);
@@ -725,9 +726,9 @@ function validateStrictToolArguments(toolName, rawArgs, { liveWhatsappCapabiliti
     }
     if (args.groupAction !== undefined || args.operation === 'group_update') {
       const rawAct = String(args.groupAction || '').trim().toLowerCase();
-      const normalizedAct = rawAct === 'settings' ? 'setting' : rawAct;
+      const normalizedAct = rawAct === 'settings' ? 'setting' : (rawAct === 'revoke' ? 'revoke_invite' : rawAct);
       if (!VALID_GROUP_UPDATE_ACTIONS.has(normalizedAct)) {
-        throw new AgentError('CAPABILITY_UNSUPPORTED', `Unsupported groupAction "${args.groupAction || '(missing)'}". Valid actions are: subject, description, setting, invite_code, revoke_invite, leave, ephemeral, approval_mode, member_add_mode, history, member_label.`, false, { tool: 'whatsapp_operation.group_update' });
+        throw new AgentError('CAPABILITY_UNSUPPORTED', `Unsupported groupAction "${args.groupAction || '(missing)'}". Valid actions are: subject, description, setting, lock_all, unlock_all, invite_code, revoke_invite, leave, ephemeral, approval_mode, member_add_mode, history, member_label.`, false, { tool: 'whatsapp_operation.group_update' });
       }
       args.groupAction = normalizedAct;
       if (normalizedAct === 'setting') {
@@ -838,6 +839,12 @@ function validateStrictToolArguments(toolName, rawArgs, { liveWhatsappCapabiliti
     const action = String(args.action || '').trim().toLowerCase();
     if (!VALID_TRIGGER_ACTIONS.has(action)) throw new AgentError('MODEL_PROPOSAL_INVALID', 'Use list, get, create, update, enable, disable, or delete for manage_whatsapp_triggers.');
     args.action = action;
+    if (args.scope !== undefined && args.scope !== '') {
+      const scope = String(args.scope).trim().toLowerCase();
+      if (!new Set(['chat', 'global', 'all']).has(scope)) throw new AgentError('MODEL_PROPOSAL_INVALID', 'Use chat, global, or all for trigger scope.');
+      if (action !== 'list' && scope === 'all') throw new AgentError('MODEL_PROPOSAL_INVALID', 'Use scope="chat" or scope="global" for single-trigger operations.');
+      args.scope = scope;
+    }
     if (['get', 'update', 'enable', 'disable', 'delete'].includes(action) && !(args.id || args.name)) throw new AgentError('MODEL_PROPOSAL_INVALID', `Trigger action ${action} requires id or name.`);
     if (action === 'create' && (!args.name || !String(args.name).trim())) throw new AgentError('MODEL_PROPOSAL_INVALID', 'A trigger name is required.');
     if (args.conditions !== undefined && !Array.isArray(args.conditions)) throw new AgentError('MODEL_PROPOSAL_INVALID', 'Trigger conditions must be an array.');
@@ -1703,13 +1710,31 @@ function describeOutboundWhatsAppEvent(operationArgs, result, fallbackChatId = n
     call_link: { event: 'outbound.call_link', socketEvent: 'call', protocolType: 'call.link_create' },
     newsletter_action: { event: 'outbound.newsletter', socketEvent: 'newsletter-settings.update', protocolType: 'newsletterAction' },
     community_action: { event: 'outbound.community', socketEvent: 'groups.upsert', protocolType: 'communityAction' },
-    report_whatsapp: { event: 'outbound.report', socketEvent: 'report', protocolType: 'report' }
+    report_whatsapp: { event: 'outbound.report', socketEvent: 'report', protocolType: 'report' },
+    forward_message: { event: 'outbound.forward', socketEvent: 'messages.upsert', protocolType: 'forwardedMessage' },
+    send_vcard: { event: 'outbound.vcard', socketEvent: 'messages.upsert', protocolType: 'contactMessage' },
+    send_event: { event: 'outbound.event', socketEvent: 'messages.upsert', protocolType: 'eventMessage' },
+    send_link_preview: { event: 'outbound.link_preview', socketEvent: 'messages.upsert', protocolType: 'extendedTextMessage' },
+    send_call_button: { event: 'outbound.call_button', socketEvent: 'messages.upsert', protocolType: 'interactiveMessage.cta_call' },
+    chat_customize: { event: 'outbound.chat_customize', socketEvent: 'chats.update', protocolType: 'chatTheme' },
+    sticker_react: { event: 'outbound.sticker_react', socketEvent: 'messages.reaction', protocolType: 'messageAssociation.STICKER_REACTION' },
+    contact_action: { event: 'outbound.contact_action', socketEvent: 'contacts.update', protocolType: 'contactAction' },
+    ai_group: { event: 'outbound.ai_group', socketEvent: 'groups.upsert', protocolType: 'aiGroup' },
+    business_action: { event: 'outbound.business', socketEvent: 'contacts.update', protocolType: 'businessAction' },
+    account_action: { event: 'outbound.account', socketEvent: 'settings.update', protocolType: 'accountAction' }
   };
   if (convenienceOutboundMeta[op]) {
-    if ((op === 'group_requests' && String(operationArgs?.action || 'list').toLowerCase() === 'list')
+    const subAct = String(operationArgs?.action || '').toLowerCase();
+    if ((op === 'group_requests' && (subAct || 'list') === 'list')
       || (op === 'privacy_settings' && String(operationArgs?.action || (operationArgs?.feature ? 'set' : 'get')).toLowerCase() === 'get')
-      || (op === 'community_action' && ['list', 'info', 'linked_groups', 'invite_code'].includes(String(operationArgs?.action || 'list').toLowerCase()))
-      || (op === 'newsletter_action' && ['list', 'subscribed', 'info'].includes(String(operationArgs?.action || 'info').toLowerCase()))) {
+      || (op === 'community_action' && ['list', 'info', 'linked_groups', 'invite_code'].includes(subAct || 'list'))
+      || (op === 'newsletter_action' && ['list', 'subscribed', 'info', 'fetch_messages', 'subscribers'].includes(subAct || 'info'))
+      || (op === 'chat_customize' && subAct === 'list')
+      || (op === 'sticker_react' && subAct === 'metadata')
+      || (op === 'contact_action' && subAct === 'disappearing')
+      || (op === 'ai_group' && ['bots_list', 'bot_profile', 'metadata', 'info'].includes(subAct || 'bots_list'))
+      || (op === 'business_action' && ['profile_get', 'catalog', 'collections', 'order_details'].includes(subAct || 'profile_get'))
+      || (op === 'account_action' && ['username_get', 'username_check', 'username_find', 'username_recommendations', 'ban_check', 'check_number', 'fetch_history', 'status_privacy_get', 'reachability_get', 'push_config_get', 'disclosures', 'chat_blocking_get'].includes(subAct || 'username_get'))) {
       return null;
     }
     const meta = convenienceOutboundMeta[op];
@@ -2254,10 +2279,11 @@ export async function executeTool(name, args, { workspace, store, taskId, actorI
     }
     if (!gateway?.executeOperation) throw new AgentError('GATEWAY_UNAVAILABLE', 'The WhatsApp gateway is not available.');
     const JID_SCOPED_OPS = new Set([
-      'send_text', 'send_media', 'send_file', 'group_metadata', 'profile_picture', 'group_participants',
-      'group_update', 'group_requests', 'pin_message', 'star_message', 'chat_modify', 'group_status',
+      'send_text', 'send_media', 'send_file', 'group_metadata', 'group_online', 'profile_picture', 'group_participants',
+      'group_update', 'group_requests', 'pin_message', 'star_message', 'chat_modify',
       'report_whatsapp', 'block_contact', 'unblock_contact', 'mark_read', 'edit_message', 'delete_message',
-      'react', 'send_poll', 'send_location'
+      'react', 'send_poll', 'send_location', 'send_vcard', 'send_event', 'send_link_preview', 'send_call_button',
+      'sticker_react'
     ]);
     if (JID_SCOPED_OPS.has(operationArgs.operation)) {
       const jid = normalizeWhatsAppJid(operationArgs.jid, conversationId);
@@ -2268,6 +2294,30 @@ export async function executeTool(name, args, { workspace, store, taskId, actorI
           : 'No WhatsApp chat is attached to this task. Provide jid as a phone number with country code or a JID from list_groups or contact_lookup.', false, received ? { operation: operationArgs.operation, received } : { operation: operationArgs.operation });
       }
       operationArgs.jid = jid;
+    } else if (operationArgs.operation === 'group_status') {
+      if (!operationArgs.jid && !operationArgs.inviteCode && !operationArgs.code && !operationArgs.link && conversationId) {
+        operationArgs.jid = normalizeWhatsAppJid(conversationId, conversationId) || conversationId;
+      } else if (operationArgs.jid) {
+        operationArgs.jid = normalizeWhatsAppJid(operationArgs.jid, conversationId) || operationArgs.jid;
+      }
+    } else if (operationArgs.operation === 'chat_customize') {
+      const custAct = String(operationArgs.action || (operationArgs.bubble || operationArgs.backgroundColor ? 'bubble' : (operationArgs.theme ? 'theme' : (operationArgs.path || operationArgs.url ? 'wallpaper' : 'list')))).trim().toLowerCase();
+      if (custAct !== 'list') {
+        const jid = normalizeWhatsAppJid(operationArgs.jid, conversationId);
+        if (jid) operationArgs.jid = jid;
+      }
+    } else if (['detect_device', 'forward_message'].includes(operationArgs.operation)) {
+      if (!operationArgs.jid && conversationId) {
+        operationArgs.jid = normalizeWhatsAppJid(conversationId, conversationId) || conversationId;
+      } else if (operationArgs.jid) {
+        operationArgs.jid = normalizeWhatsAppJid(operationArgs.jid, conversationId) || operationArgs.jid;
+      }
+    } else if (['contact_action', 'ai_group', 'business_action', 'account_action'].includes(operationArgs.operation)) {
+      if (operationArgs.jid) {
+        operationArgs.jid = normalizeWhatsAppJid(operationArgs.jid, conversationId) || operationArgs.jid;
+      } else if (conversationId && conversationId.includes('@')) {
+        operationArgs.jid = normalizeWhatsAppJid(conversationId, conversationId) || conversationId;
+      }
     } else if (['set_profile_picture', 'remove_profile_picture'].includes(operationArgs.operation)) {
       if (operationArgs.jid && !['self', 'me'].includes(String(operationArgs.jid).trim().toLowerCase())) {
         operationArgs.jid = normalizeWhatsAppJid(operationArgs.jid, conversationId) || operationArgs.jid;
@@ -2333,29 +2383,72 @@ export async function executeTool(name, args, { workspace, store, taskId, actorI
     if (!store?.listWhatsAppTriggers) throw new AgentError('TRIGGERS_UNAVAILABLE', 'WhatsApp trigger storage is not available.');
     const ownerActorId = actorId || 'local-owner';
     const chatId = conversationId || 'local-dashboard';
-    const scoped = () => store.listWhatsAppTriggers({ ownerActorId, conversationId: chatId });
-    const find = () => scoped().find(item => (validatedArgs.id && item.id === validatedArgs.id) || (validatedArgs.name && item.name.toLowerCase() === String(validatedArgs.name).toLowerCase()));
-    if (validatedArgs.action === 'list') return { triggers: scoped() };
-    if (validatedArgs.action === 'get') { const found = find(); if (!found) throw new AgentError('TRIGGER_NOT_FOUND', 'No trigger with that id or name exists in this chat.'); return found; }
+    const isWhatsAppChat = chatId !== 'local-dashboard' && chatId.includes('@');
+    const requestedScope = validatedArgs.scope || null;
+    const effectiveScope = requestedScope || (isWhatsAppChat ? 'chat' : 'global');
+    const listForLookup = () => {
+      if (requestedScope === 'global') return store.listWhatsAppTriggers({ scope: 'global' });
+      if (requestedScope === 'chat') return store.listWhatsAppTriggers({ scope: 'chat', conversationId: chatId });
+      if (requestedScope === 'all') return store.listWhatsAppTriggers({ scope: 'all' });
+      return isWhatsAppChat
+        ? [
+          ...store.listWhatsAppTriggers({ scope: 'chat', conversationId: chatId }),
+          ...store.listWhatsAppTriggers({ scope: 'global' })
+        ]
+        : store.listWhatsAppTriggers({ scope: 'all' });
+    };
+    const find = () => listForLookup().find(item =>
+      (validatedArgs.id && item.id === validatedArgs.id)
+      || (validatedArgs.name && item.name.toLowerCase() === String(validatedArgs.name).toLowerCase())
+    );
+    if (validatedArgs.action === 'list') return { triggers: listForLookup() };
+    if (validatedArgs.action === 'get') {
+      const found = find();
+      if (!found) throw new AgentError('TRIGGER_NOT_FOUND', 'No trigger with that id or name exists in this scope.');
+      return found;
+    }
     if (validatedArgs.action === 'create') {
+      const targetConvId = effectiveScope === 'global' ? GLOBAL_TRIGGER_SCOPE : chatId;
       let eventType = validatedArgs.eventType || '*';
       let conditions = validatedArgs.conditions || [];
       let actions = validatedArgs.actions || [];
       let description = validatedArgs.description || '';
       if (validatedArgs.preset === 'antilink') {
-        eventType = 'messages.upsert';
-        conditions = [{ path: 'text', regex: '(?:https?://|www\\.)\\S+|\\b[a-z0-9][a-z0-9-]+\\.(?:com|net|org|io|co|me|ly|app|dev)(?:/\\S*)?', flags: 'i' }];
-        actions = [{ type: 'operation', operation: 'delete_message', messageId: '{{messageId}}' }, { type: 'send_text', text: 'Links are not allowed here.', quotedMessageId: '{{messageId}}' }];
-        description ||= 'Delete messages containing links and warn the sender.';
+        const antilink = makeAntilinkTrigger();
+        eventType = antilink.eventType;
+        conditions = [...antilink.conditions, ...conditions];
+        actions = actions.length ? actions : antilink.actions;
+        description ||= antilink.description;
       }
-      if (scoped().some(item => item.name.toLowerCase() === String(validatedArgs.name).toLowerCase())) throw new AgentError('TRIGGER_EXISTS', `A trigger named "${validatedArgs.name}" already exists in this chat.`);
-      return store.createWhatsAppTrigger({ ownerActorId, conversationId: chatId, name: validatedArgs.name, description, eventType, conditions, actions, enabled: validatedArgs.enabled !== false });
+      const existingInTarget = store.listWhatsAppTriggers({ conversationId: targetConvId });
+      if (existingInTarget.some(item => item.name.toLowerCase() === String(validatedArgs.name).toLowerCase())) {
+        throw new AgentError('TRIGGER_EXISTS', `A ${effectiveScope} trigger named "${validatedArgs.name}" already exists.`);
+      }
+      return store.createWhatsAppTrigger({ ownerActorId, conversationId: targetConvId, scope: effectiveScope, name: validatedArgs.name, description, eventType, conditions, actions, enabled: validatedArgs.enabled !== false });
     }
     const found = find();
-    if (!found) throw new AgentError('TRIGGER_NOT_FOUND', 'No trigger with that id or name exists in this chat.');
+    if (!found) throw new AgentError('TRIGGER_NOT_FOUND', 'No trigger with that id or name exists in this scope.');
     if (validatedArgs.action === 'delete') return { deleted: store.deleteWhatsAppTrigger(found.id), id: found.id };
     if (validatedArgs.action === 'enable' || validatedArgs.action === 'disable') return store.updateWhatsAppTrigger(found.id, { enabled: validatedArgs.action === 'enable' });
-    return store.updateWhatsAppTrigger(found.id, { name: validatedArgs.name || found.name, description: validatedArgs.description ?? found.description, eventType: validatedArgs.eventType || found.eventType, conditions: validatedArgs.conditions ?? found.conditions, actions: validatedArgs.actions ?? found.actions, enabled: validatedArgs.enabled ?? found.enabled });
+    const nextConvId = requestedScope === 'global'
+      ? GLOBAL_TRIGGER_SCOPE
+      : (requestedScope === 'chat' ? chatId : found.conversationId);
+    const nextName = validatedArgs.name || found.name;
+    if (nextConvId !== found.conversationId || nextName.toLowerCase() !== found.name.toLowerCase()) {
+      const targetSiblings = store.listWhatsAppTriggers({ conversationId: nextConvId }).filter(item => item.id !== found.id);
+      if (targetSiblings.some(item => item.name.toLowerCase() === nextName.toLowerCase())) {
+        throw new AgentError('TRIGGER_EXISTS', `A trigger named "${nextName}" already exists in the target scope.`);
+      }
+    }
+    return store.updateWhatsAppTrigger(found.id, {
+      conversationId: nextConvId,
+      name: nextName,
+      description: validatedArgs.description ?? found.description,
+      eventType: validatedArgs.eventType || found.eventType,
+      conditions: validatedArgs.conditions ?? found.conditions,
+      actions: validatedArgs.actions ?? found.actions,
+      enabled: validatedArgs.enabled ?? found.enabled
+    });
   }
   if (name === 'manage_system_update') {
     if (!['owner', 'local-owner'].includes(actorRole)) throw new AgentError('ACCESS_DENIED', 'Only configured owners can check updates, pull updates, or restart EMMA.');
@@ -3840,15 +3933,15 @@ Return strictly one JSON object:
     }
 
     const op = toolName === 'whatsapp_operation' ? String(effectiveArgs?.operation || '').trim() : '';
-    const outboundMsgOps = new Set(['send_text', 'send_media', 'send_file', 'send_poll', 'send_location', 'sendMessage', 'relayMessage']);
+    const outboundMsgOps = new Set(['send_text', 'send_media', 'send_file', 'send_poll', 'send_location', 'forward_message', 'send_vcard', 'send_event', 'send_link_preview', 'send_call_button', 'sendMessage', 'relayMessage']);
     const consequentialWaOps = new Set([
       ...outboundMsgOps,
-      'react', 'edit_message', 'delete_message',
+      'react', 'edit_message', 'delete_message', 'sticker_react',
       'group_participants', 'group_update', 'group_create', 'group_join', 'group_requests',
-      'block_contact', 'unblock_contact', 'set_profile_picture', 'remove_profile_picture',
+      'block_contact', 'unblock_contact', 'contact_action', 'set_profile_picture', 'remove_profile_picture',
       'update_profile', 'privacy_settings', 'favorites', 'pin_message', 'star_message',
-      'chat_modify', 'group_status', 'status_post', 'call_link', 'newsletter_action',
-      'community_action', 'report_whatsapp',
+      'chat_modify', 'chat_customize', 'group_status', 'status_post', 'call_link', 'newsletter_action',
+      'community_action', 'ai_group', 'business_action', 'account_action', 'report_whatsapp',
       'groupCreate', 'groupSettingUpdate', 'groupParticipantsUpdate',
       'groupUpdateSubject', 'groupUpdateDescription', 'groupLeave',
       'updateBlockStatus', 'chatModify',
@@ -3909,7 +4002,9 @@ Return strictly one JSON object:
       if (outboundMsgOps.has(op) || op === 'react') {
         const rawTarget = (op === 'sendMessage' || op === 'relayMessage') && Array.isArray(effectiveArgs?.socketArgs)
           ? effectiveArgs.socketArgs[0]
-          : effectiveArgs?.jid;
+          : (op === 'forward_message'
+            ? (effectiveArgs?.target || effectiveArgs?.targetJid || effectiveArgs?.jid)
+            : effectiveArgs?.jid);
         targetJid = normalizeWhatsAppJid(rawTarget, task.conversationId);
         if (outboundMsgOps.has(op) && targetJid) {
           const sourceChat = String(task.conversationId || '');
@@ -4910,6 +5005,14 @@ Return strictly ONE JSON object:
           const fin = result.finalResult;
           const lastOp = result.steps?.at(-1)?.result?.operation || '';
           if (fin.inviteLink) extraSummary = `\nInvite: ${fin.inviteLink}`;
+          else if (fin.platform && fin.device) extraSummary = `\nDevice: ${fin.platform} (${fin.device})\nMessage ID: ${fin.messageId || 'unknown'}`;
+          else if (fin.onlineCount !== undefined && fin.total !== undefined) extraSummary = `\nOnline: ${fin.onlineCount}/${fin.total}${Array.isArray(fin.online) && fin.online.length ? `\nActive: ${fin.online.slice(0, 20).map(u => u.name || u.jid).join(', ')}` : ''}`;
+          else if (fin.themes && Array.isArray(fin.themes)) extraSummary = `\nAvailable themes: ${fin.themes.join(', ')}`;
+          else if (fin.themeId) extraSummary = `\nTheme applied: ${fin.themeId}`;
+          else if (fin.solidColor) extraSummary = `\nChat bubble color set: ${fin.solidColor}`;
+          else if (fin.stickerMeta) extraSummary = `\nSticker (${fin.stickerType}): mimetype=${fin.mimetype}\n${JSON.stringify(fin.stickerMeta).slice(0, 1200)}`;
+          else if (fin.format && fin.name && fin.startDate) extraSummary = `\nEvent (${fin.format}): ${fin.name} @ ${fin.startDate}`;
+          else if (fin.action === 'export_group' && fin.count !== undefined) extraSummary = `\nExported ${fin.count} contact(s) to ${fin.fileName || 'contacts.vcf'}`;
           else if (fin.url) extraSummary = `\nLink: ${fin.url}`;
           else if (fin.kind && fin.jid) extraSummary = `\n${fin.kind === 'group' ? 'Group' : 'User'} JID: ${fin.jid}${fin.lid ? `\nLID: ${fin.lid}` : ''}${fin.phoneNumber ? `\nPhone: +${fin.phoneNumber}` : ''}${fin.subject ? `\nSubject: ${fin.subject}` : ''}`;
           else if (fin.settings && typeof fin.settings === 'object') extraSummary = `\n${Object.entries(fin.settings).map(([k, v]) => `${k}: ${v}`).join('\n')}`;
@@ -4917,8 +5020,10 @@ Return strictly ONE JSON object:
           else if (Array.isArray(fin.blocked)) extraSummary = fin.blocked.length ? `\nBlocked (${fin.blocked.length}): ${fin.blocked.map(b => b.name || b.jid).join(', ')}` : '\nBlocklist is empty.';
           else if (fin.subject && fin.size !== undefined && fin.id) extraSummary = `\n${fin.subject} (${fin.size} members)${fin.announceOnly ? ' [Admins only]' : ''}\n${fin.description ? `Description: ${fin.description}` : ''}`.trimEnd();
           else if (Array.isArray(fin.statuses)) extraSummary = `\n${JSON.stringify(fin.statuses)}`;
+          else if (Array.isArray(fin.bots)) extraSummary = `\nBots (${fin.bots.length}): ${JSON.stringify(fin.bots).slice(0, 1000)}`;
           else if (Array.isArray(fin.communities) || Array.isArray(fin.channels)) extraSummary = `\n${JSON.stringify(fin.communities || fin.channels).slice(0, 1200)}`;
           else if (fin.code && lastOp !== 'send_text') extraSummary = `\nCode: ${fin.code}`;
+          else if (fin.result && typeof fin.result === 'object') extraSummary = `\n${JSON.stringify(fin.result).slice(0, 1200)}`;
         }
         raw = {
           type: 'final',

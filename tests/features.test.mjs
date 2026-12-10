@@ -21,11 +21,82 @@ test('WhatsApp triggers match text, media, exact events, and remain durable/idem
   t.after(() => store.close());
   const trigger = store.createWhatsAppTrigger({ ownerActorId: 'whatsapp:15550001111', conversationId: '120@g.us', name: 'links', eventType: 'messages.upsert', conditions: [{ path: 'text', regex: 'https?://' }, { path: 'mediaKind', equals: 'text' }], actions: [{ type: 'operation', operation: 'delete_message', messageId: '{{messageId}}' }] });
   const event = normalizeTriggerEvent({ message: { messageId: 'm1', chatId: '120@g.us', senderJid: '15550002222@s.whatsapp.net', text: 'see https://example.com', meta: { mediaKind: 'text' } } });
+  assert.equal(event.chatType, 'group');
+  assert.equal(event.isGroup, true);
+  assert.equal(event.isDm, false);
+  assert.equal(event.actorNumber, '15550002222');
   assert.equal(triggerMatches(trigger, event), true);
   assert.equal(triggerMatches(trigger, { ...event, text: 'hello' }), false);
   assert.equal(store.claimWhatsAppTriggerEvent(trigger.id, 'm1'), true);
   assert.equal(store.claimWhatsAppTriggerEvent(trigger.id, 'm1'), false);
+  assert.equal(store.getWhatsAppTrigger(trigger.id).scope, 'chat');
   assert.equal(store.getWhatsAppTrigger(trigger.id).actions[0].operation, 'delete_message');
+
+  // Global triggers + negation predicates + manage_whatsapp_triggers scopes
+  const dmEvent = normalizeTriggerEvent({ message: { messageId: 'm2', chatId: '15550002222@s.whatsapp.net', senderJid: '15550002222@s.whatsapp.net', text: 'check https://good.org', meta: { mediaKind: 'text' } } });
+  assert.equal(dmEvent.chatType, 'dm');
+  assert.equal(dmEvent.isDm, true);
+
+  const globalRule = store.createWhatsAppTrigger({
+    ownerActorId: 'local-owner',
+    scope: 'global',
+    name: 'group-antilink',
+    eventType: 'messages.upsert',
+    conditions: [
+      { path: 'isGroup', equals: true },
+      { path: 'chatId', notIn: ['999@g.us'] },
+      { path: 'text', notContains: 'allowed.example' }
+    ],
+    actions: [{ type: 'operation', operation: 'delete_message', messageId: '{{messageId}}' }]
+  });
+  assert.equal(globalRule.scope, 'global');
+  assert.equal(globalRule.conversationId, '*');
+  assert.equal(triggerMatches(globalRule, event), true);
+  assert.equal(triggerMatches(globalRule, dmEvent), false);
+  assert.equal(triggerMatches(globalRule, { ...event, chatId: '999@g.us' }), false);
+  assert.equal(triggerMatches(globalRule, { ...event, text: 'see https://allowed.example/docs' }), false);
+
+  assert.equal(store.listWhatsAppTriggers({ conversationId: '120@g.us' }).length, 1);
+  assert.equal(store.listWhatsAppTriggers({ conversationId: '120@g.us', includeGlobal: true }).length, 2);
+  assert.equal(store.listWhatsAppTriggers({ conversationId: '456@g.us', includeGlobal: true }).length, 1);
+
+  const dashboardCtx = { workspace: dir, store, actorId: 'local-owner', actorRole: 'owner', conversationId: 'local-dashboard' };
+  const createdGlobal = await executeTool('manage_whatsapp_triggers', {
+    action: 'create',
+    name: 'global-links',
+    preset: 'antilink',
+    conditions: [{ path: 'isGroup', equals: true }]
+  }, dashboardCtx);
+  assert.equal(createdGlobal.scope, 'global');
+  assert.equal(createdGlobal.conversationId, '*');
+  assert.equal(createdGlobal.conditions.length, 2);
+
+  const groupCtx = { workspace: dir, store, actorId: 'whatsapp:15550001111', actorRole: 'owner', conversationId: '777@g.us' };
+  const createdChat = await executeTool('manage_whatsapp_triggers', {
+    action: 'create',
+    name: 'global-links',
+    eventType: 'messages.upsert',
+    actions: [{ type: 'send_text', text: 'Local hi' }]
+  }, groupCtx);
+  assert.equal(createdChat.scope, 'chat');
+  assert.equal(createdChat.conversationId, '777@g.us');
+
+  const combinedList = await executeTool('manage_whatsapp_triggers', { action: 'list' }, groupCtx);
+  assert.equal(combinedList.triggers.some(t => t.scope === 'chat' && t.conversationId === '777@g.us'), true);
+  assert.equal(combinedList.triggers.some(t => t.scope === 'global' && t.name === 'global-links'), true);
+
+  const globalOnly = await executeTool('manage_whatsapp_triggers', { action: 'list', scope: 'global' }, groupCtx);
+  assert.equal(globalOnly.triggers.every(t => t.scope === 'global'), true);
+
+  await assert.rejects(
+    executeTool('manage_whatsapp_triggers', { action: 'create', scope: 'global', name: 'unauth', actions: [] }, { ...groupCtx, actorRole: 'participant' }),
+    { code: 'ACCESS_DENIED' }
+  );
+
+  const disabled = await executeTool('manage_whatsapp_triggers', { action: 'disable', scope: 'global', name: 'global-links' }, groupCtx);
+  assert.equal(disabled.enabled, false);
+  const deleted = await executeTool('manage_whatsapp_triggers', { action: 'delete', scope: 'global', name: 'global-links' }, dashboardCtx);
+  assert.equal(deleted.deleted, true);
 });
 
 test('owner-defined group tagger allowlists are recognized as access-policy changes', () => {
