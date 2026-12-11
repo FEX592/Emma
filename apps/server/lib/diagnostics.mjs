@@ -253,21 +253,44 @@ export async function runDiagnostics(args = {}, {
     };
   }
 
+  if (scope === 'quick_actions') {
+    const qaHealth = inspectQuickActions(workspace || repoRoot);
+    const stats = store?.listQuickActionStats?.() || [];
+    const recentRuns = store?.listQuickActionRuns?.({ limit }) || [];
+    const recentEvents = store?.listWhatsAppEvents?.({ event: 'quick_action.executed', limit }) || [];
+    return {
+      executionMode: 'standalone',
+      loadedCount: qaHealth.actions.length,
+      errorCount: qaHealth.errors.length,
+      errors: qaHealth.errors.slice(0, 10),
+      actions: qaHealth.actions.slice(0, 50).map(a => ({ slug: a.slug, command: a.command, title: a.title })),
+      stats: stats.slice(0, 30),
+      recentRuns,
+      recentEvents
+    };
+  }
+
   if (scope === 'automation') {
     const triggers = store?.listWhatsAppTriggers?.({ includeDisabled: true }) || [];
     const schedules = store?.db
       ? store.db.prepare('SELECT id,owner_actor_id AS ownerActorId,conversation_id AS conversationId,goal,cron_expression AS cronExpression,next_run_at AS nextRunAt,status,last_run_at AS lastRunAt,last_error AS lastError FROM scheduled_tasks ORDER BY updated_at DESC LIMIT 30').all()
       : [];
     const qaHealth = inspectQuickActions(workspace || repoRoot);
+    const qaStats = store?.listQuickActionStats?.() || [];
+    const recentQuickActionRuns = store?.listQuickActionRuns?.({ limit: 15 }) || [];
+    const recentTriggerEvents = store?.listWhatsAppEvents?.({ event: 'trigger.executed', limit: 15 }) || [];
+    const recentQuickActionEvents = store?.listWhatsAppEvents?.({ event: 'quick_action.executed', limit: 15 }) || [];
     const capState = await capabilityStatus({ repoRoot, home: home || workspace || repoRoot });
     return {
       triggers: {
+        executionMode: 'standalone',
         total: triggers.length,
         enabled: triggers.filter(t => t.enabled).length,
         global: triggers.filter(t => t.scope === 'global').length,
         items: triggers.slice(0, 20).map(t => ({
-          id: t.id, name: t.name, scope: t.scope, conversationId: t.conversationId, eventType: t.eventType, enabled: t.enabled
-        }))
+          id: t.id, name: t.name, scope: t.scope, conversationId: t.conversationId, eventType: t.eventType, enabled: t.enabled, bypassAgent: t.bypassAgent
+        })),
+        recentExecutions: recentTriggerEvents
       },
       schedules: {
         total: schedules.length,
@@ -277,9 +300,13 @@ export async function runDiagnostics(args = {}, {
         }))
       },
       quickActions: {
+        executionMode: 'standalone',
         loadedCount: qaHealth.actions.length,
         errorCount: qaHealth.errors.length,
-        errors: qaHealth.errors.slice(0, 10)
+        errors: qaHealth.errors.slice(0, 10),
+        stats: qaStats.slice(0, 20),
+        recentRuns: recentQuickActionRuns,
+        recentExecutions: recentQuickActionEvents
       },
       capabilities: {
         loadedCount: Array.isArray(capabilities) ? capabilities.length : 0,
@@ -372,6 +399,9 @@ export function runSystemSelfTest({
     'apps/server/server.mjs',
     'apps/server/lib/store.mjs',
     'apps/server/lib/hardware-parallel.mjs',
+    'apps/server/lib/standalone-tools.mjs',
+    'apps/server/lib/trigger-engine.mjs',
+    'apps/server/lib/quick-action-engine.mjs',
     'apps/server/lib/diagnostics.mjs',
     'apps/agent/engine.mjs',
     'apps/agent/task-review.mjs',

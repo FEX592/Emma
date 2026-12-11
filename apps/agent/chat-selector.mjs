@@ -895,24 +895,6 @@ export class ChatSelector {
       return { engage: false, allowed: false, filteredByPolicy: true, policySource: policyDecision.source, isGroup: policyDecision.isGroup, auth: policyDecision.auth, reason: policyDecision.reason };
     }
 
-    const launch = parseBotLaunchCommand(message?.text || '', agent?.workspace || null);
-    if (launch?.matched) {
-      const { isGroup, isTagged, priority, auth } = policyDecision;
-      this.appLogger?.route?.('Dispatching configured quick action without model screening', { chat: chatId, command: launch.command, actorRole: auth.role });
-      return {
-        engage: true,
-        allowed: true,
-        isGroup,
-        isTagged,
-        priority,
-        auth,
-        directQuickAction: { command: launch.command, params: launch.params },
-        screening: { shouldReply: false, isTask: true, ack: '', decision: 'direct_quick_action' },
-        actionIntent: { decision: 'direct_quick_action', needsAction: true, quietAction: false, reason: 'configured_quick_action_command' },
-        reason: 'configured_quick_action_command'
-      };
-    }
-
     if (policyDecision.filtered) {
       this.appLogger?.route?.('Inbound filtered by chat policy before reaching model', {
         chat: chatId,
@@ -930,6 +912,24 @@ export class ChatSelector {
         priority: policyDecision.priority,
         auth: policyDecision.auth,
         reason: policyDecision.reason
+      };
+    }
+
+    const launch = parseBotLaunchCommand(message?.text || '', agent?.workspace || null);
+    if (launch?.matched) {
+      const { isGroup, isTagged, priority, auth } = policyDecision;
+      this.appLogger?.route?.('Dispatching configured quick action without model screening', { chat: chatId, command: launch.command, actorRole: auth.role });
+      return {
+        engage: true,
+        allowed: true,
+        isGroup,
+        isTagged,
+        priority,
+        auth,
+        directQuickAction: { command: launch.command, params: launch.params },
+        screening: { shouldReply: false, isTask: true, ack: '', decision: 'direct_quick_action' },
+        actionIntent: { decision: 'direct_quick_action', needsAction: true, quietAction: false, reason: 'configured_quick_action_command' },
+        reason: 'configured_quick_action_command'
       };
     }
 
