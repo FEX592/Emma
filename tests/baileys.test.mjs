@@ -1509,4 +1509,28 @@ test('gateway executes expanded 500-command CODY/plogme operations (forwarding, 
   await adapter.shutdown();
 });
 
+test('BaileysAdapter rejects stale isLatest:false versions and applies live WA Web version', async t => {
+  const home = await mkdtemp(join(tmpdir(), 'emma-wa-ver-'));
+  t.after(() => rm(home, { recursive: true, force: true }));
 
+  const defaultAdapter = new BaileysAdapter({ home });
+  const { fetchLatestWaWebVersion } = await import('plogme');
+  assert.equal(defaultAdapter.versionFetcher, fetchLatestWaWebVersion);
+
+  let mode = 'stale';
+  const adapter = new BaileysAdapter({
+    home,
+    versionFetcher: async () => (mode === 'stale'
+      ? { version: [2, 3000, 1040735178], isLatest: false, error: new Error('Could not parse version from Defaults/index.ts') }
+      : { version: [2, 3000, 1059846767], isLatest: true })
+  });
+
+  // Stale fallback must NOT override bundled compatibility default
+  await adapter.refreshWaVersion({ force: true });
+  assert.equal(adapter.waVersion, null);
+
+  // Verified live WA Web version must be accepted
+  mode = 'fresh';
+  await adapter.refreshWaVersion({ force: true });
+  assert.deepEqual(adapter.waVersion, [2, 3000, 1059846767]);
+});

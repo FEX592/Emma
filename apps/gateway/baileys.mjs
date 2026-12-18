@@ -12,6 +12,7 @@ import makeWASocket, {
   useMultiFileAuthState,
   downloadMediaMessage,
   fetchLatestBaileysVersion,
+  fetchLatestWaWebVersion,
   setGroupWallpaper,
   resetGroupWallpaper,
   setGroupColorScheme,
@@ -36,6 +37,12 @@ const TERMINAL_CODES = new Set([DisconnectReason.loggedOut, DisconnectReason.con
 const NETWORK_ERROR_CODES = new Set(['ETIMEDOUT', 'ENETUNREACH', 'ECONNREFUSED', 'EHOSTUNREACH', 'EAI_AGAIN', 'ENOTFOUND', 'ECONNRESET']);
 const GROUP_METADATA_CACHE_TTL_MS = 5 * 60_000;
 function browserForProfile(profile) { return profile === 'desktop' ? Browsers.ubuntu('Chrome') : Browsers.android('13'); }
+function isValidWaVersionTuple(version) {
+  return Array.isArray(version) && version.length >= 3 && version.every(part => Number.isInteger(part) && part >= 0);
+}
+function versionsEqual(a, b) {
+  return Array.isArray(a) && Array.isArray(b) && a.length === b.length && a.every((part, idx) => part === b[idx]);
+}
 const STUB_TYPE_NAME_BY_CODE = new Map(
   Object.entries(WAMessageStubType || {})
     .filter(([, value]) => typeof value === 'number')
@@ -657,8 +664,8 @@ function sanitizeSocketResult(value, seen = new WeakSet()) {
 }
 
 export class BaileysAdapter {
-  constructor({ home, onMessage = null, onEvent = null, onState = null, logger = undefined, appLogger = null, socketFactory = makeWASocket, authStateLoader = useMultiFileAuthState, mediaDownloader = undefined, versionFetcher = fetchLatestBaileysVersion, antiBan = undefined, browser = undefined, browserProfile = undefined } = {}) {
-    this.kind = 'baileys'; this.liveIntegration = true; this.home = resolve(home); this.authDir = resolve(this.home, 'auth', 'baileys'); this.mediaDir = resolve(this.home, 'media', 'inbound'); this.onMessage = onMessage; this.onEvent = onEvent; this.onState = onState; this.appLogger = appLogger; this.logger = createSafeLogger(logger || appLogger?.asBaileysLogger?.()); this.socketFactory = socketFactory; this.versionFetcher = versionFetcher; this.waVersion = null; this.browserOverridden = browser !== undefined; this.browserProfile = browserProfile || (String(process.env.EMMA_WA_BROWSER || 'ubuntu').trim().toLowerCase() === 'ubuntu' ? 'desktop' : 'android'); this.browser = browser || browserForProfile(this.browserProfile); this.authStateLoader = authStateLoader; this.customMediaDownloader = typeof mediaDownloader === 'function' ? mediaDownloader : null; this.mediaDownloader = this.customMediaDownloader || downloadMediaMessage; this.sock = null; this.authState = null; this.saveCreds = null; this.pendingCredSaves = new Set(); this.status = 'unpaired'; this.lastErrorCode = null; this.pendingPairing = null; this.connecting = null; this.reconnectTimer = null; this.reconnectAttempt = 0; this.pairingRetries = 0; this.preferIPv4 = process.env.EMMA_WA_FORCE_IPV4 === '1' || process.env.EMMA_WA_FORCE_IPV4 === 'true'; this.lidToPhone = new Map(); this.phoneToLid = new Map(); this.jidNames = new Map(); this.groupParticipants = new Map(); this.groupMetadataCache = new Map(); this.recentMessages = new Map(); this.sentMessageIds = new Set(); this.readMessageIds = new Set(); this.recentEventKeys = new Map(); this.connectionWaiters = new Set(); this.stopped = false;
+  constructor({ home, onMessage = null, onEvent = null, onState = null, logger = undefined, appLogger = null, socketFactory = makeWASocket, authStateLoader = useMultiFileAuthState, mediaDownloader = undefined, versionFetcher = fetchLatestWaWebVersion, antiBan = undefined, browser = undefined, browserProfile = undefined } = {}) {
+    this.kind = 'baileys'; this.liveIntegration = true; this.home = resolve(home); this.authDir = resolve(this.home, 'auth', 'baileys'); this.mediaDir = resolve(this.home, 'media', 'inbound'); this.onMessage = onMessage; this.onEvent = onEvent; this.onState = onState; this.appLogger = appLogger; this.logger = createSafeLogger(logger || appLogger?.asBaileysLogger?.()); this.socketFactory = socketFactory; this.versionFetcher = versionFetcher; this.waVersion = null; this.versionRefreshPromise = null; this.lastVersionCheckAt = 0; this.browserOverridden = browser !== undefined; this.browserProfile = browserProfile || (String(process.env.EMMA_WA_BROWSER || 'ubuntu').trim().toLowerCase() === 'ubuntu' ? 'desktop' : 'android'); this.browser = browser || browserForProfile(this.browserProfile); this.authStateLoader = authStateLoader; this.customMediaDownloader = typeof mediaDownloader === 'function' ? mediaDownloader : null; this.mediaDownloader = this.customMediaDownloader || downloadMediaMessage; this.sock = null; this.authState = null; this.saveCreds = null; this.pendingCredSaves = new Set(); this.status = 'unpaired'; this.lastErrorCode = null; this.pendingPairing = null; this.connecting = null; this.reconnectTimer = null; this.reconnectAttempt = 0; this.pairingRetries = 0; this.preferIPv4 = process.env.EMMA_WA_FORCE_IPV4 === '1' || process.env.EMMA_WA_FORCE_IPV4 === 'true'; this.lidToPhone = new Map(); this.phoneToLid = new Map(); this.jidNames = new Map(); this.groupParticipants = new Map(); this.groupMetadataCache = new Map(); this.recentMessages = new Map(); this.sentMessageIds = new Set(); this.readMessageIds = new Set(); this.recentEventKeys = new Map(); this.connectionWaiters = new Set(); this.stopped = false;
     this.antiBan = antiBan instanceof WhatsAppAntiBanRegulator
       ? antiBan
       : new WhatsAppAntiBanRegulator({ logger: appLogger, ...(antiBan && typeof antiBan === 'object' ? antiBan : {}) });
@@ -775,30 +782,73 @@ export class BaileysAdapter {
     };
   }
 
+  async refreshWaVersion({ force = false, timeoutMs = 8_000 } = {}) {
+    if (!this.versionFetcher || process.env.EMMA_WA_UPDATE_ON_BOOT === '0') return this.waVersion;
+    if (!force && this.versionRefreshPromise) {
+      await this.versionRefreshPromise;
+      return this.waVersion;
+    }
+    const maxAgeMs = 15 * 60_000;
+    if (!force && this.waVersion && Date.now() - this.lastVersionCheckAt < maxAgeMs) {
+      return this.waVersion;
+    }
+    const runWithTimeout = async fetcher => {
+      let timeout;
+      try {
+        return await Promise.race([
+          Promise.resolve().then(() => fetcher()),
+          new Promise((_, reject) => {
+            timeout = setTimeout(() => reject(Object.assign(new Error('WhatsApp version check timed out.'), { code: 'BAILEYS_VERSION_CHECK_TIMEOUT' })), timeoutMs);
+            timeout.unref?.();
+          })
+        ]);
+      } finally {
+        if (timeout) clearTimeout(timeout);
+      }
+    };
+    const fetchers = [{ name: 'wa-web', fn: this.versionFetcher }];
+    if (this.versionFetcher === fetchLatestWaWebVersion && typeof fetchLatestBaileysVersion === 'function') {
+      fetchers.push({ name: 'baileys-registry', fn: fetchLatestBaileysVersion });
+    }
+    const promise = (async () => {
+      let lastError = null;
+      for (const candidate of fetchers) {
+        try {
+          const latest = await runWithTimeout(candidate.fn);
+          if (this.stopped) return this.waVersion;
+          if (isValidWaVersionTuple(latest?.version) && latest?.isLatest !== false && !latest?.error) {
+            this.waVersion = latest.version;
+            this.lastVersionCheckAt = Date.now();
+            this.appLogger?.gateway?.('WhatsApp Web protocol version refreshed', {
+              version: latest.version.join('.'),
+              source: candidate.name
+            });
+            return this.waVersion;
+          }
+          if (latest?.error) lastError = latest.error;
+        } catch (error) {
+          lastError = error;
+        }
+      }
+      this.logger?.warn?.(
+        { errorCode: lastError?.code || 'BAILEYS_VERSION_CHECK_FAILED' },
+        'Latest WhatsApp Web version check failed; keeping bundled compatibility default'
+      );
+      return this.waVersion;
+    })();
+    this.versionRefreshPromise = promise;
+    try {
+      return await promise;
+    } finally {
+      if (this.versionRefreshPromise === promise) this.versionRefreshPromise = null;
+    }
+  }
+
   async initialize() {
     await mkdir(this.authDir, { recursive: true, mode: 0o700 }); await chmod(this.authDir, 0o700).catch(() => {});
     const auth = await this.authStateLoader(this.authDir); this.authState = auth.state; this.saveCreds = auth.saveCreds;
     if (this.socketFactory === makeWASocket && this.versionFetcher && process.env.EMMA_WA_UPDATE_ON_BOOT !== '0') {
-      this.versionRefreshPromise = (async () => {
-        let timeout;
-        try {
-          const latest = await Promise.race([
-            Promise.resolve().then(() => this.versionFetcher()),
-            new Promise((_, reject) => {
-              timeout = setTimeout(() => reject(Object.assign(new Error('Baileys version check timed out.'), { code: 'BAILEYS_VERSION_CHECK_TIMEOUT' })), 8_000);
-              timeout.unref?.();
-            })
-          ]);
-          if (!this.stopped && Array.isArray(latest?.version) && latest.version.length >= 3) {
-            this.waVersion = latest.version;
-            this.appLogger?.gateway?.('Baileys protocol version refreshed on boot', { version: latest.version.join('.') });
-          }
-        } catch (error) {
-          this.logger?.warn?.({ errorCode: error?.code || 'BAILEYS_VERSION_CHECK_FAILED' }, 'Baileys latest-version check failed; using the pinned compatibility default');
-        } finally {
-          if (timeout) clearTimeout(timeout);
-        }
-      })();
+      this.refreshWaVersion().catch(() => {});
     }
     if (this.authState.creds.registered) await this.connect(); else this.status = 'unpaired'; this.onState?.(this.state());
     return this.state();
@@ -1391,6 +1441,10 @@ export class BaileysAdapter {
       if (previous) {
         this.sock = null;
         try { previous.end?.(); } catch {}
+      }
+      if (this.socketFactory === makeWASocket && this.versionFetcher && process.env.EMMA_WA_UPDATE_ON_BOOT !== '0') {
+        await this.refreshWaVersion();
+        if (this.stopped) return this.state();
       }
       const socketConfig = {
         auth: this.authState,
@@ -2355,6 +2409,29 @@ export class BaileysAdapter {
       }
 
       if (this.pendingPairing && !this.authState?.creds?.registered) {
+        if (
+          code === 405 &&
+          !this.pendingPairing.code &&
+          !this.pendingPairing.versionRefreshedOn405 &&
+          this.socketFactory === makeWASocket &&
+          this.versionFetcher &&
+          process.env.EMMA_WA_UPDATE_ON_BOOT !== '0'
+        ) {
+          const previousVersion = this.waVersion ? [...this.waVersion] : null;
+          this.pendingPairing.versionRefreshedOn405 = true;
+          this.status = 'pairing';
+          this.emitState();
+          const refreshed = await this.refreshWaVersion({ force: true });
+          if (this.stopped || !this.pendingPairing || this.authState?.creds?.registered) return;
+          if (refreshed && !versionsEqual(refreshed, previousVersion)) {
+            this.appLogger?.gateway?.('WhatsApp rejected protocol version (405); retrying pairing with refreshed WA Web version', {
+              previousVersion: previousVersion ? previousVersion.join('.') : 'bundled-default',
+              version: refreshed.join('.')
+            });
+            this.scheduleReconnect(150);
+            return;
+          }
+        }
         const fatalForPairing = TERMINAL_CODES.has(code) || code === DisconnectReason.badSession || code === 401 || code === 405;
         if (!this.pendingPairing.code && !fatalForPairing && this.pairingRetries < 2) {
           this.pairingRetries += 1;
@@ -2378,7 +2455,11 @@ export class BaileysAdapter {
           serverReason,
           serverErrorTag: typeof rawNetError?.tag === 'string' ? rawNetError.tag : undefined,
           pairingMethod,
-          deviceProfile
+          deviceProfile,
+          ...(code === 405 ? {
+            waVersion: Array.isArray(this.waVersion) ? this.waVersion.join('.') : 'bundled-default',
+            hint: 'WhatsApp rejected the client version (405). Ensure outbound HTTPS to web.whatsapp.com/sw.js works and retry pairing.'
+          } : {})
         });
         this.settleConnectionWaiters(Object.assign(new Error('WhatsApp pairing connection closed before completion.'), { code: this.lastErrorCode, retryable: this.status === 'failed' }));
         this.emitState();
@@ -2776,7 +2857,10 @@ export class BaileysAdapter {
       this.authState = null;
       this.saveCreds = null;
     }
-    this.pendingPairing = { ...(method === 'code' ? { phoneNumber } : {}), method, deviceProfile, code: null, qrDataUrl: null, requesting: false, expiresAt: new Date(Date.now() + 120_000).toISOString(), mode: 'baileys' };
+    this.pendingPairing = { ...(method === 'code' ? { phoneNumber } : {}), method, deviceProfile, code: null, qrDataUrl: null, requesting: false, versionRefreshedOn405: false, expiresAt: new Date(Date.now() + 120_000).toISOString(), mode: 'baileys' };
+    if (this.socketFactory === makeWASocket && this.versionFetcher && process.env.EMMA_WA_UPDATE_ON_BOOT !== '0') {
+      await this.refreshWaVersion({ force: !this.waVersion });
+    }
     await this.connect();
     const deadline = Date.now() + 30_000;
     while (this.pendingPairing && !(method === 'qr' ? this.pendingPairing.qrDataUrl : this.pendingPairing.code) && !this.stopped && !['failed', 'logged_out'].includes(this.status) && Date.now() < deadline) {

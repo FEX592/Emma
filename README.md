@@ -65,33 +65,137 @@ Secret names such as `OPENAI_API_KEY` may appear in configuration and status out
 
 ## Quick start
 
-EMMA targets Linux, WSL 2 with Ubuntu/Debian, and Ubuntu/Debian inside Termux `proot-distro`.
+EMMA runs on **any Linux-based setup**, including:
+
+- Debian / Ubuntu / Linux Mint / Pop!_OS (`apt`)
+- Fedora / RHEL / Rocky Linux / AlmaLinux / CentOS Stream (`dnf`)
+- Arch Linux / Manjaro / EndeavourOS (`pacman`)
+- openSUSE Tumbleweed / Leap (`zypper`)
+- Alpine Linux (`apk`, musl — requires `bash`)
+- Void Linux (`xbps`)
+- NixOS (`nix-shell` / `configuration.nix`)
+- Windows WSL 2 (Ubuntu/Debian/Fedora/Arch/etc.)
+- Minimal Linux containers & Docker
+- Android Termux with `proot-distro` (Ubuntu/Debian inside `proot-distro`)
 
 Requirements:
 
-- Node.js 22.13.0 or newer.
-- Git.
-- pnpm 11.25.0 or newer (pnpm v11+ / higher versions fully supported; install using the official pnpm installer).
+- **Bash** (`bash`) — preinstalled on most distros; install explicitly on Alpine/minimal images.
+- **Git** (`git`).
+- **Node.js `22.13.0` or newer** (built-in `node:sqlite` requires `>= 22.13.0`).
+- **pnpm `11.25.0` or newer** (any newer v11+/v12+ version is supported; not locked to a single patch release).
+- **Downloader**: `curl` or `wget` plus `ca-certificates`.
+- **Optional (for specific tools)**: `python3` (for the `run_python` tool) and `ffmpeg` (for voice/TTS Opus audio conversion).
+- **Optional (native addon builds)**: C/C++ build toolchain (`build-essential` / `development-tools` / `base-devel` / `build-base`).
 - A configured provider key for live model tasks.
 
-### Install prerequisites on native Linux
+> **Do not run `./run.sh` with `sudo`.** `sudo` resets `PATH` and `HOME` to `root`, which hides user-installed Node.js/pnpm (`nvm`, `fnm`, `volta`, `asdf`, `mise`) and stores EMMA's runtime data in `/root/.emma` instead of your user's `~/.emma`. Run everything as your normal Linux user (inside Termux `proot-distro` or minimal containers where you are already `root`, omit `sudo`).
 
-The system package version of Node.js is often too old for EMMA. The following example uses `nvm` so the required Node.js version is isolated to your user account. Run it in your normal terminal, not as `root`:
+`run.sh` and `scripts/install.sh` automatically discover compatible `node` (`>= 22.13.0`) and `pnpm` (`>= 11.25.0`) across `nvm`, `fnm`, `volta`, `asdf`, `mise`, `nodenv`, `n`, `$PNPM_HOME`, `$XDG_DATA_HOME/pnpm`, `~/.local/share/pnpm`, `~/.pnpm-global/bin`, `~/.npm-global/bin`, `~/.local/bin`, `/usr/local/bin`, `/opt/node/bin`, and `/opt/pnpm`, ignore Windows `.exe`/`.cmd`/`.ps1` binaries under `/mnt/*`, and work even when `which` is absent or execute bits are stripped.
+
+### Step 1: Install system packages for your Linux environment
+
+Run **only** the block matching your distribution or environment:
+
+#### Debian / Ubuntu / Linux Mint / Pop!_OS
 
 ```sh
 sudo apt update
-sudo apt install -y git curl ca-certificates build-essential
-curl -fsSL https://raw.githubusercontent.com/nvm-sh/nvm/v0.40.3/install.sh | bash
+sudo apt install -y bash git curl ca-certificates build-essential libatomic1 python3 ffmpeg
+```
+
+*(Omit `python3 ffmpeg` if you do not need Python execution or voice/TTS audio conversion. Inside a `root` shell such as a container or `proot-distro`, omit `sudo`.)*
+
+#### Fedora / RHEL / Rocky Linux / AlmaLinux / CentOS Stream
+
+Fedora 41+ uses DNF5 (`group install development-tools` or `@development-tools`):
+
+```sh
+sudo dnf install -y bash git curl ca-certificates make gcc gcc-c++ bzip2 libatomic python3
+sudo dnf group install -y development-tools
+```
+
+*(On older DNF4 systems, use `sudo dnf groupinstall -y "Development Tools"`. Install `ffmpeg` from RPM Fusion if you need voice/TTS Opus conversion.)*
+
+#### Arch Linux / Manjaro / EndeavourOS
+
+```sh
+sudo pacman -Syu --needed bash git curl ca-certificates base-devel python ffmpeg
+```
+
+#### openSUSE (Tumbleweed / Leap)
+
+```sh
+sudo zypper refresh
+sudo zypper install -y bash git curl ca-certificates python3 ffmpeg
+sudo zypper install -t pattern -y devel_basis
+```
+
+*(If you prefer openSUSE's packaged Node.js 22 instead of `nvm`, install `nodejs22` — on Tumbleweed/Leap it is available via the `devel:languages:nodejs` repo or the Web and Scripting Module.)*
+
+#### Alpine Linux (musl / minimal containers)
+
+Alpine uses `ash` by default, so **`bash` is required** for `run.sh` and `scripts/install.sh`:
+
+```sh
+apk update
+apk add --no-cache bash git curl ca-certificates build-base libc6-compat libatomic python3 ffmpeg
+```
+
+Alpine 3.21+ also packages Node.js 22 LTS as `nodejs` (run `apk add --no-cache nodejs && node --version` to verify it is `>= v22.13.0`; otherwise use `nvm` below). If your container uses `nodejs-current`, ensure the `community` repository is enabled in `/etc/apk/repositories`.
+
+#### Void Linux (`xbps`)
+
+```sh
+sudo xbps-install -Syu
+sudo xbps-install -y bash git curl ca-certificates base-devel python3 ffmpeg
+```
+
+Void is a rolling release; verify `node --version` is `>= v22.13.0` if using `sudo xbps-install -y nodejs`, or install Node.js 22+ with `nvm` below.
+
+#### NixOS
+
+Temporary shell with everything ready:
+
+```sh
+nix-shell -p bash git curl cacert gnumake gcc nodejs_22 python3 ffmpeg
+```
+
+Or add those packages permanently to `environment.systemPackages` in `/etc/nixos/configuration.nix` and run `sudo nixos-rebuild switch`. Then install `pnpm` in Step 2 below.
+
+### Step 2: Install Node.js `>= 22.13.0` and pnpm `>= 11.25.0` (all distros)
+
+System package managers often ship older Node.js releases. Use `nvm` (works identically across Debian/Ubuntu, Fedora, Arch, openSUSE, Void, WSL 2, and `proot-distro`) and the official pnpm standalone installer. Run as your normal user (not `sudo`):
+
+```sh
+# 1. Install nvm (check https://github.com/nvm-sh/nvm/releases for the latest tag)
+curl -fsSL https://raw.githubusercontent.com/nvm-sh/nvm/v0.42.0/install.sh | bash
 source "$HOME/.nvm/nvm.sh"
-nvm install 22.13.0
-nvm alias default 22.13.0
-nvm use 22.13.0
+
+# 2. Install and activate Node.js 22 LTS (>= 22.13.0)
+nvm install 22
+nvm alias default 22
+nvm use 22
+
+# 3. Install pnpm (>= 11.25.0; any newer version works)
+curl -fsSL https://get.pnpm.io/install.sh | sh -
+source "$HOME/.bashrc"
+
+# 4. Verify all prerequisites
+git --version
+node --version
 pnpm --version
 ```
 
-Install pnpm with its official installer instead of relying on Corepack or another package-manager CLI. The final commands must report Node.js `v22.13.0` or newer and pnpm `11.25.0` or newer. If `pnpm` is not found after opening a new terminal, run `source "$HOME/.bashrc"` once or start a new shell.
+*(If your shell uses Zsh, run `source "$HOME/.zshrc"` instead of `source "$HOME/.bashrc"`. If `curl` is unavailable, replace `curl -fsSL` with `wget -qO-`. On Linux, `pnpm`'s installer sets `PNPM_HOME="$HOME/.local/share/pnpm"` and updates your shell profile automatically. On NixOS, skip the `nvm` lines if you already installed `nodejs_22`.)*
 
-### Install prerequisites on WSL 2
+The verification commands must report Git successfully, Node.js `v22.13.0` or newer, and pnpm `11.25.0` or newer.
+
+If you prefer another version manager instead of `nvm` (`fnm`, `volta`, `asdf`, `mise`, `nodenv`, or `n`), EMMA's startup scripts automatically detect those too.
+
+### Environment-specific notes
+
+#### Windows WSL 2
 
 If WSL is not installed, run this in **Windows PowerShell as Administrator**, then restart Windows when prompted:
 
@@ -99,55 +203,41 @@ If WSL is not installed, run this in **Windows PowerShell as Administrator**, th
 wsl --install -d Ubuntu
 ```
 
-Open the installed Ubuntu distribution and run this complete block inside the WSL terminal. It installs Git, Node.js, and the pinned pnpm version; no separate Windows Node.js installation is required:
+Confirm your distribution is running on WSL 2:
 
-```sh
-sudo apt update
-sudo apt install -y git curl ca-certificates build-essential
-curl -fsSL https://raw.githubusercontent.com/nvm-sh/nvm/v0.40.3/install.sh | bash
-source "$HOME/.nvm/nvm.sh"
-nvm install 22.13.0
-nvm alias default 22.13.0
-nvm use 22.13.0
-curl -fsSL https://get.pnpm.io/install.sh | sh -
-git --version
-node --version
-pnpm --version
+```powershell
+wsl -l -v
+# If VERSION shows 1, convert it (replace Ubuntu with your exact distro name):
+wsl --set-version Ubuntu 2
 ```
 
-The final commands must report Git successfully, Node.js `v22.13.0` or newer, and pnpm `11.25.0` or newer. Keep the repository and EMMA runtime inside the Linux filesystem, such as `~/emma` and `~/.emma`, rather than under `/mnt/c`, for better filesystem and permission behavior. If WSL is already installed, confirm that the distribution is using WSL 2 from PowerShell with `wsl -l -v`; convert it if necessary with `wsl --set-version Ubuntu 2`, replacing `Ubuntu` with the exact distribution name shown on your machine.
+Inside the WSL terminal, follow **Step 1** (for your chosen distro, e.g., Debian/Ubuntu) and **Step 2** above. No separate Windows Node.js or pnpm installation is required — EMMA ignores Windows `.exe` binaries under `/mnt/*`.
 
-### Install prerequisites in Termux with `proot-distro`
+**Important:** Clone and run EMMA inside the Linux home directory (e.g., `~/emma` and `~/.emma`), **not** under `/mnt/c/Users/...`. Windows DrvFs mounts are much slower for `node_modules`/SQLite and can cause permission quirks.
 
-Do not install or run EMMA directly in the outer Termux environment. Install a supported Linux distribution and run EMMA inside it. In Termux:
+#### Android Termux with `proot-distro`
+
+Do not install or run EMMA directly in the outer Termux environment. Install a supported Linux distribution inside Termux first:
 
 ```sh
-pkg update
-pkg upgrade -y
+pkg update && pkg upgrade -y
 pkg install -y proot-distro
 proot-distro install ubuntu
 proot-distro login ubuntu
 ```
 
-After entering the Ubuntu shell, run this complete block. It installs Git, Node.js, and the pinned pnpm version inside Ubuntu; do not install Node.js or pnpm only in the outer Termux shell:
+Once inside Ubuntu (`root@localhost:~#`), follow **Step 1** (Debian/Ubuntu block, without `sudo`) and **Step 2** above. Clone EMMA into the Ubuntu home directory (`~/emma`), not Termux's shared storage. Keep the terminal session open while EMMA is running, and exempt Termux from Android battery optimization if you need the gateway to stay connected.
 
-```sh
-apt update
-apt install -y git curl ca-certificates build-essential
-curl -fsSL https://raw.githubusercontent.com/nvm-sh/nvm/v0.40.3/install.sh | bash
-source "$HOME/.nvm/nvm.sh"
-nvm install 22.13.0
-nvm alias default 22.13.0
-nvm use 22.13.0
-curl -fsSL https://get.pnpm.io/install.sh | sh -
-git --version
-node --version
-pnpm --version
-```
+### Troubleshooting common Linux setup errors
 
-The final commands must report Git successfully, Node.js `v22.13.0` or newer, and pnpm `11.25.0` or newer. Clone EMMA into the Linux home directory, not Termux's shared storage. Keep the terminal session open while EMMA is running. Android may suspend or kill Termux in the background, so use a device power-management exemption if you need the gateway to remain connected. Pairing and reconnect behavior still depend on the phone and the Android host staying online.
+- **`-bash: /home/<user>/.bashrc: Permission denied`**: You forgot the word `source`. Run `source ~/.bashrc` (or `. ~/.bashrc`), not `~/.bashrc` by itself.
+- **`sudo ./run.sh` reports `Node.js >= 22.13.0 is required` even though `node -v` works**: `sudo` hides user-installed `node` and `pnpm`. Run `./run.sh` **without** `sudo`.
+- **`pnpm >= 11.25.0 is required` right after installing pnpm**: Run `source ~/.bashrc` (or open a new terminal) so `PNPM_HOME` (`~/.local/share/pnpm`) is on `PATH`, then rerun `./run.sh`.
+- **Alpine says `env: 'bash': No such file or directory`**: Install bash with `apk add --no-cache bash`.
+- **Minimal container complains about missing `libatomic.so.1`**: Install `libatomic1` (Debian/Ubuntu) or `libatomic` (Fedora/RHEL/Alpine).
+- **WSL runs slowly or hits permission errors under `/mnt/c/...`**: Move the repository to `~/emma` inside the WSL Linux filesystem.
 
-Clone and start:
+### Clone and start
 
 ```sh
 git clone https://github.com/FEX592/Emma.git emma
@@ -358,7 +448,7 @@ emma/
 ├── skills/                 reusable task guidance, separate from sockets/
 ├── public/                 dashboard client
 ├── tests/                  automated tests
-├── scripts/                install and health helpers
+├── scripts/                install, cross-distro runtime discovery, update, QA, and health helpers
 └── TODO.md                 delivery checklist
 ```
 
