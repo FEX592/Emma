@@ -10,7 +10,7 @@ if ! command -v node >/dev/null 2>&1; then
 fi
 
 if ! command -v pnpm >/dev/null 2>&1; then
-  echo "pnpm 11.25.0 is required. Install pnpm (curl -fsSL https://get.pnpm.io/install.sh | sh -), then rerun this command." >&2
+  echo "pnpm >= 11.25.0 is required. Install pnpm (curl -fsSL https://get.pnpm.io/install.sh | sh -), then rerun this command." >&2
   exit 1
 fi
 

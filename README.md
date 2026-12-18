@@ -71,7 +71,7 @@ Requirements:
 
 - Node.js 22.13.0 or newer.
 - Git.
-- pnpm 11.25.0 (the only supported package manager; install using the official pnpm installer).
+- pnpm 11.25.0 or newer (pnpm v11+ / higher versions fully supported; install using the official pnpm installer).
 - A configured provider key for live model tasks.
 
 ### Install prerequisites on native Linux
@@ -89,7 +89,7 @@ nvm use 22.13.0
 pnpm --version
 ```
 
-Install pnpm with its official installer instead of relying on Corepack or another package-manager CLI. The final commands must report Node.js `v22.13.0` or newer and pnpm `11.25.0`. If `pnpm` is not found after opening a new terminal, run `source "$HOME/.bashrc"` once or start a new shell.
+Install pnpm with its official installer instead of relying on Corepack or another package-manager CLI. The final commands must report Node.js `v22.13.0` or newer and pnpm `11.25.0` or newer. If `pnpm` is not found after opening a new terminal, run `source "$HOME/.bashrc"` once or start a new shell.
 
 ### Install prerequisites on WSL 2
 
@@ -115,7 +115,7 @@ node --version
 pnpm --version
 ```
 
-The final commands must report Git successfully, Node.js `v22.13.0` or newer, and pnpm `11.25.0`. Keep the repository and EMMA runtime inside the Linux filesystem, such as `~/emma` and `~/.emma`, rather than under `/mnt/c`, for better filesystem and permission behavior. If WSL is already installed, confirm that the distribution is using WSL 2 from PowerShell with `wsl -l -v`; convert it if necessary with `wsl --set-version Ubuntu 2`, replacing `Ubuntu` with the exact distribution name shown on your machine.
+The final commands must report Git successfully, Node.js `v22.13.0` or newer, and pnpm `11.25.0` or newer. Keep the repository and EMMA runtime inside the Linux filesystem, such as `~/emma` and `~/.emma`, rather than under `/mnt/c`, for better filesystem and permission behavior. If WSL is already installed, confirm that the distribution is using WSL 2 from PowerShell with `wsl -l -v`; convert it if necessary with `wsl --set-version Ubuntu 2`, replacing `Ubuntu` with the exact distribution name shown on your machine.
 
 ### Install prerequisites in Termux with `proot-distro`
 
@@ -145,7 +145,7 @@ node --version
 pnpm --version
 ```
 
-The final commands must report Git successfully, Node.js `v22.13.0` or newer, and pnpm `11.25.0`. Clone EMMA into the Linux home directory, not Termux's shared storage. Keep the terminal session open while EMMA is running. Android may suspend or kill Termux in the background, so use a device power-management exemption if you need the gateway to remain connected. Pairing and reconnect behavior still depend on the phone and the Android host staying online.
+The final commands must report Git successfully, Node.js `v22.13.0` or newer, and pnpm `11.25.0` or newer. Clone EMMA into the Linux home directory, not Termux's shared storage. Keep the terminal session open while EMMA is running. Android may suspend or kill Termux in the background, so use a device power-management exemption if you need the gateway to remain connected. Pairing and reconnect behavior still depend on the phone and the Android host staying online.
 
 Clone and start:
 
