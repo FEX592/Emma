@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { homedir } from 'node:os';
 import { resolve } from 'node:path';
 import { loadPrivateEnv } from '../apps/server/lib/env.mjs';
 import { Store } from '../apps/server/lib/store.mjs';
@@ -13,7 +14,7 @@ const flagValue = flag => {
   return pref ? pref.slice(flag.length + 1) : undefined;
 };
 
-const homeDir = resolve(process.env.HOME || '.');
+const homeDir = resolve(process.env.HOME || homedir() || '.');
 const rawHome = process.env.EMMA_HOME ? String(process.env.EMMA_HOME).replace(/^\$HOME(?=\/|$)/, homeDir).replace(/^~(?=\/|$)/, homeDir) : resolve(homeDir, '.emma');
 const home = resolve(rawHome);
 await loadPrivateEnv(resolve(home, '.env')).catch(() => {});

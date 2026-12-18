@@ -115,7 +115,7 @@ process.on('unhandledRejection', (reason) => {
   console.error('Unhandled Rejection:', reason instanceof Error ? (reason.message || reason.code || reason) : reason);
 });
 
-const homeDir = resolve(process.env.HOME || '.');
+const homeDir = resolve(process.env.HOME || os.homedir() || '.');
 const rawHome = process.env.EMMA_HOME ? String(process.env.EMMA_HOME).replace(/^\$HOME(?=\/|$)/, homeDir).replace(/^~(?=\/|$)/, homeDir) : resolve(homeDir, '.emma');
 const home = resolve(rawHome);
 await mkdir(home, { recursive: true, mode: 0o700 });

@@ -92,7 +92,7 @@ export const RESTART_SUPERVISOR_SCRIPT = [
   'sleep 0.2',
   'cd "$REPO_ROOT" || exit 1',
   'printf "[%s] Running: ./run.sh\\n" "$(date -Is 2>/dev/null || date)"',
-  'exec ./run.sh'
+  'if [ -x ./run.sh ]; then exec ./run.sh; else exec bash ./run.sh; fi'
 ].join('\n');
 
 export function buildRestartSupervisorInvocation({ repoRoot, waitPid, logFile, extraPath = '' }) {
@@ -181,6 +181,13 @@ export class SystemUpdater {
         const found = String(whichRes?.stdout || '').trim().split(/\r?\n/)[0];
         if (found) binDir = dirname(found);
       } catch {}
+      if (!binDir) {
+        try {
+          const cmdRes = await this.#runCmd('sh', ['-c', 'command -v pnpm'], { timeout: 5_000 });
+          const found = String(cmdRes?.stdout || '').trim().split(/\r?\n/)[0];
+          if (found) binDir = dirname(found);
+        } catch {}
+      }
       return { available: true, bin: 'pnpm', version: version || 'unknown', binDir };
     } catch {
       return { available: false, bin: 'pnpm', version: null, binDir: '' };
