@@ -7,6 +7,7 @@ import {
   deterministicStandaloneToolCheck,
   evaluateStandaloneInboundPolicy,
   executeStandaloneBotTool,
+  isReadModeOnlyFilter,
   normalizeStandaloneJid
 } from './standalone-tools.mjs';
 import { getDefaultHardwareCoordinator, inferHardwareLane } from './hardware-parallel.mjs';
@@ -78,7 +79,8 @@ export function createTriggerEngine({
       chatId: normalized.chatId,
       actorId: normalized.actorJid
     });
-    if (!policyDecision.allowed || policyDecision.filtered) return false;
+    const readModeBypassOnly = isReadModeOnlyFilter(policyDecision);
+    if (!policyDecision.allowed || (policyDecision.filtered && !readModeBypassOnly)) return false;
     const ownerActors = getOwnerActorSet();
     const candidates = store.listWhatsAppTriggers({
       conversationId: normalized.chatId,
@@ -88,6 +90,7 @@ export function createTriggerEngine({
     for (let i = 0; i < candidates.length; i += 1) {
       const trigger = candidates[i];
       if (!ownerActors.has(trigger.ownerActorId)) continue;
+      if (readModeBypassOnly && !trigger.bypassReadMode) continue;
       if (triggerMatches(trigger, normalized)) return true;
     }
     return false;
@@ -107,7 +110,8 @@ export function createTriggerEngine({
       chatId: normalized.chatId,
       actorId: normalized.actorJid
     });
-    if (!policyDecision.allowed || policyDecision.filtered) {
+    const readModeBypassOnly = isReadModeOnlyFilter(policyDecision);
+    if (!policyDecision.allowed || (policyDecision.filtered && !readModeBypassOnly)) {
       return {
         normalized,
         claimedTriggers: [],
@@ -128,12 +132,13 @@ export function createTriggerEngine({
     for (let i = 0; i < triggers.length; i += 1) {
       const trigger = triggers[i];
       if (!ownerActors.has(trigger.ownerActorId)) continue;
+      if (readModeBypassOnly && !trigger.bypassReadMode) continue;
       if (!triggerMatches(trigger, normalized)) continue;
       if (!store.claimWhatsAppTriggerEvent(trigger.id, claimKey)) continue;
       claimedTriggers.push(trigger);
     }
     const bypassedAgent = claimedTriggers.some(t => Boolean(t.bypassAgent));
-    return { normalized, claimedTriggers, bypassedAgent };
+    return { normalized, claimedTriggers, bypassedAgent, ...(readModeBypassOnly ? { readModeBypassOnly: true } : {}) };
   };
 
   const recordTriggerTranscript = ({ chatId, content, messageId = null, trigger, actionType }) => {

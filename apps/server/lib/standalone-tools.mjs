@@ -256,6 +256,18 @@ export function evaluateStandaloneInboundPolicy({
   });
 }
 
+const READ_MODE_FILTER_REASONS = new Set([
+  'ambient_tagged_only',
+  'event_tagged_only',
+  'custom_policy_tagged_only',
+  'ambient_random_skip'
+]);
+
+export function isReadModeOnlyFilter(policyDecision) {
+  if (!policyDecision || !policyDecision.allowed || !policyDecision.filtered) return false;
+  return policyDecision.source === 'read_mode' || READ_MODE_FILTER_REASONS.has(policyDecision.reason);
+}
+
 export function checkStandaloneDestinationPolicy({
   store = null,
   targetJid = null,

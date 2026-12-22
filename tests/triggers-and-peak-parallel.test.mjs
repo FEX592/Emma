@@ -954,3 +954,140 @@ test('Standalone triggers and quick actions strictly enforce chatting policies, 
   assert.equal(llmCalls, 0);
   assert.equal(app.store.listTasks().length, 0);
 });
+
+test('Standalone triggers with bypassReadMode=true run outside agent reasoning even in tagged_only groups while respecting hard access and mute rules', async t => {
+  const home = await mkdtemp(join(tmpdir(), 'emma-bypass-readmode-'));
+  const gateway = new TriggerGatewayFixture();
+
+  let llmCalls = 0;
+  const app = await createApp({
+    home,
+    adapter: gateway,
+    agentProvider: {
+      async complete() {
+        llmCalls += 1;
+        return { type: 'final', text: 'Should never call LLM' };
+      }
+    },
+    reviewResponses: false
+  });
+  t.after(async () => {
+    await app.close();
+    await rm(home, { recursive: true, force: true });
+  });
+
+  const owner = '15550001111';
+  const participant = '15550002222';
+  const blockedUser = '15550003333';
+  const allowedGroup = '120363444000444000@g.us';
+  const mutedGroup = '120363555000555000@g.us';
+  const unlistedGroup = '120363666000666000@g.us';
+
+  app.store.setSetting('whatsapp.allowedNumbers', [owner]);
+  app.store.setSetting('whatsapp.chatAccess', {
+    dmPolicy: 'all',
+    groupPolicy: 'allowlist',
+    groupJids: [allowedGroup, mutedGroup],
+    blockedGroupJids: [],
+    blockedNumbers: [blockedUser],
+    groupReadMode: 'tagged_only',
+    groupTagging: { mode: 'owners_only', numbers: [] },
+    nonOwnerTools: 'chat',
+    customPolicies: { global: '', chats: {} }
+  });
+  app.store.setChatPriority(mutedGroup, { priority: 'muted', reason: 'Silenced' });
+
+  // Normal trigger (bypassReadMode=false)
+  app.store.createWhatsAppTrigger({
+    ownerActorId: `whatsapp:${owner}`,
+    scope: 'global',
+    name: 'normal-ping',
+    bypassAgent: true,
+    bypassReadMode: false,
+    conditions: [{ path: 'text', contains: '!ping' }],
+    actions: [{ type: 'send_text', text: 'pong' }]
+  });
+
+  // Antilink-style standalone system (bypassReadMode=true)
+  app.store.createWhatsAppTrigger({
+    ownerActorId: `whatsapp:${owner}`,
+    scope: 'global',
+    name: 'antilink-guard',
+    bypassAgent: true,
+    bypassReadMode: true,
+    conditions: [{ path: 'text', regex: 'https?://\\S+', flags: 'i' }],
+    actions: [{ type: 'send_text', text: 'Links blocked.' }]
+  });
+
+  // Event trigger with bypassReadMode=true
+  app.store.createWhatsAppTrigger({
+    ownerActorId: `whatsapp:${owner}`,
+    scope: 'global',
+    name: 'join-guard',
+    eventType: 'group-participants.update',
+    bypassAgent: true,
+    bypassReadMode: true,
+    conditions: [{ path: 'action', equals: 'add' }],
+    actions: [{ type: 'send_text', text: 'Welcome {{actorName}}!' }]
+  });
+
+  // 1. Untagged !ping (bypassReadMode=false) stays filtered under tagged_only
+  await gateway.receive({
+    messageId: 'brm-1',
+    chatId: allowedGroup,
+    senderJid: `${participant}@s.whatsapp.net`,
+    text: '!ping'
+  });
+  assert.equal(gateway.sent.length, 0);
+
+  // 2. Untagged link (bypassReadMode=true) FIRES in tagged_only allowed group without agent loop
+  await gateway.receive({
+    messageId: 'brm-2',
+    chatId: allowedGroup,
+    senderJid: `${participant}@s.whatsapp.net`,
+    text: 'join https://spam.example now'
+  });
+  assert.equal(gateway.sent.length, 1);
+  assert.equal(gateway.sent[0].chatId, allowedGroup);
+  assert.equal(gateway.sent[0].text, 'Links blocked.');
+
+  // 3. Join event trigger (bypassReadMode=true) FIRES in tagged_only allowed group
+  await gateway.onEvent?.({
+    eventId: 'brm-evt-1',
+    event: 'group-participants.update',
+    socketEvent: 'group-participants.update',
+    action: 'add',
+    chatId: allowedGroup,
+    actorJid: `${participant}@s.whatsapp.net`,
+    actorNumber: participant,
+    actorName: 'Alex',
+    summary: 'Alex joined',
+    actionable: true
+  });
+  assert.equal(gateway.sent.length, 2);
+  assert.equal(gateway.sent[1].text, 'Welcome Alex!');
+
+  // 4. Hard access boundaries and muted chats still block bypassReadMode=true triggers
+  await gateway.receive({
+    messageId: 'brm-muted',
+    chatId: mutedGroup,
+    senderJid: `${participant}@s.whatsapp.net`,
+    text: 'https://spam.example in muted group'
+  });
+  await gateway.receive({
+    messageId: 'brm-unlisted',
+    chatId: unlistedGroup,
+    senderJid: `${participant}@s.whatsapp.net`,
+    text: 'https://spam.example in unlisted group'
+  });
+  await gateway.receive({
+    messageId: 'brm-blocked',
+    chatId: `${blockedUser}@s.whatsapp.net`,
+    senderJid: `${blockedUser}@s.whatsapp.net`,
+    text: 'https://spam.example from blocked user'
+  });
+  assert.equal(gateway.sent.length, 2);
+  assert.equal(llmCalls, 0);
+  assert.equal(app.store.listTasks().length, 0);
+});
+

@@ -20,7 +20,7 @@ import { activateCapabilities } from './lib/capabilities.mjs';
 import { createHardwareCoordinator } from './lib/hardware-parallel.mjs';
 import { createTriggerEngine } from './lib/trigger-engine.mjs';
 import { createQuickActionEngine } from './lib/quick-action-engine.mjs';
-import { evaluateStandaloneInboundPolicy } from './lib/standalone-tools.mjs';
+import { evaluateStandaloneInboundPolicy, isReadModeOnlyFilter } from './lib/standalone-tools.mjs';
 
 const TYPES = { '.html':'text/html; charset=utf-8','.css':'text/css; charset=utf-8','.js':'text/javascript; charset=utf-8','.json':'application/json; charset=utf-8','.svg':'image/svg+xml' };
 const MAX_BODY = 16 * 1024;
@@ -558,9 +558,11 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
       auth
     });
     const policyBlocksStandalone = Boolean(!inboundPolicy.allowed || (inboundPolicy.filtered && !inboundPolicy.ownerPolicyInstruction));
+    const readModeOnlyFilter = isReadModeOnlyFilter(inboundPolicy);
 
-    // Execute WhatsApp triggers independently in their own dedicated parallel lane when admitted by chatting policies.
-    const triggerResult = policyBlocksStandalone
+    // Execute WhatsApp triggers independently in their own dedicated parallel lane when admitted by access policies
+    // (read-mode-only filters still allow triggers flagged bypassReadMode: true such as antilink).
+    const triggerResult = policyBlocksStandalone && !readModeOnlyFilter
       ? { matched: [], bypassedAgent: false, policyBlocked: true, policyReason: inboundPolicy.reason, policySource: inboundPolicy.source }
       : await triggerEngine.run({ message });
     if (triggerResult?.bypassedAgent) {
@@ -568,6 +570,17 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
       selector.noteProcessedMessage(message.messageId);
       appLogger.route('Bypassed chat screening and agent loop after standalone trigger execution', { chat: message.chatId, triggers: triggerResult.matched });
       return { skip: true, triggerResult };
+    }
+    if (readModeOnlyFilter && triggerResult?.matched?.length) {
+      updateInbound('completed');
+      selector.noteProcessedMessage(message.messageId);
+      appLogger.route('Executed read-mode-bypass standalone trigger without waking agent loop', { chat: message.chatId, triggers: triggerResult.matched, reason: inboundPolicy.reason });
+      return { skip: true, triggerResult };
+    }
+    if (readModeOnlyFilter) {
+      updateInbound('ignored', null, inboundPolicy.reason || 'read_mode_filtered');
+      selector.noteProcessedMessage(message.messageId);
+      return { skip: true, policyFiltered: true, reason: inboundPolicy.reason, triggerResult };
     }
 
     // Execute slash quick-actions completely standalone (generic WhatsApp bot style) BEFORE chatQueues and WITHOUT AgentRuntime.
@@ -1118,13 +1131,18 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
       actorId: event.actorJid || event.senderJid || null,
       auth
     });
-    if (!eventPolicy.allowed || eventPolicy.filtered) {
+    const readModeOnlyEventFilter = isReadModeOnlyFilter(eventPolicy);
+    if (!eventPolicy.allowed || (eventPolicy.filtered && !readModeOnlyEventFilter)) {
       appLogger.route('Skipped WhatsApp event filtered by chat policy', {
         chat: event.chatId,
         event: event.event,
         source: eventPolicy.source,
         reason: eventPolicy.reason
       });
+      if (event.eventId) store.markWhatsAppEventHandled?.(event.eventId, true);
+      return { skip: true, policyFiltered: true, reason: eventPolicy.reason };
+    }
+    if (readModeOnlyEventFilter && !triggerEngine.hasMatchingTrigger({ event })) {
       if (event.eventId) store.markWhatsAppEventHandled?.(event.eventId, true);
       return { skip: true, policyFiltered: true, reason: eventPolicy.reason };
     }
@@ -1139,6 +1157,10 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
 
     // Run event triggers independently on their dedicated lane, without waiting on chatQueues/agent.
     const triggerResult = await triggerEngine.run({ event });
+    if (readModeOnlyEventFilter) {
+      updateEventInbound(triggerResult?.matched?.length ? 'completed' : 'ignored', null, triggerResult?.matched?.length ? null : eventPolicy.reason);
+      return { skip: true, policyFiltered: !triggerResult?.matched?.length, reason: eventPolicy.reason, triggerResult };
+    }
     if (triggerResult?.bypassedAgent || !event.actionable) {
       updateEventInbound('completed');
       if (triggerResult?.bypassedAgent) {

@@ -7,9 +7,11 @@ import { randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import makeWASocket, {
   Browsers,
+  DEFAULT_CACHE_TTLS,
   DisconnectReason,
   WAMessageStubType,
   useMultiFileAuthState,
+  makeCacheableSignalKeyStore,
   downloadMediaMessage,
   fetchLatestBaileysVersion,
   fetchLatestWaWebVersion
@@ -30,6 +32,49 @@ net.setDefaultAutoSelectFamilyAttemptTimeout?.(5000);
 const TERMINAL_CODES = new Set([DisconnectReason.loggedOut, DisconnectReason.connectionReplaced, DisconnectReason.forbidden, DisconnectReason.multideviceMismatch]);
 const NETWORK_ERROR_CODES = new Set(['ETIMEDOUT', 'ENETUNREACH', 'ECONNREFUSED', 'EHOSTUNREACH', 'EAI_AGAIN', 'ENOTFOUND', 'ECONNRESET']);
 const GROUP_METADATA_CACHE_TTL_MS = 5 * 60_000;
+function createTtlCache({ stdTTL = 3600, maxEntries = 5000 } = {}) {
+  const defaultTtlMs = Math.max(1000, Number(stdTTL || 3600) * 1000);
+  const store = new Map();
+  const pruneExpired = (now = Date.now()) => {
+    for (const [k, entry] of store.entries()) {
+      if (entry.expiresAt <= now) store.delete(k);
+    }
+  };
+  return {
+    get(key) {
+      const entry = store.get(key);
+      if (!entry) return undefined;
+      if (entry.expiresAt <= Date.now()) {
+        store.delete(key);
+        return undefined;
+      }
+      return entry.value;
+    },
+    set(key, value, ttl) {
+      const now = Date.now();
+      const ttlMs = Number.isFinite(ttl) && ttl > 0 ? ttl * 1000 : defaultTtlMs;
+      if (store.has(key)) store.delete(key);
+      store.set(key, { value, expiresAt: now + ttlMs });
+      if (store.size > maxEntries) {
+        pruneExpired(now);
+        while (store.size > maxEntries) {
+          const oldest = store.keys().next().value;
+          if (oldest === undefined) break;
+          store.delete(oldest);
+        }
+      }
+    },
+    del(key) {
+      store.delete(key);
+    },
+    flushAll() {
+      store.clear();
+    },
+    get size() {
+      return store.size;
+    }
+  };
+}
 function browserForProfile(profile) { return profile === 'desktop' ? Browsers.ubuntu('Chrome') : Browsers.android('13'); }
 function isValidWaVersionTuple(version) {
   return Array.isArray(version) && version.length >= 3 && version.every(part => Number.isInteger(part) && part >= 0);
@@ -665,6 +710,8 @@ export class BaileysAdapter {
       : new WhatsAppAntiBanRegulator({ logger: appLogger, ...(antiBan && typeof antiBan === 'object' ? antiBan : {}) });
     this.pendingContactHydrations = new Set();
     this.presences = new Map();
+    this.msgRetryCounterCache = createTtlCache({ stdTTL: DEFAULT_CACHE_TTLS?.MSG_RETRY || 3600, maxEntries: 5000 });
+    this.decryptFailures = { count: 0, noSessionCount: 0, lastAt: null, lastChatId: null, lastMessageId: null, lastReason: null };
   }
 
   recordSentMessageId(messageId) {
@@ -882,6 +929,7 @@ export class BaileysAdapter {
       browserProfile: this.browserProfile || null,
       waVersion: Array.isArray(this.waVersion) ? this.waVersion : null,
       preferIPv4: Boolean(this.preferIPv4),
+      decryptFailures: { ...this.decryptFailures },
       caches: {
         lidToPhone: this.lidToPhone?.size || 0,
         phoneToLid: this.phoneToLid?.size || 0,
@@ -892,7 +940,8 @@ export class BaileysAdapter {
         sentMessageIds: this.sentMessageIds?.size || 0,
         readMessageIds: this.readMessageIds?.size || 0,
         recentEventKeys: this.recentEventKeys?.size || 0,
-        presences: this.presences?.size || 0
+        presences: this.presences?.size || 0,
+        msgRetryCounterCache: this.msgRetryCounterCache?.size || 0
       },
       ...(antiBan ? { antiBan } : {})
     };
@@ -1440,14 +1489,20 @@ export class BaileysAdapter {
         await this.refreshWaVersion();
         if (this.stopped) return this.state();
       }
+      const socketAuth = this.authState?.keys
+        && typeof this.authState.keys.get === 'function'
+        && typeof this.authState.keys.set === 'function'
+        ? { ...this.authState, keys: makeCacheableSignalKeyStore(this.authState.keys, this.logger) }
+        : this.authState;
       const socketConfig = {
-        auth: this.authState,
+        auth: socketAuth,
         ...(this.waVersion ? { version: this.waVersion } : {}),
         markOnlineOnConnect: false,
         syncFullHistory: false,
         printQRInTerminal: false,
         browser: this.browser,
         connectTimeoutMs: 30_000,
+        msgRetryCounterCache: this.msgRetryCounterCache,
         cachedGroupMetadata: async jid => this.getCachedGroupMetadata(jid),
         getMessage: async key => this.getStoredMessageContent(key),
         ...(this.logger ? { logger: this.logger } : {})
@@ -2132,6 +2187,24 @@ export class BaileysAdapter {
           if (typeof item !== 'string') return item;
           try { return JSON.parse(item); } catch { return item; }
         });
+        if (stubName === 'CIPHERTEXT') {
+          const reasonText = parsedParams
+            .map(item => (typeof item === 'string' ? item : ''))
+            .filter(Boolean)
+            .join(' | ')
+            .slice(0, 180) || 'CIPHERTEXT';
+          const isNoSession = /no[_ ]session|no matching session/i.test(reasonText);
+          this.decryptFailures.count += 1;
+          if (isNoSession) this.decryptFailures.noSessionCount += 1;
+          this.decryptFailures.lastAt = timestamp;
+          this.decryptFailures.lastChatId = chatId || null;
+          this.decryptFailures.lastMessageId = key.id || null;
+          this.decryptFailures.lastReason = reasonText;
+          this.logger?.warn?.(
+            { chatId: chatId || null, messageId: key.id || null, reason: reasonText, count: this.decryptFailures.count },
+            'Inbound WhatsApp message failed Signal decryption (CIPHERTEXT stub)'
+          );
+        }
         const actorRaw = first.participantPn || first.participant || key.participantPn || key.participant || null;
         const stubGroupJid = chatId?.endsWith('@g.us') ? chatId : null;
         const candidateParams = parsedParams.filter(

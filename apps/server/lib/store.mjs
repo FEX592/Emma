@@ -413,6 +413,8 @@ export class Store {
         conditions_json TEXT NOT NULL DEFAULT '[]',
         actions_json TEXT NOT NULL DEFAULT '[]',
         enabled INTEGER NOT NULL DEFAULT 1,
+        bypass_agent INTEGER NOT NULL DEFAULT 0,
+        bypass_read_mode INTEGER NOT NULL DEFAULT 0,
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL,
         UNIQUE(owner_actor_id, conversation_id, name)
@@ -476,7 +478,8 @@ export class Store {
       action_payload: 'TEXT'
     });
     this.ensureColumns('whatsapp_triggers', {
-      bypass_agent: 'INTEGER NOT NULL DEFAULT 0'
+      bypass_agent: 'INTEGER NOT NULL DEFAULT 0',
+      bypass_read_mode: 'INTEGER NOT NULL DEFAULT 0'
     });
     this.db.exec('CREATE INDEX IF NOT EXISTS whatsapp_events_dir_created ON whatsapp_events(direction, created_at DESC);');
   }
@@ -2313,16 +2316,16 @@ export class Store {
     this.#triggerCache = null;
   }
 
-  createWhatsAppTrigger({ ownerActorId, conversationId = '*', scope = null, name, description = '', eventType = '*', conditions = [], actions = [], enabled = true, bypassAgent = false } = {}) {
+  createWhatsAppTrigger({ ownerActorId, conversationId = '*', scope = null, name, description = '', eventType = '*', conditions = [], actions = [], enabled = true, bypassAgent = false, bypassReadMode = false } = {}) {
     const resolvedConvId = scope === 'global' ? '*' : (conversationId || '*');
     if (!this.db || !ownerActorId || !resolvedConvId || !name) throw new Error('ownerActorId, conversationId, and name are required');
     const id = crypto.randomUUID();
     const now = new Date().toISOString();
     this.db.prepare(`INSERT INTO whatsapp_triggers
-      (id, owner_actor_id, conversation_id, name, description, event_type, conditions_json, actions_json, enabled, bypass_agent, created_at, updated_at)
-      VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`).run(id, String(ownerActorId), String(resolvedConvId), String(name).trim().slice(0, 100),
+      (id, owner_actor_id, conversation_id, name, description, event_type, conditions_json, actions_json, enabled, bypass_agent, bypass_read_mode, created_at, updated_at)
+      VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(id, String(ownerActorId), String(resolvedConvId), String(name).trim().slice(0, 100),
       String(description || '').slice(0, 500), String(eventType || '*').slice(0, 100), JSON.stringify(conditions || []).slice(0, 20_000),
-      JSON.stringify(actions || []).slice(0, 20_000), enabled ? 1 : 0, bypassAgent ? 1 : 0, now, now);
+      JSON.stringify(actions || []).slice(0, 20_000), enabled ? 1 : 0, bypassAgent ? 1 : 0, bypassReadMode ? 1 : 0, now, now);
     this.#triggerCache = null;
     const created = this.getWhatsAppTrigger(id);
     this.#emitChange('triggers', { action: 'create', id, conversationId: resolvedConvId });
@@ -2379,9 +2382,9 @@ export class Store {
     const nextConvId = patch.scope === 'global'
       ? '*'
       : (patch.conversationId ? String(patch.conversationId) : current.conversationId);
-    this.stmt(`UPDATE whatsapp_triggers SET conversation_id=?, name=?, description=?, event_type=?, conditions_json=?, actions_json=?, enabled=?, bypass_agent=?, updated_at=? WHERE id=?`)
+    this.stmt(`UPDATE whatsapp_triggers SET conversation_id=?, name=?, description=?, event_type=?, conditions_json=?, actions_json=?, enabled=?, bypass_agent=?, bypass_read_mode=?, updated_at=? WHERE id=?`)
       .run(nextConvId, String(next.name).slice(0, 100), String(next.description || '').slice(0, 500), String(next.eventType || '*').slice(0, 100),
-        JSON.stringify(next.conditions || []).slice(0, 20_000), JSON.stringify(next.actions || []).slice(0, 20_000), next.enabled ? 1 : 0, next.bypassAgent ? 1 : 0, new Date().toISOString(), String(id));
+        JSON.stringify(next.conditions || []).slice(0, 20_000), JSON.stringify(next.actions || []).slice(0, 20_000), next.enabled ? 1 : 0, next.bypassAgent ? 1 : 0, next.bypassReadMode ? 1 : 0, new Date().toISOString(), String(id));
     this.#triggerCache = null;
     const updated = this.getWhatsAppTrigger(id);
     this.#emitChange('triggers', { action: 'update', id: String(id), conversationId: nextConvId });
@@ -2407,7 +2410,7 @@ export class Store {
     const parse = (value, fallback) => { try { return JSON.parse(value || ''); } catch { return fallback; } };
     return { id: row.id, ownerActorId: row.owner_actor_id, scope: row.conversation_id === '*' ? 'global' : 'chat', conversationId: row.conversation_id, name: row.name,
       description: row.description || '', eventType: row.event_type || '*', conditions: parse(row.conditions_json, []), actions: parse(row.actions_json, []),
-      enabled: Boolean(row.enabled), bypassAgent: Boolean(row.bypass_agent), createdAt: row.created_at, updatedAt: row.updated_at };
+      enabled: Boolean(row.enabled), bypassAgent: Boolean(row.bypass_agent), bypassReadMode: Boolean(row.bypass_read_mode), createdAt: row.created_at, updatedAt: row.updated_at };
   }
 
   close() {

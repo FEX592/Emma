@@ -1534,3 +1534,67 @@ test('BaileysAdapter rejects stale isLatest:false versions and applies live WA W
   await adapter.refreshWaVersion({ force: true });
   assert.deepEqual(adapter.waVersion, [2, 3000, 1059846767]);
 });
+
+test('BaileysAdapter wires cacheable Signal key store, persistent msgRetryCounterCache, and tracks CIPHERTEXT/NO_SESSION stubs', async t => {
+  const home = await mkdtemp(join(tmpdir(), 'emma-wa-signal-'));
+  t.after(() => rm(home, { recursive: true, force: true }));
+
+  let capturedConfig = null;
+  const rawKeys = {
+    getCalled: 0,
+    async get(type, ids) {
+      rawKeys.getCalled += 1;
+      return Object.fromEntries(ids.map(id => [id, { type, id }]));
+    },
+    async set() {}
+  };
+  const fakeSock = {
+    ev: { on() {}, removeAllListeners() {} },
+    ws: { on() {} },
+    end() {}
+  };
+  const adapter = new BaileysAdapter({
+    home,
+    authStateLoader: async () => ({
+      state: { creds: { registered: true, me: { id: '15550009999@s.whatsapp.net' } }, keys: rawKeys },
+      saveCreds: async () => {}
+    }),
+    socketFactory: cfg => {
+      capturedConfig = cfg;
+      return fakeSock;
+    }
+  });
+
+  await adapter.initialize();
+  assert.ok(capturedConfig, 'socketConfig should be passed to socketFactory');
+  assert.notEqual(capturedConfig.auth.keys, rawKeys, 'auth.keys should be wrapped with makeCacheableSignalKeyStore');
+  assert.equal(capturedConfig.msgRetryCounterCache, adapter.msgRetryCounterCache);
+
+  // Verify msgRetryCounterCache persists across get/set/del
+  adapter.msgRetryCounterCache.set('msg-1:part-1', 2);
+  assert.equal(adapter.msgRetryCounterCache.get('msg-1:part-1'), 2);
+  adapter.msgRetryCounterCache.del('msg-1:part-1');
+  assert.equal(adapter.msgRetryCounterCache.get('msg-1:part-1'), undefined);
+  adapter.msgRetryCounterCache.set('msg-2:part-1', 1);
+
+  // Verify CIPHERTEXT / NO_SESSION stub tracking in diagnosticSnapshot
+  const { WAMessageStubType } = await import('@whiskeysockets/baileys');
+  await adapter.normalizeSocketEvent('messages.upsert', {
+    type: 'notify',
+    messages: [{
+      key: { remoteJid: '120363000000000000@g.us', id: 'CIPH-1', participant: '15551112222@s.whatsapp.net' },
+      messageStubType: WAMessageStubType.CIPHERTEXT,
+      messageStubParameters: ['No matching sessions found for message']
+    }]
+  });
+
+  const snap = adapter.diagnosticSnapshot();
+  assert.equal(snap.decryptFailures.count, 1);
+  assert.equal(snap.decryptFailures.noSessionCount, 1);
+  assert.equal(snap.decryptFailures.lastMessageId, 'CIPH-1');
+  assert.match(snap.decryptFailures.lastReason, /No matching sessions/i);
+  assert.equal(snap.caches.msgRetryCounterCache, 1);
+
+  await adapter.shutdown();
+});
+

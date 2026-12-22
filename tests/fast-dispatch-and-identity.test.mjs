@@ -310,6 +310,7 @@ test('fast WhatsApp triggers run direct quick_action, send_media, tool, and bypa
     conditions: [{ path: 'isGroup', equals: true }]
   }, ctx);
   assert.equal(antilink.bypassAgent, true);
+  assert.equal(antilink.bypassReadMode, true);
 
   await adapter.onMessage({
     messageId: 'MSG-LINK-1',
