@@ -110,7 +110,7 @@ const DM_POLICIES = new Set(['all', 'allowlist', 'owners_only']);
 const GROUP_POLICIES = new Set(['all', 'allowlist', 'disabled']);
 const GROUP_READ_MODES = new Set(['adaptive', 'random', 'tagged_only', 'continuous']);
 const GROUP_TAGGER_MODES = new Set(['anyone', 'owners_only', 'allowlist']);
-const NON_OWNER_TOOLS = new Set(['chat', 'full']);
+const NON_OWNER_TOOLS = new Set(['chat']);
 
 function normalizePhoneList(input, fieldName) {
   if (input === undefined) return [];
@@ -223,11 +223,12 @@ export function validateChatAccess(input = {}) {
   const groupPolicy = input.groupPolicy ?? DEFAULT_CHAT_ACCESS.groupPolicy;
   const groupReadMode = input.groupReadMode ?? DEFAULT_CHAT_ACCESS.groupReadMode;
   const groupTagging = validateGroupTagging(input.groupTagging ?? DEFAULT_CHAT_ACCESS.groupTagging);
-  const nonOwnerTools = input.nonOwnerTools ?? DEFAULT_CHAT_ACCESS.nonOwnerTools;
+  const rawNonOwnerTools = input.nonOwnerTools ?? DEFAULT_CHAT_ACCESS.nonOwnerTools;
+  const nonOwnerTools = rawNonOwnerTools === 'full' ? 'chat' : rawNonOwnerTools;
   if (!DM_POLICIES.has(dmPolicy)) throw new TypeError('dmPolicy must be all, allowlist, or owners_only.');
   if (!GROUP_POLICIES.has(groupPolicy)) throw new TypeError('groupPolicy must be all, allowlist, or disabled.');
   if (!GROUP_READ_MODES.has(groupReadMode)) throw new TypeError('groupReadMode must be adaptive, random, tagged_only, or continuous.');
-  if (!NON_OWNER_TOOLS.has(nonOwnerTools)) throw new TypeError('nonOwnerTools must be chat or full.');
+  if (!NON_OWNER_TOOLS.has(nonOwnerTools)) throw new TypeError('nonOwnerTools must be chat.');
   return {
     dmPolicy,
     groupPolicy,

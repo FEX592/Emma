@@ -933,11 +933,12 @@ test('Standalone triggers and quick actions strictly enforce chatting policies, 
     true
   );
 
-  //    b) With nonOwnerTools='full', participant can send to own chat, but CANNOT cross-chat message thirdUser
+  //    b) Even if legacy nonOwnerTools='full' is stored in SQLite, participant still cannot run whatsapp_operation
   app.store.setSetting('whatsapp.chatAccess', {
     ...app.store.getSetting('whatsapp.chatAccess'),
     nonOwnerTools: 'full'
   });
+  const countBeforeLegacyFull = gateway.sent.length;
   await gateway.receive({
     messageId: 'pol-cross-1',
     chatId: `${participant}@s.whatsapp.net`,
@@ -946,7 +947,7 @@ test('Standalone triggers and quick actions strictly enforce chatting policies, 
   });
   assert.equal(gateway.sent.some(m => m.chatId === `${thirdUser}@s.whatsapp.net`), false);
   assert.equal(
-    gateway.sent.some(m => m.chatId === `${participant}@s.whatsapp.net` && /non-owners cannot message other chats/i.test(m.text)),
+    gateway.sent.slice(countBeforeLegacyFull).some(m => m.chatId === `${participant}@s.whatsapp.net` && /not allowed for sender role \(participant\)/i.test(m.text)),
     true
   );
 

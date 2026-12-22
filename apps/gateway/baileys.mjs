@@ -12,14 +12,8 @@ import makeWASocket, {
   useMultiFileAuthState,
   downloadMediaMessage,
   fetchLatestBaileysVersion,
-  fetchLatestWaWebVersion,
-  setGroupWallpaper,
-  resetGroupWallpaper,
-  setGroupColorScheme,
-  setDirectChatWallpaper,
-  resetDirectChatWallpaper,
-  setDirectChatColorScheme
-} from 'plogme';
+  fetchLatestWaWebVersion
+} from '@whiskeysockets/baileys';
 import QRCode from 'qrcode';
 import {
   GATEWAY_CONVENIENCE_OPERATIONS,
@@ -4599,21 +4593,25 @@ export class BaileysAdapter {
         const themeId = THEME_MAP[rawTheme.toLowerCase()] || (rawTheme.includes('@') ? rawTheme : '');
         if (!themeId) throw Object.assign(new Error(`Unknown theme "${rawTheme}". Available: ${Object.keys(THEME_MAP).join(', ')}`), { code: 'INPUT_INVALID' });
         const opts = { scope: 'everyone', allowUnverifiedPartialUpdate: true };
-        const res = await this.antiBan.schedule({ chatId: jid, kind: 'control' }, async () => (
-          isGroupChat
-            ? (typeof this.sock.setGroupColorScheme === 'function' ? this.sock.setGroupColorScheme(jid, themeId, opts) : setGroupColorScheme(this.sock, jid, themeId, opts))
-            : (typeof this.sock.setDirectChatColorScheme === 'function' ? this.sock.setDirectChatColorScheme(jid, themeId, opts) : setDirectChatColorScheme(this.sock, jid, themeId, opts))
-        ));
+        const res = await this.antiBan.schedule({ chatId: jid, kind: 'control' }, async () => {
+          const method = isGroupChat ? this.sock.setGroupColorScheme : this.sock.setDirectChatColorScheme;
+          if (typeof method !== 'function') {
+            throw Object.assign(new Error('Chat color scheme customization is not supported by @whiskeysockets/baileys.'), { code: 'WHATSAPP_OPERATION_UNSUPPORTED' });
+          }
+          return method.call(this.sock, jid, themeId, opts);
+        });
         this.emitOutboundEvent({ event: 'outbound.chat_customize', socketEvent: 'chats.update', protocolType: 'chatTheme', operation: 'chat_customize', action: 'theme', chatId: jid, summary: `Applied chat theme ${themeId}` });
         return { jid, action: 'theme', themeId, result: sanitizeSocketResult(res), accepted: true };
       }
       if (act === 'wallpaper_reset' || act === 'reset' || (act === 'wallpaper' && String(url || path || '').trim().toLowerCase() === 'reset')) {
         const opts = { scope: 'everyone' };
-        const res = await this.antiBan.schedule({ chatId: jid, kind: 'control' }, async () => (
-          isGroupChat
-            ? (typeof this.sock.resetGroupWallpaper === 'function' ? this.sock.resetGroupWallpaper(jid, opts) : resetGroupWallpaper(this.sock, jid, opts))
-            : (typeof this.sock.resetDirectChatWallpaper === 'function' ? this.sock.resetDirectChatWallpaper(jid, opts) : resetDirectChatWallpaper(this.sock, jid, opts))
-        ));
+        const res = await this.antiBan.schedule({ chatId: jid, kind: 'control' }, async () => {
+          const method = isGroupChat ? this.sock.resetGroupWallpaper : this.sock.resetDirectChatWallpaper;
+          if (typeof method !== 'function') {
+            throw Object.assign(new Error('Chat wallpaper reset is not supported by @whiskeysockets/baileys.'), { code: 'WHATSAPP_OPERATION_UNSUPPORTED' });
+          }
+          return method.call(this.sock, jid, opts);
+        });
         this.emitOutboundEvent({ event: 'outbound.chat_customize', socketEvent: 'chats.update', protocolType: 'chatWallpaper.reset', operation: 'chat_customize', action: 'wallpaper_reset', chatId: jid, summary: 'Reset chat wallpaper' });
         return { jid, action: 'wallpaper_reset', result: sanitizeSocketResult(res), accepted: true };
       }
@@ -4627,11 +4625,13 @@ export class BaileysAdapter {
         if (!imageInput) throw Object.assign(new Error('Provide an image path or url for wallpaper.'), { code: 'WHATSAPP_MEDIA_PATH_INVALID' });
         const parsedDim = Number(dimLevel);
         const opts = { scope: 'everyone', ...(Number.isFinite(parsedDim) ? { dimLevel: parsedDim } : {}) };
-        const res = await this.antiBan.schedule({ chatId: jid, kind: 'control' }, async () => (
-          isGroupChat
-            ? (typeof this.sock.setGroupWallpaper === 'function' ? this.sock.setGroupWallpaper(jid, imageInput, opts) : setGroupWallpaper(this.sock, jid, imageInput, opts))
-            : (typeof this.sock.setDirectChatWallpaper === 'function' ? this.sock.setDirectChatWallpaper(jid, imageInput, opts) : setDirectChatWallpaper(this.sock, jid, imageInput, opts))
-        ));
+        const res = await this.antiBan.schedule({ chatId: jid, kind: 'control' }, async () => {
+          const method = isGroupChat ? this.sock.setGroupWallpaper : this.sock.setDirectChatWallpaper;
+          if (typeof method !== 'function') {
+            throw Object.assign(new Error('Chat wallpaper customization is not supported by @whiskeysockets/baileys.'), { code: 'WHATSAPP_OPERATION_UNSUPPORTED' });
+          }
+          return method.call(this.sock, jid, imageInput, opts);
+        });
         this.emitOutboundEvent({ event: 'outbound.chat_customize', socketEvent: 'chats.update', protocolType: 'chatWallpaper', operation: 'chat_customize', action: 'wallpaper', chatId: jid, summary: 'Updated chat wallpaper' });
         return { jid, action: 'wallpaper', result: sanitizeSocketResult(res), accepted: true };
       }

@@ -9,22 +9,15 @@ source "$ROOT/scripts/lib/runtime-env.sh"
 
 emma_prepare_runtime "$ROOT"
 
-if ! bash "$ROOT/scripts/install.sh"; then
-  # Only attempt pnpm build approval retry when compatible node and pnpm are available.
-  if ! emma_resolve_node || ! emma_resolve_pnpm; then
+if [ ! -d "$ROOT/node_modules" ] || [ "${EMMA_FORCE_INSTALL:-0}" = "1" ]; then
+  if emma_resolve_pnpm >/dev/null 2>&1; then
+    bash "$ROOT/scripts/install.sh"
+  elif command -v npm >/dev/null 2>&1; then
+    echo "pnpm not found; installing dependencies with npm..."
+    npm install --no-audit --no-fund
+  else
+    echo "Neither pnpm >= 11.25.0 nor npm is available. Install pnpm or npm and rerun ./run.sh." >&2
     exit 1
-  fi
-  # pnpm 11+ can return ERR_PNPM_IGNORED_BUILDS on the first install. Approve
-  # pending dependency scripts when supported, then retry setup before launch.
-  if pnpm approve-builds --help >/dev/null 2>&1; then
-    pnpm approve-builds --all || true
-  fi
-  bash "$ROOT/scripts/install.sh"
-else
-  # Also catch builds that were deferred without making the initial install fail.
-  if pnpm approve-builds --help >/dev/null 2>&1; then
-    pnpm approve-builds --all || true
-    pnpm install
   fi
 fi
 

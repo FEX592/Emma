@@ -24,7 +24,8 @@ export const EMMA_CORE_TOOLS = new Set([
   'quick_action',
   'manage_system_update',
   'manage_capabilities',
-  'manage_tasks'
+  'manage_tasks',
+  'load_skill'
 ]);
 
 export const TOOL_ALIASES = new Map([
@@ -853,12 +854,22 @@ export function detectLeakedInternalOutput(text) {
   return { leaked: false, reason: null };
 }
 
+export function scrubRawWhatsAppIds(text) {
+  return String(text || '')
+    .replace(/\b(\d{6,20})(?::\d+)?@(?:s\.whatsapp\.net|c\.us)\b/gi, '+$1')
+    .replace(/\b\d{6,24}(?::\d+)?@lid\b/gi, 'that contact')
+    .replace(/\b\d{8,24}(?:-\d{6,16})?@g\.us\b/gi, 'that group')
+    .replace(/\b\d{8,24}@newsletter\b/gi, 'that channel');
+}
+
 export function guardOutboundText(rawText) {
   const actionCue = /\b(?:snorts?|snickers?|scoffs?|sighs?|chuckles?|giggles?|winks?|waves?|shrugs?|leans?|smirks?|grins?|grumbles?|gasps?|roll(?:s|ed|ing)?\s+eyes?|tap(?:s|ped|ping)?\s+(?:my\s+)?chin|flip(?:s|ped|ping)?\s+(?:my\s+)?hair)\b/i;
   const withoutStageDirections = String(rawText || '').split('\n').map(line => line
     .replace(/(?:\*[^*\r\n]{1,240}\*|\([^()\r\n]{1,240}\)|\[[^\][\r\n]{1,240}\])/g, cue => actionCue.test(cue) ? '' : cue)
     .trim()).filter(line => line).join('\n');
-  const stripped = stripPrivateReasoning(withoutStageDirections).replace(SPEECH_STYLE_MARKERS_RE, '').replace(/[ \t]{2,}/g, ' ').trim();
+  const stripped = scrubRawWhatsAppIds(
+    stripPrivateReasoning(withoutStageDirections).replace(SPEECH_STYLE_MARKERS_RE, '')
+  ).replace(/[ \t]{2,}/g, ' ').trim();
   if (!stripped) return { ok: false, text: '', reason: 'empty_after_strip' };
   const leak = detectLeakedInternalOutput(stripped);
   if (leak.leaked) {

@@ -441,10 +441,9 @@ export function computeParallelProfile(snapshot = {}) {
   const diskBudget = Math.max(1, Math.min(memDiskBudget, diskSpaceBudget, rawDiskWorkers));
 
   // Inbound chat admission & scheduler batch scale proportionally to live hardware I/O capacity.
+  // Keep one active turn per chat to prevent overlapping or contradictory replies.
   const inboundTotal = ioBudget;
-  const inboundPerChat = (usableRam >= 48 * MB && loadPerCore < 1.5 && diskStatus !== 'critical')
-    ? Math.max(2, Math.ceil(ioBudget * 0.75))
-    : 1;
+  const inboundPerChat = 1;
   const schedulerBatch = Math.max(4, ioBudget * 3);
 
   const reasons = [];

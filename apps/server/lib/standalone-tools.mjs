@@ -31,6 +31,7 @@ import { GLOBAL_TRIGGER_SCOPE, makeAntilinkTrigger } from './whatsapp-triggers.m
 import { runDiagnostics } from './diagnostics.mjs';
 import { getDefaultHardwareCoordinator } from './hardware-parallel.mjs';
 import { DEFAULT_CHAT_ACCESS, normalizeGroupJid, policyForConversation, validateChatAccess } from './settings.mjs';
+import { sanitizeChildEnv, resolveShell } from './security.mjs';
 import { UpdateError } from './updater.mjs';
 
 export const SAFE_STANDALONE_TRIGGER_TOOLS = new Set([
@@ -75,13 +76,7 @@ export const STANDALONE_NON_OWNER_FULL_TOOLS = new Set([
 export const STANDALONE_NON_OWNER_CHAT_TOOLS = new Set([
   'save_memory',
   'search_memory',
-  'delete_memory',
-  'quick_action',
-  'list_files',
-  'read_file',
-  'write_file',
-  'run_command',
-  'run_python'
+  'delete_memory'
 ]);
 
 const VALID_DIAGNOSE_SCOPES = new Set([
@@ -728,7 +723,8 @@ async function runStandaloneCommand(args, { workspace, store, correlationId = nu
     let stderrTruncated = false;
     let timedOut = false;
     let killTimer = null;
-    const child = spawn('/bin/sh', ['-c', args.command], { cwd: root, env: env || process.env, detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
+    const safeEnv = sanitizeChildEnv(env || process.env);
+    const child = spawn(resolveShell(safeEnv), ['-c', args.command], { cwd: root, env: safeEnv, detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
     const cleanup = () => {
       if (timer) clearTimeout(timer);
       if (killTimer) clearTimeout(killTimer);
@@ -1412,7 +1408,7 @@ export async function executeStandaloneBotTool(name, rawArgs = {}, ctx = {}) {
   }
 
   if (cleanName === 'run_python') {
-    const pyEnv = hw.buildEnv(env);
+    const pyEnv = sanitizeChildEnv(hw.buildEnv(env));
     const timeoutMs = args.timeoutMs === undefined ? 120_000 : args.timeoutMs;
     if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 600_000) {
       throw makeStandaloneError('COMMAND_TIMEOUT_INVALID', 'Command timeout must be a positive safe integer no greater than 600000 ms.');
@@ -1440,7 +1436,7 @@ export async function executeStandaloneBotTool(name, rawArgs = {}, ctx = {}) {
   }
 
   if (cleanName === 'run_command') {
-    return runStandaloneCommand(args, { workspace, store, correlationId: taskId, env: hw.buildEnv(env) });
+    return runStandaloneCommand(args, { workspace, store, correlationId: taskId, env: sanitizeChildEnv(hw.buildEnv(env)) });
   }
 
   if (['list_files', 'read_file', 'write_file'].includes(cleanName)) {

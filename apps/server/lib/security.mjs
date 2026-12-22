@@ -1,4 +1,5 @@
 import { randomBytes, timingSafeEqual } from 'node:crypto';
+import { existsSync } from 'node:fs';
 
 const SECRET_PATTERNS = [
   /\b(?:sk-[A-Za-z0-9_-]{12,}|sk-ant-[A-Za-z0-9_-]{12,})\b/g,
@@ -6,6 +7,64 @@ const SECRET_PATTERNS = [
   /\b(?:api[_-]?key|access[_-]?token|refresh[_-]?token|password|secret|authorization)\s*[:=]\s*[^\s,;]+/gi,
   /\b\d{6,8}-\d{6,8}\b/g
 ];
+
+const SENSITIVE_ENV_NAMES = new Set([
+  'ANTHROPIC_API_KEY',
+  'OPENAI_API_KEY',
+  'CUSTOM_API_KEY',
+  'NVIDIA_API_KEY',
+  'TTS_API_KEY',
+  'GEMINI_API_KEY',
+  'EMMA_DASHBOARD_TOKEN',
+  'EMMA_SESSION_SECRET'
+]);
+
+const SENSITIVE_ENV_PATTERN = /(?:_API_KEY|_SECRET|_TOKEN|_PASSWORD|_PRIVATE_KEY|_AUTH_TOKEN|_ACCESS_KEY)$/i;
+
+export function sanitizeChildEnv(env = process.env) {
+  const safe = {};
+  if (!env || typeof env !== 'object') return safe;
+  for (const [key, value] of Object.entries(env)) {
+    if (value === undefined) continue;
+    if (SENSITIVE_ENV_NAMES.has(key.toUpperCase())) continue;
+    if (SENSITIVE_ENV_PATTERN.test(key)) continue;
+    safe[key] = value;
+  }
+  return safe;
+}
+
+export function resolveShell(env = process.env) {
+  const envShell = typeof env?.SHELL === 'string' ? env.SHELL.trim() : '';
+  if (envShell && existsSync(envShell)) return envShell;
+  const prefix = typeof env?.PREFIX === 'string' ? env.PREFIX.trim() : '';
+  if (prefix) {
+    const termuxSh = `${prefix}/bin/sh`;
+    if (existsSync(termuxSh)) return termuxSh;
+  }
+  if (existsSync('/bin/sh')) return '/bin/sh';
+  if (existsSync('/usr/bin/sh')) return '/usr/bin/sh';
+  return 'sh';
+}
+
+export function isAllowedHost(hostHeader, { bindHost = '127.0.0.1', allowRemote = false, trustedHosts = [] } = {}) {
+  const raw = String(hostHeader || '').trim().toLowerCase();
+  if (!raw) return false;
+  if (allowRemote) return true;
+  // Strip IPv6 brackets and optional :port cleanly.
+  let hostname = raw;
+  if (hostname.startsWith('[')) {
+    const end = hostname.indexOf(']');
+    if (end < 0) return false;
+    hostname = hostname.slice(1, end);
+  } else {
+    const colon = hostname.indexOf(':');
+    if (colon >= 0) hostname = hostname.slice(0, colon);
+  }
+  if (hostname === '127.0.0.1' || hostname === 'localhost' || hostname === '::1') return true;
+  if (bindHost && hostname === String(bindHost).toLowerCase()) return true;
+  if (Array.isArray(trustedHosts) && trustedHosts.some(h => hostname === String(h).toLowerCase())) return true;
+  return false;
+}
 
 export function redact(value) {
   let text = String(value ?? '');

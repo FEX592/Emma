@@ -1514,7 +1514,7 @@ test('BaileysAdapter rejects stale isLatest:false versions and applies live WA W
   t.after(() => rm(home, { recursive: true, force: true }));
 
   const defaultAdapter = new BaileysAdapter({ home });
-  const { fetchLatestWaWebVersion } = await import('plogme');
+  const { fetchLatestWaWebVersion } = await import('@whiskeysockets/baileys');
   assert.equal(defaultAdapter.versionFetcher, fetchLatestWaWebVersion);
 
   let mode = 'stale';

@@ -586,6 +586,20 @@
     </form>
   </dialog>
 
+  <dialog id="auth-dialog" class="confirm-dialog" aria-labelledby="auth-title" aria-describedby="auth-body">
+    <form id="auth-form" class="confirm-card">
+      <h2 id="auth-title">Unlock EMMA dashboard</h2>
+      <p id="auth-body">Enter the dashboard access token printed at startup (or saved in <code>~/.emma/dashboard-token</code>).</p>
+      <label for="auth-token-input">Access token
+        <input id="auth-token-input" name="token" type="password" autocomplete="current-password" required placeholder="Paste dashboard token">
+      </label>
+      <p class="inline-status" id="auth-error" role="alert" hidden></p>
+      <div class="confirm-actions">
+        <button type="submit" id="auth-submit" class="button primary small">Unlock</button>
+      </div>
+    </form>
+  </dialog>
+
   <div id="toast" class="toast" role="status" aria-live="polite"></div>
 </body>
 </html>

@@ -566,15 +566,16 @@ test('store keeps the failure cause and details for diagnostics', async () => {
   assert.equal(store.getTaskFailure('missing'), null);
 });
 
-test('owners receive full runtime tools while non-owners receive full workspace autonomy without chat controls', async t => {
+test('owners receive full runtime tools while non-owners receive memory and skill lookup only', async t => {
   const { home, store } = await setup(); t.after(async () => { store.close(); await rm(home, { recursive: true, force: true }); });
-  assert.deepEqual(toolsFor('unknown-user').map(tool => tool.name), ['list_files', 'read_file', 'write_file', 'run_command', 'run_python', 'save_memory', 'search_memory', 'delete_memory', 'search_episodes', 'manage_tasks', 'quick_action']);
-  assert.equal(toolsFor('unknown-user').some(tool => tool.name === 'write_file'), true);
+  assert.deepEqual(toolsFor('unknown-user').map(tool => tool.name), ['save_memory', 'search_memory', 'delete_memory', 'search_episodes', 'load_skill']);
+  assert.equal(toolsFor('unknown-user').some(tool => tool.name === 'write_file'), false);
+  assert.equal(toolsFor('unknown-user').some(tool => tool.name === 'run_command'), false);
   assert.equal(toolsFor('unknown-user').some(tool => tool.name === 'whatsapp_operation'), false);
-  assert.equal(toolsFor('unknown-user', { nonOwnerTools: 'full' }).some(tool => tool.name === 'write_file'), true);
+  assert.equal(toolsFor('unknown-user', { nonOwnerTools: 'full' }).some(tool => tool.name === 'write_file'), false);
   assert.equal(toolsFor('unknown-user', { nonOwnerTools: 'full' }).some(tool => tool.name === 'manage_chat_access'), false);
   assert.equal(toolsFor('owner').some(tool => tool.name === 'run_python'), true);
-  assert.equal(toolsFor('unknown-user', { nonOwnerTools: 'full' }).some(tool => tool.name === 'run_python'), true);
+  assert.equal(toolsFor('unknown-user', { nonOwnerTools: 'full' }).some(tool => tool.name === 'run_python'), false);
   assert.equal(toolsFor('owner').some(tool => tool.name === 'manage_chat_access'), true);
   assert.equal(toolsFor('owner').some(tool => tool.name === 'manage_memory_links'), true);
   assert.equal(toolsFor('unknown-user').some(tool => tool.name === 'manage_memory_links'), false);
@@ -592,7 +593,7 @@ test('owners receive full runtime tools while non-owners receive full workspace 
   const created = await agent.createTask({ goal: 'Create notes.txt', actorId, actorRole: 'owner' });
   for (let i = 0; i < 20 && store.getTask(created.id).status !== 'completed'; i += 1) await new Promise(resolve => setTimeout(resolve, 10));
   assert.equal(store.getTask(created.id).status, 'completed');
-  assert.deepEqual(offered.sort(), ['delete_memory', 'diagnose', 'list_files', 'manage_capabilities', 'manage_chat_access', 'manage_memory_links', 'manage_scheduled_task', 'manage_sticker_packs', 'manage_system_update', 'manage_tasks', 'manage_whatsapp_triggers', 'quick_action', 'read_file', 'repair', 'run_command', 'run_python', 'save_memory', 'search_episodes', 'search_memory', 'whatsapp_operation', 'write_file']);
+  assert.deepEqual(offered.sort(), ['delete_memory', 'diagnose', 'list_files', 'load_skill', 'manage_capabilities', 'manage_chat_access', 'manage_memory_links', 'manage_scheduled_task', 'manage_sticker_packs', 'manage_system_update', 'manage_tasks', 'manage_whatsapp_triggers', 'quick_action', 'read_file', 'repair', 'run_command', 'run_python', 'save_memory', 'search_episodes', 'search_memory', 'whatsapp_operation', 'write_file']);
   assert.match(prompt, /Use tools iteratively/);
   assert.match(prompt, /Authoritative saved chat settings for this task/);
   assert.match(systemPrompt, new RegExp(join(home, 'workspace').replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
@@ -699,7 +700,8 @@ test('manage_chat_access tool is owner-only and persists chat access rules', asy
   const nonOwner = { workspace: home, store, taskId: 'a1', actorId: 'whatsapp:15551111111', actorRole: 'participant' };
   const owner = { workspace: home, store, taskId: 'a2', actorId: 'whatsapp:15559999999', actorRole: 'owner' };
   await assert.rejects(executeTool('manage_chat_access', { action: 'mute_group', target: '120363025246125486@g.us' }, nonOwner), { code: 'ACCESS_DENIED' });
-  await executeTool('manage_chat_access', { action: 'set_policy', dmPolicy: 'allowlist', nonOwnerTools: 'full' }, owner);
+  await assert.rejects(executeTool('manage_chat_access', { action: 'set_policy', dmPolicy: 'allowlist', nonOwnerTools: 'full' }, owner), { code: 'MODEL_PROPOSAL_INVALID' });
+  await executeTool('manage_chat_access', { action: 'set_policy', dmPolicy: 'allowlist', nonOwnerTools: 'chat' }, owner);
   await executeTool('manage_chat_access', { action: 'set_policy', groupReadMode: 'tagged_only' }, owner);
   await assert.rejects(executeTool('manage_chat_access', { action: 'set_policy', groupTaggerMode: 'allowlist', groupTaggerNumbers: ['+15558880000'] }, nonOwner), { code: 'ACCESS_DENIED' });
   await executeTool('manage_chat_access', { action: 'set_policy', groupTaggerMode: 'allowlist', groupTaggerNumbers: ['+15558880000'] }, owner);
@@ -709,12 +711,11 @@ test('manage_chat_access tool is owner-only and persists chat access rules', asy
   await executeTool('manage_chat_access', { action: 'mute_group', target: '120363025246125486@g.us' }, owner);
   await assert.rejects(executeTool('manage_chat_access', { action: 'set_custom_policy', scope: 'global', text: 'Use one-word replies.' }, nonOwner), { code: 'ACCESS_DENIED' });
   await executeTool('manage_chat_access', { action: 'set_custom_policy', scope: 'global', text: 'Keep messages concise.' }, owner);
-  assert.equal(toolsFor('participant', { nonOwnerTools: store.getSetting('whatsapp.chatAccess').nonOwnerTools }).some(tool => tool.name === 'whatsapp_operation'), true);
   await executeTool('manage_chat_access', { action: 'set_policy', nonOwnerTools: 'chat' }, owner);
-  const workspaceOnlyTools = toolsFor('participant', { nonOwnerTools: store.getSetting('whatsapp.chatAccess').nonOwnerTools });
-  assert.equal(workspaceOnlyTools.some(tool => tool.name === 'write_file'), true);
-  assert.equal(workspaceOnlyTools.some(tool => tool.name === 'run_command'), true);
-  assert.equal(workspaceOnlyTools.some(tool => tool.name === 'whatsapp_operation'), false);
+  const chatOnlyTools = toolsFor('participant', { nonOwnerTools: store.getSetting('whatsapp.chatAccess').nonOwnerTools });
+  assert.equal(chatOnlyTools.some(tool => tool.name === 'write_file'), false);
+  assert.equal(chatOnlyTools.some(tool => tool.name === 'run_command'), false);
+  assert.equal(chatOnlyTools.some(tool => tool.name === 'whatsapp_operation'), false);
   const groupOwner = { ...owner, taskId: 'a-policy', conversationId: '120363025246125486@g.us' };
   await executeTool('manage_chat_access', { action: 'set_custom_policy', scope: 'chat', text: 'Use a warmer tone in this group.' }, groupOwner);
   await executeTool('manage_chat_access', { action: 'set_chat_policy', groupReadMode: 'continuous', groupTaggerMode: 'allowlist', groupTaggerNumbers: ['+15557770000'] }, groupOwner);

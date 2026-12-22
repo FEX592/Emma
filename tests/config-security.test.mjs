@@ -64,6 +64,7 @@ test('chat access validator normalizes numbers, accepts modern @g.us group IDs, 
     directNumbers: ['+15551234567', '15551234567'],
     groupJids: ['120363025246125486@g.us', '123-456@g.us']
   });
+  assert.equal(valid.nonOwnerTools, 'chat');
   assert.deepEqual(valid.directNumbers, ['15551234567']);
   assert.deepEqual(valid.groupTagging, { mode: 'allowlist', numbers: ['15551234567'] });
   assert.deepEqual(valid.groupJids, ['120363025246125486@g.us', '123-456@g.us']);

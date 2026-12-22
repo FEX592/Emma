@@ -102,8 +102,61 @@ async function api(path, options = {}) {
     headers: { ...(options.body ? { 'content-type': 'application/json' } : {}), ...options.headers }
   });
   const data = await response.json().catch(() => ({}));
-  if (!response.ok) throw Object.assign(new Error(data.error?.summary || `Request failed (${response.status}).`), { code: data.error?.code });
+  if (response.status === 401 && path !== '/api/auth/login') {
+    state.authenticated = false;
+  }
+  if (!response.ok) throw Object.assign(new Error(data.error?.summary || `Request failed (${response.status}).`), { code: data.error?.code, status: response.status });
   return data;
+}
+
+async function ensureAuthenticated() {
+  try {
+    const status = await fetch('/api/auth/status', { credentials: 'same-origin', cache: 'no-store' });
+    const data = await status.json().catch(() => ({}));
+    if (!data.authRequired || data.authenticated) {
+      state.authenticated = true;
+      return true;
+    }
+  } catch {
+    return false;
+  }
+  const dialog = $('#auth-dialog');
+  const form = $('#auth-form');
+  const input = $('#auth-token-input');
+  const errEl = $('#auth-error');
+  const submitBtn = $('#auth-submit');
+  if (!dialog?.showModal || !form) return false;
+  return new Promise(resolve => {
+    const onSubmit = async (event) => {
+      event.preventDefault();
+      if (errEl) { errEl.hidden = true; errEl.textContent = ''; }
+      if (submitBtn) submitBtn.disabled = true;
+      try {
+        await api('/api/auth/login', {
+          method: 'POST',
+          body: JSON.stringify({ token: String(input?.value || '').trim() })
+        });
+        state.authenticated = true;
+        if (input) input.value = '';
+        form.removeEventListener('submit', onSubmit);
+        dialog.removeEventListener('cancel', onCancel);
+        if (dialog.open) dialog.close();
+        resolve(true);
+      } catch (error) {
+        if (errEl) {
+          errEl.textContent = error.message || 'Invalid dashboard token.';
+          errEl.hidden = false;
+        }
+      } finally {
+        if (submitBtn) submitBtn.disabled = false;
+      }
+    };
+    const onCancel = (event) => { event.preventDefault(); };
+    form.addEventListener('submit', onSubmit);
+    dialog.addEventListener('cancel', onCancel);
+    if (!dialog.open) dialog.showModal();
+    input?.focus();
+  });
 }
 
 function setBusy(busy) {
@@ -982,6 +1035,7 @@ $('#activity-refresh').addEventListener('click', refreshActivity);
 $('#current-time').textContent = new Date().toLocaleDateString(undefined, { weekday: 'short', month: 'short', day: 'numeric' });
 
 navigateTo(routeFromHash(), { updateHash: !location.hash });
+await ensureAuthenticated();
 await Promise.all([refreshStatus(), refreshSessions(), refreshAllowlist(), refreshSettings(), refreshSecrets(), refreshActivity(), refreshUpdateStatus()]);
 
 let sseOpen = false;
@@ -994,7 +1048,7 @@ function scheduleRefresh(key, fn, delayMs = 60) {
   }, delayMs));
 }
 
-if (typeof EventSource === 'function') {
+if (typeof EventSource === 'function' && state.authenticated) {
   const es = new EventSource('/api/events');
   es.addEventListener('ready', () => { sseOpen = true; });
   es.onopen = () => { sseOpen = true; };
@@ -1015,6 +1069,7 @@ if (typeof EventSource === 'function') {
 
 let pollTick = 0;
 setInterval(() => {
+  if (!state.authenticated) return;
   pollTick += 1;
   if (sseOpen && pollTick % 6 !== 0) return;
   refreshStatus();

@@ -1,10 +1,11 @@
 import dns from 'node:dns';
 import net from 'node:net';
 import os from 'node:os';
-import { mkdir, chmod } from 'node:fs/promises';
+import { mkdir, chmod, readFile, writeFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { loadPrivateEnv } from './lib/env.mjs';
 import { createLogger, installSignalLogFilter } from './lib/logger.mjs';
+import { newSessionSecret } from './lib/security.mjs';
 import { createApp } from './server.mjs';
 
 if (!process.env.UV_THREADPOOL_SIZE) {
@@ -130,12 +131,34 @@ const rawAgentRoot = process.env.EMMA_AGENT_ROOT
   : resolve(homeDir, 'emma');
 const agentRoot = resolve(rawAgentRoot);
 await mkdir(agentRoot, { recursive: true, mode: 0o700 });
+
 const isManagedContainer = Boolean(process.env.APPLET_ID || process.env.K_SERVICE);
 const host = process.env.EMMA_HOST || (isManagedContainer ? '0.0.0.0' : '127.0.0.1');
 const port = Number(process.env.EMMA_PORT || (isManagedContainer ? process.env.PORT : undefined) || 3000);
 if (!Number.isInteger(port) || port < 1024 || port > 65535) throw new Error('EMMA_PORT must be an integer from 1024 through 65535.');
-const allowRemote = process.env.EMMA_ALLOW_REMOTE === '1' || process.env.EMMA_ALLOW_REMOTE === 'true' || host === '0.0.0.0' || isManagedContainer;
-if (!['127.0.0.1', '::1', 'localhost', '0.0.0.0'].includes(host) && !allowRemote) throw new Error('Refusing non-loopback bind; set EMMA_ALLOW_REMOTE=1 only behind trusted authentication and TLS.');
+const allowRemote = process.env.EMMA_ALLOW_REMOTE === '1' || process.env.EMMA_ALLOW_REMOTE === 'true';
+if (!['127.0.0.1', '::1', 'localhost'].includes(host) && !allowRemote && !isManagedContainer) {
+  throw new Error('Refusing non-loopback bind; set EMMA_ALLOW_REMOTE=1 explicitly only behind authentication and TLS.');
+}
+
+const tokenFile = resolve(home, 'dashboard-token');
+let dashboardToken = String(process.env.EMMA_DASHBOARD_TOKEN || '').trim();
+let generatedToken = false;
+if (!dashboardToken) {
+  dashboardToken = (await readFile(tokenFile, 'utf8').catch(() => '')).trim();
+}
+if (!dashboardToken) {
+  dashboardToken = newSessionSecret();
+  await writeFile(tokenFile, `${dashboardToken}\n`, { mode: 0o600 });
+  await chmod(tokenFile, 0o600).catch(() => {});
+  generatedToken = true;
+}
+
+const trustedHosts = String(process.env.EMMA_TRUSTED_HOSTS || '')
+  .split(',')
+  .map(entry => entry.trim())
+  .filter(Boolean);
+
 let restartTimer = null;
 app = await createApp({
   home,
@@ -143,7 +166,10 @@ app = await createApp({
   repoRoot: resolve('.'),
   host,
   port,
-  allowRemote,
+  allowRemote: allowRemote || isManagedContainer,
+  trustedHosts,
+  dashboardToken,
+  authRequired: true,
   logger: appLogger,
   onRestartRequested: ({ reason = 'SELF_UPDATE_RESTART', delayMs = 1200 } = {}) => {
     if (shuttingDown || restartTimer) return;
@@ -168,4 +194,11 @@ app.server.listen(port, host, () => {
   if (shuttingDown) return;
   serverListening = true;
   console.log(`EMMA control plane listening on http://${host}:${port} (adapter=${app.pairing.adapter.kind}; live WhatsApp integration=${app.pairing.adapter.liveIntegration ? 'enabled' : 'disabled'})`);
+  if (generatedToken) {
+    console.log(`Dashboard access token (created and saved to ${tokenFile}): ${dashboardToken}`);
+  } else if (process.env.EMMA_DASHBOARD_TOKEN) {
+    console.log('Dashboard login enabled via EMMA_DASHBOARD_TOKEN.');
+  } else {
+    console.log(`Dashboard login enabled (token file: ${tokenFile}).`);
+  }
 });

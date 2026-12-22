@@ -61,19 +61,26 @@ async function serve(t, { agentProvider = null, agentRoot = null, chatSelector =
     }
     return agentProvider.complete(messages, tools);
   } } : null;
-  const app = await createApp({ home, agentRoot: workspace, host: '127.0.0.1', port: 0, adapter, agentProvider: wrappedProvider, chatSelector });
+  const dashboardToken = 'test-dashboard-token-123456';
+  const app = await createApp({ home, agentRoot: workspace, host: '127.0.0.1', port: 0, dashboardToken, adapter, agentProvider: wrappedProvider, chatSelector });
   await new Promise(resolve => app.server.listen(0, '127.0.0.1', resolve));
   const port = app.server.address().port;
   const base = `http://127.0.0.1:${port}`;
   const page = await fetch(base);
-  const cookie = page.headers.get('set-cookie').split(';')[0];
+  assert.equal(page.headers.get('set-cookie'), null);
+  const login = await fetch(`${base}/api/auth/login`, {
+    method: 'POST',
+    headers: { origin: base, 'content-type': 'application/json' },
+    body: JSON.stringify({ token: dashboardToken })
+  });
+  const cookie = login.headers.get('set-cookie').split(';')[0];
   t.after(async () => { await app.close(); await rm(home, { recursive: true, force: true }); });
   const call = (path, { method = 'GET', body } = {}) => fetch(`${base}${path}`, {
     method,
     headers: { cookie, origin: base, ...(body === undefined ? {} : { 'content-type': 'application/json' }) },
     body: body === undefined ? undefined : JSON.stringify(body)
   });
-  return { base, cookie, call, app, adapter };
+  return { base, cookie, dashboardToken, call, app, adapter };
 }
 
 test('createApp defaults the agent workspace to ~/emma', async t => {
@@ -217,6 +224,7 @@ test('chat access API allows configuring DM, group, and non-owner tool policies 
   assert.equal(updated.status, 200);
   const saved = await updated.json();
   assert.equal(saved.dmPolicy, 'allowlist');
+  assert.equal(saved.nonOwnerTools, 'chat');
   assert.deepEqual(saved.groupTagging, { mode: 'allowlist', numbers: ['15558880000'] });
   assert.deepEqual(saved.chatOverrides['120363025246125486@g.us'], { groupReadMode: 'tagged_only', groupTagging: { mode: 'allowlist', numbers: ['15557770000'] } });
   assert.equal(saved.groupReadMode, 'tagged_only', "updating other access fields must not reset the owner's reply-only-when-tagged choice");
@@ -481,8 +489,7 @@ test('exhausted tool failures are explained by the model without exposing intern
   assert.equal(calls, 9);
   assert.deepEqual(rewriteTools, []);
   assert.equal(rewriteMessages[0].role, 'system');
-  assert.match(rewriteMessages[0].content, /## Preloaded skills and capability references/);
-  assert.match(rewriteMessages[0].content, /## Preloaded socket reference/);
+  assert.match(rewriteMessages[0].content, /short, plain, helpful update after a task failed/);
   assert.match(rewriteMessages[1].content, /WORKSPACE_NOT_FOUND/);
   assert.match(adapter.sent[0].text, /I could not finish because the file does not exist/);
   assert.doesNotMatch(adapter.sent[0].text, /WORKSPACE_NOT_FOUND|Reference: [a-f0-9]{8}\./);
@@ -574,7 +581,7 @@ test('WhatsApp receives concise progress proposals before the final reply', asyn
   await call('/api/whatsapp/allowlist', { method: 'PUT', body: { numbers: [number] } });
   await adapter.receive({ senderJid: `${number}@s.whatsapp.net`, chatId: `${number}@s.whatsapp.net`, text: 'Inspect files' });
   assert.equal(adapter.sent.length, 2);
-  assert.match(adapter.sent[0].text, /^Update: I found the relevant files/);
+  assert.match(adapter.sent[0].text, /^I found the relevant files/);
   assert.equal(adapter.sent[1].text, 'The task is complete.');
 });
 
