@@ -12,7 +12,7 @@ import { recoverStoredSettings, validateSettings, DEFAULT_PAIRING_SETTINGS, vali
 import { SECRET_KEYS, secretStatuses, setSecret, unsetSecret } from './lib/env.mjs';
 import { AgentRuntime, executeTool } from '../agent/engine.mjs';
 import { TTSProvider } from '../agent/tts.mjs';
-import { guardOutboundText } from '../agent/outbound-guard.mjs';
+import { guardOutboundText, stripRedundantQuotedMention } from '../agent/outbound-guard.mjs';
 import { ChatSelector, describeInboundMessageEvent, evaluateChatAccess, isGroupJid, phoneNumberFromJid } from '../agent/chat-selector.mjs';
 import { ScheduledTaskService } from './lib/scheduler.mjs';
 import { SystemUpdater } from './lib/updater.mjs';
@@ -197,9 +197,24 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
         store.diagnostic({ level: 'warn', code: 'OUTBOUND_LEAK_BLOCKED', summary: `Blocked leaked internal output before sending to WhatsApp (${guarded.reason}).`, correlationId });
         return { ok: false, messageId: null, text: '', quotedMessageId: null };
       }
-      const cleanText = guarded.text;
-      const mentions = Array.isArray(opts.mentions) ? opts.mentions : [];
+      let cleanText = guarded.text;
+      let mentions = Array.isArray(opts.mentions) ? opts.mentions : [];
       const quotedMessageId = typeof opts.quotedMessageId === 'string' && opts.quotedMessageId.trim() ? opts.quotedMessageId.trim() : null;
+      if (quotedMessageId && !opts.fromMe) {
+        const quotedRecord = (opts.quotedSenderName || opts.quotedSenderId)
+          ? { senderName: opts.quotedSenderName || '', senderId: opts.quotedSenderId || '' }
+          : store.getConversationMessageById?.(chatId, quotedMessageId);
+        if (quotedRecord && quotedRecord.role !== 'assistant' && quotedRecord.senderId !== 'emma') {
+          const normalized = stripRedundantQuotedMention({
+            text: cleanText,
+            mentions,
+            quotedSenderName: quotedRecord.senderName || '',
+            quotedSenderId: quotedRecord.senderId || ''
+          });
+          cleanText = normalized.text;
+          mentions = normalized.mentions;
+        }
+      }
       const dedupeKey = typeof opts.dedupeKey === 'string' && opts.dedupeKey.trim() ? opts.dedupeKey.trim() : null;
       if (dedupeKey) {
         const claim = store.claimOutbound?.({

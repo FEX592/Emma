@@ -771,7 +771,7 @@ test('outbound and inbound guardrails block duplicate send_text/final loops, fal
   };
   await Promise.all([fakeAdapter.receive(inbound), fakeAdapter.receive(inbound), fakeAdapter.receive(inbound)]);
   assert.equal(serverSent.length, 1);
-  assert.equal(serverSent[0].text, "@FEX I'm good, stop being extra 😏");
+  assert.equal(serverSent[0].text, "FEX I'm good, stop being extra 😏");
 });
 
 test('EMMA has unconditional right to choose voice whenever she wants across chat, tools, and response review', async t => {

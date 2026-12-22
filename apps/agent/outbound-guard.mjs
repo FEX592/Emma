@@ -854,6 +854,68 @@ export function detectLeakedInternalOutput(text) {
   return { leaked: false, reason: null };
 }
 
+function escapeRegExpLiteral(value) {
+  return String(value || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function normalizeMentionIdentity(value) {
+  return String(value || '')
+    .trim()
+    .replace(/^whatsapp:/i, '')
+    .replace(/^@+/, '')
+    .replace(/@(?:s\.whatsapp\.net|c\.us|lid)$/i, '')
+    .replace(/:\d+$/, '')
+    .trim()
+    .toLowerCase();
+}
+
+export function stripRedundantQuotedMention({ text = '', mentions = [], quotedSenderName = '', quotedSenderId = '' } = {}) {
+  const inputText = String(text || '');
+  const inputMentions = Array.isArray(mentions) ? [...mentions] : [];
+  const cleanName = String(quotedSenderName || '').trim().replace(/^@+/, '');
+  const nameKey = cleanName.toLowerCase();
+  const idKey = normalizeMentionIdentity(quotedSenderId);
+
+  if (!inputText || (!nameKey && !idKey)) {
+    return { text: inputText, mentions: inputMentions, stripped: false };
+  }
+
+  const isQuotedSender = (value) => {
+    const key = normalizeMentionIdentity(value);
+    if (!key) return false;
+    return (nameKey && key === nameKey) || (idKey && key === idKey);
+  };
+
+  // If the message also mentions another distinct person (either via mentions[] or inline @Name),
+  // keep the quoted sender's tag so multi-person references stay natural and clear.
+  const hasOtherMentionEntry = inputMentions.some(entry => entry && !isQuotedSender(entry));
+  const inlineMentions = [...inputText.matchAll(/(?:^|[^\w@])@([A-Za-z][A-Za-z0-9._-]{0,40})(?=$|[^\w])/g)]
+    .map(match => match[1]);
+  const hasOtherInlineMention = inlineMentions.some(handle => !isQuotedSender(handle));
+  if (hasOtherMentionEntry || hasOtherInlineMention) {
+    return { text: inputText, mentions: inputMentions, stripped: false };
+  }
+
+  let nextText = inputText;
+  let stripped = false;
+  if (cleanName) {
+    const mentionRe = new RegExp(`(^|[^\\w@])@(${escapeRegExpLiteral(cleanName)})(?=$|[^\\w])`, 'gi');
+    nextText = nextText.replace(mentionRe, (_match, prefix, name) => {
+      stripped = true;
+      return `${prefix}${name}`;
+    });
+  }
+  const nextMentions = inputMentions.filter(entry => {
+    if (entry && isQuotedSender(entry)) {
+      stripped = true;
+      return false;
+    }
+    return true;
+  });
+
+  return { text: nextText, mentions: nextMentions, stripped };
+}
+
 export function scrubRawWhatsAppIds(text) {
   return String(text || '')
     .replace(/\b(\d{6,20})(?::\d+)?@(?:s\.whatsapp\.net|c\.us)\b/gi, '+$1')

@@ -543,8 +543,9 @@ test('server delivers immediate task ack, quoted final reply with @mentions, and
   assert.equal(sent.length, 2);
   assert.equal(sent[0].text, 'Hold on~ I see your image, checking it now!');
   assert.equal(sent[0].options.quotedMessageId, 'IMG-88');
-  assert.match(sent[1].text, /@Sam/);
-  assert.deepEqual(sent[1].options.mentions, ['Sam']);
+  assert.match(sent[1].text, /\bSam\b/);
+  assert.doesNotMatch(sent[1].text, /@Sam/);
+  assert.deepEqual(sent[1].options.mentions || [], []);
   assert.equal(sent[1].options.quotedMessageId, 'IMG-88');
 });
 

@@ -8,8 +8,58 @@ import { execFileSync } from 'node:child_process';
 import { sanitizeChildEnv, resolveShell, isAllowedHost } from '../apps/server/lib/security.mjs';
 import { validateChatAccess } from '../apps/server/lib/settings.mjs';
 import { computeParallelProfile } from '../apps/server/lib/hardware-parallel.mjs';
-import { guardOutboundText, scrubRawWhatsAppIds, EMMA_CORE_TOOLS } from '../apps/agent/outbound-guard.mjs';
+import { guardOutboundText, scrubRawWhatsAppIds, stripRedundantQuotedMention, EMMA_CORE_TOOLS } from '../apps/agent/outbound-guard.mjs';
 import { toolsFor, executeTool, runtimeTriageSystemPrompt, OpenAIProvider } from '../apps/agent/engine.mjs';
+
+test('stripRedundantQuotedMention removes solo redundant @Sender tags and keeps multi-person tags', () => {
+  const solo = stripRedundantQuotedMention({
+    text: "@FEX I'm done with the build.",
+    mentions: ['FEX'],
+    quotedSenderName: 'FEX',
+    quotedSenderId: 'whatsapp:2348011112222'
+  });
+  assert.equal(solo.text, "FEX I'm done with the build.");
+  assert.deepEqual(solo.mentions, []);
+  assert.equal(solo.stripped, true);
+
+  const lowercase = stripRedundantQuotedMention({
+    text: '@fex am done with it',
+    mentions: [],
+    quotedSenderName: 'FEX'
+  });
+  assert.equal(lowercase.text, 'fex am done with it');
+  assert.deepEqual(lowercase.mentions, []);
+  assert.equal(lowercase.stripped, true);
+
+  const multi = stripRedundantQuotedMention({
+    text: "@Jed, tell @FEX it's live.",
+    mentions: ['Jed', 'FEX'],
+    quotedSenderName: 'FEX'
+  });
+  assert.equal(multi.text, "@Jed, tell @FEX it's live.");
+  assert.deepEqual(multi.mentions, ['Jed', 'FEX']);
+  assert.equal(multi.stripped, false);
+
+  const multiInlineOnly = stripRedundantQuotedMention({
+    text: "Check with @Jed and tell @FEX it's ready.",
+    mentions: [],
+    quotedSenderName: 'FEX'
+  });
+  assert.equal(multiInlineOnly.text, "Check with @Jed and tell @FEX it's ready.");
+  assert.equal(multiInlineOnly.stripped, false);
+
+  const safeBoundaries = stripRedundantQuotedMention({
+    text: 'Email me@fex.com or ping @fexdev',
+    mentions: [],
+    quotedSenderName: 'FEX'
+  });
+  assert.equal(safeBoundaries.text, 'Email me@fex.com or ping @fexdev');
+  assert.equal(safeBoundaries.stripped, false);
+
+  const triage = runtimeTriageSystemPrompt(resolve('.'));
+  assert.match(triage, /no fixed length cap/i);
+  assert.match(triage, /plain name instead of a redundant @Sender tag/i);
+});
 
 test('sanitizeChildEnv strips API keys, tokens, and secrets for all roles', () => {
   const safe = sanitizeChildEnv({
