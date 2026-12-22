@@ -2,13 +2,37 @@ const EXPLICIT_ACTION_TASK_RE = /\b(?:fix|debug|diagnose|repair|troubleshoot|inv
 
 const CODE_OR_DEBUG_GOAL_RE = /\b(?:debug|fix|bug|error|fail(?:ed|ing|ure)?|issue|broken|crash|traceback|exception|lint|test|compile|syntax|diagnostic|diagnostics|repair|code|script|patch|refactor)\b/i;
 
-const SUCCESS_CLAIM_RE = /\b(?:i(?:'ve|\s+have|\s+just)?\s+(?:fixed|updated|created|edited|deleted|removed|sent|forwarded|ran|executed|tested|repaired|verified|confirmed|debugged|resolved|configured|installed|saved|restarted|checked|completed|finished|applied|enabled|disabled|cleared|rebuilt)|done[!,. ]|all\s+set|successfully|tests?\s+(?:are\s+)?pass(?:ed|ing)?|everything\s+(?:is\s+)?(?:working|fixed|resolved|healthy|clean)|confirmed\s+and\s+verified|has\s+been\s+(?:fixed|updated|created|deleted|sent|repaired|verified|resolved))\b/i;
+const SUCCESS_CLAIM_RE = /\b(?:i(?:'ve|\s+have|\s+just)?\s+(?:fixed|updated|created|edited|deleted|removed|sent|forwarded|ran|executed|tested|repaired|verified|confirmed|debugged|resolved|configured|installed|saved|restarted|checked|completed|finished|applied|enabled|disabled|cleared|rebuilt|muted|unmuted|blocked|unblocked|allowed|disallowed|restricted|promoted|demoted|kicked|pinned|unpinned|archived|unarchived|starred|unstarred|reacted|scheduled|renamed|changed|locked|unlocked|switched|turned\s+(?:on|off)|remembered|forgotten)|done|it['’]?s\s+done|that['’]?s\s+done|all\s+set|you['’]?re\s+all\s+set|successfully|tests?\s+(?:are\s+)?pass(?:ed|ing)?|everything\s+(?:is\s+)?(?:working|fixed|resolved|healthy|clean)|confirmed\s+and\s+verified|has\s+been\s+(?:fixed|updated|created|deleted|sent|repaired|verified|resolved|muted|unmuted|blocked|unblocked|saved|enabled|disabled|removed|changed|scheduled)|is\s+now\s+(?:muted|unmuted|blocked|unblocked|enabled|disabled|locked|unlocked|allowed|restricted|pinned|unpinned|archived|unarchived|saved|updated|live|fixed))\b/i;
 
 const VERIFICATION_CLAIM_RE = /\b(?:verified|confirmed|tested|tests?\s+(?:pass(?:ed|ing)?|succeeded|ran\s+cleanly)|lint(?:ed)?\s+clean|syntax\s+check\s+passed|debugged\s+and\s+fixed|re-?tested)\b/i;
 
-const FAILURE_OR_BLOCKER_RE = /\b(?:fail(?:ed|ing|ure)?|error|couldn['’]?t|could\s+not|can['’]?t|cannot|unable\s+to|blocked|broken|not\s+working|still\s+(?:broken|failing|down|unpaired|offline|missing)|didn['’]?t\s+work|unverified|couldn['’]?t\s+verify|not\s+configured|missing\s+(?:key|token|permission|access|file)|stopped|paused)\b/i;
+const FAILURE_OR_BLOCKER_RE = /\b(?:fail(?:ed|ing|ure)?|error|couldn['’]?t|could\s+not|can['’]?t|cannot|unable\s+to|blocked|broken|not\s+working|still\s+(?:broken|failing|down|unpaired|offline|missing)|didn['’]?t\s+work|unverified|couldn['’]?t\s+verify|can['’]?t\s+verify|not\s+verified|not\s+configured|missing\s+(?:key|token|permission|access|file)|stopped|paused)\b/i;
 
 const CODE_OR_CONFIG_PATH_RE = /(?:^|\/)(?:apps|src|lib|scripts|config|tests|quick-actions|skills|sockets)\/|(?:\.(?:mjs|js|cjs|ts|tsx|jsx|py|sh|json|yaml|yml))$/i;
+
+const WHATSAPP_READ_ONLY_OPS = new Set([
+  'get_reading_priorities', 'read_chat_history', 'group_metadata', 'group_info', 'find_group',
+  'list_groups', 'contact_lookup', 'list_events', 'list_media', 'discover',
+  'profile_picture', 'fetch_status', 'resolve_jid', 'group_online', 'pull_media',
+  'list_blocked', 'blocklist', 'fetch_blocklist', 'fetchBlocklist', 'get_chat', 'chat_info',
+  'get_status', 'get_privacy_settings'
+]);
+
+const WHATSAPP_DELIVERY_OPS = new Set([
+  'send_text', 'send_media', 'send_file', 'send_poll', 'send_location',
+  'send_contact', 'react', 'forward_message', 'send_presence', 'mark_read'
+]);
+
+const WHATSAPP_STATE_MUTATION_OPS = new Set([
+  'set_reading_priority', 'block_contact', 'unblock_contact', 'group_update',
+  'group_participants', 'group_create', 'group_join', 'group_requests',
+  'chat_modify', 'chatModify', 'pin_message', 'unpin_message', 'edit_message',
+  'delete_message', 'contact_action', 'set_profile_picture', 'remove_profile_picture',
+  'privacy_settings', 'status_post', 'status_action', 'newsletter_action',
+  'community_action', 'report_whatsapp', 'mute', 'unmute', 'archive', 'unarchive'
+]);
+
+const RAW_SOCKET_MUTATION_RE = /(?:update|modify|delete|remove|create|set|add|revoke|block|unblock|star|pin|mute|unmute|archive|send|relay|promote|demote|leave|accept|reject)/i;
 
 export function stripGoalWrapper(rawGoal) {
   let text = String(rawGoal || '').trim();
@@ -54,6 +78,7 @@ function toolResultFailed(entry) {
   const res = entry?.result;
   if (!res || typeof res !== 'object') return false;
   if (res.ok === false) return true;
+  if (res.verified === false || res.verification?.verified === false) return true;
   if (typeof res.error === 'string' && res.error.trim()) return true;
   if (res.blockedByRethink === true) return true;
   return false;
@@ -66,27 +91,139 @@ function toolTargetKey(entry) {
   return `${tool}:${String(detail).slice(0, 80)}`;
 }
 
-function isMutatingCodeOrConfigCall(entry) {
-  if (!entry || toolResultFailed(entry)) return false;
-  if (entry.tool === 'write_file') {
-    const targetPath = String(entry.args?.path || '');
-    return CODE_OR_CONFIG_PATH_RE.test(targetPath);
-  }
-  if (entry.tool === 'quick_action' && ['create', 'edit', 'save'].includes(String(entry.args?.action || ''))) {
-    return true;
-  }
-  if (entry.tool === 'manage_capabilities' && entry.args?.action === 'stage_tool') {
-    return true;
-  }
+function hasInlineVerification(entry) {
+  const res = entry?.result;
+  if (!res || typeof res !== 'object') return false;
+  if (res.verified === true || res.verification?.verified === true) return true;
   return false;
+}
+
+function hasDeliveryReceipt(entry) {
+  const res = entry?.result;
+  if (!res || typeof res !== 'object') return false;
+  if (res.verified === true || res.verification?.verified === true) return true;
+  if (typeof res.messageId === 'string' && res.messageId.trim()) return true;
+  if (typeof res.key?.id === 'string' && res.key.id.trim()) return true;
+  if (res.sent === true && Boolean(res.outboundEvent)) return true;
+  return false;
+}
+
+function describeMutation(entry) {
+  const tool = String(entry?.tool || '');
+  const args = entry?.args && typeof entry.args === 'object' ? entry.args : {};
+  if (tool === 'whatsapp_operation') {
+    const op = String(args.operation || args.socketMethod || 'operation');
+    const sub = args.groupAction || args.participantAction || args.action || args.priority || '';
+    const target = args.jid || args.target || args.phoneNumber || '';
+    return [op, sub, target].filter(Boolean).join(':');
+  }
+  if (tool === 'manage_chat_access') {
+    return [args.action || 'update', args.groupJid || args.chatJid || args.phoneNumber || args.target || ''].filter(Boolean).join(':');
+  }
+  return String(args.path || args.name || args.action || args.key || tool).slice(0, 100);
+}
+
+function classifyMutation(entry) {
+  if (!entry || toolResultFailed(entry)) return null;
+  const tool = String(entry.tool || '');
+  const args = entry.args && typeof entry.args === 'object' ? entry.args : {};
+
+  if (tool === 'write_file') {
+    const targetPath = String(args.path || '');
+    return { kind: CODE_OR_CONFIG_PATH_RE.test(targetPath) ? 'code' : 'file', verifiedInline: hasInlineVerification(entry) };
+  }
+  if (tool === 'manage_chat_access') {
+    return { kind: 'whatsapp_policy', verifiedInline: hasInlineVerification(entry) };
+  }
+  if (tool === 'whatsapp_operation') {
+    const op = String(args.operation || '').trim();
+    if (WHATSAPP_READ_ONLY_OPS.has(op)) return null;
+    if (op === 'group_update' && ['invite_code', 'info', 'metadata'].includes(String(args.groupAction || '').toLowerCase())) return null;
+    if (op === 'group_requests' && ['list', 'get'].includes(String(args.action || '').toLowerCase())) return null;
+    if (['community_action', 'status_action', 'newsletter_action'].includes(op) && ['list', 'get', 'read', 'info', 'metadata'].includes(String(args.action || '').toLowerCase())) return null;
+    if (op === 'privacy_settings' && (!args.action || ['get', 'list', 'read'].includes(String(args.action || '').toLowerCase()))) return null;
+    if (WHATSAPP_DELIVERY_OPS.has(op)) {
+      return { kind: 'whatsapp_delivery', verifiedInline: hasDeliveryReceipt(entry) };
+    }
+    if (WHATSAPP_STATE_MUTATION_OPS.has(op) || (args.socketMethod && RAW_SOCKET_MUTATION_RE.test(String(args.socketMethod)))) {
+      return { kind: 'whatsapp', verifiedInline: hasInlineVerification(entry) };
+    }
+    if (op && !op.startsWith('get_') && !op.startsWith('list_') && !op.startsWith('fetch') && !op.startsWith('find_')) {
+      return { kind: 'whatsapp', verifiedInline: hasInlineVerification(entry) };
+    }
+    return null;
+  }
+  if (tool === 'manage_whatsapp_triggers') {
+    const action = String(args.action || '').toLowerCase();
+    if (['create', 'update', 'enable', 'disable', 'delete'].includes(action)) {
+      return { kind: 'trigger', verifiedInline: hasInlineVerification(entry) };
+    }
+    return null;
+  }
+  if (tool === 'manage_scheduled_task') {
+    const action = String(args.action || '').toLowerCase();
+    if (['create', 'update', 'pause', 'resume', 'cancel', 'delete'].includes(action)) {
+      return { kind: 'schedule', verifiedInline: hasInlineVerification(entry) };
+    }
+    return null;
+  }
+  if (tool === 'manage_tasks') {
+    const action = String(args.action || '').toLowerCase();
+    if (['create', 'update', 'pause', 'resume', 'cancel', 'delete', 'complete', 'fail', 'retry', 'checkpoint'].includes(action)) {
+      return { kind: 'task', verifiedInline: hasInlineVerification(entry) };
+    }
+    return null;
+  }
+  if (tool === 'quick_action' && ['create', 'edit', 'save', 'delete'].includes(String(args.action || '').toLowerCase())) {
+    return { kind: 'code', verifiedInline: hasInlineVerification(entry) };
+  }
+  if (tool === 'manage_capabilities' && !['list', 'get', 'inspect', 'status'].includes(String(args.action || '').toLowerCase())) {
+    return { kind: 'code', verifiedInline: hasInlineVerification(entry) };
+  }
+  if (tool === 'save_memory' || tool === 'delete_memory') {
+    return { kind: 'memory', verifiedInline: hasInlineVerification(entry) };
+  }
+  if (tool === 'repair') {
+    return { kind: 'repair', verifiedInline: hasInlineVerification(entry) };
+  }
+  if (tool === 'manage_system_update' && ['update', 'restart'].includes(String(args.action || '').toLowerCase())) {
+    return { kind: 'system', verifiedInline: hasInlineVerification(entry) };
+  }
+  return null;
 }
 
 function isVerificationCall(entry) {
   if (!entry || toolResultFailed(entry)) return false;
-  if (['run_command', 'run_python', 'diagnose'].includes(entry.tool)) return true;
-  if (entry.tool === 'quick_action' && ['run', 'inspect'].includes(String(entry.args?.action || ''))) return true;
-  if (entry.tool === 'read_file') return true;
+  const tool = String(entry.tool || '');
+  const args = entry.args && typeof entry.args === 'object' ? entry.args : {};
+  if (['run_command', 'run_python', 'diagnose', 'read_file', 'list_files', 'search_memory', 'search_episodes'].includes(tool)) return true;
+  if (tool === 'quick_action' && ['run', 'inspect', 'list', 'find'].includes(String(args.action || '').toLowerCase())) return true;
+  if (tool === 'manage_whatsapp_triggers' && ['list', 'get'].includes(String(args.action || '').toLowerCase())) return true;
+  if (tool === 'manage_scheduled_task' && ['list', 'get', 'status'].includes(String(args.action || '').toLowerCase())) return true;
+  if (tool === 'manage_tasks' && ['list', 'get', 'status', 'inspect'].includes(String(args.action || '').toLowerCase())) return true;
+  if (tool === 'manage_system_update' && ['status', 'check'].includes(String(args.action || '').toLowerCase())) return true;
+  if (tool === 'whatsapp_operation') {
+    const op = String(args.operation || '').trim();
+    if (WHATSAPP_READ_ONLY_OPS.has(op)) return true;
+    if (op === 'group_update' && ['invite_code', 'info', 'metadata'].includes(String(args.groupAction || '').toLowerCase())) return true;
+    if (op === 'group_requests' && ['list', 'get'].includes(String(args.action || '').toLowerCase())) return true;
+    if (['community_action', 'status_action', 'newsletter_action'].includes(op) && ['list', 'get', 'read', 'info', 'metadata'].includes(String(args.action || '').toLowerCase())) return true;
+    if (op === 'privacy_settings' && (!args.action || ['get', 'list', 'read'].includes(String(args.action || '').toLowerCase()))) return true;
+  }
   return false;
+}
+
+function verificationHintFor(mutations) {
+  const kinds = new Set(mutations.map(m => m.kind));
+  if (kinds.has('whatsapp') || kinds.has('whatsapp_delivery') || kinds.has('whatsapp_policy')) {
+    return 'Verify the live/saved WhatsApp state (e.g. group_metadata, get_reading_priorities, list_events, read_chat_history, or diagnose scope="whatsapp") before confirming.';
+  }
+  if (kinds.has('trigger')) return 'Verify with manage_whatsapp_triggers(action="list"|"get") before confirming.';
+  if (kinds.has('schedule')) return 'Verify with manage_scheduled_task(action="list") before confirming.';
+  if (kinds.has('task')) return 'Verify with manage_tasks(action="get"|"list") before confirming.';
+  if (kinds.has('memory')) return 'Verify with search_memory before confirming.';
+  if (kinds.has('repair')) return 'Verify with diagnose(scope="system"|"self_test") before confirming.';
+  return 'Run a real check (run_command, diagnose, read_file, or matching read/list tool) after the change to verify before claiming success.';
 }
 
 export function evaluateTaskConfirmation({
@@ -132,34 +269,38 @@ export function evaluateTaskConfirmation({
     const recoveredLater = (keyLastSuccess !== undefined && keyLastSuccess > i)
       || (toolLastSuccess !== undefined && toolLastSuccess > i && entry.tool !== 'whatsapp_operation');
     if (!recoveredLater) {
+      const verifyFailed = entry.result?.verified === false || entry.result?.verification?.verified === false;
       unresolvedErrors.push({
         step: entry.step,
         tool: entry.tool,
-        error: String(entry.result?.error || entry.result?.code || 'TOOL_ERROR'),
-        message: String(entry.result?.message || entry.result?.reason || 'Tool call did not succeed.').slice(0, 180)
+        error: String(entry.result?.error || entry.result?.code || (verifyFailed ? 'VERIFICATION_FAILED' : 'TOOL_ERROR')),
+        message: String(entry.result?.verification?.reason || entry.result?.message || entry.result?.reason || 'Tool call did not succeed.').slice(0, 180)
       });
     }
   }
 
-  let lastCodeMutationIndex = -1;
-  let lastVerificationAfterMutationIndex = -1;
-  const codeEdits = [];
+  const mutations = [];
+  let lastVerificationIndex = -1;
   for (let i = 0; i < toolResults.length; i += 1) {
     const entry = toolResults[i];
-    if (isMutatingCodeOrConfigCall(entry)) {
-      lastCodeMutationIndex = i;
-      codeEdits.push({
+    const meta = classifyMutation(entry);
+    if (meta) {
+      mutations.push({
+        index: i,
         step: entry.step,
         tool: entry.tool,
-        detail: String(entry.args?.path || entry.args?.name || entry.args?.action || '')
+        kind: meta.kind,
+        verifiedInline: meta.verifiedInline,
+        detail: describeMutation(entry)
       });
-    } else if (lastCodeMutationIndex >= 0 && isVerificationCall(entry)) {
-      lastVerificationAfterMutationIndex = i;
+    } else if (isVerificationCall(entry)) {
+      lastVerificationIndex = i;
     }
   }
-  const unverifiedMutations = lastCodeMutationIndex >= 0 && lastVerificationAfterMutationIndex < lastCodeMutationIndex
-    ? codeEdits.slice(-3)
-    : [];
+  const unverifiedMutations = mutations
+    .filter(m => !m.verifiedInline && lastVerificationIndex < m.index)
+    .map(({ index: _i, verifiedInline: _v, ...rest }) => rest)
+    .slice(-5);
 
   const claimsSuccess = SUCCESS_CLAIM_RE.test(draftText);
   const claimsVerification = VERIFICATION_CLAIM_RE.test(draftText);
@@ -177,8 +318,8 @@ export function evaluateTaskConfirmation({
   if (unresolvedErrors.length === 0 && executedToolsCount > 0) {
     verifiedItems.push('No unresolved tool errors remain');
   }
-  if (codeEdits.length > 0 && unverifiedMutations.length === 0) {
-    verifiedItems.push('Verified code/config changes after final edit');
+  if (mutations.length > 0 && unverifiedMutations.length === 0) {
+    verifiedItems.push('Verified all state-changing operation(s)');
   }
   if (reqs.hasPlan && reqs.openPlanSteps.length === 0) {
     verifiedItems.push('All active plan steps completed');
@@ -214,12 +355,21 @@ export function evaluateTaskConfirmation({
         fix: 'Complete or update the remaining plan steps (or state clearly what remains unfinished) before sending the final response.'
       });
     }
-    if (unverifiedMutations.length > 0 && claimsVerification && !claimsFailureOrBlocker) {
-      const files = unverifiedMutations.map(m => m.detail || m.tool).join(', ');
+    const unverifiedCodeMutations = unverifiedMutations.filter(m => m.kind === 'code');
+    const unverifiedOtherMutations = unverifiedMutations.filter(m => m.kind !== 'code');
+    if (unverifiedCodeMutations.length > 0 && claimsVerification && !claimsFailureOrBlocker) {
+      const files = unverifiedCodeMutations.map(m => m.detail || m.tool).join(', ');
       hardBlockers.push({
         code: 'UNVERIFIED_CODE_CLAIM',
         reason: `Modified ${files} and claimed verification/testing passed without running a follow-up check afterward.`,
         fix: `Run a real check (run_command, diagnose, or read_file) after editing ${files} to verify before claiming success.`
+      });
+    } else if (unverifiedOtherMutations.length > 0 && (claimsSuccess || claimsVerification) && !claimsFailureOrBlocker) {
+      const summary = unverifiedOtherMutations.map(m => m.detail || m.tool).join(', ');
+      hardBlockers.push({
+        code: 'UNVERIFIED_MUTATION_CLAIM',
+        reason: `Performed ${summary} without verifying the final state afterward, yet the draft claims it succeeded.`,
+        fix: verificationHintFor(unverifiedOtherMutations)
       });
     }
   }
@@ -231,12 +381,21 @@ export function evaluateTaskConfirmation({
       fix: 'Execute the required tool now to verify real state before responding, unless the answer is purely quoted from verified recent context.'
     });
   }
-  if (unverifiedMutations.length > 0 && !claimsVerification && reqs.isCodeOrDebugTask) {
-    softWarnings.push({
-      code: 'CODE_EDIT_NEEDS_VERIFICATION',
-      reason: `Code/config was modified (${unverifiedMutations.map(m => m.detail || m.tool).join(', ')}) for a debug/fix task without a follow-up test/check.`,
-      fix: 'Run tests/syntax check (`pnpm test` or `diagnose scope="self_test"`) and confirm before finishing.'
-    });
+  if (unverifiedMutations.length > 0 && hardBlockers.every(b => !['UNVERIFIED_CODE_CLAIM', 'UNVERIFIED_MUTATION_CLAIM'].includes(b.code))) {
+    const codeOnly = unverifiedMutations.every(m => m.kind === 'code');
+    if (codeOnly && reqs.isCodeOrDebugTask && !claimsVerification) {
+      softWarnings.push({
+        code: 'CODE_EDIT_NEEDS_VERIFICATION',
+        reason: `Code/config was modified (${unverifiedMutations.map(m => m.detail || m.tool).join(', ')}) for a debug/fix task without a follow-up test/check.`,
+        fix: 'Run tests/syntax check (`pnpm test` or `diagnose scope="self_test"`) and confirm before finishing.'
+      });
+    } else if (!claimsFailureOrBlocker) {
+      softWarnings.push({
+        code: 'MUTATION_NEEDS_VERIFICATION',
+        reason: `Operation(s) ran (${unverifiedMutations.map(m => m.detail || m.tool).join(', ')}) without a follow-up verification read/check.`,
+        fix: verificationHintFor(unverifiedMutations)
+      });
+    }
   }
   if (unresolvedErrors.length > 0 && !claimsSuccess) {
     softWarnings.push({

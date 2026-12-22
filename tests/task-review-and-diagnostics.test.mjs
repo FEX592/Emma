@@ -191,6 +191,84 @@ test('evaluateTaskConfirmation catches incomplete subtasks, open plan steps, unv
   assert.equal(noToolActionClaim.softWarnings.some(w => w.code === 'NO_TOOLS_EXECUTED_FOR_ACTION_CLAIM'), true);
 });
 
+test('evaluateTaskConfirmation requires verification for WhatsApp and other state-changing operations', () => {
+  // 1) Unverified mute/unmute claiming completion is hard-blocked
+  const unverifiedMute = evaluateTaskConfirmation({
+    task: { goal: 'Mute this group chat' },
+    context: {
+      toolResults: [
+        { step: 1, tool: 'whatsapp_operation', args: { operation: 'set_reading_priority', jid: '120363025246125486@g.us', priority: 'muted' }, result: { saved: true } }
+      ]
+    },
+    proposal: { type: 'final', text: "Done, I've muted this group." }
+  });
+  assert.equal(unverifiedMute.confirmed, false);
+  assert.equal(unverifiedMute.hardBlockers.some(b => b.code === 'UNVERIFIED_MUTATION_CLAIM'), true);
+
+  // 2) Inline read-back verification clears the blocker immediately
+  const inlineVerifiedMute = evaluateTaskConfirmation({
+    task: { goal: 'Mute this group chat' },
+    context: {
+      toolResults: [
+        {
+          step: 1,
+          tool: 'whatsapp_operation',
+          args: { operation: 'set_reading_priority', jid: '120363025246125486@g.us', priority: 'muted' },
+          result: { saved: true, verified: true, verification: { verified: true, checkedVia: 'store.getChatPriority' } }
+        }
+      ]
+    },
+    proposal: { type: 'final', text: "Done, it's now muted." }
+  });
+  assert.equal(inlineVerifiedMute.confirmed, true);
+  assert.equal(inlineVerifiedMute.hardBlockers.length, 0);
+
+  // 3) Follow-up read-back verification clears an unverified WhatsApp group change
+  const followUpVerifiedGroup = evaluateTaskConfirmation({
+    task: { goal: 'Change group subject to Ops' },
+    context: {
+      toolResults: [
+        { step: 1, tool: 'whatsapp_operation', args: { operation: 'group_update', jid: '120363025246125486@g.us', groupAction: 'subject', subject: 'Ops' }, result: { ok: true } },
+        { step: 2, tool: 'whatsapp_operation', args: { operation: 'group_metadata', jid: '120363025246125486@g.us' }, result: { ok: true, subject: 'Ops' } }
+      ]
+    },
+    proposal: { type: 'final', text: 'Updated the group name to Ops.' }
+  });
+  assert.equal(followUpVerifiedGroup.confirmed, true);
+  assert.equal(followUpVerifiedGroup.hardBlockers.length, 0);
+
+  // 4) Failed read-back verification is hard-blocked if draft claims success
+  const failedVerification = evaluateTaskConfirmation({
+    task: { goal: 'Change group subject to Ops' },
+    context: {
+      toolResults: [
+        {
+          step: 1,
+          tool: 'whatsapp_operation',
+          args: { operation: 'group_update', jid: '120363025246125486@g.us', groupAction: 'subject', subject: 'Ops' },
+          result: { verified: false, verification: { verified: false, reason: 'subject mismatch' } }
+        }
+      ]
+    },
+    proposal: { type: 'final', text: "Done, it's now named Ops." }
+  });
+  assert.equal(failedVerification.confirmed, false);
+  assert.equal(failedVerification.hardBlockers.some(b => b.code === 'UNRESOLVED_TOOL_ERROR'), true);
+
+  // 5) Unverified manage_chat_access or trigger mutation claiming done is hard-blocked
+  const unverifiedAccess = evaluateTaskConfirmation({
+    task: { goal: 'Unmute this group' },
+    context: {
+      toolResults: [
+        { step: 1, tool: 'manage_chat_access', args: { action: 'unmute_group', groupJid: '120363025246125486@g.us' }, result: { saved: true } }
+      ]
+    },
+    proposal: { type: 'final', text: "You're all set, group is unmuted." }
+  });
+  assert.equal(unverifiedAccess.confirmed, false);
+  assert.equal(unverifiedAccess.hardBlockers.some(b => b.code === 'UNVERIFIED_MUTATION_CLAIM'), true);
+});
+
 test('AgentRuntime rejects premature success over unresolved tool errors and enforces model confirmation before replying', async t => {
   const { workspace, store } = await makeTempEnv(t);
   let mainSteps = 0;

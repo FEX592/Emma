@@ -924,14 +924,26 @@ export function scrubRawWhatsAppIds(text) {
     .replace(/\b\d{8,24}@newsletter\b/gi, 'that channel');
 }
 
+const ROBOTIC_LEAD_FILLER_RE = /^(?:(?:certainly|absolutely|of course|sure(?: thing)?|great question|good question|happy to help|i'?d be happy to help(?: with that)?|glad you asked)[!.,:;]\s+)+/i;
+const ROBOTIC_TRAIL_FILLER_RE = /(?:\s+(?:let me know if (?:you need anything(?: else)?|you have any (?:other |further )?questions|there'?s anything else(?: i can help with)?|you'?d like me to explain(?: more| further)?)|feel free to (?:ask|reach out)(?: if you (?:need anything(?: else)?|have any (?:other |further )?questions))?|don'?t hesitate to ask(?: if you (?:need anything(?: else)?|have any (?:other |further )?questions))?|hope (?:this|that) helps(?: a lot)?|i'?m here if you need anything(?: else)?)[.!]*)+$/i;
+
+export function stripRoboticFiller(rawText) {
+  const input = String(rawText || '').trim();
+  if (!input || input.includes('```')) return input;
+  let next = input.replace(ROBOTIC_LEAD_FILLER_RE, '').trim();
+  next = next.replace(ROBOTIC_TRAIL_FILLER_RE, '').trim();
+  // Never strip a message down to nothing (e.g. standalone "Of course!").
+  return next || input;
+}
+
 export function guardOutboundText(rawText) {
   const actionCue = /\b(?:snorts?|snickers?|scoffs?|sighs?|chuckles?|giggles?|winks?|waves?|shrugs?|leans?|smirks?|grins?|grumbles?|gasps?|roll(?:s|ed|ing)?\s+eyes?|tap(?:s|ped|ping)?\s+(?:my\s+)?chin|flip(?:s|ped|ping)?\s+(?:my\s+)?hair)\b/i;
   const withoutStageDirections = String(rawText || '').split('\n').map(line => line
     .replace(/(?:\*[^*\r\n]{1,240}\*|\([^()\r\n]{1,240}\)|\[[^\][\r\n]{1,240}\])/g, cue => actionCue.test(cue) ? '' : cue)
     .trim()).filter(line => line).join('\n');
-  const stripped = scrubRawWhatsAppIds(
+  const stripped = stripRoboticFiller(scrubRawWhatsAppIds(
     stripPrivateReasoning(withoutStageDirections).replace(SPEECH_STYLE_MARKERS_RE, '')
-  ).replace(/[ \t]{2,}/g, ' ').trim();
+  ).replace(/[ \t]{2,}/g, ' ').trim());
   if (!stripped) return { ok: false, text: '', reason: 'empty_after_strip' };
   const leak = detectLeakedInternalOutput(stripped);
   if (leak.leaked) {

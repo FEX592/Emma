@@ -8,8 +8,30 @@ import { execFileSync } from 'node:child_process';
 import { sanitizeChildEnv, resolveShell, isAllowedHost } from '../apps/server/lib/security.mjs';
 import { validateChatAccess } from '../apps/server/lib/settings.mjs';
 import { computeParallelProfile } from '../apps/server/lib/hardware-parallel.mjs';
-import { guardOutboundText, scrubRawWhatsAppIds, stripRedundantQuotedMention, EMMA_CORE_TOOLS } from '../apps/agent/outbound-guard.mjs';
+import { guardOutboundText, scrubRawWhatsAppIds, stripRedundantQuotedMention, stripRoboticFiller, EMMA_CORE_TOOLS } from '../apps/agent/outbound-guard.mjs';
 import { toolsFor, executeTool, runtimeTriageSystemPrompt, OpenAIProvider } from '../apps/agent/engine.mjs';
+
+test('stripRoboticFiller trims AI boilerplate without fixed length caps and keeps code blocks intact', () => {
+  assert.equal(
+    stripRoboticFiller("Certainly! Yeah, it's fixed. Let me know if you need anything else!"),
+    "Yeah, it's fixed."
+  );
+  assert.equal(
+    guardOutboundText("Great question! The service restarted on port 3000. Hope that helps!").text,
+    'The service restarted on port 3000.'
+  );
+  assert.equal(stripRoboticFiller('Of course!'), 'Of course!');
+  const withCode = 'Certainly! Here is the fix:\n```js\nconst x = 1;\n```\nHope that helps!';
+  assert.equal(stripRoboticFiller(withCode), withCode);
+  const detailed = 'The login failed because the token expired after 15 minutes. Refreshing it calls /api/auth/refresh, stores the new token in memory, and retries the original request once.';
+  assert.equal(stripRoboticFiller(detailed), detailed);
+
+  const triagePrompt = runtimeTriageSystemPrompt(process.cwd());
+  assert.match(triagePrompt, /feminine autonomous agent/i);
+  assert.match(triagePrompt, /English-dub anime heroine/i);
+  assert.match(triagePrompt, /completely human/i);
+  assert.match(triagePrompt, /NO fixed length cap/i);
+});
 
 test('stripRedundantQuotedMention removes solo redundant @Sender tags and keeps multi-person tags', () => {
   const solo = stripRedundantQuotedMention({

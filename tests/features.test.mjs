@@ -441,9 +441,10 @@ test('AgentRuntime supports quoted proposals, immediate task acks, progress upda
     provider: {
       complete: async (messages) => {
         // Task ack generation vs task loop
-        if (messages[0].content.includes('ONE short natural sentence acknowledging')) {
+        if (messages[0].content.includes('ONE very short natural line saying')) {
           return { type: 'final', text: 'Ugh, fine—starting on that right now, twerp~' };
         }
+        assert.match(messages[1].content, /feminine autonomous agent/i);
         assert.match(messages[1].content, /English-dub anime heroine voice/i);
         step += 1;
         if (step === 1) return { type: 'tool_call', tool: 'list_files', arguments: {} };
