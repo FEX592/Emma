@@ -142,7 +142,7 @@ export function createQuickActionEngine({
           : (ownerNumbers[0] ? `whatsapp:${ownerNumbers[0]}` : actorId);
 
         const chatAccess = validateChatAccess(store?.getSetting?.('whatsapp.chatAccess') || DEFAULT_CHAT_ACCESS);
-        const nonOwnerTools = chatAccess.nonOwnerTools || 'chat';
+        const nonOwnerTools = chatAccess.nonOwnerTools || DEFAULT_CHAT_ACCESS.nonOwnerTools;
         const allowedTools = standaloneAllowedToolsForRole(actorRole, { nonOwnerTools });
 
         const checkSourceDestinationPolicy = () => {

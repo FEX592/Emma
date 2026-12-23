@@ -200,9 +200,10 @@ test('inbound messages fail closed when no model can screen them; browser task r
 test('chat access API allows configuring DM, group, and non-owner tool policies and rejects invalid inputs', async t => {
   const { call } = await serve(t);
   const initial = await (await call('/api/whatsapp/access')).json();
-  assert.equal(initial.dmPolicy, 'all');
-  assert.equal(initial.groupPolicy, 'all');
-  assert.equal(initial.nonOwnerTools, 'chat');
+  assert.equal(initial.dmPolicy, 'owners_only');
+  assert.equal(initial.groupPolicy, 'disabled');
+  assert.equal(initial.groupTagging.mode, 'owners_only');
+  assert.equal(initial.nonOwnerTools, 'owners_only');
 
   const taggedOnly = await call('/api/whatsapp/access', { method: 'PUT', body: { groupReadMode: 'tagged_only' } });
   assert.equal(taggedOnly.status, 200);
@@ -224,7 +225,7 @@ test('chat access API allows configuring DM, group, and non-owner tool policies 
   assert.equal(updated.status, 200);
   const saved = await updated.json();
   assert.equal(saved.dmPolicy, 'allowlist');
-  assert.equal(saved.nonOwnerTools, 'chat');
+  assert.equal(saved.nonOwnerTools, 'owners_only');
   assert.deepEqual(saved.groupTagging, { mode: 'allowlist', numbers: ['15558880000'] });
   assert.deepEqual(saved.chatOverrides['120363025246125486@g.us'], { groupReadMode: 'tagged_only', groupTagging: { mode: 'allowlist', numbers: ['15557770000'] } });
   assert.equal(saved.groupReadMode, 'tagged_only', "updating other access fields must not reset the owner's reply-only-when-tagged choice");
@@ -264,7 +265,7 @@ test('DMs check worth-replying directly, ambient group chatter is sampled random
   const modernGroup = '120363025246125486@g.us';
 
   await call('/api/whatsapp/allowlist', { method: 'PUT', body: { numbers: [owner] } });
-  await call('/api/whatsapp/access', { method: 'PUT', body: { groupReadMode: 'random' } });
+  await call('/api/whatsapp/access', { method: 'PUT', body: { dmPolicy: 'all', groupPolicy: 'all', groupReadMode: 'random', groupTagging: { mode: 'anyone', numbers: [] }, nonOwnerTools: 'chat' } });
 
   // 1. DM "ok" checks directly with model and stays quiet when not worth replying
   await adapter.receive({ senderJid: `${contact}@s.whatsapp.net`, chatId: `${contact}@s.whatsapp.net`, text: 'ok' });
@@ -277,7 +278,7 @@ test('DMs check worth-replying directly, ambient group chatter is sampled random
   assert.equal(screened.length, 2);
   assert.equal(screened[1].payload.priority, 'direct_dm');
   assert.equal(taskTools[0].includes('save_memory'), true);
-  assert.equal(taskTools[0].includes('run_command'), true, 'non-owners retain configured workspace autonomy');
+  assert.equal(taskTools[0].includes('run_command'), false, 'non-owners never receive shell or file tools');
 
   // 3. Ambient group message 1: skipped by random selector (no continuous screening call, still saved to transcript!)
   await adapter.receive({ senderJid: `${contact}@s.whatsapp.net`, chatId: modernGroup, text: 'We are deploying build 42 tonight', meta: { pushName: 'Sam' } });
@@ -359,7 +360,7 @@ test('owner access policies gate DMs, blocked numbers, muted groups, and non-own
   await adapter.receive({ senderJid: `${owner}@s.whatsapp.net`, chatId: group, text: 'EMMA unmute this group' });
 
   assert.equal(adapter.sent.length, 2);
-  assert.deepEqual(offeredByActor[0].sort(), ['delete_memory', 'list_files', 'manage_tasks', 'quick_action', 'read_file', 'run_command', 'run_python', 'save_memory', 'search_episodes', 'search_memory', 'write_file']);
+  assert.deepEqual(offeredByActor[0].sort(), ['delete_memory', 'load_skill', 'save_memory', 'search_episodes', 'search_memory']);
   assert.equal(offeredByActor[1].includes('manage_chat_access'), true);
 });
 
@@ -933,7 +934,7 @@ test('server receives all WhatsApp inbound events, welcomes group joiners with @
   assert.equal(sent.length, 0);
 
   await call('/api/whatsapp/allowlist', { method: 'PUT', body: { numbers: [owner] } });
-  await call('/api/whatsapp/access', { method: 'PUT', body: { blockedGroupJids: [disabledGroup] } });
+  await call('/api/whatsapp/access', { method: 'PUT', body: { groupPolicy: 'all', blockedGroupJids: [disabledGroup] } });
 
   // 1. Someone joins group -> triggers welcome reply with auto-attached @mention & marks event handled
   await adapter.onEvent({
@@ -1235,6 +1236,9 @@ test('server filters messages and events violating custom chat policies before r
   const accessRes = await call('/api/whatsapp/access', {
     method: 'PUT',
     body: {
+      dmPolicy: 'all',
+      groupPolicy: 'all',
+      groupTagging: { mode: 'anyone', numbers: [] },
       customPolicies: {
         global: 'Ignore links.',
         chats: {

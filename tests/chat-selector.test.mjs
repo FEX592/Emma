@@ -11,6 +11,14 @@ import {
 } from '../apps/agent/chat-selector.mjs';
 import { DEFAULT_CHAT_ACCESS } from '../apps/server/lib/settings.mjs';
 
+const OPEN_TEST_ACCESS = Object.freeze({
+  ...DEFAULT_CHAT_ACCESS,
+  dmPolicy: 'all',
+  groupPolicy: 'all',
+  groupTagging: { mode: 'anyone', numbers: [] },
+  nonOwnerTools: 'chat'
+});
+
 test('registered slash commands dispatch before model screening and parse parameters', async () => {
   const selector = new ChatSelector();
   const agent = {
@@ -35,7 +43,7 @@ test('registered slash commands dispatch before model screening and parse parame
     transcriptContent: '/pull-media target=latest',
     senderNumber: '15557654321',
     ownerNumbers: ['15551234567'],
-    policy: DEFAULT_CHAT_ACCESS,
+    policy: OPEN_TEST_ACCESS,
     agent,
     hasModel: false
   });
@@ -43,19 +51,22 @@ test('registered slash commands dispatch before model screening and parse parame
   assert.deepEqual(participantSelection.directQuickAction, { command: '/pull-media', params: { target: 'latest' } });
 });
 
-test('evaluateChatAccess enforces owner allowlist, muted groups, and DM/group policies first', () => {
+test('evaluateChatAccess enforces owner-only defaults, owner allowlist, muted groups, and DM/group policies first', () => {
   const group = '120363025246125486@g.us';
   assert.equal(evaluateChatAccess({ senderNumber: '15551234567', chatId: '15551234567@s.whatsapp.net', ownerNumbers: [], policy: DEFAULT_CHAT_ACCESS }).allowed, false);
   assert.equal(evaluateChatAccess({ senderNumber: '15551234567', chatId: group, ownerNumbers: ['15551234567'], policy: DEFAULT_CHAT_ACCESS }).role, 'owner');
-  assert.equal(evaluateChatAccess({ senderNumber: '15557654321', chatId: group, ownerNumbers: ['15551234567'], policy: { ...DEFAULT_CHAT_ACCESS, blockedGroupJids: [group] } }).reason, 'group_muted');
-  assert.equal(evaluateChatAccess({ senderNumber: '15557654321', chatId: '15557654321@s.whatsapp.net', ownerNumbers: ['15551234567'], policy: { ...DEFAULT_CHAT_ACCESS, dmPolicy: 'owners_only' } }).reason, 'owners_only');
+  assert.equal(evaluateChatAccess({ senderNumber: '15551234567', chatId: '15551234567@s.whatsapp.net', ownerNumbers: ['15551234567'], policy: DEFAULT_CHAT_ACCESS }).role, 'owner');
+  assert.equal(evaluateChatAccess({ senderNumber: '15557654321', chatId: '15557654321@s.whatsapp.net', ownerNumbers: ['15551234567'], policy: DEFAULT_CHAT_ACCESS }).reason, 'owners_only');
+  assert.equal(evaluateChatAccess({ senderNumber: '15557654321', chatId: group, ownerNumbers: ['15551234567'], policy: DEFAULT_CHAT_ACCESS }).reason, 'groups_disabled');
+  assert.equal(evaluateChatAccess({ senderNumber: '15557654321', chatId: group, ownerNumbers: ['15551234567'], policy: { ...OPEN_TEST_ACCESS, blockedGroupJids: [group] } }).reason, 'group_muted');
+  assert.equal(evaluateChatAccess({ senderNumber: '15557654321', chatId: '15557654321@s.whatsapp.net', ownerNumbers: ['15551234567'], policy: { ...OPEN_TEST_ACCESS, dmPolicy: 'owners_only' } }).reason, 'owners_only');
 });
 
 test('group policy comparisons canonicalize group-domain casing', () => {
   const group = '120363025246125486@g.us';
-  const policy = { ...DEFAULT_CHAT_ACCESS, groupPolicy: 'allowlist', groupJids: ['120363025246125486@G.US'] };
+  const policy = { ...OPEN_TEST_ACCESS, groupPolicy: 'allowlist', groupJids: ['120363025246125486@G.US'] };
   assert.equal(evaluateChatAccess({ senderNumber: '15557654321', chatId: '120363025246125486@G.US', ownerNumbers: ['15551234567'], policy }).allowed, true);
-  assert.equal(evaluateChatAccess({ senderNumber: '15557654321', chatId: group, ownerNumbers: ['15551234567'], policy: { ...DEFAULT_CHAT_ACCESS, blockedGroupJids: ['120363025246125486@G.US'] } }).reason, 'group_muted');
+  assert.equal(evaluateChatAccess({ senderNumber: '15557654321', chatId: group, ownerNumbers: ['15551234567'], policy: { ...OPEN_TEST_ACCESS, blockedGroupJids: ['120363025246125486@G.US'] } }).reason, 'group_muted');
 });
 
 test('ChatSelector checks DMs and tagged group messages directly while reading ambient groups randomly', async () => {
@@ -76,7 +87,7 @@ test('ChatSelector checks DMs and tagged group messages directly while reading a
     minAmbientIntervalMs: 30_000
   });
   const ownerNumbers = ['15551234567'];
-  const policy = { ...DEFAULT_CHAT_ACCESS, groupReadMode: 'random' };
+  const policy = { ...OPEN_TEST_ACCESS, groupReadMode: 'random' };
   const group = '120363025246125486@g.us';
 
   // 1. DM casual acknowledgment: directly checked with model, returns not worth replying
@@ -204,7 +215,7 @@ test('muted chats skip screening, but clear owner chat-policy instructions still
   const ordinaryMessage = await selector.select({
     message: { chatId: group, senderJid: '15557654321@s.whatsapp.net', text: '@EMMA are you there?', meta: { mentionedSelf: true } },
     transcriptContent: '@EMMA are you there?', senderNumber: '15557654321', senderName: 'Sam',
-    ownerNumbers, policy: DEFAULT_CHAT_ACCESS, agent, store
+    ownerNumbers, policy: OPEN_TEST_ACCESS, agent, store
   });
   assert.equal(ordinaryMessage.engage, false);
   assert.equal(ordinaryMessage.reason, 'muted_chat');
@@ -223,7 +234,7 @@ test('muted chats skip screening, but clear owner chat-policy instructions still
   const ownerMessage = await selector.select({
     message: { chatId: group, senderJid: `${ownerNumbers[0]}@s.whatsapp.net`, text: instruction },
     transcriptContent: instruction, senderNumber: ownerNumbers[0], senderName: 'Owner',
-    ownerNumbers, policy: DEFAULT_CHAT_ACCESS, agent, store
+    ownerNumbers, policy: OPEN_TEST_ACCESS, agent, store
   });
   assert.equal(screenCalls, 1);
   assert.equal(ownerMessage.engage, true);
@@ -261,7 +272,7 @@ test('custom chat policies filter non-matching messages and events before reachi
     senderName: 'Sam',
     ownerNumbers: [owner],
     policy: {
-      ...DEFAULT_CHAT_ACCESS,
+      ...OPEN_TEST_ACCESS,
       customPolicies: { global: 'Keep replies concise.', chats: { [group]: 'Use a warmer tone here.' } }
     },
     agent
@@ -271,7 +282,7 @@ test('custom chat policies filter non-matching messages and events before reachi
 
   // 2. Natural-language custom policy filters untagged, links, voice notes, stickers, and non-questions BEFORE the model
   const nlPolicy = {
-    ...DEFAULT_CHAT_ACCESS,
+    ...OPEN_TEST_ACCESS,
     customPolicies: {
       global: 'Ignore links. Ignore voice notes and stickers.',
       chats: {
@@ -316,7 +327,7 @@ test('custom chat policies filter non-matching messages and events before reachi
 
   // 3. Per-chat custom policy overrides global mute + supports key:value & JSON directives
   const overridePolicy = {
-    ...DEFAULT_CHAT_ACCESS,
+    ...OPEN_TEST_ACCESS,
     customPolicies: {
       global: 'Mute this chat. require_prefix: !',
       chats: {
@@ -373,7 +384,7 @@ test('custom chat policies filter non-matching messages and events before reachi
       participants: [{ phoneNumber: '15559998888', name: 'Zara', isSelf: false }]
     },
     ownerNumbers: [owner],
-    policy: { ...DEFAULT_CHAT_ACCESS, customPolicies: { global: '', chats: { [group]: 'No welcome messages' } } },
+    policy: { ...OPEN_TEST_ACCESS, customPolicies: { global: '', chats: { [group]: 'No welcome messages' } } },
     agent
   });
   assert.equal(ignoredEvent.engage, false);
@@ -387,7 +398,7 @@ test('custom chat policies filter non-matching messages and events before reachi
     senderNumber: '15557654321',
     chatId: dm,
     ownerNumbers: [owner],
-    policy: { ...DEFAULT_CHAT_ACCESS, customPolicies: { global: 'Do not reply to +1 555-765-4321', chats: {} } }
+    policy: { ...OPEN_TEST_ACCESS, customPolicies: { global: 'Do not reply to +1 555-765-4321', chats: {} } }
   });
   assert.equal(formattedCheck.filtered, true);
   assert.equal(formattedCheck.reason, 'custom_policy_sender_blocked');
@@ -399,9 +410,76 @@ test('custom chat policies filter non-matching messages and events before reachi
     senderNumber: owner,
     senderName: 'Owner',
     ownerNumbers: [owner],
-    policy: { ...DEFAULT_CHAT_ACCESS, customPolicies: { global: 'Mute this chat.', chats: {} } },
+    policy: { ...OPEN_TEST_ACCESS, customPolicies: { global: 'Mute this chat.', chats: {} } },
     agent
   });
   assert.equal(ownerOverride.engage, true);
   assert.equal(screened.length, 4);
+});
+
+test('owner priority/tag-only commands pass muted_chat/tagged_only filters and owner-tag-only custom rules parse cleanly', async () => {
+  const group = '120363025246125486@g.us';
+  const owner = '15551234567';
+  const member = '15557654321';
+  const parsed = parseCustomChatPolicies({ globalPolicy: 'Set chats priority to owner tag only' });
+  assert.equal(parsed.readMode, 'tagged_only');
+  assert.equal(parsed.taggerMode, 'owners_only');
+  assert.equal(parsed.ownersOnly, false);
+
+  for (const phrase of ['set chats priority to owner tag only', 'set chat priority to normal', 'switch group to owner tags only']) {
+    assert.equal(isOwnerChatPolicyInstruction(phrase), true, `expected policy instruction for: ${phrase}`);
+    assert.equal(isAccessPolicyRequest(phrase), true, `expected access policy request for: ${phrase}`);
+    assert.equal(isDirectGroupTag({ text: phrase, isOwner: true }), true, `expected owner policy tag bypass for: ${phrase}`);
+  }
+  assert.equal(isDirectGroupTag({ message: { meta: { mentionedOther: true } }, text: 'Hey @EMMA look at this' }), true);
+  assert.equal(isDirectGroupTag({ message: {}, text: 'email foo@emma.com' }), false);
+
+  let screenCalls = 0;
+  const store = { getChatPriority: () => ({ chatId: group, priority: 'muted', unreadCount: 1 }) };
+  const agent = {
+    async screenInboundMessage() {
+      screenCalls += 1;
+      return { shouldReply: true, decision: 'engage', reply: 'ok' };
+    }
+  };
+  const selector = new ChatSelector({ store });
+
+  const ownerPriorityCmd = await selector.select({
+    message: { messageId: 'owner-prio-1', chatId: group, senderJid: `${owner}@s.whatsapp.net`, text: 'set chat priority to normal' },
+    transcriptContent: 'set chat priority to normal',
+    senderNumber: owner,
+    senderName: 'Owner',
+    ownerNumbers: [owner],
+    policy: { ...DEFAULT_CHAT_ACCESS, groupReadMode: 'tagged_only' },
+    agent,
+    store
+  });
+  assert.equal(ownerPriorityCmd.engage, true);
+  assert.equal(ownerPriorityCmd.screening.isTask, true);
+
+  const openGroupOwnerTagPolicy = { ...OPEN_TEST_ACCESS, customPolicies: { global: 'owner tag only', chats: {} } };
+  const normalSelector = new ChatSelector({});
+  const memberTagged = await normalSelector.select({
+    message: { messageId: 'mem-tag-1', chatId: group, senderJid: `${member}@s.whatsapp.net`, text: '@EMMA hello', meta: { mentionedSelf: true } },
+    transcriptContent: '@EMMA hello',
+    senderNumber: member,
+    senderName: 'Sam',
+    ownerNumbers: [owner],
+    policy: openGroupOwnerTagPolicy,
+    agent
+  });
+  assert.equal(memberTagged.engage, false);
+  assert.equal(memberTagged.reason, 'custom_policy_tagged_only');
+
+  const ownerTagged = await normalSelector.select({
+    message: { messageId: 'own-tag-1', chatId: group, senderJid: `${owner}@s.whatsapp.net`, text: '@EMMA hello', meta: { mentionedSelf: true } },
+    transcriptContent: '@EMMA hello',
+    senderNumber: owner,
+    senderName: 'Owner',
+    ownerNumbers: [owner],
+    policy: openGroupOwnerTagPolicy,
+    agent
+  });
+  assert.equal(ownerTagged.engage, true);
+  assert.equal(screenCalls, 2);
 });

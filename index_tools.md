@@ -13,9 +13,9 @@ This file is the authoritative inventory of EMMA's supported tools and WhatsApp/
 
 | Actor Role | Policy (`nonOwnerTools`) | Available Tools |
 |---|---|---|
-| `owner` / `local-owner` | any | All 19 built-in tools (`STANDARD_AGENT_TOOLS` + owner-only management tools, plus any staged capability tools) |
-| `participant` / non-owner | `full` | 14 tools (`STANDARD_AGENT_TOOLS`, excluding owner-only management tools) |
-| `participant` / non-owner | `chat` (default) | 10 tools: workspace navigation & execution (`list_files`, `read_file`, `write_file`, `run_command`, `run_python`), 4 memory tools (`save_memory`, `search_memory`, `delete_memory`, `search_episodes`), and `manage_tasks` |
+| `owner` / `local-owner` | any | All built-in tools (`STANDARD_AGENT_TOOLS` + owner-only management tools, plus any staged capability tools) |
+| `participant` / non-owner | `owners_only` (default) | 0 tools (chatting and tools default to owner-only unless an owner explicitly permits DMs/groups and `nonOwnerTools: "chat"`) |
+| `participant` / non-owner | `chat` | Safe chat-only tools (`save_memory`, `search_memory`, `delete_memory`, `search_episodes`, `load_skill` in agent tasks; memory tools only in standalone mode; never file, shell, Python, or WhatsApp tools) |
 
 Voice delivery is native to EMMA's final reply (`delivery: "voice"`), never a tool call: pure voice-note requests disable tools and respond directly just like spontaneous speech, while source-reading voice requests keep role-authorized tools solely for inspecting source material or completing non-voice actions (never for synthesizing or sending EMMA's own voice note).
 
@@ -34,7 +34,7 @@ Voice delivery is native to EMMA's final reply (`delivery: "voice"`), never a to
   - Arguments: `{ command: string (required), timeoutMs?: integer (>=1) }`
 - **`run_python`** — Execute Python 3 code in the same process-visible environment, working directory, timeout, and output bounds as `run_command`.
   - Arguments: `{ code: string (required; max 100,000 characters), timeoutMs?: integer (>=1) }`
-  - Python runs with EMMA's process permissions and is available only to owners and non-owners explicitly granted `full` tools.
+  - Python runs with EMMA's process permissions and is strictly owner-only.
 
 ### 2. Durable Memory & Episodic History
 - **`save_memory`** — Persist a durable, non-secret fact, preference, rule, person, project, or lesson across restarts.
@@ -61,7 +61,7 @@ Voice delivery is native to EMMA's final reply (`delivery: "voice"`), never a to
 
 ### 4. Access Control *(Owner-Only)*
 - **`manage_chat_access`** — Inspect or update DM/group access policies, group reading mode, contact allow/block rules, and group allow/mute rules.
-  - Arguments: `{ action: "get"|"set_policy"|"set_chat_policy"|"clear_chat_policy"|"set_custom_policy"|"clear_custom_policy"|"allow_contact"|"block_contact"|"unblock_contact"|"allow_group"|"mute_group"|"unmute_group" (required), dmPolicy?: "all"|"allowlist"|"owners_only", groupPolicy?: "all"|"allowlist"|"disabled", groupReadMode?: "adaptive"|"random"|"tagged_only"|"continuous", groupTaggerMode?: "anyone"|"owners_only"|"allowlist", groupTaggerNumbers?: string[], nonOwnerTools?: "chat"|"full", scope?: "global"|"chat", text?: string, chatJid?: phone JID|group JID, phoneNumber?: string, groupJid?: string }`
+  - Arguments: `{ action: "get"|"set_policy"|"set_chat_policy"|"clear_chat_policy"|"set_custom_policy"|"clear_custom_policy"|"allow_contact"|"block_contact"|"unblock_contact"|"allow_group"|"mute_group"|"unmute_group" (required), dmPolicy?: "all"|"allowlist"|"owners_only", groupPolicy?: "all"|"allowlist"|"disabled", groupReadMode?: "adaptive"|"random"|"tagged_only"|"continuous", groupTaggerMode?: "anyone"|"owners_only"|"allowlist", groupTaggerNumbers?: string[], nonOwnerTools?: "owners_only"|"chat", scope?: "global"|"chat", text?: string, chatJid?: phone JID|group JID, phoneNumber?: string, groupJid?: string }`
   - `set_chat_policy` / `clear_chat_policy` manage per-group reading and tagger overrides. `set_custom_policy` / `clear_custom_policy` save or remove owner-written rules globally or for one chat: filtering rules (`tagged_only`, `owners_only`, `mute`, `questions_only`, required prefixes/keywords/links/length/regex, blocked keywords/media/links/numbers/events) are enforced deterministically in code before messages ever reach the model, while style/tone instructions pass through to guide replies. These policy-management actions are owner-only.
 - **`manage_memory_links`** — Link/unlink/list another person's memories in the current chat; only the owner can create or remove links.
   - Arguments: `{ action: "list"|"link"|"unlink" (required), personActorId?: "whatsapp:<phone>", label?: exact person label }`

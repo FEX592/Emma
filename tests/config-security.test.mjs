@@ -56,6 +56,10 @@ test('secret write and removal are allowlisted, masked by status, and private on
 test('chat access validator normalizes numbers, accepts modern @g.us group IDs, and rejects invalid policies', async () => {
   const { validateChatAccess, DEFAULT_CHAT_ACCESS } = await import('../apps/server/lib/settings.mjs');
   assert.deepEqual(validateChatAccess({}), DEFAULT_CHAT_ACCESS);
+  assert.equal(DEFAULT_CHAT_ACCESS.dmPolicy, 'owners_only');
+  assert.equal(DEFAULT_CHAT_ACCESS.groupPolicy, 'disabled');
+  assert.equal(DEFAULT_CHAT_ACCESS.groupTagging.mode, 'owners_only');
+  assert.equal(DEFAULT_CHAT_ACCESS.nonOwnerTools, 'owners_only');
   const valid = validateChatAccess({
     dmPolicy: 'allowlist',
     groupPolicy: 'allowlist',
@@ -64,7 +68,8 @@ test('chat access validator normalizes numbers, accepts modern @g.us group IDs, 
     directNumbers: ['+15551234567', '15551234567'],
     groupJids: ['120363025246125486@g.us', '123-456@g.us']
   });
-  assert.equal(valid.nonOwnerTools, 'chat');
+  assert.equal(valid.nonOwnerTools, 'owners_only');
+  assert.equal(validateChatAccess({ nonOwnerTools: 'chat' }).nonOwnerTools, 'chat');
   assert.deepEqual(valid.directNumbers, ['15551234567']);
   assert.deepEqual(valid.groupTagging, { mode: 'allowlist', numbers: ['15551234567'] });
   assert.deepEqual(valid.groupJids, ['120363025246125486@g.us', '123-456@g.us']);

@@ -272,8 +272,9 @@ test('1000+ chat and custom chat policy possibilities filter deterministically b
           isMediaOnly: cm.isMediaOnly
         });
 
+        const OPEN_MATRIX_BASE = { ...DEFAULT_CHAT_ACCESS, dmPolicy: 'all', groupPolicy: 'all', groupTagging: { mode: 'anyone', numbers: [] }, nonOwnerTools: 'chat' };
         const policy = {
-          ...DEFAULT_CHAT_ACCESS,
+          ...OPEN_MATRIX_BASE,
           customPolicies: {
             global: suite.global,
             chats: suite.chat ? { [cctx.chatId]: suite.chat } : {}
@@ -357,6 +358,10 @@ test('1000+ chat and custom chat policy possibilities filter deterministically b
         ownerNumbers: [OWNER],
         policy: {
           ...DEFAULT_CHAT_ACCESS,
+          dmPolicy: 'all',
+          groupPolicy: 'all',
+          groupTagging: { mode: 'anyone', numbers: [] },
+          nonOwnerTools: 'chat',
           groupReadMode: ep.readMode,
           customPolicies: { global: ep.global, chats: ep.chat ? { [ev.chatId]: ep.chat } : {} }
         },
@@ -393,7 +398,7 @@ test('1000+ chat and custom chat policy possibilities filter deterministically b
         senderNumber: STRANGER,
         senderName: 'Sam',
         ownerNumbers: [OWNER],
-        policy: { ...DEFAULT_CHAT_ACCESS, customPolicies: { global: sample.custom, chats: {} } },
+        policy: { ...DEFAULT_CHAT_ACCESS, dmPolicy: 'all', groupPolicy: 'all', groupTagging: { mode: 'anyone', numbers: [] }, nonOwnerTools: 'chat', customPolicies: { global: sample.custom, chats: {} } },
         agent: spyAgent,
         hasModel: false,
         onMissingModel: () => { missingModelCallbacks += 1; }
@@ -437,7 +442,7 @@ test('1000+ chat and custom chat policy possibilities filter deterministically b
         senderNumber: STRANGER,
         chatId: GROUP_ALLOWED,
         ownerNumbers: [OWNER],
-        policy: { ...DEFAULT_CHAT_ACCESS, customPolicies: { global: bad || '', chats: {} } }
+        policy: { ...DEFAULT_CHAT_ACCESS, dmPolicy: 'all', groupPolicy: 'all', groupTagging: { mode: 'anyone', numbers: [] }, nonOwnerTools: 'chat', customPolicies: { global: bad || '', chats: {} } }
       });
       assert.equal(d.filtered, false, `malformed/empty rule must not throw or falsely block`);
     }
@@ -454,6 +459,10 @@ test('1000+ chat and custom chat policy possibilities filter deterministically b
       senderNumber: STRANGER,
       chatSettings: {
         ...DEFAULT_CHAT_ACCESS,
+        dmPolicy: 'all',
+        groupPolicy: 'all',
+        groupTagging: { mode: 'anyone', numbers: [] },
+        nonOwnerTools: 'chat',
         customPolicies: { global: 'Ignore links.', chat: 'Questions only.' }
       }
     });

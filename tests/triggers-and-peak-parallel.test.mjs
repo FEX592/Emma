@@ -920,7 +920,7 @@ test('Standalone triggers and quick actions strictly enforce chatting policies, 
     customPolicies: { global: '', chats: {} }
   });
 
-  //    a) With nonOwnerTools='chat', participant cannot run whatsapp_operation inside /say-hi
+  //    a) With nonOwnerTools='chat', participant cannot run /say-hi (quick_action is owner-only and whatsapp_operation is denied)
   const countBeforeNonOwnerChat = gateway.sent.length;
   await gateway.receive({
     messageId: 'pol-role-1',
@@ -929,11 +929,11 @@ test('Standalone triggers and quick actions strictly enforce chatting policies, 
     text: '/say-hi'
   });
   assert.equal(
-    gateway.sent.slice(countBeforeNonOwnerChat).some(m => /Could not run \/say-hi:.*not allowed for sender role \(participant\)/i.test(m.text)),
+    gateway.sent.slice(countBeforeNonOwnerChat).some(m => /Could not run \/say-hi:.*(quick actions are not enabled|not allowed)/i.test(m.text)),
     true
   );
 
-  //    b) Even if legacy nonOwnerTools='full' is stored in SQLite, participant still cannot run whatsapp_operation
+  //    b) Even if legacy nonOwnerTools='full' is stored in SQLite, participant gets zero tools and cannot send cross-chat messages
   app.store.setSetting('whatsapp.chatAccess', {
     ...app.store.getSetting('whatsapp.chatAccess'),
     nonOwnerTools: 'full'
@@ -947,7 +947,7 @@ test('Standalone triggers and quick actions strictly enforce chatting policies, 
   });
   assert.equal(gateway.sent.some(m => m.chatId === `${thirdUser}@s.whatsapp.net`), false);
   assert.equal(
-    gateway.sent.slice(countBeforeLegacyFull).some(m => m.chatId === `${participant}@s.whatsapp.net` && /not allowed for sender role \(participant\)/i.test(m.text)),
+    gateway.sent.slice(countBeforeLegacyFull).some(m => m.chatId === `${participant}@s.whatsapp.net` && /Could not run \/say-hi:.*(quick actions are not enabled|not allowed)/i.test(m.text)),
     true
   );
 

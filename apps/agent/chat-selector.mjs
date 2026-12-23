@@ -15,20 +15,29 @@ export function isGroupJid(jid) {
 
 export function isAccessPolicyRequest(text) {
   const value = String(text || '');
-  return /\b(?:private|allow|enable|add|remove|block|disable|grant|revoke|restrict|authorize|authorized|permission|permitted|access|manage|let|talk|text|chat|reply|respond|join|mute|unmute|tag|tagged|tagging|trigger|triggers|turn\s+on|switch\s+to|set\s+up)\b/i.test(value)
+  const hasActionAndDomain = /\b(?:private|allow|enable|add|remove|block|disable|grant|revoke|restrict|authorize|authorized|permission|permitted|access|manage|let|talk|text|chat|reply|respond|join|mute|unmute|tag|tags|tagged|tagging|trigger|triggers|turn\s+on|switch\s+to|set\s+up)\b/i.test(value)
     && /\b(?:group|groups|gc|number|contact|people|person|dm|dms|privacy|private|tools|everyone)\b/i.test(value);
+  const changesPriorityOrPolicy = /\b(?:set|change|switch|update|reset|clear)\b[\s\S]{0,60}\b(?:(?:chat|chats|group|groups|dm|dms|reading)?\s*priorit(?:y|ies)|read\s*mode|polic(?:y|ies)|access|tagging|taggers?|non[- ]?owner\s+tools)\b/i.test(value);
+  const mentionsTagOnlyRule = /\b(?:owners?[\s_-]*(?:tags?|mentions?)[\s_-]*only|only[\s_-]*owners?[\s_-]*(?:can\s+|may\s+)?(?:tag|mention)|tagged[\s_-]*only|owners?[\s_-]*only)\b/i.test(value)
+    && /\b(?:chat|chats|group|groups|gc|dm|dms|priorit(?:y|ies)|polic(?:y|ies)|mode|tag|tags|tagged|mention|mentions|reply|respond|set|switch|change)\b/i.test(value);
+  return hasActionAndDomain || changesPriorityOrPolicy || mentionsTagOnlyRule;
 }
 
 export function isOwnerChatPolicyInstruction(text) {
   const value = String(text || '').trim();
   if (!value || value.length > 2000) return false;
-  const interaction = String.raw`(?:chat|talk|message|reply|respond|contact|dm|join|tag|tagged|trigger|triggers)`;
+  const interaction = String.raw`(?:chat|talk|message|reply|respond|contact|dm|join|tag|tags|tagged|mention|mentions|mentioned|trigger|triggers)`;
   const target = String.raw`(?:group|groups|group\s+chat|groupchat|gc|chat|chats|dm|dms|contact|contacts|person|people|number|everyone|anyone|here|there|this|that|@[\w.-]+|\+?\d{8,15})`;
   const givesDirection = new RegExp(String.raw`\b(?:from\s+now\s+on|going\s+forward|please|i\s+want\s+you\s+to|you\s+can|you\s+may|you\s+should|you\s+must|only|exclusively|never|don't|do\s+not|stop|avoid)\b[\s\S]{0,120}\b${interaction}\b`, 'i');
   const changesAccess = new RegExp(String.raw`\b(?:allow|permit|whitelist|block|ban|unblock|mute|unmute|restrict|limit|enable|disable|grant|revoke|authorize|permission|permitted)\b[\s\S]{0,100}\b${target}\b`, 'i');
   const changesNamedContact = /\b(?:allow|permit|whitelist|block|ban|unblock|mute|unmute|restrict|limit|grant|revoke|authorize)\s+(?:(?:this|that|the)\s+)?[A-Z][\w'-]{1,}/i;
   const directsInteraction = new RegExp(String.raw`\b${interaction}\b[\s\S]{0,80}\b(?:only|exclusively|never|don't|do\s+not|stop|avoid|to|with|in)\b`, 'i');
-  return givesDirection.test(value) || changesAccess.test(value) || changesNamedContact.test(value) || directsInteraction.test(value);
+  const setsPolicyOrPriority = /\b(?:set|change|switch|update|reset|clear|make|keep)\b[\s\S]{0,80}\b(?:(?:chat|chats|group|groups|dm|dms|reading)?\s*priorit(?:y|ies)|read\s*mode|polic(?:y|ies)|access|tagging|taggers?|non[- ]?owner\s+tools|owners?[\s_-]*only|tagged[\s_-]*only|owner\s+(?:tags?|mentions?)\s+only)\b/i;
+  return givesDirection.test(value)
+    || changesAccess.test(value)
+    || changesNamedContact.test(value)
+    || directsInteraction.test(value)
+    || setsPolicyOrPriority.test(value);
 }
 
 export function evaluateChatAccess({ senderNumber, chatId, text = '', ownerNumbers, policy }) {
@@ -69,8 +78,9 @@ export function isDirectGroupTag({ message, text = '', isOwner = false } = {}) {
     message?.meta?.mentionedSelf
     || message?.meta?.repliedToSelf
     || /^\s*@?emma\b/i.test(value)
-    || (/\bemma\b/i.test(value) && !message?.meta?.mentionedOther)
-    || (isOwner && isAccessPolicyRequest(value))
+    || /(?:^|[\s(,;:"'\[])@emma\b/i.test(value)
+    || (/(?<![@\w.])\bemma\b(?!\.[a-z]{2,})/i.test(value) && !message?.meta?.mentionedOther)
+    || (isOwner && (isAccessPolicyRequest(value) || isOwnerChatPolicyInstruction(value)))
   );
 }
 
@@ -335,9 +345,9 @@ function parseSingleCustomPolicyText(text = '') {
       state.ownersOnly = false; matched = true;
     }
 
-    if (/\b(?:tagged[\s_-]*only|(?:only\s+(?:reply|respond|answer)|(?:reply|respond|answer)\s+only)\s+(?:when|if)\s+(?:(?:the|an)\s+owners?\s+|i\s+|you\s+are\s+|you're\s+|emma\s+is\s+|someone\s+)?(?:tag|tags|tagged|mention|mentions|mentioned)|only\s+(?:when|if)\s+(?:tagged|mentioned)|(?:do\s+not|don't|never)\s+(?:reply|respond)\s+unless\s+(?:(?:you|emma|i|someone|(?:the|an)\s+owners?)\s+(?:am|are|is)?\s*)?(?:tag|tags|tagged|mention|mentions|mentioned)|must\s+(?:tag|mention)\s+(?:me|emma|you)|ignore\s+untagged(?:\s+messages)?|only\s+owners?\s+(?:can\s+|may\s+)?(?:tag|mention)\b)/i.test(clause)) {
+    if (/\b(?:tagged[\s_-]*only|(?:only\s+(?:reply|respond|answer)|(?:reply|respond|answer)\s+only)\s+(?:when|if)\s+(?:(?:the|an)\s+owners?\s+|i\s+|you\s+are\s+|you're\s+|emma\s+is\s+|someone\s+)?(?:tag|tags|tagged|mention|mentions|mentioned)|only\s+(?:when|if)\s+(?:tagged|mentioned)|(?:do\s+not|don't|never)\s+(?:reply|respond)\s+unless\s+(?:(?:you|emma|i|someone|(?:the|an)\s+owners?)\s+(?:am|are|is)?\s*)?(?:tag|tags|tagged|mention|mentions|mentioned)|must\s+(?:tag|mention)\s+(?:me|emma|you)|ignore\s+untagged(?:\s+messages)?|only\s+(?:the\s+)?owners?\s+(?:can\s+|may\s+)?(?:tags?|mentions?)|(?:the\s+|an\s+)?owners?\s+(?:tags?|mentions?)\s+only|(?:tags?|mentions?)\s+(?:by|from)\s+(?:the\s+)?owners?\s+only)\b/i.test(clause)) {
       state.readMode = 'tagged_only';
-      if (/\b(?:(?:only\s+(?:(?:reply|respond|answer)\s+)?|(?:reply|respond|answer)\s+only\s+)(?:when|if)\s+(?:(?:the|an)\s+)?owners?\s+(?:tags?|mentions?)|only\s+owners?\s+(?:can\s+|may\s+)?(?:tag|mention)|owner\s+(?:tags?|mentions?)\s+only|unless\s+(?:the|an)?\s*owners?\s+(?:tags?|mentions?))\b/i.test(clause)) {
+      if (/\b(?:(?:only\s+(?:(?:reply|respond|answer)\s+)?|(?:reply|respond|answer)\s+only\s+)(?:when|if)\s+(?:(?:the|an)\s+)?owners?\s+(?:tags?|mentions?)|only\s+(?:the\s+)?owners?\s+(?:can\s+|may\s+)?(?:tags?|mentions?)|(?:the\s+|an\s+)?owners?\s+(?:tags?|mentions?)\s+only|(?:tags?|mentions?)\s+(?:by|from)\s+(?:the\s+)?owners?\s+only|unless\s+(?:the|an)?\s*owners?\s+(?:tags?|mentions?))\b/i.test(clause)) {
         state.taggerMode = 'owners_only';
       }
       matched = true;

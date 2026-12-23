@@ -93,15 +93,15 @@ export function recoverStoredSettings(input) {
 }
 
 export const DEFAULT_CHAT_ACCESS = Object.freeze({
-  dmPolicy: 'all',
-  groupPolicy: 'all',
+  dmPolicy: 'owners_only',
+  groupPolicy: 'disabled',
   groupReadMode: 'adaptive',
-  groupTagging: { mode: 'anyone', numbers: [] },
+  groupTagging: { mode: 'owners_only', numbers: [] },
   directNumbers: [],
   blockedNumbers: [],
   groupJids: [],
   blockedGroupJids: [],
-  nonOwnerTools: 'chat',
+  nonOwnerTools: 'owners_only',
   chatOverrides: {},
   customPolicies: { global: '', chats: {} }
 });
@@ -110,7 +110,7 @@ const DM_POLICIES = new Set(['all', 'allowlist', 'owners_only']);
 const GROUP_POLICIES = new Set(['all', 'allowlist', 'disabled']);
 const GROUP_READ_MODES = new Set(['adaptive', 'random', 'tagged_only', 'continuous']);
 const GROUP_TAGGER_MODES = new Set(['anyone', 'owners_only', 'allowlist']);
-const NON_OWNER_TOOLS = new Set(['chat']);
+const NON_OWNER_TOOLS = new Set(['owners_only', 'chat']);
 
 function normalizePhoneList(input, fieldName) {
   if (input === undefined) return [];
@@ -179,7 +179,7 @@ function validateChatOverrides(input) {
 
 function validateGroupTagging(input, label = 'groupTagging') {
   if (!input || typeof input !== 'object' || Array.isArray(input)) throw new TypeError(`${label} must be an object.`);
-  const mode = input.mode ?? 'anyone';
+  const mode = input.mode ?? DEFAULT_CHAT_ACCESS.groupTagging.mode;
   if (!GROUP_TAGGER_MODES.has(mode)) throw new TypeError(`${label}.mode must be anyone, owners_only, or allowlist.`);
   return { mode, numbers: normalizePhoneList(input.numbers, `${label}.numbers`) };
 }
@@ -224,11 +224,13 @@ export function validateChatAccess(input = {}) {
   const groupReadMode = input.groupReadMode ?? DEFAULT_CHAT_ACCESS.groupReadMode;
   const groupTagging = validateGroupTagging(input.groupTagging ?? DEFAULT_CHAT_ACCESS.groupTagging);
   const rawNonOwnerTools = input.nonOwnerTools ?? DEFAULT_CHAT_ACCESS.nonOwnerTools;
-  const nonOwnerTools = rawNonOwnerTools === 'full' ? 'chat' : rawNonOwnerTools;
+  const nonOwnerTools = rawNonOwnerTools === 'full' || rawNonOwnerTools === 'none'
+    ? 'owners_only'
+    : rawNonOwnerTools;
   if (!DM_POLICIES.has(dmPolicy)) throw new TypeError('dmPolicy must be all, allowlist, or owners_only.');
   if (!GROUP_POLICIES.has(groupPolicy)) throw new TypeError('groupPolicy must be all, allowlist, or disabled.');
   if (!GROUP_READ_MODES.has(groupReadMode)) throw new TypeError('groupReadMode must be adaptive, random, tagged_only, or continuous.');
-  if (!NON_OWNER_TOOLS.has(nonOwnerTools)) throw new TypeError('nonOwnerTools must be chat.');
+  if (!NON_OWNER_TOOLS.has(nonOwnerTools)) throw new TypeError('nonOwnerTools must be owners_only or chat.');
   return {
     dmPolicy,
     groupPolicy,

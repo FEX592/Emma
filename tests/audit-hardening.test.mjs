@@ -129,10 +129,12 @@ test('isAllowedHost blocks DNS rebinding hosts when remote access is off', () =>
   assert.equal(isAllowedHost('any.example:3000', { bindHost: '0.0.0.0', allowRemote: true }), true);
 });
 
-test('non-owners never get file, shell, or Python tools even with legacy nonOwnerTools=full', () => {
-  assert.equal(validateChatAccess({ nonOwnerTools: 'full' }).nonOwnerTools, 'chat');
+test('non-owners get zero tools by default and never get file, shell, or Python tools even with legacy nonOwnerTools=full', () => {
+  assert.equal(validateChatAccess({ nonOwnerTools: 'full' }).nonOwnerTools, 'owners_only');
   for (const role of ['unknown-user', 'participant', 'guest']) {
-    const names = toolsFor(role, { nonOwnerTools: 'full' }).map(t => t.name);
+    assert.deepEqual(toolsFor(role), []);
+    assert.deepEqual(toolsFor(role, { nonOwnerTools: 'full' }), []);
+    const names = toolsFor(role, { nonOwnerTools: 'chat' }).map(t => t.name);
     assert.deepEqual(names, ['save_memory', 'search_memory', 'delete_memory', 'search_episodes', 'load_skill']);
     assert.equal(names.includes('run_command'), false);
     assert.equal(names.includes('run_python'), false);
@@ -146,9 +148,22 @@ test('non-owners never get file, shell, or Python tools even with legacy nonOwne
 });
 
 test('load_skill serves safe docs on demand and blocks path traversal', async () => {
+  await assert.rejects(
+    executeTool('load_skill', { name: 'skills/index.md' }, {
+      workspace: resolve('.'),
+      actorRole: 'participant',
+      taskId: 'audit-skill-denied'
+    }),
+    /not allowed/i
+  );
+
+  const chatToolsStore = {
+    getSetting: (key) => (key === 'whatsapp.chatAccess' ? { nonOwnerTools: 'chat' } : null)
+  };
   const res = await executeTool('load_skill', { name: 'skills/index.md' }, {
     workspace: resolve('.'),
     actorRole: 'participant',
+    store: chatToolsStore,
     taskId: 'audit-skill-1'
   });
   assert.equal(typeof res.content, 'string');
@@ -158,6 +173,7 @@ test('load_skill serves safe docs on demand and blocks path traversal', async ()
     executeTool('load_skill', { name: 'skills/../../package.json' }, {
       workspace: resolve('.'),
       actorRole: 'participant',
+      store: chatToolsStore,
       taskId: 'audit-skill-2'
     })
   );
@@ -165,6 +181,7 @@ test('load_skill serves safe docs on demand and blocks path traversal', async ()
     executeTool('load_skill', { name: '../../etc/passwd' }, {
       workspace: resolve('.'),
       actorRole: 'participant',
+      store: chatToolsStore,
       taskId: 'audit-skill-3'
     })
   );

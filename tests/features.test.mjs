@@ -220,6 +220,8 @@ test('ChatSelector defaults to adaptive screening and model triage cannot rewrit
     ownerNumbers: ['15551234567'],
     policy: {
       ...DEFAULT_CHAT_ACCESS,
+      dmPolicy: 'all',
+      groupPolicy: 'all',
       groupReadMode: 'tagged_only',
       chatOverrides: { [group]: { groupReadMode: 'continuous' } },
       customPolicies: { global: 'Keep it concise.', chats: { [group]: 'Use a warmer tone here.', '120363025246125487@g.us': 'Do not leak this other chat rule.' } }
@@ -241,6 +243,8 @@ test('ChatSelector defaults to adaptive screening and model triage cannot rewrit
   const tagSelector = new ChatSelector({ store });
   const tagPolicy = {
     ...DEFAULT_CHAT_ACCESS,
+    dmPolicy: 'all',
+    groupPolicy: 'all',
     groupReadMode: 'tagged_only',
     groupTagging: { mode: 'allowlist', numbers: ['15557654321'] }
   };
@@ -931,7 +935,7 @@ test('screenInboundMessage recovers from eager tool_call, re-checks tagged_group
     senderNumber: '15557654321',
     senderName: 'FEX',
     ownerNumbers: ['15551234567'],
-    policy: DEFAULT_CHAT_ACCESS,
+    policy: { ...DEFAULT_CHAT_ACCESS, groupPolicy: 'all' },
     agent: quietReactAgent,
     store
   });

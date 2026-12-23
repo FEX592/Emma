@@ -87,8 +87,11 @@ test('scheduled delivery rechecks current saved allowlists, blocked chats and mu
   const scheduler = new ScheduledTaskService({ store, agent: {} });
   const dm = '15550002222@s.whatsapp.net';
   const group = '120363025246125486@g.us';
+  assert.equal(scheduler.destinationAllowed(dm).reason, 'owners_only');
+  assert.equal(scheduler.destinationAllowed(group).reason, 'groups_disabled');
+  store.setSetting('whatsapp.chatAccess', { dmPolicy: 'all', groupPolicy: 'disabled', groupReadMode: 'adaptive', nonOwnerTools: 'owners_only', directNumbers: [], blockedNumbers: [], groupJids: [], blockedGroupJids: [] });
   assert.equal(scheduler.destinationAllowed(dm).allowed, true);
-  store.setSetting('whatsapp.chatAccess', { dmPolicy: 'owners_only', groupPolicy: 'disabled', groupReadMode: 'adaptive', nonOwnerTools: 'chat', directNumbers: [], blockedNumbers: [], groupJids: [], blockedGroupJids: [] });
+  store.setSetting('whatsapp.chatAccess', { dmPolicy: 'owners_only', groupPolicy: 'disabled', groupReadMode: 'adaptive', nonOwnerTools: 'owners_only', directNumbers: [], blockedNumbers: [], groupJids: [], blockedGroupJids: [] });
   assert.equal(scheduler.destinationAllowed(dm).reason, 'owners_only');
   assert.equal(scheduler.destinationAllowed(group).reason, 'groups_disabled');
   store.setSetting('whatsapp.chatAccess', { dmPolicy: 'all', groupPolicy: 'allowlist', groupReadMode: 'adaptive', nonOwnerTools: 'chat', directNumbers: [], blockedNumbers: [], groupJids: [group], blockedGroupJids: [] });

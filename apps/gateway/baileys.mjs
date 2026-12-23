@@ -1120,6 +1120,15 @@ export class BaileysAdapter {
     }
 
     try {
+      const pn = await this.sock?.signalRepository?.lidMapping?.getPNForLID?.(jid);
+      const mappedPhone = canonicalPhoneJid(pn);
+      if (mappedPhone) {
+        this.rememberLidPhoneMapping(jid, mappedPhone);
+        return mappedPhone;
+      }
+    } catch {}
+
+    try {
       const userId = await this.sock?.findUserId?.(jid);
       const resolvedPhone = canonicalPhoneJid(userId?.phoneNumber);
       if (resolvedPhone) {
@@ -1280,7 +1289,12 @@ export class BaileysAdapter {
 
   getChatParticipants(chatId) {
     const botUser = jidUser(this.sock?.user?.id || this.authState?.creds?.me?.id || '');
-    const botLid = jidUser(this.sock?.user?.lid || this.authState?.creds?.me?.lid || '');
+    const botLid = jidUser(
+      this.sock?.user?.lid
+      || this.authState?.creds?.me?.lid
+      || (botUser ? this.phoneToLid.get(`${botUser}@s.whatsapp.net`) : '')
+      || ''
+    );
     const list = [...(this.groupParticipants.get(chatId)?.values() || [])];
     return list
       .filter(entry => {
@@ -1299,7 +1313,12 @@ export class BaileysAdapter {
 
   resolveMentions(jid, text, explicitMentions = [], { hidetag = false } = {}) {
     const botUser = jidUser(this.sock?.user?.id || this.authState?.creds?.me?.id || '');
-    const botLid = jidUser(this.sock?.user?.lid || this.authState?.creds?.me?.lid || '');
+    const botLid = jidUser(
+      this.sock?.user?.lid
+      || this.authState?.creds?.me?.lid
+      || (botUser ? this.phoneToLid.get(`${botUser}@s.whatsapp.net`) : '')
+      || ''
+    );
     const isSelfJid = candidate => {
       const u = jidUser(candidate);
       return Boolean(u && ((botUser && u === botUser) || (botLid && u === botLid)));
@@ -2643,7 +2662,12 @@ export class BaileysAdapter {
     if (type !== 'notify') return;
     if (this.pendingContactHydrations.size) await Promise.allSettled([...this.pendingContactHydrations]);
     const botUser = jidUser(this.sock?.user?.id || this.authState?.creds?.me?.id || '');
-    const botLid = jidUser(this.sock?.user?.lid || this.authState?.creds?.me?.lid || '');
+    let botLid = jidUser(
+      this.sock?.user?.lid
+      || this.authState?.creds?.me?.lid
+      || (botUser ? this.phoneToLid.get(`${botUser}@s.whatsapp.net`) : '')
+      || ''
+    );
     const batch = Array.isArray(messages) ? messages : [];
     const perChatOrder = new Map();
     const messageSlots = batch.map(message => {
@@ -2747,9 +2771,36 @@ export class BaileysAdapter {
       this.antiBan.recordInbound(jid);
       const contextInfo = extractContextInfo(unwrapped);
       const mentionedJids = Array.isArray(contextInfo?.mentionedJid) ? contextInfo.mentionedJid : [];
+      if (jid.endsWith('@g.us') && !botLid && mentionedJids.some(item => typeof item === 'string' && item.endsWith('@lid'))) {
+        if (!this.getCachedGroupMetadata(jid) && this.sock?.groupMetadata) {
+          try {
+            const meta = await this.sock.groupMetadata(jid);
+            if (meta) this.rememberGroupMetadata(meta);
+          } catch {}
+        }
+        if (botUser) {
+          botLid = botLid || jidUser(this.phoneToLid.get(`${botUser}@s.whatsapp.net`) || '');
+        }
+      }
+      if (botUser && mentionedJids.some(item => typeof item === 'string' && item.endsWith('@lid') && !this.lidToPhone.has(identityJid(item)))) {
+        await Promise.allSettled(
+          mentionedJids
+            .filter(item => typeof item === 'string' && item.endsWith('@lid') && !this.lidToPhone.has(identityJid(item)))
+            .slice(0, 10)
+            .map(item => this.resolvePhoneJid(item, { groupJid: jid.endsWith('@g.us') ? jid : null }))
+        );
+        botLid = botLid || jidUser(this.phoneToLid.get(`${botUser}@s.whatsapp.net`) || '');
+      }
       const isSelfMention = item => {
+        const normalizedItem = identityJid(item);
         const u = jidUser(item);
-        return Boolean(u && ((botUser && u === botUser) || (botLid && u === botLid)));
+        if (!u && !normalizedItem) return false;
+        if ((botUser && u === botUser) || (botLid && u === botLid)) return true;
+        if (normalizedItem && botUser) {
+          const mappedPhone = canonicalPhoneJid(this.lidToPhone.get(normalizedItem));
+          if (mappedPhone && jidUser(mappedPhone) === botUser) return true;
+        }
+        return false;
       };
       const mentionedSelf = mentionedJids.some(isSelfMention);
       const mentionedOther = mentionedJids.some(item => !isSelfMention(item));

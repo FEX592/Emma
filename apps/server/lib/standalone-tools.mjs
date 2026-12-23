@@ -147,10 +147,9 @@ function makeStandaloneError(code, message, details = {}) {
   return err;
 }
 
-export function standaloneAllowedToolsForRole(role = 'owner', { nonOwnerTools = 'chat' } = {}) {
+export function standaloneAllowedToolsForRole(role = 'owner', { nonOwnerTools = DEFAULT_CHAT_ACCESS.nonOwnerTools } = {}) {
   if (role === 'owner' || role === 'local-owner') return STANDALONE_OWNER_TOOLS;
-  if (nonOwnerTools === 'full') return STANDALONE_NON_OWNER_FULL_TOOLS;
-  return STANDALONE_NON_OWNER_CHAT_TOOLS;
+  return nonOwnerTools === 'chat' ? STANDALONE_NON_OWNER_CHAT_TOOLS : new Set();
 }
 
 export function normalizeStandaloneJid(rawTarget, fallbackConversationId = null, gateway = null) {
@@ -509,7 +508,7 @@ export function deterministicStandaloneToolCheck(toolName, toolArgs = {}, {
   conversationId = null,
   gateway = null,
   triggerMode = false,
-  nonOwnerTools = 'chat'
+  nonOwnerTools = DEFAULT_CHAT_ACCESS.nonOwnerTools
 } = {}) {
   const cleanTool = String(toolName || '').trim();
   if (triggerMode && !SAFE_STANDALONE_TRIGGER_TOOLS.has(cleanTool)) {
@@ -803,7 +802,7 @@ export async function executeStandaloneBotTool(name, rawArgs = {}, ctx = {}) {
   const cleanName = String(name || '').trim();
   const args = rawArgs && typeof rawArgs === 'object' && !Array.isArray(rawArgs) ? { ...rawArgs } : {};
   const chatAccess = validateChatAccess(store?.getSetting?.('whatsapp.chatAccess') || DEFAULT_CHAT_ACCESS);
-  const nonOwnerTools = chatAccess.nonOwnerTools || 'chat';
+  const nonOwnerTools = chatAccess.nonOwnerTools || DEFAULT_CHAT_ACCESS.nonOwnerTools;
 
   if (triggerMode && !SAFE_STANDALONE_TRIGGER_TOOLS.has(cleanName)) {
     throw makeStandaloneError('CAPABILITY_UNSUPPORTED', `Trigger tool "${cleanName}" is not allowed in standalone execution.`);

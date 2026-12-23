@@ -1598,3 +1598,77 @@ test('BaileysAdapter wires cacheable Signal key store, persistent msgRetryCounte
   await adapter.shutdown();
 });
 
+test('BaileysAdapter detects LID @EMMA mentions via group metadata and signalRepository fallback even when sock.user.lid is unset', async t => {
+  const home = await mkdtemp(join(tmpdir(), 'emma-wa-lid-mention-'));
+  t.after(() => rm(home, { recursive: true, force: true }));
+
+  const received = [];
+  const groupJid = '120363025246125486@g.us';
+  const ownerPhoneJid = '15551234567@s.whatsapp.net';
+  const botPhoneJid = '15550001111@s.whatsapp.net';
+  const botLid = '9988776655@lid';
+  const signalLid = '7766554433@lid';
+
+  const events = new Events();
+  const fakeSock = {
+    user: { id: '15550001111:2@s.whatsapp.net' },
+    ev: events,
+    ws: { on() {} },
+    signalRepository: {
+      lidMapping: {
+        async getPNForLID(lid) {
+          return lid === signalLid ? ownerPhoneJid : null;
+        }
+      }
+    },
+    async groupMetadata(jid) {
+      return jid === groupJid
+        ? {
+            id: groupJid,
+            subject: 'Owners Group',
+            participants: [
+              { id: botLid, lid: botLid, pn: botPhoneJid },
+              { id: '15551234567@s.whatsapp.net', pn: ownerPhoneJid }
+            ]
+          }
+        : null;
+    },
+    end() {}
+  };
+
+  const adapter = new BaileysAdapter({
+    home,
+    onMessage: message => received.push(message),
+    authStateLoader: async () => ({
+      state: { creds: { registered: true, me: { id: '15550001111:2@s.whatsapp.net' } }, keys: {} },
+      saveCreds: async () => {}
+    }),
+    socketFactory: () => fakeSock
+  });
+
+  await adapter.initialize();
+  await events.emit('connection.update', { connection: 'open' });
+  assert.equal(await adapter.resolvePhoneJid(signalLid), ownerPhoneJid);
+
+  await adapter.handleMessages({
+    type: 'notify',
+    messages: [{
+      key: { remoteJid: groupJid, id: 'lid-tag-1', participant: ownerPhoneJid, fromMe: false },
+      message: {
+        extendedTextMessage: {
+          text: '@9988776655 hello',
+          contextInfo: { mentionedJid: [botLid] }
+        }
+      }
+    }]
+  });
+
+  assert.equal(received.length, 1);
+  assert.equal(received[0].meta.mentionedSelf, true);
+  assert.equal(received[0].meta.mentionedOther, false);
+  assert.equal(received[0].text, '@EMMA hello');
+
+  await adapter.shutdown();
+});
+
+

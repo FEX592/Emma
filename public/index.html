@@ -108,8 +108,8 @@
               </div>
               <dl class="detail-list compact">
                 <div><dt>Owner numbers</dt><dd id="overview-owner-count" class="tabular">0 configured</dd></div>
-                <div><dt>Access mode</dt><dd>Owner-controlled WhatsApp rules</dd></div>
-                <div><dt>Non-owner default</dt><dd>Safe chat &amp; memory tools</dd></div>
+                <div><dt>Access mode</dt><dd>Owner-only by default (DMs &amp; groups)</dd></div>
+                <div><dt>Non-owner default</dt><dd>Owner-only (0 non-owner tools)</dd></div>
               </dl>
               <div class="summary-actions">
                 <a class="button secondary small" href="#access" data-route="access">Configure Owners →</a>
@@ -296,7 +296,7 @@
                 </div>
                 <span class="section-index">Owner control</span>
               </div>
-              <p class="panel-intro">When zero owner numbers are saved, WhatsApp access is locked. Once at least one owner is configured, EMMA chats naturally in DMs and groups under owner control.</p>
+              <p class="panel-intro">When zero owner numbers are saved, WhatsApp access is locked. By default, chatting (DMs, groups, tagging) and tools are owner-only until an owner explicitly allows contacts or groups.</p>
               <form id="allowlist-form" class="allowlist-form">
                 <label for="allow-numbers">One owner phone number per line, including country code</label>
                 <textarea id="allow-numbers" name="numbers" rows="5" maxlength="850" spellcheck="false" autocomplete="off" placeholder="15551234567&#10;+442071838750" aria-describedby="allow-help"></textarea>
@@ -308,7 +308,7 @@
               </form>
               <div class="policy-note">
                 <span class="policy-icon" aria-hidden="true">i</span>
-                <p><strong>Owners stay in charge from WhatsApp.</strong> EMMA decides naturally when to reply, stay quiet, tag people, or share files, while owners can instruct her directly in chat to mute, allow, or restrict any person or group.</p>
+                <p><strong>Owners stay in charge from WhatsApp.</strong> Out of the box, EMMA replies and runs tools only for configured owners in DMs and groups, while owners can instruct her directly in chat to open, allow, tag-restrict, or mute any person or group.</p>
               </div>
             </article>
 
@@ -317,7 +317,7 @@
               <h3>Owner controlled</h3>
               <ul class="policy-list">
                 <li><p>With zero owners configured, EMMA ignores all WhatsApp messages.</p></li>
-                <li><p>Once owners are set, EMMA engages naturally in DMs and groups without rigid web filters.</p></li>
+                <li><p>By default, chatting (DMs, groups, tagging) and tools are owner-only until an owner opens access in WhatsApp.</p></li>
                 <li><p>She stays quiet when watching casual banter and chimes in when addressed or when helpful.</p></li>
                 <li><p>Memory separates personal (<code>actor</code>), shared group/DM (<code>chat</code>), and owner-only (<code>global</code>) context.</p></li>
                 <li><p>Browser task submission is not available.</p></li>
