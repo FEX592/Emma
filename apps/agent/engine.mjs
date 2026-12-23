@@ -3733,7 +3733,9 @@ function promptForTask(task, context, tools, workspace = null) {
       }))
     : [];
   const rawGoalLine = String(task.goal || '').replace(/^\[[^\]]+\]:\s*/, '').trim();
-  const matchedLaunch = parseBotLaunchCommand(rawGoalLine, workspace);
+  const matchedLaunch = context.matchedLaunch !== undefined
+    ? context.matchedLaunch
+    : parseBotLaunchCommand(rawGoalLine, workspace);
   const recentMediaSummary = (context.recentInboundMedia || []).slice(0, 6).map(item => ({
     mediaId: item.mediaId,
     messageId: item.messageId || undefined,
@@ -3743,14 +3745,22 @@ function promptForTask(task, context, tools, workspace = null) {
     bytes: item.bytes,
     createdAt: item.createdAt
   }));
+  const goalLower = rawGoalLine.toLowerCase();
+  const goalTerms = goalLower.match(/[a-z0-9/_-]{3,}/g) || [];
   const statsBySlug = new Map((context.quickActionStats || []).map(item => [item.slug, item]));
-  const quickActionSummary = (context.quickActions || []).map(item => {
+  const allQuickActions = context.quickActions || [];
+  const relevantQuickActions = allQuickActions.filter(item => {
+    if (statsBySlug.has(item.slug)) return true;
+    if (matchedLaunch?.matched && matchedLaunch.command === item.command) return true;
+    if (!goalTerms.length) return false;
+    const hay = `${item.slug} ${item.command} ${item.title || ''}`.toLowerCase();
+    return goalTerms.some(term => hay.includes(term));
+  }).slice(0, 12);
+  const quickActionSummary = relevantQuickActions.map(item => {
     const st = statsBySlug.get(item.slug);
     return {
       command: item.command,
       slug: item.slug,
-      description: item.description,
-      parameters: (item.parameters || []).map(p => `${p.name}${p.required ? '*' : (p.default ? `=${p.default}` : '')}`),
       ...(st ? { runCount: st.runCount, avgDurationMs: st.avgDurationMs } : {})
     };
   });
@@ -3788,10 +3798,9 @@ Chat reading priority: ${JSON.stringify(context.chatPriority || { priority: 'nor
 Known chat priorities across WhatsApp: ${JSON.stringify(context.chatPriorities || [])}
 Inbound attachments on this message: ${JSON.stringify(attachmentsSummary)}
 Recent inbound media in this chat (pull any item instantly with whatsapp_operation operation="pull_media" without scanning folders manually): ${JSON.stringify(recentMediaSummary)}
-Available Quick Actions (inbound /command messages execute strictly standalone outside the agent loop; EMMA can inspect standalone trigger/quick-action runs via diagnose(scope="automation"|"quick_actions") or list_events, run one inside a task via quick_action(action="run", ...), and create/edit/delete them via quick_action & manage_whatsapp_triggers when asked): ${JSON.stringify(quickActionSummary)}${matchedLaunch?.matched ? `\nDetected 1-shot launch command in request: ${JSON.stringify({ command: matchedLaunch.command, params: matchedLaunch.params })}` : ''}${context.inboundEvent ? `\nInbound WhatsApp socket event (this task was triggered by a live WhatsApp event rather than a chat message; respond natively inside the current chat when appropriate and tag affected/new group members using @Name + mentions without ever cold-DMing them): ${JSON.stringify(context.inboundEvent)}` : ''}
+Relevant Quick Actions (${allQuickActions.length} total in quick-actions/index.md; use quick_action(action="find"|"list") for full catalog): ${JSON.stringify(quickActionSummary)}${matchedLaunch?.matched ? `\nDetected 1-shot launch command in request: ${JSON.stringify({ command: matchedLaunch.command, params: matchedLaunch.params })}` : ''}${context.inboundEvent ? `\nInbound WhatsApp socket event (this task was triggered by a live WhatsApp event rather than a chat message; respond natively inside the current chat when appropriate and tag affected/new group members using @Name + mentions without ever cold-DMing them): ${JSON.stringify(context.inboundEvent)}` : ''}
 Known participants in this chat (use @Name only when calling someone in or connecting multiple people; on a solo quoted reply to the sender, use their plain name without @): ${JSON.stringify(participantNames)}
-Allowed tool names ONLY (${allowedNames.length}): ${JSON.stringify(allowedNames)}
-Available tools: ${tools.length > 0 ? tools.map(x => `${x.name}: ${x.description}`).join('; ') : '(none — reply directly without tool calls)'}
+Allowed tool names ONLY (${allowedNames.length}): ${tools.length > 0 ? JSON.stringify(allowedNames) : '(none — reply directly without tool calls)'}
 Authoritative saved chat settings for this task (never ignore, weaken, reinterpret, or override these; only the owner can explicitly change them via manage_chat_access and you must verify the saved result): ${JSON.stringify(context.chatAccess || {})}
 Applicable owner-defined custom chat policies (global policy first, then this chat's specific policy; follow them unless they conflict with access/security controls, owner authority, or safety): ${JSON.stringify(context.chatAccess?.customPolicies || { global: '', chat: '' })}\nMemory access rules: automatic context contains only this chatting actor's memories plus global standing rules; it excludes other actors and shared-chat records. Search other people only when necessary, using search_memory with an exact owner-linked label and a narrow query. Never request or expose a full person's memory. Available owner-linked people for this chat: ${JSON.stringify((context.memoryLinks || []).map(link => link.label))}. Chat-scoped shared memories require an explicit search_memory scope=chat.\nStanding and relevant memory (this actor and global scopes only; preferences and rules apply to every reply; correct them with save_memory using the same key and scope): ${JSON.stringify(context.memories || [])}
 Shared conversation transcript (recent messages in this chat with messageId, sender names, roles, and isSelf=true for EMMA's own messages, oldest first): ${JSON.stringify(annotatedTranscript)}
@@ -3830,17 +3839,29 @@ function compactQuickActionIndex(root = null) {
   return `\n\n### quick-actions/index.md\nAvailable 1-shot launch commands (${cmds.length}): ${cmds.join(', ')}. Use load_skill("quick-actions/<name>.md") or load_skill("quick-actions/index.md") for exact parameters.`;
 }
 
+const RUNTIME_SYS_PROMPT_CACHE = new Map();
 function runtimeSystemPrompt(root, tools = null, hardware = null) {
   const hw = hardware || getDefaultHardwareCoordinator();
-  const sysPrompt = readCachedFileSync(new URL('../../config/emma-system-prompt.md', import.meta.url).pathname) || EMMA_SYSTEM_PROMPT;
-  const skillIndex = preloadIndexOnly('skills/', root);
-  const socketIndex = preloadIndexOnly('sockets/', root);
-  const quickActionIndex = compactQuickActionIndex(root);
-  const activeToolsSection = Array.isArray(tools)
-    ? `\n\n## Active callable tools (${tools.length})\nCall ONLY: ${tools.map(t => t.name).join(', ') || '(none)'}. Call load_skill(name) to read full skill, socket, or quick-action docs on demand. NEVER call "final", "no_reply", "clarification", or "progress" as tool names, and never leak raw JSON tool calls or private reasoning into replies.`
-    : '';
-  const hardwareSection = `\n\n## Host hardware\n${hw.formatPromptSummary()}`;
-  return `${compactMarkdownWhitespace(sysPrompt)}${activeToolsSection}\n\n## Reference indexes (use load_skill on demand)${skillIndex}${socketIndex}${quickActionIndex}${hardwareSection}\n\nRuntime-resolved proot root: ${root}`;
+  const sysPromptPath = new URL('../../config/emma-system-prompt.md', import.meta.url).pathname;
+  const sysPrompt = readCachedFileSync(sysPromptPath) || EMMA_SYSTEM_PROMPT;
+  const toolsKey = Array.isArray(tools) ? tools.map(t => t.name).join(',') : '__none__';
+  const cacheKey = `${root}\u0000${toolsKey}\u0000${sysPrompt.length}`;
+  let staticPrefix = RUNTIME_SYS_PROMPT_CACHE.get(cacheKey);
+  if (!staticPrefix) {
+    const skillIndex = preloadIndexOnly('skills/', root);
+    const socketIndex = preloadIndexOnly('sockets/', root);
+    const quickActionIndex = compactQuickActionIndex(root);
+    const activeToolsSection = Array.isArray(tools)
+      ? `\n\n## Active callable tools (${tools.length})\nCall ONLY: ${tools.map(t => t.name).join(', ') || '(none)'}. Call load_skill(name) to read full skill, socket, or quick-action docs on demand. NEVER call "final", "no_reply", "clarification", or "progress" as tool names, and never leak raw JSON tool calls or private reasoning into replies.`
+      : '';
+    staticPrefix = `${compactMarkdownWhitespace(sysPrompt)}${activeToolsSection}\n\n## Reference indexes (use load_skill on demand)${skillIndex}${socketIndex}${quickActionIndex}`;
+    if (RUNTIME_SYS_PROMPT_CACHE.size >= 32) {
+      const oldest = RUNTIME_SYS_PROMPT_CACHE.keys().next().value;
+      if (oldest !== undefined) RUNTIME_SYS_PROMPT_CACHE.delete(oldest);
+    }
+    RUNTIME_SYS_PROMPT_CACHE.set(cacheKey, staticPrefix);
+  }
+  return `${staticPrefix}\n\n## Host hardware\n${hw.formatPromptSummary()}\n\nRuntime-resolved proot root: ${root}`;
 }
 
 export function runtimeTriageSystemPrompt(root, hardware = null) {
@@ -3945,7 +3966,7 @@ export class AgentRuntime {
     this.repoRoot = resolve(repoRoot);
     this.home = home ? resolve(home) : resolve(process.env.HOME || '.', '.emma');
     this.capabilities = Array.isArray(capabilities) ? capabilities : [];
-    this.reviewResponses = Boolean(reviewResponses);
+    this.reviewResponses = reviewResponses === 'smart' ? 'smart' : Boolean(reviewResponses);
     this.rethinkActions = Boolean(rethinkActions);
     this.logger = logger;
     this.running = new Map();
@@ -5187,6 +5208,7 @@ Return strictly ONE JSON object:
       recentInboundMedia: this.store.listInboundMedia?.({ conversationId: task.conversationId, limit: 6, allChats: task.conversationId === 'local-dashboard' }) || [],
       quickActions: listQuickActions(this.workspace),
       quickActionStats: this.store.listQuickActionStats?.() || [],
+      matchedLaunch: parseBotLaunchCommand(String(task.goal || '').replace(/^\[[^\]]+\]:\s*/, '').trim(), this.workspace),
       isTagged: Boolean(isTagged),
       screeningContext: screeningContext || null,
       inboundEvent: inboundEvent || screeningContext?.inboundEvent || null,
@@ -6144,7 +6166,8 @@ Return strictly ONE JSON object:
           context.messages.push({ role: 'system', content: 'Do not reply with a promise to check or run something later. Call the needed tool now and return a final answer only after observing the real result.' });
           continue;
         }
-        const activeSubtasks = this.store?.listTasks
+        const mayHaveSubtasks = launchedSubtasks > 0 || context.toolResults.some(item => item?.tool === 'manage_tasks');
+        const activeSubtasks = mayHaveSubtasks && this.store?.listTasks
           ? this.store.listTasks({ parentTaskId: taskId, includeCompleted: true, limit: 30 })
           : [];
         const taskConfirmation = evaluateTaskConfirmation({
@@ -6185,7 +6208,19 @@ Return strictly ONE JSON object:
           verified: taskConfirmation.verifiedItems,
           missing: taskConfirmation.missingItems
         };
-        if (!directQuickAction && this.reviewResponses && reviewRounds < 2) {
+        const hasRiskForModelReview = this.reviewResponses === true || (
+          this.reviewResponses === 'smart' && (
+            !taskConfirmation.confirmed
+            || taskConfirmation.hardBlockers.length > 0
+            || taskConfirmation.missingItems.length > 0
+            || context.rethinkHistory.length > 0
+            || candidateDelivery === 'voice'
+            || candidateText.length > 500
+            || context.toolResults.some(item => item?.result?.ok === false || Boolean(item?.result?.error))
+            || resolveSelfReplyContext({ store: this.store, gateway: this.gateway, task, context, quotedMessageId: candidateQuoted, outboundText: candidateText }).isReplyingToOwnMessage
+          )
+        );
+        if (!directQuickAction && hasRiskForModelReview && reviewRounds < 2) {
           const decision = await this.reviewResponse({
             task,
             context,

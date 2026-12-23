@@ -10,7 +10,7 @@ import { createLogger } from './lib/logger.mjs';
 import { redact, safeError, newSessionSecret, cookieValue, constantTimeEqual, isAllowedHost } from './lib/security.mjs';
 import { recoverStoredSettings, validateSettings, DEFAULT_PAIRING_SETTINGS, validatePairingSettings, DEFAULT_CHAT_ACCESS, normalizeGroupJid, validateChatAccess } from './lib/settings.mjs';
 import { SECRET_KEYS, secretStatuses, setSecret, unsetSecret } from './lib/env.mjs';
-import { AgentRuntime, executeTool } from '../agent/engine.mjs';
+import { AgentRuntime, executeTool, explicitlyRequestsVoiceReply } from '../agent/engine.mjs';
 import { TTSProvider } from '../agent/tts.mjs';
 import { guardOutboundText, stripRedundantQuotedMention } from '../agent/outbound-guard.mjs';
 import { ChatSelector, describeInboundMessageEvent, evaluateChatAccess, isGroupJid, phoneNumberFromJid } from '../agent/chat-selector.mjs';
@@ -145,7 +145,7 @@ function getRequestOrigin(req) {
   return `${proto}://${host}`;
 }
 
-export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'), publicDir = resolve('public'), host = '127.0.0.1', port = 3000, allowRemote = false, trustedHosts = [], dashboardToken = null, authRequired = true, adapter, agentProvider = null, reviewResponses = !agentProvider, store: providedStore, chatSelector = null, updater: providedUpdater = null, hardware: providedHardware = null, onRestartRequested = null, logger = null, autoTaskAck = undefined, typingOptions = undefined } = {}) {
+export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'), publicDir = resolve('public'), host = '127.0.0.1', port = 3000, allowRemote = false, trustedHosts = [], dashboardToken = null, authRequired = true, adapter, agentProvider = null, reviewResponses = agentProvider ? false : 'smart', store: providedStore, chatSelector = null, updater: providedUpdater = null, hardware: providedHardware = null, onRestartRequested = null, logger = null, autoTaskAck = undefined, typingOptions = undefined } = {}) {
   const remote = !['127.0.0.1', '::1', 'localhost'].includes(host);
   if (remote && !allowRemote) throw new Error('Non-loopback bind refused. Set EMMA_ALLOW_REMOTE=1 only behind trusted authentication and TLS.');
   const actualHome = home || process.env.EMMA_HOME || resolve(process.env.HOME || '.', '.emma');
@@ -814,28 +814,74 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
       };
 
       const isRealTask = Boolean(selection.screening?.isTask || selection.actionIntent?.needsAction);
+      const screeningReply = !isRealTask
+        && selection.screening?.isTask === false
+        && selection.screening?.delivery !== 'voice'
+        && !explicitlyRequestsVoiceReply(message.text || '')
+        && !allowOwnerPolicyChange
+        && !selection.directQuickAction
+        && !quietAction
+        && !(message?.meta?.attachments?.length > 0)
+        && typeof selection.screening?.reply === 'string'
+        && selection.screening.reply.trim()
+        ? selection.screening.reply.trim()
+        : '';
+      if (screeningReply) {
+        stopTypingKeepalive();
+        const directRes = await sendSafeReply(message.chatId, screeningReply, message.messageId, {
+          quotedMessageId: isGroup && message.messageId ? message.messageId : null,
+          dedupeKey: `${message.chatId}:${message.messageId}:final`,
+          inboundMessageId: message.messageId,
+          kind: 'final',
+          allowOwnerPolicyChange,
+          allowAcceptedInbound
+        });
+        if (directRes?.ok) {
+          recordSentMessage(directRes.text || screeningReply, directRes.messageId || null, directRes.outboundEvent || null);
+          selector.noteReplySent(message.chatId);
+          selector.noteProcessedMessage(message.messageId);
+          updateInbound('completed', null);
+        } else if (directRes?.duplicate) {
+          selector.noteProcessedMessage(message.messageId);
+          updateInbound('completed', null);
+        } else {
+          updateInbound('retryable', null, 'Direct casual reply could not be delivered.');
+        }
+        return;
+      }
       const screeningAck = isRealTask && typeof selection.screening?.ack === 'string' && selection.screening.ack.trim()
         ? selection.screening.ack.trim()
         : '';
+      let ackSendPromise = null;
       if (screeningAck && !quietAction) {
-        const ackRes = await sendSafeReply(message.chatId, screeningAck, message.messageId, {
+        // Seed initialSent immediately so the task loop knows an ack is already going out,
+        // and send the ack concurrently with task execution instead of blocking task start on typing delay.
+        initialSent.push({ kind: 'ack', text: screeningAck });
+        ackSendPromise = sendSafeReply(message.chatId, screeningAck, message.messageId, {
           quotedMessageId: message.messageId || null,
           dedupeKey: `${message.chatId}:${message.messageId}:screening-ack`,
           inboundMessageId: message.messageId,
           kind: 'ack',
           allowOwnerPolicyChange,
           allowAcceptedInbound
+        }).then(ackRes => {
+          if (ackRes?.ok) {
+            recordSentMessage(ackRes.text || screeningAck, ackRes.messageId || null, ackRes.outboundEvent || null);
+            initialSent[0] = {
+              kind: 'ack',
+              text: ackRes.text || screeningAck,
+              ...(ackRes.messageId ? { messageId: ackRes.messageId } : {}),
+              ...(ackRes.quotedMessageId ? { quotedMessageId: ackRes.quotedMessageId } : {}),
+              ...(ackRes.outboundEvent ? { outboundEvent: ackRes.outboundEvent } : {})
+            };
+          } else {
+            deliveryFailed = true;
+          }
+          return ackRes;
+        }).catch(() => {
+          deliveryFailed = true;
+          return null;
         });
-        if (ackRes?.ok) {
-          recordSentMessage(ackRes.text || screeningAck, ackRes.messageId || null, ackRes.outboundEvent || null);
-          initialSent.push({
-            kind: 'ack',
-            text: ackRes.text || screeningAck,
-            ...(ackRes.messageId ? { messageId: ackRes.messageId } : {}),
-            ...(ackRes.quotedMessageId ? { quotedMessageId: ackRes.quotedMessageId } : {}),
-            ...(ackRes.outboundEvent ? { outboundEvent: ackRes.outboundEvent } : {})
-          });
-        } else deliveryFailed = true;
       }
       const shouldAutoAck = (selection.directQuickAction || screeningAck || quietAction)
         ? false
@@ -925,6 +971,7 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
       let taskWasDetached = false;
       const finalizeTaskDelivery = async () => {
         try {
+          if (ackSendPromise) await ackSendPromise;
           const current = store.getTask(task.id);
           if (current?.status === 'completed') {
             if (current.resultType === 'no_reply' || !String(current.result || '').trim()) {

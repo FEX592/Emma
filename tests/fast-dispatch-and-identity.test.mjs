@@ -275,6 +275,7 @@ test('fast WhatsApp triggers run direct quick_action, send_media, tool, and bypa
   const ownerNumber = '15551110001';
   const groupJid = '1203630999888777@g.us';
   app.store.setSetting('whatsapp.allowedNumbers', [ownerNumber]);
+  app.store.setSetting('whatsapp.chatAccess', { groupPolicy: 'allowlist', groupJids: [groupJid] });
 
   const ctx = {
     workspace,
