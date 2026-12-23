@@ -84,7 +84,7 @@ Requirements:
 - **Git** (`git`).
 - **Node.js `22.13.0` or newer** (built-in `node:sqlite` requires `>= 22.13.0`).
 - **pnpm `11.25.0` or newer** (any newer v11+/v12+ version is supported; not locked to a single patch release).
-- **Downloader**: `curl` or `wget` plus `ca-certificates`.
+- **Downloader & TLS/signature tools**: `curl` or `wget`, `ca-certificates`, and `openssl` (used by the standalone `pnpm` installer to verify downloaded package signatures).
 - **Optional (for specific tools)**: `python3` (for the `run_python` tool) and `ffmpeg` (for voice/TTS Opus audio conversion).
 - **Optional (native addon builds)**: C/C++ build toolchain (`build-essential` / `development-tools` / `base-devel` / `build-base`).
 - A configured provider key for live model tasks.
@@ -101,7 +101,7 @@ Run **only** the block matching your distribution or environment:
 
 ```sh
 sudo apt update
-sudo apt install -y bash git curl ca-certificates build-essential libatomic1 python3 ffmpeg
+sudo apt install -y bash git curl ca-certificates openssl build-essential libatomic1 python3 ffmpeg
 ```
 
 *(Omit `python3 ffmpeg` if you do not need Python execution or voice/TTS audio conversion. Inside a `root` shell such as a container or `proot-distro`, omit `sudo`.)*
@@ -111,7 +111,7 @@ sudo apt install -y bash git curl ca-certificates build-essential libatomic1 pyt
 Fedora 41+ uses DNF5 (`group install development-tools` or `@development-tools`):
 
 ```sh
-sudo dnf install -y bash git curl ca-certificates make gcc gcc-c++ bzip2 libatomic python3
+sudo dnf install -y bash git curl ca-certificates openssl make gcc gcc-c++ bzip2 libatomic python3
 sudo dnf group install -y development-tools
 ```
 
@@ -120,18 +120,18 @@ sudo dnf group install -y development-tools
 #### Arch Linux / Manjaro / EndeavourOS
 
 ```sh
-sudo pacman -Syu --needed bash git curl ca-certificates base-devel python ffmpeg
+sudo pacman -Syu --needed bash git curl ca-certificates openssl base-devel python ffmpeg
 ```
 
 #### openSUSE (Tumbleweed / Leap)
 
 ```sh
 sudo zypper refresh
-sudo zypper install -y bash git curl ca-certificates python3 ffmpeg
+sudo zypper install -y bash git curl ca-certificates openssl python3 ffmpeg
 sudo zypper install -t pattern -y devel_basis
 ```
 
-*(If you prefer openSUSE's packaged Node.js 22 instead of `nvm`, install `nodejs22` — on Tumbleweed/Leap it is available via the `devel:languages:nodejs` repo or the Web and Scripting Module.)*
+*(If you prefer openSUSE's packaged Node.js 22 instead of `nvm`, install `nodejs22` — on Tumbleweed/Leap it is available via the `devel:languages:nodejs` repo or the Web and Scripting Module. On older Leap 15.x systems that need OpenSSL 3, also install `openssl-3`.)*
 
 #### Alpine Linux (musl / minimal containers)
 
@@ -139,7 +139,7 @@ Alpine uses `ash` by default, so **`bash` is required** for `run.sh` and `script
 
 ```sh
 apk update
-apk add --no-cache bash git curl ca-certificates build-base libc6-compat libatomic python3 ffmpeg
+apk add --no-cache bash git curl ca-certificates openssl build-base libc6-compat libatomic python3 ffmpeg
 ```
 
 Alpine 3.21+ also packages Node.js 22 LTS as `nodejs` (run `apk add --no-cache nodejs && node --version` to verify it is `>= v22.13.0`; otherwise use `nvm` below). If your container uses `nodejs-current`, ensure the `community` repository is enabled in `/etc/apk/repositories`.
@@ -148,7 +148,7 @@ Alpine 3.21+ also packages Node.js 22 LTS as `nodejs` (run `apk add --no-cache n
 
 ```sh
 sudo xbps-install -Syu
-sudo xbps-install -y bash git curl ca-certificates base-devel python3 ffmpeg
+sudo xbps-install -y bash git curl ca-certificates openssl base-devel python3 ffmpeg
 ```
 
 Void is a rolling release; verify `node --version` is `>= v22.13.0` if using `sudo xbps-install -y nodejs`, or install Node.js 22+ with `nvm` below.
@@ -158,7 +158,7 @@ Void is a rolling release; verify `node --version` is `>= v22.13.0` if using `su
 Temporary shell with everything ready:
 
 ```sh
-nix-shell -p bash git curl cacert gnumake gcc nodejs_22 python3 ffmpeg
+nix-shell -p bash git curl cacert openssl gnumake gcc nodejs_22 python3 ffmpeg
 ```
 
 Or add those packages permanently to `environment.systemPackages` in `/etc/nixos/configuration.nix` and run `sudo nixos-rebuild switch`. Then install `pnpm` in Step 2 below.
@@ -183,13 +183,14 @@ source "$HOME/.bashrc"
 
 # 4. Verify all prerequisites
 git --version
+openssl version
 node --version
 pnpm --version
 ```
 
 *(If your shell uses Zsh, run `source "$HOME/.zshrc"` instead of `source "$HOME/.bashrc"`. If `curl` is unavailable, replace `curl -fsSL` with `wget -qO-`. On Linux, `pnpm`'s installer sets `PNPM_HOME="$HOME/.local/share/pnpm"` and updates your shell profile automatically. On NixOS, skip the `nvm` lines if you already installed `nodejs_22`.)*
 
-The verification commands must report Git successfully, Node.js `v22.13.0` or newer, and pnpm `11.25.0` or newer.
+The verification commands must report Git and OpenSSL successfully, Node.js `v22.13.0` or newer, and pnpm `11.25.0` or newer.
 
 If you prefer another version manager instead of `nvm` (`fnm`, `volta`, `asdf`, `mise`, `nodenv`, or `n`), EMMA's startup scripts automatically detect those too.
 
@@ -233,6 +234,7 @@ Once inside Ubuntu (`root@localhost:~#`), follow **Step 1** (Debian/Ubuntu block
 - **`-bash: /home/<user>/.bashrc: Permission denied`**: You forgot the word `source`. Run `source ~/.bashrc` (or `. ~/.bashrc`), not `~/.bashrc` by itself.
 - **`sudo ./run.sh` reports `Node.js >= 22.13.0 is required` even though `node -v` works**: `sudo` hides user-installed `node` and `pnpm`. Run `./run.sh` **without** `sudo`.
 - **`pnpm >= 11.25.0 is required` right after installing pnpm**: Run `source ~/.bashrc` (or open a new terminal) so `PNPM_HOME` (`~/.local/share/pnpm`) is on `PATH`, then rerun `./run.sh`.
+- **`pnpm` installer warns or fails because `openssl` is missing**: `https://get.pnpm.io/install.sh` uses `openssl` for cryptographic signature verification (falling back to a basic checksum or warning when missing on minimal images). Install `openssl` using the Step 1 command for your distro, then rerun the `pnpm` install command in Step 2.
 - **Alpine says `env: 'bash': No such file or directory`**: Install bash with `apk add --no-cache bash`.
 - **Minimal container complains about missing `libatomic.so.1`**: Install `libatomic1` (Debian/Ubuntu) or `libatomic` (Fedora/RHEL/Alpine).
 - **WSL runs slowly or hits permission errors under `/mnt/c/...`**: Move the repository to `~/emma` inside the WSL Linux filesystem.
