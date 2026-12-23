@@ -369,6 +369,10 @@ function updatePairing(pairing) {
   $('#session-status').textContent = labels[current] || current;
   $('#session-updated').textContent = pairing.updatedAt ? `Updated ${new Date(pairing.updatedAt).toLocaleTimeString()}` : 'Live gateway';
   $('#detail-adapter').textContent = pairing.adapter || 'baileys';
+  if ($('#detail-profile')) {
+    const profile = pairing.pairing?.deviceProfile || pairing.deviceProfile || 'android';
+    $('#detail-profile').textContent = profile === 'desktop' ? 'Desktop (Chrome)' : 'Android companion';
+  }
   $('#detail-live').textContent = 'Enabled';
   $('#detail-updated').textContent = pairing.updatedAt ? new Date(pairing.updatedAt).toLocaleTimeString() : '—';
   $('#pair-start').hidden = !canStart;
@@ -805,10 +809,10 @@ $('#check-sessions-button')?.addEventListener('click', () => withAction(async ()
 
 $('#pair-start').addEventListener('click', () => withAction(async () => {
   const phoneNumber = $('#phone-number').value.replace(/\D/g, '');
-  const result = await api('/api/pairing/start', { method: 'POST', body: JSON.stringify({ phoneNumber, method: 'code', deviceProfile: 'desktop' }) });
-  state.code = result.pairing.code;
-  state.qrDataUrl = result.pairing.qrDataUrl || null;
-  state.expiresAt = result.pairing.expiresAt;
+  const result = await api('/api/pairing/start', { method: 'POST', body: JSON.stringify({ phoneNumber, method: 'code', deviceProfile: 'android' }) });
+  state.code = result.pairing?.code || null;
+  state.qrDataUrl = result.pairing?.qrDataUrl || null;
+  state.expiresAt = result.pairing?.expiresAt || null;
   updatePairing(result);
   say('Pairing code created. Enter it in WhatsApp on your phone.');
 }));

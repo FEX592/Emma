@@ -2,7 +2,7 @@
 
 ## Official baseline
 
-The supplied EMMA material selects the registry package `plogme@2.2.20`, which is a Baileys fork with an ESM `makeWASocket` import and Node.js 20 or later requirement. Read the exact installed types and README before using fork-specific features.
+The supplied EMMA material selects the registry package `gitplog@1.1.0`, which is a Baileys fork with an ESM `makeWASocket` import and Node.js 20 or later requirement. Read the exact installed types and README before using fork-specific features.
 
 ## EMMA admission procedure
 
@@ -13,4 +13,4 @@ The supplied EMMA material selects the registry package `plogme@2.2.20`, which i
 5. Run connect-time tests for outbound hosts, account operations, auth persistence, and event shapes.
 6. Register only capabilities that pass the tests.
 
-Sources: <https://www.npmjs.com/package/plogme>, <https://baileys.wiki/installation>, <https://github.com/WhiskeySockets/Baileys/blob/master/README.md>.
+Sources: <https://www.npmjs.com/package/gitplog>, <https://baileys.wiki/installation>, <https://github.com/WhiskeySockets/Baileys/blob/master/README.md>.

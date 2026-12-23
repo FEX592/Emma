@@ -483,3 +483,55 @@ test('owner priority/tag-only commands pass muted_chat/tagged_only filters and o
   assert.equal(ownerTagged.engage, true);
   assert.equal(screenCalls, 2);
 });
+
+test('unavailable view-once stubs skip model screening in groups without suppressing direct DMs', async () => {
+  const group = '120363025246125486@g.us';
+  const owner = '15551234567';
+  const member = '15557654321';
+  const screened = [];
+  const agent = {
+    async screenInboundMessage(payload) {
+      screened.push(payload);
+      return { shouldReply: true, decision: 'engage', isTask: false };
+    }
+  };
+  const selector = new ChatSelector({});
+
+  const groupStub = await selector.select({
+    message: {
+      messageId: 'vo-group-1',
+      chatId: group,
+      senderJid: `${member}@s.whatsapp.net`,
+      text: '[View-once message — media withheld by WhatsApp for this linked device]',
+      meta: { isViewOnce: true, viewOnceUnavailable: true, waMessageType: 'unavailableViewOnce' }
+    },
+    transcriptContent: '[View-once message — media withheld by WhatsApp for this linked device]',
+    senderNumber: member,
+    senderName: 'Sam',
+    ownerNumbers: [owner],
+    policy: { ...OPEN_TEST_ACCESS, groupReadMode: 'continuous' },
+    agent
+  });
+  assert.equal(groupStub.engage, false);
+  assert.equal(groupStub.reason, 'view_once_unavailable');
+  assert.equal(screened.length, 0);
+
+  const dmStub = await selector.select({
+    message: {
+      messageId: 'vo-dm-1',
+      chatId: `${owner}@s.whatsapp.net`,
+      senderJid: `${owner}@s.whatsapp.net`,
+      text: '[View-once message — media withheld by WhatsApp for this linked device]',
+      meta: { isViewOnce: true, viewOnceUnavailable: true, waMessageType: 'unavailableViewOnce' }
+    },
+    transcriptContent: '[View-once message — media withheld by WhatsApp for this linked device]',
+    senderNumber: owner,
+    senderName: 'Owner',
+    ownerNumbers: [owner],
+    policy: DEFAULT_CHAT_ACCESS,
+    agent
+  });
+  assert.equal(dmStub.engage, true);
+  assert.equal(screened.length, 1);
+  assert.equal(screened[0].inboundMessageEvent?.viewOnceUnavailable, true);
+});

@@ -15,7 +15,7 @@ import makeWASocket, {
   downloadMediaMessage,
   fetchLatestBaileysVersion,
   fetchLatestWaWebVersion
-} from '@whiskeysockets/baileys';
+} from 'gitplog';
 import QRCode from 'qrcode';
 import {
   GATEWAY_CONVENIENCE_OPERATIONS,
@@ -704,7 +704,7 @@ function sanitizeSocketResult(value, seen = new WeakSet()) {
 
 export class BaileysAdapter {
   constructor({ home, onMessage = null, onEvent = null, onState = null, logger = undefined, appLogger = null, socketFactory = makeWASocket, authStateLoader = useMultiFileAuthState, mediaDownloader = undefined, versionFetcher = fetchLatestWaWebVersion, antiBan = undefined, browser = undefined, browserProfile = undefined } = {}) {
-    this.kind = 'baileys'; this.liveIntegration = true; this.home = resolve(home); this.authDir = resolve(this.home, 'auth', 'baileys'); this.mediaDir = resolve(this.home, 'media', 'inbound'); this.onMessage = onMessage; this.onEvent = onEvent; this.onState = onState; this.appLogger = appLogger; this.logger = createSafeLogger(logger || appLogger?.asBaileysLogger?.()); this.socketFactory = socketFactory; this.versionFetcher = versionFetcher; this.waVersion = null; this.versionRefreshPromise = null; this.lastVersionCheckAt = 0; this.browserOverridden = browser !== undefined; this.browserProfile = browserProfile || (String(process.env.EMMA_WA_BROWSER || 'ubuntu').trim().toLowerCase() === 'ubuntu' ? 'desktop' : 'android'); this.browser = browser || browserForProfile(this.browserProfile); this.authStateLoader = authStateLoader; this.customMediaDownloader = typeof mediaDownloader === 'function' ? mediaDownloader : null; this.mediaDownloader = this.customMediaDownloader || downloadMediaMessage; this.sock = null; this.authState = null; this.saveCreds = null; this.pendingCredSaves = new Set(); this.status = 'unpaired'; this.lastErrorCode = null; this.pendingPairing = null; this.connecting = null; this.reconnectTimer = null; this.reconnectAttempt = 0; this.pairingRetries = 0; this.preferIPv4 = process.env.EMMA_WA_FORCE_IPV4 === '1' || process.env.EMMA_WA_FORCE_IPV4 === 'true'; this.lidToPhone = new Map(); this.phoneToLid = new Map(); this.jidNames = new Map(); this.groupParticipants = new Map(); this.groupMetadataCache = new Map(); this.recentMessages = new Map(); this.sentMessageIds = new Set(); this.readMessageIds = new Set(); this.recentEventKeys = new Map(); this.connectionWaiters = new Set(); this.stopped = false;
+    this.kind = 'baileys'; this.liveIntegration = true; this.home = resolve(home); this.authDir = resolve(this.home, 'auth', 'baileys'); this.mediaDir = resolve(this.home, 'media', 'inbound'); this.onMessage = onMessage; this.onEvent = onEvent; this.onState = onState; this.appLogger = appLogger; this.logger = createSafeLogger(logger || appLogger?.asBaileysLogger?.()); this.socketFactory = socketFactory; this.versionFetcher = versionFetcher; this.waVersion = null; this.versionRefreshPromise = null; this.lastVersionCheckAt = 0; this.browserOverridden = browser !== undefined; this.browserProfile = browserProfile || (String(process.env.EMMA_WA_BROWSER || 'android').trim().toLowerCase() === 'ubuntu' ? 'desktop' : 'android'); this.browser = browser || browserForProfile(this.browserProfile); this.authStateLoader = authStateLoader; this.customMediaDownloader = typeof mediaDownloader === 'function' ? mediaDownloader : null; this.mediaDownloader = this.customMediaDownloader || downloadMediaMessage; this.sock = null; this.authState = null; this.saveCreds = null; this.pendingCredSaves = new Set(); this.status = 'unpaired'; this.lastErrorCode = null; this.pendingPairing = null; this.connecting = null; this.reconnectTimer = null; this.reconnectAttempt = 0; this.pairingRetries = 0; this.preferIPv4 = process.env.EMMA_WA_FORCE_IPV4 === '1' || process.env.EMMA_WA_FORCE_IPV4 === 'true'; this.lidToPhone = new Map(); this.phoneToLid = new Map(); this.jidNames = new Map(); this.groupParticipants = new Map(); this.groupMetadataCache = new Map(); this.recentMessages = new Map(); this.sentMessageIds = new Set(); this.readMessageIds = new Set(); this.recentEventKeys = new Map(); this.connectionWaiters = new Set(); this.stopped = false;
     this.antiBan = antiBan instanceof WhatsAppAntiBanRegulator
       ? antiBan
       : new WhatsAppAntiBanRegulator({ logger: appLogger, ...(antiBan && typeof antiBan === 'object' ? antiBan : {}) });
@@ -2304,7 +2304,8 @@ export class BaileysAdapter {
         { groupJid: chatId?.endsWith('@g.us') ? chatId : null }
       ) : null;
       const fromSelf = Boolean(key.fromMe || actor?.isSelf || this.isSelfMessageId(key.id));
-      const shapeTag = shape.isViewOnce ? 'view_once' : (shape.isVoiceNote ? 'ptt_voice_note' : shape.waMessageType);
+      const unavailableViewOnce = Boolean(first?.key?.isViewOnce && !shape.mediaInfo && !messageText(first));
+      const protocolType = unavailableViewOnce && shape.waMessageType === 'unknown' ? 'unavailableViewOnce' : shape.waMessageType;
       const actorLabel = first.pushName || actor?.name || (actor?.phoneNumber ? `+${actor.phoneNumber}` : 'sender');
       return {
         eventId: key.id ? `msg:${chatId || 'chat'}:${key.id}:${type}` : safeEventId,
@@ -2312,7 +2313,7 @@ export class BaileysAdapter {
         event: eventName,
         socketEvent: eventName,
         eventCategory: 'message',
-        protocolType: shape.waMessageType,
+        protocolType,
         chatType: chatCategoryFromJid(chatId),
         chatId,
         isGroup: Boolean(chatId?.endsWith('@g.us')),
@@ -2322,19 +2323,22 @@ export class BaileysAdapter {
         senderJid: actor?.jid || key.participant || chatId || null,
         messageId: key.id || null,
         participants: actor ? [actor] : [],
-        action: `${type}:${shape.waMessageType}`,
+        action: `${type}:${protocolType}`,
         subject: chatId?.endsWith('@g.us') ? await this.resolveGroupSubject(chatId) : '',
-        summary: `Inbound ${type} ${shape.waMessageType}${shape.isVoiceNote ? ' (voice note)' : ''}${shape.isViewOnce ? ' (view-once)' : ''} from ${actorLabel}${msgs.length > 1 ? ` (+${msgs.length - 1} more)` : ''}`,
+        summary: unavailableViewOnce
+          ? `Inbound ${type} unavailable view-once message from ${actorLabel}${msgs.length > 1 ? ` (+${msgs.length - 1} more)` : ''}`
+          : `Inbound ${type} ${shape.waMessageType}${shape.isVoiceNote ? ' (voice note)' : ''}${shape.isViewOnce ? ' (view-once)' : ''} from ${actorLabel}${msgs.length > 1 ? ` (+${msgs.length - 1} more)` : ''}`,
         timestamp,
         actionable: false,
         fromSelf,
         data: {
           type,
-          waMessageType: shape.waMessageType,
+          waMessageType: protocolType,
           wrapperTypes: shape.wrapperTypes,
           mediaKind: shape.mediaKind,
           isVoiceNote: shape.isVoiceNote,
           isViewOnce: shape.isViewOnce,
+          ...(unavailableViewOnce ? { viewOnceUnavailable: true } : {}),
           count: msgs.length,
           messageIds: msgs.slice(0, 10).map(m => m?.key?.id).filter(Boolean)
         }
@@ -2757,8 +2761,9 @@ export class BaileysAdapter {
         || (participantUser && ((botUser && participantUser === botUser) || (botLid && participantUser === botLid)))
         || (message?.key?.id && this.isSelfMessageId(message.key.id))
       );
-      if (!text && !mediaKind && isViewOnce && message?.key?.isViewOnce) {
-        text = 'A view-once message arrived, but WhatsApp did not provide its content to this linked device. Ask the sender to resend it normally or pair EMMA as an Android companion.';
+      const isUnavailableViewOnce = Boolean(!text && !mediaKind && isViewOnce && message?.key?.isViewOnce);
+      if (isUnavailableViewOnce) {
+        text = '[View-once message — media withheld by WhatsApp for this linked device]';
       }
       if (!text && !mediaKind && shape.waMessageType !== 'unknown' && shape.waMessageType !== 'protocolStub'
         && !NON_CONVERSATIONAL_MESSAGE_TYPES.has(shape.waMessageType)) {
@@ -2918,7 +2923,7 @@ export class BaileysAdapter {
       Object.defineProperty(payload, 'meta', {
         value: {
           socketEvent: 'messages.upsert',
-          waMessageType: shape.waMessageType,
+          waMessageType: isUnavailableViewOnce && shape.waMessageType === 'unknown' ? 'unavailableViewOnce' : shape.waMessageType,
           wrapperTypes: shape.wrapperTypes,
           isVoiceNote: shape.isVoiceNote,
           pushName,
@@ -2933,6 +2938,7 @@ export class BaileysAdapter {
           repliedToSelf,
           mediaKind,
           isViewOnce,
+          viewOnceUnavailable: isUnavailableViewOnce,
           fileName: fileName || attachments[0]?.fileName || '',
           attachments,
           isMediaOnly: Boolean(!text && mediaKind),
@@ -4720,7 +4726,7 @@ export class BaileysAdapter {
         const res = await this.antiBan.schedule({ chatId: jid, kind: 'control' }, async () => {
           const method = isGroupChat ? this.sock.setGroupColorScheme : this.sock.setDirectChatColorScheme;
           if (typeof method !== 'function') {
-            throw Object.assign(new Error('Chat color scheme customization is not supported by @whiskeysockets/baileys.'), { code: 'WHATSAPP_OPERATION_UNSUPPORTED' });
+            throw Object.assign(new Error('Chat color scheme customization is not supported by this gitplog socket.'), { code: 'WHATSAPP_OPERATION_UNSUPPORTED' });
           }
           return method.call(this.sock, jid, themeId, opts);
         });
@@ -4732,7 +4738,7 @@ export class BaileysAdapter {
         const res = await this.antiBan.schedule({ chatId: jid, kind: 'control' }, async () => {
           const method = isGroupChat ? this.sock.resetGroupWallpaper : this.sock.resetDirectChatWallpaper;
           if (typeof method !== 'function') {
-            throw Object.assign(new Error('Chat wallpaper reset is not supported by @whiskeysockets/baileys.'), { code: 'WHATSAPP_OPERATION_UNSUPPORTED' });
+            throw Object.assign(new Error('Chat wallpaper reset is not supported by this gitplog socket.'), { code: 'WHATSAPP_OPERATION_UNSUPPORTED' });
           }
           return method.call(this.sock, jid, opts);
         });
@@ -4752,7 +4758,7 @@ export class BaileysAdapter {
         const res = await this.antiBan.schedule({ chatId: jid, kind: 'control' }, async () => {
           const method = isGroupChat ? this.sock.setGroupWallpaper : this.sock.setDirectChatWallpaper;
           if (typeof method !== 'function') {
-            throw Object.assign(new Error('Chat wallpaper customization is not supported by @whiskeysockets/baileys.'), { code: 'WHATSAPP_OPERATION_UNSUPPORTED' });
+            throw Object.assign(new Error('Chat wallpaper customization is not supported by this gitplog socket.'), { code: 'WHATSAPP_OPERATION_UNSUPPORTED' });
           }
           return method.call(this.sock, jid, imageInput, opts);
         });

@@ -208,7 +208,7 @@ export function createLogger({ level, stream = process.stdout, colors, maxHistor
     tts: (title, fields, body) => emit('info', 'TTS', title, fields, body),
     gateway: (title, fields, body) => emit('info', 'GATEWAY', title, fields, body),
     model: (title, fields, body) => emit('debug', 'MODEL', title, fields, body),
-    // Pino-compatible child adapter for Baileys/plogme so library logs are pretty, redacted, and noise-filtered.
+    // Pino-compatible child adapter for Baileys/gitplog so library logs are pretty, redacted, and noise-filtered.
     asBaileysLogger() {
       const makeLevelFn = (lvl) => (...args) => {
         if ((LEVELS[lvl] ?? LEVELS.info) < minRank && lvl !== 'error' && lvl !== 'warn') return;

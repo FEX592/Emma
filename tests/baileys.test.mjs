@@ -13,13 +13,14 @@ class Events {
   async emit(name, payload) { for (const fn of this.handlers.get(name) || []) await fn(payload); }
 }
 
-async function setup({ registered = false, onMessage = null, browser = undefined, mediaDownloader = undefined, appLogger = null } = {}) {
+async function setup({ registered = false, onMessage = null, browser = undefined, browserProfile = undefined, mediaDownloader = undefined, appLogger = null } = {}) {
   const home = await mkdtemp(join(tmpdir(), 'emma-baileys-'));
   const events = new Events(); let socket; let saved = 0;
   const adapter = new BaileysAdapter({
     home,
     onMessage,
     browser,
+    browserProfile,
     appLogger,
     mediaDownloader,
     authStateLoader: async () => ({ state: { creds: { registered }, keys: {} }, saveCreds: async () => { saved += 1; } }),
@@ -33,24 +34,24 @@ async function setup({ registered = false, onMessage = null, browser = undefined
   return { adapter, home, events, get socket() { return socket; }, get saved() { return saved; } };
 }
 
-test('live adapter uses Desktop/Ubuntu browser by default and keeps an explicit Android profile', async t => {
-  const desktop = await setup();
-  const android = await setup({ browser: ['13', 'Android', ''] });
+test('live adapter uses Android companion browser by default and supports explicit Desktop/Ubuntu profile', async t => {
+  const android = await setup();
+  const desktop = await setup({ browserProfile: 'desktop' });
   t.after(() => Promise.all([
     rm(desktop.home, { recursive: true, force: true }),
     rm(android.home, { recursive: true, force: true })
   ]));
-  await desktop.adapter.connect();
   await android.adapter.connect();
-  assert.deepEqual(desktop.socket.config.browser, ['Ubuntu', 'Chrome', '22.04.4']);
+  await desktop.adapter.connect();
   assert.deepEqual(android.socket.config.browser, ['13', 'Android', '']);
+  assert.deepEqual(desktop.socket.config.browser, ['Ubuntu', 'Chrome', '22.04.4']);
 });
 
 test('live adapter requests pairing code without exposing raw QR state', async t => {
   const fixture = await setup(); t.after(() => rm(fixture.home, { recursive: true, force: true }));
   await fixture.adapter.initialize();
   const pairing = await fixture.adapter.startFreshPairing({ phoneNumber: '15551234567' });
-  assert.deepEqual(pairing, { code: '1234-5678', expiresAt: pairing.expiresAt, mode: 'baileys', method: 'code', deviceProfile: 'desktop' });
+  assert.deepEqual(pairing, { code: '1234-5678', expiresAt: pairing.expiresAt, mode: 'baileys', method: 'code', deviceProfile: 'android' });
   assert.equal(fixture.adapter.pendingPairingState().phoneNumber, undefined);
   assert.equal(fixture.adapter.pendingPairingState().qr, undefined);
 });
@@ -66,6 +67,29 @@ test('live adapter renders QR pairing locally without returning raw QR payload o
   assert.equal(fixture.adapter.pendingPairingState().phoneNumber, undefined);
   assert.equal(fixture.adapter.pendingPairingState().qrDataUrl, pairing.qrDataUrl);
   assert.deepEqual(fixture.socket.config.browser, ['Ubuntu', 'Chrome', '22.04.4']);
+});
+
+test('live adapter supports Android companion pairing via both code and QR', async t => {
+  const codeFix = await setup();
+  const qrFix = await setup();
+  t.after(() => Promise.all([
+    rm(codeFix.home, { recursive: true, force: true }),
+    rm(qrFix.home, { recursive: true, force: true })
+  ]));
+  await codeFix.adapter.initialize();
+  await qrFix.adapter.initialize();
+
+  const codePairing = await codeFix.adapter.startFreshPairing({ phoneNumber: '15551234567', method: 'code', deviceProfile: 'android' });
+  assert.equal(codePairing.deviceProfile, 'android');
+  assert.equal(codePairing.method, 'code');
+  assert.equal(codePairing.code, '1234-5678');
+  assert.deepEqual(codeFix.socket.config.browser, ['13', 'Android', '']);
+
+  const qrPairing = await qrFix.adapter.startFreshPairing({ method: 'qr', deviceProfile: 'android' });
+  assert.equal(qrPairing.deviceProfile, 'android');
+  assert.equal(qrPairing.method, 'qr');
+  assert.match(qrPairing.qrDataUrl, /^data:image\/png;base64,/);
+  assert.deepEqual(qrFix.socket.config.browser, ['13', 'Android', '']);
 });
 
 test('pairing failure logs stream:error code and selected pairing profile', async t => {
@@ -154,15 +178,28 @@ test('live adapter unwraps delivered view-once media and retains the inbound fil
   assert.equal(received[0].meta.attachments[0].path.startsWith(fixture.home), true);
 });
 
-test('live adapter reports unavailable view-once stubs instead of silently dropping them', async t => {
+test('live adapter reports unavailable view-once stubs cleanly without injecting pairing instructions', async t => {
   const received = [];
-  const fixture = await setup({ onMessage: message => received.push(message) });
+  const events = [];
+  const fixture = await setup({
+    onMessage: message => received.push(message),
+    onEvent: event => events.push(event)
+  });
   t.after(() => rm(fixture.home, { recursive: true, force: true }));
   await fixture.adapter.handleMessages({ type: 'notify', messages: [{
     key: { remoteJid: '15551234567@s.whatsapp.net', id: 'view-once-stub', isViewOnce: true }
   }] });
-  assert.match(received[0].text, /view-once message arrived/i);
+  const ev = await fixture.adapter.normalizeSocketEvent('messages.upsert', {
+    type: 'notify',
+    messages: [{ key: { remoteJid: '15551234567@s.whatsapp.net', id: 'view-once-stub', isViewOnce: true } }]
+  });
+  assert.match(received[0].text, /view-once message.*withheld by whatsapp/i);
+  assert.doesNotMatch(received[0].text, /android companion/i);
   assert.equal(received[0].meta.isViewOnce, true);
+  assert.equal(received[0].meta.viewOnceUnavailable, true);
+  assert.equal(received[0].meta.waMessageType, 'unavailableViewOnce');
+  assert.equal(ev.protocolType, 'unavailableViewOnce');
+  assert.equal(ev.data.viewOnceUnavailable, true);
 });
 
 test('live adapter forwards Baileys interactive, event, location, future-content, and alternate media variants', async t => {
@@ -1303,7 +1340,7 @@ test('gateway executes CODY internal WhatsApp operations cleanly (tags, profile/
   await adapter.shutdown();
 });
 
-test('gateway executes expanded 500-command CODY/plogme operations (forwarding, device, online, vcard, events, themes, sticker react, AI, business, account)', async t => {
+test('gateway executes expanded 500-command CODY/gitplog operations (forwarding, device, online, vcard, events, themes, sticker react, AI, business, account)', async t => {
   const calls = [];
   const home = await mkdtemp(join(tmpdir(), 'emma-baileys-cody2-'));
   t.after(() => rm(home, { recursive: true, force: true }));
@@ -1514,7 +1551,7 @@ test('BaileysAdapter rejects stale isLatest:false versions and applies live WA W
   t.after(() => rm(home, { recursive: true, force: true }));
 
   const defaultAdapter = new BaileysAdapter({ home });
-  const { fetchLatestWaWebVersion } = await import('@whiskeysockets/baileys');
+  const { fetchLatestWaWebVersion } = await import('gitplog');
   assert.equal(defaultAdapter.versionFetcher, fetchLatestWaWebVersion);
 
   let mode = 'stale';
@@ -1578,7 +1615,7 @@ test('BaileysAdapter wires cacheable Signal key store, persistent msgRetryCounte
   adapter.msgRetryCounterCache.set('msg-2:part-1', 1);
 
   // Verify CIPHERTEXT / NO_SESSION stub tracking in diagnosticSnapshot
-  const { WAMessageStubType } = await import('@whiskeysockets/baileys');
+  const { WAMessageStubType } = await import('gitplog');
   await adapter.normalizeSocketEvent('messages.upsert', {
     type: 'notify',
     messages: [{

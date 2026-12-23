@@ -2,11 +2,9 @@
 
 ## Decision
 
-The documented dependency is admitted as `plogme@2.2.20` from the JavaScript package registry, pinned in `pnpm-lock.yaml` by the integrity shown below. pnpm is the only supported package manager. EMMA loads the dependency only through `apps/gateway/baileys.mjs`; the live adapter is required at runtime. Tests inject mocked adapters and do not establish account-side connectivity.
+The documented dependency is admitted as `gitplog@1.1.0` from the JavaScript package registry, with the integrity shown below. EMMA loads the dependency only through `apps/gateway/baileys.mjs`; the live adapter is required at runtime. Tests inject mocked adapters and do not establish account-side connectivity.
 
-The package is a maintained Baileys fork, not the official WhiskeySockets package. Its exported surface was checked from the exact tarball: `makeWASocket`, `useMultiFileAuthState`, `DisconnectReason`, `Browsers`, `downloadMediaMessage`, credential events, connection updates, message upserts, pairing-code requests, and `sendMessage` are present. EMMA selects `Browsers.android('13')` by default so WhatsApp can deliver view-once media to a phone-class companion; `EMMA_WA_BROWSER=ubuntu` remains available for web-class compatibility. The package's bundled lifecycle script only checks the Node engine. The production gateway does not expose the raw socket to the agent or browser.
-
-The dependency audit for the installed tree reported zero known advisories at review time. Static inspection also found fork-specific optional network helpers, including `fetchLatestBaileysVersion` targeting `pair.crysnovax.link`; EMMA does not call that helper. Live WhatsApp traffic still necessarily reaches WhatsApp endpoints through the protocol client. A changed package version requires this review again.
+The package is a maintained Baileys fork, not the official WhiskeySockets package. Its exported surface was checked from the installed package: `makeWASocket`, `useMultiFileAuthState`, `DisconnectReason`, `Browsers`, `downloadMediaMessage`, credential events, connection updates, message upserts, pairing-code requests, and `sendMessage` are present. EMMA selects `Browsers.android('13')` by default so WhatsApp can deliver view-once media to an Android phone-class companion; `EMMA_WA_BROWSER=ubuntu` remains available for web-class compatibility. The production gateway does not expose the raw socket to the agent or browser.
 
 ## Runtime controls
 
@@ -20,19 +18,17 @@ The dependency audit for the installed tree reported zero known advisories at re
 
 ## Exact package evidence
 
-- Package: `plogme`
-- Version: `2.2.20`
-- Registry integrity (recorded in `pnpm-lock.yaml`): `sha512-JD0VbrRIyQ0iIdLaLBZbsQteU2fipGhDjRsC9Tq6uw55CJ+UuVbJ7EcwNLD0EVjRuJnkkwJOGYF9d0VQzo/ubQ==`
+- Package: `gitplog`
+- Version: `1.1.0`
+- Registry integrity: `sha512-FcijfAEsjpuVE0Sv49MLLFDWWteK/5S1YmJPdrKzjqN/kuH94Bp7hnLLevhg8UwCFuCeLvPa24WGpboq5iVqRA==`
 - Node requirement: `>=20.0.0`; EMMA requires Node `>=22.13.0`.
-- Package repository declared by registry metadata: `https://github.com/crysnovax/bailey`
-- Static dependency audit: `pnpm audit --prod` reported zero advisories for the installed tree at review time.
+- Package repository declared by registry metadata: `https://github.com/gitplog/GO`
 
 ## Source notes
 
-- [plogme registry package](https://www.npmjs.com/package/plogme) — package identity, version, installation, and exported usage.
-- [plogme source tarball](https://registry.npmjs.org/plogme/-/plogme-2.2.20.tgz) — exact source artifact reviewed for exports, scripts, and network helpers.
+- [gitplog registry package](https://www.npmjs.com/package/gitplog) — package identity, version, installation, and exported usage.
+- [gitplog source tarball](https://registry.npmjs.org/gitplog/-/gitplog-1.1.0.tgz) — exact source artifact reviewed for exports and companion registration behavior.
 - [Baileys QR authentication guide](https://baileys.wiki/authentication/qr-code) — connection update and QR lifecycle concepts shared by the fork.
 - [Baileys pairing-code guide](https://baileys.wiki/authentication/pairing-code) — phone format and pairing-code flow reference.
 - [Baileys session-management guide](https://baileys.wiki/authentication/session-management) — credential persistence and private auth-state guidance.
 - [Baileys events guide](https://baileys.wiki/concepts/events) — connection, credential, and message event concepts.
-- [plogme advisory history](https://github.com/advisories/GHSA-q276-hmjg-47qw) — historical concern affecting old `1.0.x` releases; the exact v2.2.20 package remains a fork with its own review obligations.

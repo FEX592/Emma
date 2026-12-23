@@ -19,6 +19,12 @@ if [ ! -d "$ROOT/node_modules" ] || [ "${EMMA_FORCE_INSTALL:-0}" = "1" ]; then
     echo "Neither pnpm >= 11.25.0 nor npm is available. Install pnpm or npm and rerun ./run.sh." >&2
     exit 1
   fi
+else
+  # node_modules exists: check for dependency updates without auto-overwriting.
+  echo "Checking for dependency updates..."
+  if command -v node >/dev/null 2>&1; then
+    node "$ROOT/scripts/check-updates.mjs" || true
+  fi
 fi
 
 exec node "$ROOT/apps/server/index.mjs"

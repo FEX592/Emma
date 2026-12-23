@@ -178,7 +178,7 @@
             <div>
               <div class="eyebrow">Live transport</div>
               <h1 id="gateway-page-heading">WhatsApp gateway</h1>
-              <p class="lede">Choose a phone-number pairing code or QR scan, set the linked-device profile, monitor socket health, or reset local credentials.</p>
+              <p class="lede">Link the local gateway to WhatsApp using a pairing code, monitor socket health, or reset local credentials.</p>
             </div>
           </div>
 
@@ -207,7 +207,7 @@
                   </div>
                   <h3 id="pair-title">No linked session</h3>
                   <p id="pair-copy">Link the live WhatsApp device. No messages receive replies until you configure owner numbers on the Agent owners page.</p>
-                  <p class="pairing-help">Use WhatsApp → Linked devices → Link with phone number. EMMA uses a desktop/Ubuntu profile for pairing-code compatibility. Some companion-only features, including view-once handling, may differ.</p>
+                  <p class="pairing-help">Use WhatsApp → Linked devices → Link with phone number. EMMA pairs as an Android companion device.</p>
                   <label id="phone-number-wrap" class="pair-phone" hidden>
                     Phone number with country code
                     <input id="phone-number" inputmode="numeric" autocomplete="tel" placeholder="15551234567" maxlength="15">
@@ -240,6 +240,7 @@
               <h3>Gateway health</h3>
               <dl class="detail-list">
                 <div><dt>Adapter</dt><dd id="detail-adapter">baileys</dd></div>
+                <div><dt>Device profile</dt><dd id="detail-profile">Android companion</dd></div>
                 <div><dt>Transport</dt><dd id="detail-live">Starting</dd></div>
                 <div><dt>Retry policy</dt><dd>Transient only</dd></div>
                 <div><dt>Session storage</dt><dd>Private local files</dd></div>

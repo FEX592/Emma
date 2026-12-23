@@ -2,19 +2,18 @@
   "schema_version": 1,
   "admitted_packages": [
     {
-      "name": "plogme",
-      "version": "2.2.20",
-      "integrity": "sha512-JD0VbrRIyQ0iIdLaLBZbsQteU2fipGhDjRsC9Tq6uw55CJ+UuVbJ7EcwNLD0EVjRuJnkkwJOGYF9d0VQzo/ubQ==",
-      "source": "https://www.npmjs.com/package/plogme",
+      "name": "gitplog",
+      "version": "1.1.0",
+      "integrity": "sha512-FcijfAEsjpuVE0Sv49MLLFDWWteK/5S1YmJPdrKzjqN/kuH94Bp7hnLLevhg8UwCFuCeLvPa24WGpboq5iVqRA==",
+      "source": "https://www.npmjs.com/package/gitplog",
       "adapter": "apps/gateway/baileys.mjs",
-      "accepted_exports": ["makeWASocket", "useMultiFileAuthState", "DisconnectReason", "Browsers", "downloadMediaMessage"],
+      "accepted_exports": ["makeWASocket", "useMultiFileAuthState", "DisconnectReason", "Browsers", "downloadMediaMessage", "makeCacheableSignalKeyStore", "DEFAULT_CACHE_TTLS", "WAMessageStubType"],
       "accepted_events": ["creds.update", "connection.update", "messages.upsert"],
       "accepted_operations": ["requestPairingCode", "sendMessage"],
-      "excluded_helpers": ["fetchLatestBaileysVersion", "fetchLatestWaWebVersion"],
-      "reviewed_outbound_behavior": "WhatsApp protocol traffic is expected; the optional crysnovax version helper is not called by EMMA.",
-      "reviewed_at": "2026-12-03"
+      "reviewed_outbound_behavior": "WhatsApp protocol traffic is expected via gitplog.",
+      "reviewed_at": "2026-12-23"
     }
   ],
   "live_gateway_enabled": true,
-  "activation": "The live plogme adapter is required at runtime; test mocks are not runtime alternatives."
+  "activation": "The live gitplog adapter is required at runtime; test mocks are not runtime alternatives."
 }

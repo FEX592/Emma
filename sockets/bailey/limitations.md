@@ -1,8 +1,8 @@
 # Baileys limitations and EMMA policy
 
-Baileys (`plogme@2.2.20`) is a reverse-engineered WebSocket client for WhatsApp Web, not an official WhatsApp Business Cloud API. WhatsApp account-side behavior, rate limits, protocol changes, and library breaking changes remain external risks.
+Baileys (`gitplog@1.1.0`) is a reverse-engineered WebSocket client for WhatsApp Web, not an official WhatsApp Business Cloud API. WhatsApp account-side behavior, rate limits, protocol changes, and library breaking changes remain external risks.
 
-EMMA runs a live `plogme@2.2.20` integration with pairing-code flow, reconnect handling, inbound text/media/quote/mention normalization, and outbound messaging/group/contact operations.
+EMMA runs a live `gitplog@1.1.0` integration with pairing-code flow, reconnect handling, inbound text/media/quote/mention normalization, and outbound messaging/group/contact operations.
 
 ## View-once delivery
 
@@ -10,7 +10,7 @@ The adapter selects `Browsers.android('13')` by default because WhatsApp may wit
 
 ## Raw Socket & Pairing/Connection Policy
 
-- **Unrestricted raw Baileys socket access**: Every live callable method on the paired `plogme@2.2.20` socket (including transport/MEX/session helpers such as `sendNode`, `query`, `sendRawMessage`, `assertSessions`, `uploadPreKeys`, `resyncAppState`, `signalRepository.*`, etc.) is exposed by `whatsapp_operation(discover)` and callable via `socketArgs`, alongside the 26 store and convenience operations.
+- **Unrestricted raw Baileys socket access**: Every live callable method on the paired `gitplog@1.1.0` socket (including transport/MEX/session helpers such as `sendNode`, `query`, `sendRawMessage`, `assertSessions`, `uploadPreKeys`, `resyncAppState`, `signalRepository.*`, etc.) is exposed by `whatsapp_operation(discover)` and callable via `socketArgs`, alongside the 26 store and convenience operations.
 - **Only pairing & connection lifecycle are blocked**: EMMA strictly reserves pairing and connection-lifecycle control (`requestPairingCode`, `fetchQRCode`, `pairingCode`, `requestRegistrationCode`, `register`, `startFreshPairing`, `completePairing`, `waitForPairing`, `logout`, `end`, `connect`, `reconnect`, `disconnect`, `shutdown`, `ws`, `ev`, `authState`, `auth`, `saveCreds`) for the gateway itself and rejects calls to them with `CAPABILITY_UNSUPPORTED` / `WHATSAPP_OPERATION_UNSUPPORTED`.
 - **Inspect live methods first**: Call `whatsapp_operation({ operation: "discover" })` to inspect exact methods available on the paired socket; calling a non-existent method fails with `CAPABILITY_UNSUPPORTED` / `WHATSAPP_OPERATION_UNSUPPORTED`.
 - Automated contract tests may mock adapter dependencies; those mocks do not prove live WhatsApp account behavior. See `docs/live-pairing-review.md` for dependency review details.

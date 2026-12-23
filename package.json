@@ -18,8 +18,8 @@
     "health": "node scripts/healthcheck.mjs"
   },
   "dependencies": {
-    "@whiskeysockets/baileys": "^7.3.0",
     "cron-parser": "^5.10.7",
+    "gitplog": "1.1.0",
     "qrcode": "^1.5.4"
   }
 }

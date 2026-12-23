@@ -215,7 +215,7 @@ cd ~/emma && ./run.sh
 emma/
 ├── apps/
 │   ├── agent/       Agent runtime, outbound guard, chat selector, task review
-│   ├── gateway/     Live @whiskeysockets/baileys adapter, pairing, anti-ban
+│   ├── gateway/     Live gitplog (Baileys) adapter, pairing, anti-ban
 │   └── server/      HTTP control plane, SQLite store, trigger/quick-action engines
 ├── config/          System prompt & accepted library behaviors
 ├── public/          Local dashboard UI

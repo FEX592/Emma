@@ -514,16 +514,21 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
       ? `[Replying to ${quoteSender}${String(effectiveQuotedText).slice(0, 300)}]\n`
       : '';
     const transcriptContent = `${quotePrefix}${baseText}`;
-    appLogger.waIn('Inbound WhatsApp message', {
-      chat: message.chatId,
-      sender: `${senderName} (${auth.role})`,
-      type: isGroup ? 'group' : 'dm',
-      media: message?.meta?.mediaKind || undefined,
-      attachments: message?.meta?.attachments?.length || undefined,
-      quoted: message?.meta?.quotedMessageId || undefined,
-      repliedToSelf: repliedToSelf || undefined,
-      messageId: message?.messageId || undefined
-    }, transcriptContent);
+    appLogger.waIn(
+      message?.meta?.viewOnceUnavailable ? 'Inbound WhatsApp view-once (media withheld)' : 'Inbound WhatsApp message',
+      {
+        chat: message.chatId,
+        sender: `${senderName} (${auth.role})`,
+        type: isGroup ? 'group' : 'dm',
+        media: message?.meta?.mediaKind || undefined,
+        viewOnce: message?.meta?.viewOnceUnavailable ? 'unavailable' : undefined,
+        attachments: message?.meta?.attachments?.length || undefined,
+        quoted: message?.meta?.quotedMessageId || undefined,
+        repliedToSelf: repliedToSelf || undefined,
+        messageId: message?.messageId || undefined
+      },
+      transcriptContent
+    );
 
     const inboundMessageEvent = describeInboundMessageEvent(message, isGroup);
     store.addConversationMessage({
@@ -540,6 +545,7 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
         protocolType: inboundMessageEvent.protocolType,
         isVoiceNote: inboundMessageEvent.isVoiceNote,
         isViewOnce: inboundMessageEvent.isViewOnce,
+        ...(inboundMessageEvent.viewOnceUnavailable ? { viewOnceUnavailable: true } : {}),
         quotedMessageId: message?.meta?.quotedMessageId || null
       },
       attachments: message?.meta?.attachments || [],
@@ -1790,7 +1796,20 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
         store.audit({ action: 'pairing.settings.update', correlationId, details: next });
         return send(res, 200, { ...next, saved: true });
       }
-      if (isApi && req.method === 'GET' && url.pathname === '/api/pairing') return send(res, 200, { ...pairing.state(), pairing: pairing.pendingPairingState() });
+      if (isApi && req.method === 'GET' && url.pathname === '/api/pairing') {
+        const settingsForPairing = pairingSettingsForStore(store);
+        const pairingState = pairing.state();
+        const pending = pairing.pendingPairingState();
+        const activeDeviceProfile = pending?.deviceProfile
+          || (['paired', 'reconnecting'].includes(pairingState.state) ? selectedAdapter.browserProfile : null)
+          || settingsForPairing.deviceProfile;
+        return send(res, 200, {
+          ...pairingState,
+          settings: settingsForPairing,
+          deviceProfile: activeDeviceProfile,
+          pairing: pending
+        });
+      }
       if (isApi && req.method === 'POST' && url.pathname === '/api/pairing/start') {
         const body = await bodyJson(req);
         const defaults = pairingSettingsForStore(store);
@@ -1800,8 +1819,9 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
           method: selected.method,
           deviceProfile: selected.deviceProfile
         });
-        store.audit({ action: 'pairing.live.start', correlationId, details: { mode: pairing.adapter.kind } });
-        return send(res, 200, result);
+        store.setSetting('whatsapp.pairingSettings', selected);
+        store.audit({ action: 'pairing.live.start', correlationId, details: { mode: pairing.adapter.kind, method: selected.method, deviceProfile: selected.deviceProfile } });
+        return send(res, 200, { ...result, settings: selected, deviceProfile: selected.deviceProfile });
       }
       if (isApi && req.method === 'POST' && url.pathname === '/api/pairing/reconnect') {
         const state = await pairing.reconnect();

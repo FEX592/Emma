@@ -133,10 +133,10 @@ test('pairing API uses live adapter and reset requires exact confirmation', asyn
   assert.equal((await goodReset.json()).state, 'unpaired');
 });
 
-test('pairing settings default to code plus Desktop, persist profile choices, and can start QR mode', async t => {
+test('pairing settings default to code plus Android companion, persist profile choices, and can start QR mode', async t => {
   const { call, adapter } = await serve(t);
   const initial = await call('/api/pairing/settings');
-  assert.deepEqual(await initial.json(), { method: 'code', deviceProfile: 'desktop' });
+  assert.deepEqual(await initial.json(), { method: 'code', deviceProfile: 'android' });
 
   const saved = await call('/api/pairing/settings', { method: 'PUT', body: { method: 'qr', deviceProfile: 'desktop' } });
   assert.deepEqual(await saved.json(), { method: 'qr', deviceProfile: 'desktop', saved: true });
@@ -148,6 +148,24 @@ test('pairing settings default to code plus Desktop, persist profile choices, an
 
   const invalid = await call('/api/pairing/settings', { method: 'PUT', body: { method: 'magic', deviceProfile: 'android' } });
   assert.equal(invalid.status, 400);
+
+  const reset = await call('/api/pairing', { method: 'DELETE', body: { confirm: 'RESET SESSION' } });
+  assert.equal(reset.status, 200);
+
+  const androidQr = await call('/api/pairing/start', { method: 'POST', body: { method: 'qr', deviceProfile: 'android' } });
+  assert.equal(androidQr.status, 200);
+  const androidBody = await androidQr.json();
+  assert.equal(androidBody.deviceProfile, 'android');
+  assert.deepEqual(androidBody.settings, { method: 'qr', deviceProfile: 'android' });
+  assert.equal(adapter.lastPairingOptions.method, 'qr');
+  assert.equal(adapter.lastPairingOptions.deviceProfile, 'android');
+
+  const persisted = await call('/api/pairing/settings');
+  assert.deepEqual(await persisted.json(), { method: 'qr', deviceProfile: 'android' });
+  const refreshedPairing = await call('/api/pairing');
+  const refreshedBody = await refreshedPairing.json();
+  assert.equal(refreshedBody.deviceProfile, 'android');
+  assert.deepEqual(refreshedBody.settings, { method: 'qr', deviceProfile: 'android' });
 });
 
 test('owner-number list is private, validated, normalized, and deduplicated', async t => {

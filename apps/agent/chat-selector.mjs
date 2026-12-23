@@ -778,6 +778,7 @@ export function describeInboundMessageEvent(message, isGroup) {
     mediaKind: meta.mediaKind || null,
     isVoiceNote: Boolean(meta.isVoiceNote),
     isViewOnce: Boolean(meta.isViewOnce),
+    viewOnceUnavailable: Boolean(meta.viewOnceUnavailable),
     quotedMessageId: meta.quotedMessageId || null,
     mentionedSelf: Boolean(meta.mentionedSelf),
     chatType: isGroup ? 'group' : 'dm',
@@ -945,6 +946,11 @@ export class ChatSelector {
 
     const { isGroup, isTagged, priority, chatSettings, auth, effectiveReadMode, ownerPolicyInstruction } = policyDecision;
     const isMediaOnly = policyDecision.resolvedMediaOnly;
+
+    if (isGroup && message?.meta?.viewOnceUnavailable) {
+      this.appLogger?.route?.('Skipped unavailable view-once group stub before screening', { chat: chatId, sender: senderName || senderNumber });
+      return { engage: false, allowed: true, isGroup, isTagged: false, priority, auth, reason: 'view_once_unavailable' };
+    }
 
     // Random ambient group sampling also runs BEFORE touching the model or missing-model diagnostic.
     if (priority === 'ambient_random') {

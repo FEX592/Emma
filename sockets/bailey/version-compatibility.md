@@ -2,7 +2,7 @@
 
 ## Current project state
 
-`plogme@2.2.20` is installed and pinned in this repository. The live adapter is required at runtime through `apps/gateway/baileys.mjs`; mocks are restricted to tests.
+`gitplog@1.1.0` is installed and pinned in this repository. The live adapter is required at runtime through `apps/gateway/baileys.mjs`; mocks are restricted to tests.
 
 ## Reference snapshot
 
@@ -19,4 +19,4 @@ When admitting a version, record:
 - OSV/pnpm audit result;
 - adapter pairing/connection guard and review date.
 
-Sources: <https://www.npmjs.com/package/plogme>, <https://registry.npmjs.org/plogme/-/plogme-2.2.20.tgz>, <https://baileys.wiki/installation>.
+Sources: <https://www.npmjs.com/package/gitplog>, <https://registry.npmjs.org/gitplog/-/gitplog-1.1.0.tgz>, <https://baileys.wiki/installation>.

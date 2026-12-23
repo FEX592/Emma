@@ -171,7 +171,7 @@ export const GATEWAY_CONVENIENCE_OPERATIONS = new Set([
   'account_action'
 ]);
 
-// Curated baseline list of verified plogme@2.2.20 / Baileys socket methods (kept for prompt reference & compatibility).
+// Curated baseline list of verified gitplog@1.1.0 / Baileys socket methods (kept for prompt reference & compatibility).
 // At runtime, EMMA can invoke ANY live callable raw Baileys socket method except pairing/connection lifecycle methods.
 export const SAFE_BAILEYS_SOCKET_METHODS = new Set([
   'sendMessage',
