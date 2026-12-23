@@ -4199,6 +4199,7 @@ Choose whichever natural action fits best:
    - Normally engage for a substantive request or question when a useful response/action is warranted, but weigh every message for relevance and value. A DM, tag, greeting, or conversational remark is not by itself a command to answer; choose watch/ignore if replying would be empty, repetitive, disruptive, or unnecessary. Do not suppress clear actionable requests or owner policy instructions that require a persisted change.
    - Set "isTask": true ONLY when genuine external tools/files/commands/policy checks/multi-step work are needed. Asking you to use your voice, speak, talk, sing, or reply in a voice note is NEVER a tool task—respond normally with "isTask": false and no "ack" (just as when you decide to speak on your own). Include a short "ack" only when an immediate separate message would genuinely help because the person will otherwise wait through substantial non-voice tool work; omit it when a useful final answer is likely to be timely or an acknowledgment would merely repeat the request. Progress is optional and only for a meaningful wait or milestone.
    - Owner instructions about who/where to chat or not chat, or owner commands to check/pull updates or restart EMMA ("pull updates", "update and restart", "/update-restart"), MUST be isTask=true and use the owner-only policy/priority/update tool; do not merely acknowledge them.
+   - ACTIVE TASK IN THIS CHAT: If openTasksSummary shows a running task, you are NOT blocked by it—still respond normally to casual chat or questions ("isTask": false) without waiting for it. If the user asks to stop, kill, cancel, abort, pause, resume, or check the status of a running task in this chat, set "isTask": true immediately so the tool loop calls manage_tasks right away.
 2. "act" ({"shouldReply":false,"decision":"act","needsAction":true,"quietAction":true,"suggestedAction":"...","reason":"..."} OR {"shouldReply":true,"decision":"act","needsAction":true,"quietAction":false,"ack":"...","suggestedAction":"..."}): Escalate seamlessly to the agent loop when YOU decide an actual necessary action of your own is needed right now (e.g. updating memory/priorities, inspecting files/system diagnostics, repairing state, or executing a verified needed task), even if nobody issued a formal command. Set "quietAction": true if no public chat reply is needed unless the action yields something worth telling the chat.
 3. "delay" ({"shouldReply":true,"decision":"delay","delayMs":3000,"reason":"..."}): Wait briefly (500-15000ms) before replying/acting when someone seems mid-thought or pausing feels more natural, then proceed.
 4. "watch" / "defer" ({"shouldReply":false,"decision":"watch","reason":"..."}): Quietly watch without interrupting when people are talking amongst themselves, a DM/tag is only a greeting or casual banter, or a reply adds no value. Even a direct address/question is not an automatic response requirement: decide whether an answer would actually help. Do not use this to dodge a clear substantive task or owner policy change.
@@ -6033,9 +6034,13 @@ Return strictly ONE JSON object:
         };
       } else try { raw = await completeModelRequest(messages, tools, { step }); }
       catch (error) {
+        const haltedOnError = checkCooperativeControl('after_model', { step });
+        if (haltedOnError) return haltedOnError;
         if (error.code === 'MODEL_RESPONSE_INVALID') repairCause = error;
         else throw fail(error);
       }
+      const haltedAfterRaw = checkCooperativeControl('after_model', { step });
+      if (haltedAfterRaw) return haltedAfterRaw;
       const proposalOptions = { liveWhatsappCapabilities: liveWhatsappCaps() };
       let proposal;
       if (!repairCause) {
@@ -6071,6 +6076,8 @@ Return strictly ONE JSON object:
           throw fail(error);
         }
       }
+      const haltedAfterModel = checkCooperativeControl('after_model', { step });
+      if (haltedAfterModel) return haltedAfterModel;
       this.store.addTaskTrace({
         taskId,
         stepId,

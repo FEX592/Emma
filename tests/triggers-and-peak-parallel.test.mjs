@@ -295,9 +295,18 @@ test('JsWorkerPool.runBatch executes multi-chunk CPU ops concurrently and hardwa
 test('AgentRuntime runs batch rethink checks in parallel and preserves valid tool calls when one call in batch is blocked', async t => {
   const home = await mkdtemp(join(tmpdir(), 'emma-agent-rethink-par-'));
   const store = await new Store(join(home, 'data', 'emma.sqlite')).open();
-  const hardware = createHardwareCoordinator();
+  const baseHardware = createHardwareCoordinator();
+  const hardware = {
+    ...baseHardware,
+    async runParallelSettled(items, workerFn, opts) {
+      return Promise.all(items.map((item, index) => workerFn(item, index).then(
+        value => ({ status: 'fulfilled', value }),
+        reason => ({ status: 'rejected', reason })
+      )));
+    }
+  };
   t.after(async () => {
-    hardware.close();
+    baseHardware.close();
     store.close();
     await rm(home, { recursive: true, force: true });
   });
@@ -316,7 +325,7 @@ test('AgentRuntime runs batch rethink checks in parallel and preserves valid too
         await new Promise(r => setTimeout(r, 80));
         activeRethinkCalls -= 1;
         const userPayload = JSON.parse(messages[1].content);
-        if (userPayload?.proposedAction?.arguments?.text === 'BLOCK_THIS') {
+        if (userPayload?.proposedAction?.arguments?.messageId === 'BLOCK_THIS') {
           return { action: 'rethink', reason: 'blocked_in_batch', feedback: 'Blocked single bad call in batch' };
         }
         return { action: 'proceed' };
@@ -327,13 +336,13 @@ test('AgentRuntime runs batch rethink checks in parallel and preserves valid too
         return {
           type: 'tool_calls',
           calls: [
-            { tool: 'whatsapp_operation', arguments: { operation: 'send_text', jid: '15551112222@s.whatsapp.net', text: 'Batch one' } },
-            { tool: 'whatsapp_operation', arguments: { operation: 'send_text', jid: '15551112222@s.whatsapp.net', text: 'BLOCK_THIS' } },
-            { tool: 'whatsapp_operation', arguments: { operation: 'send_text', jid: '15551112222@s.whatsapp.net', text: 'Batch two' } }
+            { tool: 'whatsapp_operation', arguments: { operation: 'delete_message', jid: '15551112222@s.whatsapp.net', messageId: 'Batch one' } },
+            { tool: 'whatsapp_operation', arguments: { operation: 'delete_message', jid: '15551112222@s.whatsapp.net', messageId: 'BLOCK_THIS' } },
+            { tool: 'whatsapp_operation', arguments: { operation: 'delete_message', jid: '15551112222@s.whatsapp.net', messageId: 'Batch two' } }
           ]
         };
       }
-      return { type: 'final', text: 'Sent the valid batch items and skipped the blocked one.' };
+      return { type: 'final', text: 'Deleted valid batch items and skipped the blocked one.' };
     }
   };
 
@@ -349,7 +358,7 @@ test('AgentRuntime runs batch rethink checks in parallel and preserves valid too
   store.setSetting('whatsapp.allowedNumbers', ['15551112222']);
 
   const task = await agent.createTask({
-    goal: 'Send batch updates',
+    goal: 'Delete batch messages',
     actorId: 'whatsapp:15551112222',
     actorRole: 'owner',
     conversationId: '15551112222@s.whatsapp.net'
@@ -357,9 +366,9 @@ test('AgentRuntime runs batch rethink checks in parallel and preserves valid too
   await agent.running.get(task.id);
 
   assert.ok(maxConcurrentRethinks >= 2, `Expected concurrent pre-action rethink checks (>=2), observed ${maxConcurrentRethinks}`);
-  assert.equal(gateway.sent.some(m => m.text === 'Batch one'), true);
-  assert.equal(gateway.sent.some(m => m.text === 'Batch two'), true);
-  assert.equal(gateway.sent.some(m => m.text === 'BLOCK_THIS'), false);
+  assert.equal(gateway.operations.some(op => op.messageId === 'Batch one'), true);
+  assert.equal(gateway.operations.some(op => op.messageId === 'Batch two'), true);
+  assert.equal(gateway.operations.some(op => op.messageId === 'BLOCK_THIS'), false);
 });
 
 test('BaileysAdapter.handleMessages processes upsert batches in parallel so fast text does not wait for slow media download', async t => {

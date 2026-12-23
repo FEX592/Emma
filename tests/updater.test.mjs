@@ -324,17 +324,22 @@ test('HTTP /api/system/update* endpoints require session + origin and drive upda
     async listSessions() { return []; }
   };
 
-  const app = await createApp({ home, repoRoot: localDir, host: '127.0.0.1', port: 0, adapter, store, updater });
+  const dashboardToken = 'updater-test-token-123456';
+  const app = await createApp({ home, repoRoot: localDir, host: '127.0.0.1', port: 0, adapter, store, updater, dashboardToken });
   await new Promise(resolve => app.server.listen(0, '127.0.0.1', resolve));
   const port = app.server.address().port;
   const base = `http://127.0.0.1:${port}`;
   t.after(async () => { await app.close(); });
 
   const unauthRes = await fetch(`${base}/api/system/update`);
-  assert.equal(unauthRes.status, 403);
+  assert.equal(unauthRes.status, 401);
 
-  const page = await fetch(base);
-  const cookie = page.headers.get('set-cookie').split(';')[0];
+  const loginRes = await fetch(`${base}/api/auth/login`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', origin: base },
+    body: JSON.stringify({ token: dashboardToken })
+  });
+  const cookie = loginRes.headers.get('set-cookie').split(';')[0];
 
   const badOrigin = await fetch(`${base}/api/system/update/check`, {
     method: 'POST',

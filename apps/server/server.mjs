@@ -181,6 +181,7 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
   const sendSafeReply = async (chatId, text, correlationId, optionsOrMentions = []) => {
     const activeCount = activeRepliesByChat.get(chatId) || 0;
     activeRepliesByChat.set(chatId, activeCount + 1);
+    let dedupeKey = null;
     try {
       const opts = Array.isArray(optionsOrMentions)
         ? { mentions: optionsOrMentions, quotedMessageId: null }
@@ -215,7 +216,7 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
           mentions = normalized.mentions;
         }
       }
-      const dedupeKey = typeof opts.dedupeKey === 'string' && opts.dedupeKey.trim() ? opts.dedupeKey.trim() : null;
+      dedupeKey = typeof opts.dedupeKey === 'string' && opts.dedupeKey.trim() ? opts.dedupeKey.trim() : null;
       if (dedupeKey) {
         const claim = store.claimOutbound?.({
           dedupeKey,
@@ -369,6 +370,8 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
     }
   };
   const chatQueues = new Map();
+  const activeTaskSlotHolders = new Map();
+  const detachedTaskPromises = new Set();
   let activeInboundCount = 0;
   let shuttingDown = false;
   let closingPromise = null;
@@ -646,7 +649,7 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
     };
   };
 
-  const processInbound = async (message, preflight = null) => {
+  const processInbound = async (message, preflight = null, slotControl = null) => {
     if (shuttingDown) return;
     const ctx = preflight || await preflightInboundMessage(message);
     if (!ctx || ctx.skip) return;
@@ -751,13 +754,19 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
       catch { store.diagnostic({ level: 'warn', code: 'WHATSAPP_TYPING_FAILED', summary: 'The agent could not start the WhatsApp typing indicator.', correlationId: message.messageId }); }
     }
 
-    const typingKeepalive = !quietAction && typeof selectedAdapter.sendTyping === 'function'
+    let typingKeepalive = !quietAction && typeof selectedAdapter.sendTyping === 'function'
       ? setInterval(() => {
           if (shuttingDown || activeRepliesByChat.has(message.chatId)) return;
           Promise.resolve(selectedAdapter.sendTyping(message.chatId, 'composing')).catch(() => {});
         }, 9_000)
       : null;
     typingKeepalive?.unref?.();
+    const stopTypingKeepalive = () => {
+      if (typingKeepalive) {
+        clearInterval(typingKeepalive);
+        typingKeepalive = null;
+      }
+    };
 
     try {
       const initialSent = [];
@@ -913,130 +922,158 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
       });
       updateInbound('task_created', task.id);
       const runPromise = agent.running.get(task.id);
-      if (runPromise) await runPromise.catch(() => {});
-      const current = store.getTask(task.id);
-      if (current?.status === 'completed') {
-        if (current.resultType === 'no_reply' || !String(current.result || '').trim()) {
-          if (!quietAction) {
-            try { await selectedAdapter.sendTyping?.(message.chatId, 'paused'); } catch {}
-          }
-          updateInbound('completed', task.id);
-          selector.noteProcessedMessage(message.messageId);
-          return;
-        }
-        const replyOpts = agent.getTaskReplyOptions?.(task.id) || { mentions: agent.getTaskMentions?.(task.id) || [], quotedMessageId: null };
-        const followUps = agent.getTaskFollowUps?.(task.id) || [];
-        const resolveQuoteTarget = (rawQuoted, isFollowUp = false) => {
-          if (rawQuoted) {
-            const lower = String(rawQuoted).trim().toLowerCase();
-            if (['current', 'latest', 'self', 'trigger'].includes(lower)) return { quotedMessageId: message.messageId || null, fromMe: false };
-            if (['previous', 'last_sent', 'self_last'].includes(lower)) {
-              const target = lastBotMessageId || message.messageId || null;
-              return { quotedMessageId: target, fromMe: Boolean(lastBotMessageId && target === lastBotMessageId) };
+      let taskWasDetached = false;
+      const finalizeTaskDelivery = async () => {
+        try {
+          const current = store.getTask(task.id);
+          if (current?.status === 'completed') {
+            if (current.resultType === 'no_reply' || !String(current.result || '').trim()) {
+              if (!quietAction) {
+                try { await selectedAdapter.sendTyping?.(message.chatId, 'paused'); } catch {}
+              }
+              updateInbound('completed', task.id);
+              selector.noteProcessedMessage(message.messageId);
+              return;
             }
-            return { quotedMessageId: rawQuoted, fromMe: Boolean(lastBotMessageId && rawQuoted === lastBotMessageId) };
-          }
-          // When EMMA sends more than one text for the same inbound message, relate the follow-up to the thread cleanly.
-          if (isFollowUp && lastBotMessageId) {
-            return { quotedMessageId: lastBotMessageId, fromMe: true };
-          }
-          if (!agentProvider) {
-            if (sentCountForMessage > 0 && lastBotMessageId) {
-              return { quotedMessageId: lastBotMessageId, fromMe: true };
+            const replyOpts = agent.getTaskReplyOptions?.(task.id) || { mentions: agent.getTaskMentions?.(task.id) || [], quotedMessageId: null };
+            const followUps = agent.getTaskFollowUps?.(task.id) || [];
+            const resolveQuoteTarget = (rawQuoted, isFollowUp = false) => {
+              if (rawQuoted) {
+                const lower = String(rawQuoted).trim().toLowerCase();
+                if (['current', 'latest', 'self', 'trigger'].includes(lower)) return { quotedMessageId: message.messageId || null, fromMe: false };
+                if (['previous', 'last_sent', 'self_last'].includes(lower)) {
+                  const target = lastBotMessageId || message.messageId || null;
+                  return { quotedMessageId: target, fromMe: Boolean(lastBotMessageId && target === lastBotMessageId) };
+                }
+                return { quotedMessageId: rawQuoted, fromMe: Boolean(lastBotMessageId && rawQuoted === lastBotMessageId) };
+              }
+              // When EMMA sends more than one text for the same inbound message, relate the follow-up to the thread cleanly.
+              if (isFollowUp && lastBotMessageId) {
+                return { quotedMessageId: lastBotMessageId, fromMe: true };
+              }
+              // If this task detached because later messages arrived in the same chat, quote the original request cleanly.
+              if (taskWasDetached && message.messageId) {
+                return { quotedMessageId: message.messageId, fromMe: false };
+              }
+              if (!agentProvider) {
+                if (sentCountForMessage > 0 && lastBotMessageId) {
+                  return { quotedMessageId: lastBotMessageId, fromMe: true };
+                }
+                if (isGroup && message.messageId) {
+                  return { quotedMessageId: message.messageId, fromMe: false };
+                }
+              }
+              return { quotedMessageId: null, fromMe: false };
+            };
+            const primaryQuote = resolveQuoteTarget(replyOpts.quotedMessageId, false);
+            const alreadySentFinalNorm = sentTextsForInbound
+              .map(text => String(text || '').trim().toLowerCase().replace(/\s+/g, ' '))
+              .filter(Boolean);
+            const currentNorm = String(current.result || '').trim().toLowerCase().replace(/\s+/g, ' ');
+            if (currentNorm && !alreadySentFinalNorm.includes(currentNorm)) {
+              let voiceSent = false;
+              let voiceFallback = false;
+              if (replyOpts.delivery === 'voice') {
+                const voiceRes = await sendSafeVoiceReply(message.chatId, replyOpts.speechText || current.result, replyOpts.emotion, task.id, {
+                  quotedMessageId: primaryQuote.quotedMessageId,
+                  fromMe: primaryQuote.fromMe,
+                  dedupeKey: `${message.chatId}:${message.messageId}:final:voice`,
+                  inboundMessageId: message.messageId,
+                  taskId: task.id,
+                  allowOwnerPolicyChange,
+                  allowAcceptedInbound
+                });
+                voiceSent = Boolean(voiceRes?.ok);
+                voiceFallback = Boolean(voiceRes?.fallbackText);
+                if (voiceSent) {
+                  agent.clearVoiceDeliveryFeedback?.(message.chatId);
+                  recordSentMessage(current.result, voiceRes.messageId || null, voiceRes.outboundEvent || null);
+                } else if (voiceFallback) agent.recordVoiceDeliveryFailure?.(message.chatId, voiceRes.failureCode);
+                else if (!voiceFallback && !voiceRes?.duplicate) deliveryFailed = true;
+              }
+              if (!voiceSent && (replyOpts.delivery !== 'voice' || voiceFallback)) {
+                const primaryRes = await sendSafeReply(message.chatId, current.result, task.id, {
+                  mentions: replyOpts.mentions || [],
+                  quotedMessageId: primaryQuote.quotedMessageId,
+                  fromMe: primaryQuote.fromMe,
+                  dedupeKey: `${message.chatId}:${message.messageId}:final`,
+                  inboundMessageId: message.messageId,
+                  taskId: task.id,
+                  kind: 'final',
+                  allowOwnerPolicyChange,
+                  allowAcceptedInbound
+                });
+                if (primaryRes?.ok) recordSentMessage(current.result, primaryRes.messageId || null, primaryRes.outboundEvent || null);
+                else deliveryFailed = true;
+              }
             }
-            if (isGroup && message.messageId) {
-              return { quotedMessageId: message.messageId, fromMe: false };
+            for (const [followUpIndex, extra] of followUps.entries()) {
+              const extraQuote = resolveQuoteTarget(extra.quotedMessageId, true);
+              const extraRes = await sendSafeReply(message.chatId, extra.text, task.id, {
+                mentions: extra.mentions || replyOpts.mentions || [],
+                quotedMessageId: extraQuote.quotedMessageId,
+                fromMe: extraQuote.fromMe,
+                dedupeKey: `${message.chatId}:${message.messageId}:followup:${followUpIndex}`,
+                inboundMessageId: message.messageId,
+                taskId: task.id,
+                kind: 'followup',
+                allowOwnerPolicyChange,
+                allowAcceptedInbound
+              });
+              if (extraRes?.ok) {
+                recordSentMessage(extra.text, extraRes.messageId || null, extraRes.outboundEvent || null);
+              } else deliveryFailed = true;
             }
+            selector.noteReplySent(message.chatId);
+            selector.noteProcessedMessage(message.messageId);
+            updateInbound(deliveryFailed ? 'retryable' : 'completed', task.id, deliveryFailed ? 'One or more outbound replies were not delivered.' : null);
+            return;
           }
-          return { quotedMessageId: null, fromMe: false };
-        };
-        const primaryQuote = resolveQuoteTarget(replyOpts.quotedMessageId, false);
-        const alreadySentFinalNorm = sentTextsForInbound
-          .map(text => String(text || '').trim().toLowerCase().replace(/\s+/g, ' '))
-          .filter(Boolean);
-        const currentNorm = String(current.result || '').trim().toLowerCase().replace(/\s+/g, ' ');
-        if (currentNorm && !alreadySentFinalNorm.includes(currentNorm)) {
-          let voiceSent = false;
-          let voiceFallback = false;
-          if (replyOpts.delivery === 'voice') {
-            const voiceRes = await sendSafeVoiceReply(message.chatId, replyOpts.speechText || current.result, replyOpts.emotion, task.id, {
-              quotedMessageId: primaryQuote.quotedMessageId,
-              fromMe: primaryQuote.fromMe,
-              dedupeKey: `${message.chatId}:${message.messageId}:final:voice`,
+          if (current?.status === 'cancelled' || current?.status === 'paused') {
+            if (!quietAction) {
+              try { await selectedAdapter.sendTyping?.(message.chatId, 'paused'); } catch {}
+            }
+            selector.noteProcessedMessage(message.messageId);
+            updateInbound('completed', task.id, current.status === 'cancelled' ? 'Task cancelled cooperatively.' : 'Task paused cooperatively.');
+            return;
+          }
+          if (current?.status === 'failed') {
+            const failure = store.getTaskFailure(task.id);
+            appLogger.error('TASK', 'WhatsApp agent task failed before reply', { taskId: task.id.slice(0, 8), code: current.errorCode, error: failure?.message });
+            store.diagnostic({ level: 'error', code: current.errorCode || 'WHATSAPP_AGENT_FAILED', summary: `Agent task failed before a WhatsApp reply could be sent${failure?.message ? `: ${failure.message}` : '.'}`, correlationId: task.id, details: failure?.details || {} });
+            const diagnostic = agentFailureReply(current.errorCode, task.id, failure?.details, failure?.message);
+            const safeFallback = 'Ugh, I hit a snag and could not finish that. Please try again in a moment.';
+            const reply = await agent.explainFailure(diagnostic, current.errorCode, safeFallback);
+            const failureRes = await sendSafeReply(message.chatId, reply, task.id, {
+              quotedMessageId: message.messageId || null,
+              dedupeKey: `${message.chatId}:${message.messageId}:failure`,
               inboundMessageId: message.messageId,
               taskId: task.id,
+              kind: 'failure',
               allowOwnerPolicyChange,
               allowAcceptedInbound
             });
-            voiceSent = Boolean(voiceRes?.ok);
-            voiceFallback = Boolean(voiceRes?.fallbackText);
-            if (voiceSent) {
-              agent.clearVoiceDeliveryFeedback?.(message.chatId);
-              recordSentMessage(current.result, voiceRes.messageId || null, voiceRes.outboundEvent || null);
-            } else if (voiceFallback) agent.recordVoiceDeliveryFailure?.(message.chatId, voiceRes.failureCode);
-            else if (!voiceFallback && !voiceRes?.duplicate) deliveryFailed = true;
+            const toolCompleted = store.listTaskTraces?.(task.id)?.some(trace => trace.event === 'tool.result') || false;
+            const retryableProviderFailure = ['PROVIDER_TRANSIENT', 'PROVIDER_TIMEOUT', 'PROVIDER_UNREACHABLE'].includes(current.errorCode);
+            const recoveryStatus = retryableProviderFailure && !toolCompleted ? 'retryable' : (failureRes?.ok ? 'completed' : 'needs_attention');
+            updateInbound(recoveryStatus, task.id, recoveryStatus === 'retryable' ? 'Transient model failure; awaiting inbound redelivery.' : (failureRes?.ok ? null : 'Task may have caused side effects or failed outside a safe retry window.'));
           }
-          if (!voiceSent && (replyOpts.delivery !== 'voice' || voiceFallback)) {
-            const primaryRes = await sendSafeReply(message.chatId, current.result, task.id, {
-              mentions: replyOpts.mentions || [],
-              quotedMessageId: primaryQuote.quotedMessageId,
-              fromMe: primaryQuote.fromMe,
-              dedupeKey: `${message.chatId}:${message.messageId}:final`,
-              inboundMessageId: message.messageId,
-              taskId: task.id,
-              kind: 'final',
-              allowOwnerPolicyChange,
-              allowAcceptedInbound
-            });
-            if (primaryRes?.ok) recordSentMessage(current.result, primaryRes.messageId || null, primaryRes.outboundEvent || null);
-            else deliveryFailed = true;
-          }
+        } finally {
+          stopTypingKeepalive();
         }
-        for (const [followUpIndex, extra] of followUps.entries()) {
-          const extraQuote = resolveQuoteTarget(extra.quotedMessageId, true);
-          const extraRes = await sendSafeReply(message.chatId, extra.text, task.id, {
-            mentions: extra.mentions || replyOpts.mentions || [],
-            quotedMessageId: extraQuote.quotedMessageId,
-            fromMe: extraQuote.fromMe,
-            dedupeKey: `${message.chatId}:${message.messageId}:followup:${followUpIndex}`,
-            inboundMessageId: message.messageId,
-            taskId: task.id,
-            kind: 'followup',
-            allowOwnerPolicyChange,
-            allowAcceptedInbound
-          });
-          if (extraRes?.ok) {
-            recordSentMessage(extra.text, extraRes.messageId || null, extraRes.outboundEvent || null);
-          } else deliveryFailed = true;
-        }
-          selector.noteReplySent(message.chatId);
-          selector.noteProcessedMessage(message.messageId);
-          updateInbound(deliveryFailed ? 'retryable' : 'completed', task.id, deliveryFailed ? 'One or more outbound replies were not delivered.' : null);
-          return;
-      }
-      if (current?.status === 'failed') {
-        const failure = store.getTaskFailure(task.id);
-        appLogger.error('TASK', 'WhatsApp agent task failed before reply', { taskId: task.id.slice(0, 8), code: current.errorCode, error: failure?.message });
-        store.diagnostic({ level: 'error', code: current.errorCode || 'WHATSAPP_AGENT_FAILED', summary: `Agent task failed before a WhatsApp reply could be sent${failure?.message ? `: ${failure.message}` : '.'}`, correlationId: task.id, details: failure?.details || {} });
-        const diagnostic = agentFailureReply(current.errorCode, task.id, failure?.details, failure?.message);
-        const safeFallback = 'Ugh, I hit a snag and could not finish that. Please try again in a moment.';
-        const reply = await agent.explainFailure(diagnostic, current.errorCode, safeFallback);
-        const failureRes = await sendSafeReply(message.chatId, reply, task.id, {
-          quotedMessageId: message.messageId || null,
-          dedupeKey: `${message.chatId}:${message.messageId}:failure`,
-          inboundMessageId: message.messageId,
-          taskId: task.id,
-          kind: 'failure',
-          allowOwnerPolicyChange,
-          allowAcceptedInbound
+      };
+
+      const deliveryPromise = (runPromise ? runPromise.catch(() => {}) : Promise.resolve()).then(finalizeTaskDelivery);
+      if (isRealTask && slotControl && runPromise) {
+        slotControl.attachTask(deliveryPromise, () => {
+          taskWasDetached = true;
+          stopTypingKeepalive();
         });
-        const toolCompleted = store.listTaskTraces?.(task.id)?.some(trace => trace.event === 'tool.result') || false;
-        const retryableProviderFailure = ['PROVIDER_TRANSIENT', 'PROVIDER_TIMEOUT', 'PROVIDER_UNREACHABLE'].includes(current.errorCode);
-        const recoveryStatus = retryableProviderFailure && !toolCompleted ? 'retryable' : (failureRes?.ok ? 'completed' : 'needs_attention');
-        updateInbound(recoveryStatus, task.id, recoveryStatus === 'retryable' ? 'Transient model failure; awaiting inbound redelivery.' : (failureRes?.ok ? null : 'Task may have caused side effects or failed outside a safe retry window.'));
       }
+      await deliveryPromise;
     } finally {
-      if (typingKeepalive) clearInterval(typingKeepalive);
+      slotControl?.detachTask?.();
+      stopTypingKeepalive();
     }
   };
   const PRIORITY_RANK = { high: 0, normal: 1, low: 2, muted: 3 };
@@ -1073,13 +1110,69 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
       queue = { active: 0, pending: [], promises: new Set() };
       chatQueues.set(key, queue);
     }
+    const releaseExistingTaskSlots = () => {
+      const holders = activeTaskSlotHolders.get(key);
+      if (!holders || holders.size === 0) return;
+      for (const releaseHolder of [...holders]) {
+        try { releaseHolder(); } catch {}
+      }
+    };
     return new Promise(resolveInbound => {
       const start = () => {
         queue.active += 1;
         activeInboundCount += 1;
+        let slotReleased = false;
+        let holderRelease = null;
+        let trackedDetached = null;
+        const releaseQueueSlot = () => {
+          if (slotReleased) return;
+          slotReleased = true;
+          if (holderRelease) {
+            const holders = activeTaskSlotHolders.get(key);
+            if (holders) {
+              holders.delete(holderRelease);
+              if (holders.size === 0) activeTaskSlotHolders.delete(key);
+            }
+          }
+          queue.active -= 1;
+          activeInboundCount -= 1;
+          queue.promises.delete(work);
+          if (queue.active === 0 && queue.pending.length === 0 && chatQueues.get(key) === queue) chatQueues.delete(key);
+          drainInboundQueues();
+        };
+        const slotControl = {
+          attachTask(deliveryPromise, onDetach) {
+            if (slotReleased) return;
+            holderRelease = () => {
+              if (slotReleased) return;
+              try { onDetach?.(); } catch {}
+              trackedDetached = deliveryPromise.finally(() => detachedTaskPromises.delete(trackedDetached));
+              detachedTaskPromises.add(trackedDetached);
+              releaseQueueSlot();
+            };
+            let holders = activeTaskSlotHolders.get(key);
+            if (!holders) {
+              holders = new Set();
+              activeTaskSlotHolders.set(key, holders);
+            }
+            holders.add(holderRelease);
+            // If another message arrived in this same chat while screening ran, detach immediately so it is never stalled.
+            if (queue.pending.length > 0) holderRelease();
+          },
+          detachTask() {
+            if (holderRelease) {
+              const holders = activeTaskSlotHolders.get(key);
+              if (holders) {
+                holders.delete(holderRelease);
+                if (holders.size === 0) activeTaskSlotHolders.delete(key);
+              }
+              holderRelease = null;
+            }
+          }
+        };
         let work;
-        work = Promise.resolve().then(() => processInbound(message, preflight)).catch(error => {
-          if (message?.messageId) {
+        work = Promise.resolve().then(() => processInbound(message, preflight, slotControl)).catch(error => {
+          if (!shuttingDown && message?.messageId) {
             const ledger = store.getInboundMessage?.(message.chatId, message.messageId);
             const traces = ledger?.taskId ? store.listTaskTraces?.(ledger.taskId) || [] : [];
             const status = traces.some(trace => trace.event === 'tool.result') ? 'needs_attention' : 'retryable';
@@ -1089,16 +1182,14 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
             store.diagnostic({ level: 'error', code: error?.code || 'WHATSAPP_INBOUND_FAILED', summary: 'Unexpected error handling inbound WhatsApp message.', correlationId: message?.messageId });
           }
         }).finally(() => {
-          queue.active -= 1;
-          activeInboundCount -= 1;
-          queue.promises.delete(work);
-          if (queue.active === 0 && queue.pending.length === 0 && chatQueues.get(key) === queue) chatQueues.delete(key);
-          drainInboundQueues();
+          releaseQueueSlot();
           resolveInbound();
         });
         queue.promises.add(work);
       };
       queue.pending.push(start);
+      // Never let a running real task block a new message (chat, question, or stop/kill command) in the same chat/group.
+      releaseExistingTaskSlots();
       drainInboundQueues();
     });
   };
@@ -1994,11 +2085,14 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
       ]);
       await scheduler.close();
       await agent.shutdown?.({ timeoutMs: Math.min(1500, Math.max(100, forceTimeoutMs)) });
-      if (chatQueues.size > 0) {
+      if (chatQueues.size > 0 || detachedTaskPromises.size > 0) {
         for (const queue of chatQueues.values()) {
           for (const start of queue.pending.splice(0)) start();
         }
-        const inFlight = [...chatQueues.values()].flatMap(queue => [...queue.promises]);
+        const inFlight = [
+          ...[...chatQueues.values()].flatMap(queue => [...queue.promises]),
+          ...detachedTaskPromises
+        ];
         let queueTimer = null;
         await Promise.race([
           Promise.allSettled(inFlight),
