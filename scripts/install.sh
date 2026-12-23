@@ -9,9 +9,14 @@ source "$ROOT/scripts/lib/runtime-env.sh"
 
 emma_prepare_runtime "$ROOT"
 emma_require_node
-emma_require_pnpm
-
-pnpm install
+if emma_resolve_pnpm >/dev/null 2>&1; then
+  pnpm install
+elif command -v npm >/dev/null 2>&1; then
+  echo "pnpm not found; installing dependencies with npm..."
+  npm install --no-audit --no-fund
+else
+  emma_require_pnpm
+fi
 home="${EMMA_HOME:-$HOME/.emma}"
 mkdir -p "$home/data" "$home/auth" "$home/logs"
 chmod 700 "$home" "$home/data" "$home/auth" "$home/logs" 2>/dev/null || true

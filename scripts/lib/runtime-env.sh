@@ -225,7 +225,7 @@ emma_require_node() {
     else
       echo "Node.js >= ${EMMA_MIN_NODE_VERSION} is required and was not found on PATH." >&2
     fi
-    echo "Install Node.js 22+ (for example via nvm: https://github.com/nvm-sh/nvm) or run: source ~/.bashrc" >&2
+    echo "Install Node.js 22+ (e.g. via your package manager, nvm, or on Termux: pkg install -y nodejs), or run: [ -f ~/.bashrc ] && source ~/.bashrc" >&2
     return 1
   fi
   return 0
@@ -240,17 +240,19 @@ emma_require_pnpm() {
     if [ -n "$current_bin" ]; then
       current_ver="$(emma_pnpm_version_of "$current_bin" || echo "unknown")"
       echo "pnpm >= ${EMMA_MIN_PNPM_VERSION} is required (found ${current_ver} at ${current_bin})." >&2
-      echo "Upgrade pnpm with: pnpm self-update (or curl -fsSL https://get.pnpm.io/install.sh | sh -)" >&2
+      echo "Upgrade pnpm with: pnpm self-update (or npm install -g pnpm, or curl -fsSL https://get.pnpm.io/install.sh | sh -)" >&2
     else
       echo "pnpm >= ${EMMA_MIN_PNPM_VERSION} is required and was not found on PATH." >&2
-      if command -v curl >/dev/null 2>&1; then
-        echo "Install pnpm with: curl -fsSL https://get.pnpm.io/install.sh | sh -" >&2
+      if [ -d "/data/data/com.termux" ]; then
+        echo "On native Termux, run ./run.sh (uses npm automatically) or install via: npm install -g pnpm" >&2
+      elif command -v curl >/dev/null 2>&1; then
+        echo "Install pnpm with: curl -fsSL https://get.pnpm.io/install.sh | sh - (or npm install -g pnpm)" >&2
       elif command -v wget >/dev/null 2>&1; then
-        echo "Install pnpm with: wget -qO- https://get.pnpm.io/install.sh | sh -" >&2
+        echo "Install pnpm with: wget -qO- https://get.pnpm.io/install.sh | sh - (or npm install -g pnpm)" >&2
       else
-        echo "Install curl or wget, then install pnpm from https://pnpm.io/installation" >&2
+        echo "Install curl/wget or npm, then install pnpm from https://pnpm.io/installation" >&2
       fi
-      echo "Then open a new terminal or run: source ~/.bashrc" >&2
+      echo "Then open a new terminal or run: [ -f ~/.bashrc ] && source ~/.bashrc" >&2
     fi
     return 1
   fi
