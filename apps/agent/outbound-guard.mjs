@@ -168,8 +168,80 @@ export const GATEWAY_CONVENIENCE_OPERATIONS = new Set([
   'sticker_react',
   'contact_action',
   'business_action',
-  'account_action'
+  'account_action',
+  'interact_message',
+  'inspect_message',
+  'vote_poll',
+  'poll_results',
+  'send_interactive'
 ]);
+
+export const INTERACT_MESSAGE_READ_ONLY_ACTIONS = new Set([
+  'inspect',
+  'get',
+  'read',
+  'info',
+  'details',
+  'metadata',
+  'poll_results',
+  'tally',
+  'poll_tally',
+  'results',
+  'reactions',
+  'list_reactions',
+  'list',
+  'view'
+]);
+
+export const NEWSLETTER_READ_ONLY_ACTIONS = new Set([
+  'subscribed',
+  'list',
+  'info',
+  'metadata',
+  'get',
+  'read',
+  'fetch_messages',
+  'messages',
+  'history',
+  'subscribers',
+  'admin_count',
+  'admin_capabilities',
+  'capabilities',
+  'can_post_status',
+  'subscribe_updates',
+  'live_updates'
+]);
+
+export function resolveEffectiveInteractAction(args = {}) {
+  const input = args && typeof args === 'object' ? args : {};
+  const explicit = input.action ?? input.subAction ?? input.interactAction;
+  if (typeof explicit === 'string' && explicit.trim()) {
+    return explicit.trim().toLowerCase();
+  }
+  if (input.emoji !== undefined && input.emoji !== null) {
+    return 'react';
+  }
+  if (
+    (Array.isArray(input.selectedOptions) && input.selectedOptions.length > 0)
+    || (Array.isArray(input.votes) && input.votes.length > 0)
+    || input.option !== undefined
+  ) {
+    return 'vote';
+  }
+  if (input.targetJid || input.toJid || input.forwardTo) {
+    return 'forward';
+  }
+  if (input.text || input.caption || input.path || input.mediaPath) {
+    return 'reply';
+  }
+  return 'inspect';
+}
+
+export function isInteractMessageReadOnly(args = {}) {
+  const input = args && typeof args === 'object' ? args : {};
+  if (input.publish === true) return false;
+  return INTERACT_MESSAGE_READ_ONLY_ACTIONS.has(resolveEffectiveInteractAction(input));
+}
 
 // Curated baseline list of verified gitplog@1.1.0 / Baileys socket methods (kept for prompt reference & compatibility).
 // At runtime, EMMA can invoke ANY live callable raw Baileys socket method except pairing/connection lifecycle methods.
@@ -526,7 +598,24 @@ export const WHATSAPP_OPERATION_ALIASES = new Map([
   ['account_action', 'account_action'],
   ['account', 'account_action'],
   ['username', 'account_action'],
-  ['bancheck', 'account_action']
+  ['bancheck', 'account_action'],
+  ['interact_message', 'interact_message'],
+  ['interact', 'interact_message'],
+  ['reply_message', 'interact_message'],
+  ['inspect_message', 'inspect_message'],
+  ['inspect', 'inspect_message'],
+  ['vote_poll', 'vote_poll'],
+  ['vote', 'vote_poll'],
+  ['answer_poll', 'vote_poll'],
+  ['poll_results', 'poll_results'],
+  ['poll_tally', 'poll_results'],
+  ['send_interactive', 'send_interactive'],
+  ['interactive', 'send_interactive'],
+  ['carousel', 'send_interactive'],
+  ['album', 'send_interactive'],
+  ['buttons', 'send_interactive'],
+  ['list_message', 'send_interactive'],
+  ['channel', 'newsletter_action']
 ]);
 
 export function resolveSupportedWhatsAppOperation(rawOp, liveCapabilities = null) {

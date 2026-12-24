@@ -8,12 +8,12 @@ import { runWithNaturalTyping, runWithNaturalRecording } from '../gateway/anti-b
 import { Store } from './lib/store.mjs';
 import { createLogger } from './lib/logger.mjs';
 import { redact, safeError, newSessionSecret, cookieValue, constantTimeEqual, isAllowedHost } from './lib/security.mjs';
-import { recoverStoredSettings, validateSettings, DEFAULT_PAIRING_SETTINGS, validatePairingSettings, DEFAULT_CHAT_ACCESS, normalizeGroupJid, validateChatAccess } from './lib/settings.mjs';
+import { recoverStoredSettings, validateSettings, DEFAULT_PAIRING_SETTINGS, validatePairingSettings, DEFAULT_CHAT_ACCESS, normalizeChannelJid, normalizeGroupJid, validateChatAccess } from './lib/settings.mjs';
 import { SECRET_KEYS, secretStatuses, setSecret, unsetSecret } from './lib/env.mjs';
 import { AgentRuntime, executeTool, explicitlyRequestsVoiceReply } from '../agent/engine.mjs';
 import { TTSProvider } from '../agent/tts.mjs';
 import { guardOutboundText, stripRedundantQuotedMention } from '../agent/outbound-guard.mjs';
-import { ChatSelector, describeInboundMessageEvent, evaluateChatAccess, isGroupJid, phoneNumberFromJid } from '../agent/chat-selector.mjs';
+import { ChatSelector, describeInboundMessageEvent, evaluateChatAccess, isChannelJid, isGroupJid, phoneNumberFromJid } from '../agent/chat-selector.mjs';
 import { ScheduledTaskService } from './lib/scheduler.mjs';
 import { SystemUpdater } from './lib/updater.mjs';
 import { activateCapabilities } from './lib/capabilities.mjs';
@@ -170,6 +170,14 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
   let capabilityTools = [];
   const activeRepliesByChat = new Map();
   const currentGroupReplyAllowed = chatId => {
+    if (isChannelJid(chatId)) {
+      const policy = chatAccessPolicy(store);
+      const channelJid = normalizeChannelJid(chatId) || chatId;
+      if (policy.blockedChannelJids.includes(channelJid)) return { allowed: false, reason: 'channel_blocked' };
+      if (policy.channelPolicy === 'disabled') return { allowed: false, reason: 'channels_disabled' };
+      if (policy.channelPolicy === 'allowlist' && !policy.channelJids.includes(channelJid)) return { allowed: false, reason: 'channel_not_allowed' };
+      return { allowed: true, reason: 'channel_allowed' };
+    }
     if (!isGroupJid(chatId)) return { allowed: true, reason: 'not_group' };
     const policy = chatAccessPolicy(store);
     const groupJid = normalizeGroupJid(chatId) || chatId;

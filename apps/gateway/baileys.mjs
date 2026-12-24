@@ -3278,7 +3278,7 @@ export class BaileysAdapter {
     await this.waitForConnection();
     return { sessionHint: 'WhatsApp session reconnected.' };
   }
-  async sendTyping(jid, state) { if (!this.sock || this.status !== 'paired') throw Object.assign(new Error('Baileys session is not connected.'), { code: 'SESSION_NOT_PAIRED' }); if (!['composing', 'paused'].includes(state)) throw Object.assign(new Error('Unsupported typing state.'), { code: 'PRESENCE_STATE_INVALID' }); await this.sock.sendPresenceUpdate(state, jid); }
+  async sendTyping(jid, state) { if (!this.sock || this.status !== 'paired') throw Object.assign(new Error('Baileys session is not connected.'), { code: 'SESSION_NOT_PAIRED' }); if (!['composing', 'paused'].includes(state)) throw Object.assign(new Error('Unsupported typing state.'), { code: 'PRESENCE_STATE_INVALID' }); if (typeof jid === 'string' && (jid.endsWith('@newsletter') || jid.endsWith('@broadcast'))) return; await this.sock.sendPresenceUpdate(state, jid); }
   antiBanStatus() {
     return {
       ...this.antiBan.status(),
@@ -3310,12 +3310,13 @@ export class BaileysAdapter {
       const quotedRecord = this.resolveMessageRecord({ jid, messageId: quotedMessageId, fromMe, participant });
       options.quoted = quotedRecord.message ? quotedRecord.message : { key: quotedRecord.key };
     }
+    const supportsTypingPresence = !(typeof jid === 'string' && (jid.endsWith('@newsletter') || jid.endsWith('@broadcast')));
     const result = await this.antiBan.schedule(
       {
         chatId: jid,
         kind: 'message',
         text: resolved.wireText,
-        typing: typing !== false,
+        typing: typing !== false && supportsTypingPresence,
         sendPresence: (state, targetJid) => this.sendTyping(targetJid, state)
       },
       async () => withOperationTimeout(() => (Object.keys(options).length

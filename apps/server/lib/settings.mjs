@@ -95,12 +95,15 @@ export function recoverStoredSettings(input) {
 export const DEFAULT_CHAT_ACCESS = Object.freeze({
   dmPolicy: 'owners_only',
   groupPolicy: 'disabled',
+  channelPolicy: 'disabled',
   groupReadMode: 'adaptive',
   groupTagging: { mode: 'owners_only', numbers: [] },
   directNumbers: [],
   blockedNumbers: [],
   groupJids: [],
   blockedGroupJids: [],
+  channelJids: [],
+  blockedChannelJids: [],
   nonOwnerTools: 'owners_only',
   chatOverrides: {},
   customPolicies: { global: '', chats: {} }
@@ -108,6 +111,7 @@ export const DEFAULT_CHAT_ACCESS = Object.freeze({
 
 const DM_POLICIES = new Set(['all', 'allowlist', 'owners_only']);
 const GROUP_POLICIES = new Set(['all', 'allowlist', 'disabled']);
+const CHANNEL_POLICIES = new Set(['all', 'allowlist', 'disabled']);
 const GROUP_READ_MODES = new Set(['adaptive', 'random', 'tagged_only', 'continuous']);
 const GROUP_TAGGER_MODES = new Set(['anyone', 'owners_only', 'allowlist']);
 const NON_OWNER_TOOLS = new Set(['owners_only', 'chat']);
@@ -143,10 +147,31 @@ export function normalizeGroupJid(value) {
   return /^[^@\s]+@g\.us$/i.test(text) ? `${text.slice(0, text.indexOf('@'))}@g.us` : null;
 }
 
+export function normalizeChannelJid(value) {
+  const text = String(value || '').trim();
+  return /^[^@\s]+@newsletter$/i.test(text) ? `${text.slice(0, text.indexOf('@'))}@newsletter` : null;
+}
+
+function normalizeChannelList(input, fieldName) {
+  if (input === undefined) return [];
+  if (!Array.isArray(input) || input.length > 200) throw new TypeError(`${fieldName} must contain at most 200 channel IDs.`);
+  const out = [];
+  for (const raw of input) {
+    const value = typeof raw === 'string' ? raw.trim() : '';
+    if (!value) continue;
+    if (!/^[^@\s]+@newsletter$/i.test(value)) throw new TypeError(`Invalid channel JID in ${fieldName}.`);
+    out.push(normalizeChannelJid(value));
+  }
+  return [...new Set(out)];
+}
+
 function normalizePolicyChatId(value) {
   const text = String(value || '').trim();
   if (/^[^@\s]+@g\.us$/i.test(text)) return normalizeGroupJid(text);
+  if (/^[^@\s]+@newsletter$/i.test(text)) return normalizeChannelJid(text);
   if (/^[1-9]\d{7,14}@(s\.whatsapp\.net|c\.us)$/i.test(text)) return text.replace(/@c\.us$/i, '@s.whatsapp.net');
+  if (/^[^@\s]+@lid$/i.test(text)) return `${text.slice(0, text.indexOf('@'))}@lid`;
+  if (/^[^@\s]+@broadcast$/i.test(text)) return `${text.slice(0, text.indexOf('@'))}@broadcast`;
   return null;
 }
 
@@ -195,7 +220,7 @@ function validateCustomPolicies(input) {
   const chats = {};
   for (const [rawJid, rawText] of Object.entries(chatsInput)) {
     const jid = normalizePolicyChatId(rawJid);
-    if (!jid) throw new TypeError('Per-chat custom policy keys must be WhatsApp phone or group JIDs.');
+    if (!jid) throw new TypeError('Per-chat custom policy keys must be valid WhatsApp JIDs (phone, LID, group, channel, or broadcast).');
     const text = normalizePolicyText(rawText, `Custom policy for ${jid}`);
     if (text) chats[jid] = text;
   }
@@ -221,6 +246,7 @@ export function validateChatAccess(input = {}) {
   if (!input || typeof input !== 'object' || Array.isArray(input)) throw new TypeError('Chat access settings must be an object.');
   const dmPolicy = input.dmPolicy ?? DEFAULT_CHAT_ACCESS.dmPolicy;
   const groupPolicy = input.groupPolicy ?? DEFAULT_CHAT_ACCESS.groupPolicy;
+  const channelPolicy = input.channelPolicy ?? DEFAULT_CHAT_ACCESS.channelPolicy;
   const groupReadMode = input.groupReadMode ?? DEFAULT_CHAT_ACCESS.groupReadMode;
   const groupTagging = validateGroupTagging(input.groupTagging ?? DEFAULT_CHAT_ACCESS.groupTagging);
   const rawNonOwnerTools = input.nonOwnerTools ?? DEFAULT_CHAT_ACCESS.nonOwnerTools;
@@ -229,17 +255,21 @@ export function validateChatAccess(input = {}) {
     : rawNonOwnerTools;
   if (!DM_POLICIES.has(dmPolicy)) throw new TypeError('dmPolicy must be all, allowlist, or owners_only.');
   if (!GROUP_POLICIES.has(groupPolicy)) throw new TypeError('groupPolicy must be all, allowlist, or disabled.');
+  if (!CHANNEL_POLICIES.has(channelPolicy)) throw new TypeError('channelPolicy must be all, allowlist, or disabled.');
   if (!GROUP_READ_MODES.has(groupReadMode)) throw new TypeError('groupReadMode must be adaptive, random, tagged_only, or continuous.');
   if (!NON_OWNER_TOOLS.has(nonOwnerTools)) throw new TypeError('nonOwnerTools must be owners_only or chat.');
   return {
     dmPolicy,
     groupPolicy,
+    channelPolicy,
     groupReadMode,
     groupTagging,
     directNumbers: normalizePhoneList(input.directNumbers, 'directNumbers'),
     blockedNumbers: normalizePhoneList(input.blockedNumbers, 'blockedNumbers'),
     groupJids: normalizeGroupList(input.groupJids, 'groupJids'),
     blockedGroupJids: normalizeGroupList(input.blockedGroupJids, 'blockedGroupJids'),
+    channelJids: normalizeChannelList(input.channelJids, 'channelJids'),
+    blockedChannelJids: normalizeChannelList(input.blockedChannelJids, 'blockedChannelJids'),
     nonOwnerTools,
     chatOverrides: validateChatOverrides(input.chatOverrides),
     customPolicies: validateCustomPolicies(input.customPolicies)

@@ -17,6 +17,9 @@ elif command -v npm >/dev/null 2>&1; then
 else
   emma_require_pnpm
 fi
+if [ "${EMMA_SKIP_LATEST_INSTALL:-0}" != "1" ] && command -v node >/dev/null 2>&1 && [ -f "$ROOT/scripts/check-updates.mjs" ]; then
+  node "$ROOT/scripts/check-updates.mjs" --install-latest || true
+fi
 home="${EMMA_HOME:-$HOME/.emma}"
 mkdir -p "$home/data" "$home/auth" "$home/logs"
 chmod 700 "$home" "$home/data" "$home/auth" "$home/logs" 2>/dev/null || true

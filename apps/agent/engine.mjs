@@ -3,7 +3,7 @@ import { readdir, readFile, stat, lstat, mkdir, writeFile, rename, realpath, unl
 import { readFileSync, readdirSync, statSync } from 'node:fs';
 import { spawn } from 'node:child_process';
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
-import { DEFAULT_CHAT_ACCESS, normalizeGroupJid, policyForConversation, validateChatAccess } from '../server/lib/settings.mjs';
+import { DEFAULT_CHAT_ACCESS, normalizeChannelJid, normalizeGroupJid, policyForConversation, validateChatAccess } from '../server/lib/settings.mjs';
 import { sanitizeChildEnv, resolveShell } from '../server/lib/security.mjs';
 import { UpdateError, coerceBool, isValidGitRef } from '../server/lib/updater.mjs';
 import { capabilityStatus, stageCapabilityTool } from '../server/lib/capabilities.mjs';
@@ -332,19 +332,21 @@ const ACCESS_CONTROL_TOOL = {
     type: 'object',
     required: ['action'],
     properties: {
-      action: { type: 'string', enum: ['get', 'set_policy', 'set_chat_policy', 'clear_chat_policy', 'set_custom_policy', 'clear_custom_policy', 'allow_contact', 'block_contact', 'unblock_contact', 'allow_group', 'mute_group', 'unmute_group'] },
+      action: { type: 'string', enum: ['get', 'set_policy', 'set_chat_policy', 'clear_chat_policy', 'set_custom_policy', 'clear_custom_policy', 'allow_contact', 'block_contact', 'unblock_contact', 'allow_group', 'mute_group', 'unmute_group', 'allow_channel', 'mute_channel', 'unmute_channel'] },
       dmPolicy: { type: 'string', enum: ['all', 'allowlist', 'owners_only'] },
       groupPolicy: { type: 'string', enum: ['all', 'allowlist', 'disabled'] },
+      channelPolicy: { type: 'string', enum: ['all', 'allowlist', 'disabled'] },
       groupReadMode: { type: 'string', enum: ['adaptive', 'random', 'tagged_only', 'continuous'] },
       groupTaggerMode: { type: 'string', enum: ['anyone', 'owners_only', 'allowlist'], description: 'Who can trigger EMMA by tagging in groups. Owners are always permitted; allowlist adds only the phone numbers explicitly provided.' },
       groupTaggerNumbers: { type: 'array', items: { type: 'string' }, maxItems: 200, description: 'Owner-defined country-code phone numbers allowed to trigger EMMA in groups when groupTaggerMode=allowlist.' },
       nonOwnerTools: { type: 'string', enum: ['owners_only', 'chat'], description: 'Tool access for non-owners: owners_only (default, zero tools) or chat (limited safe memory/skill tools only).' },
       scope: { type: 'string', enum: ['global', 'chat'], description: 'Where a custom policy applies. Defaults to the current chat for custom-policy actions.' },
       text: { type: 'string', maxLength: 3000, description: 'Natural-language owner policy text. Use empty text to remove a rule.' },
-      chatJid: { type: 'string', description: 'Optional exact WhatsApp DM phone JID or group JID; defaults to the current chat.' },
-      target: { type: 'string', description: 'Phone number or group JID target for allow/block/mute actions; resolve names first.' },
+      chatJid: { type: 'string', description: 'Optional exact WhatsApp DM phone JID, LID JID, group JID, channel JID, or broadcast JID; defaults to the current chat.' },
+      target: { type: 'string', description: 'Phone number, group JID, or channel JID target for allow/block/mute actions; resolve names first.' },
       phoneNumber: { type: 'string' },
-      groupJid: { type: 'string' }
+      groupJid: { type: 'string' },
+      channelJid: { type: 'string' }
     }
   }
 };
@@ -1851,6 +1853,8 @@ async function manageChatAccess(args, { store, taskId, actorRole, conversationId
     blockedNumbers: [...current.blockedNumbers],
     groupJids: [...current.groupJids],
     blockedGroupJids: [...current.blockedGroupJids],
+    channelJids: [...current.channelJids],
+    blockedChannelJids: [...current.blockedChannelJids],
     groupTagging: { ...current.groupTagging, numbers: [...current.groupTagging.numbers] },
     chatOverrides: { ...current.chatOverrides },
     customPolicies: { global: current.customPolicies.global, chats: { ...current.customPolicies.chats } }
@@ -1874,17 +1878,26 @@ async function manageChatAccess(args, { store, taskId, actorRole, conversationId
     if (!jid || !/@g\.us$/i.test(jid)) throw new AgentError('WHATSAPP_JID_INVALID', 'Provide a group JID or run this from inside the target WhatsApp group.');
     return jid;
   };
+  const cleanChannel = value => {
+    const candidate = value ? String(value).trim() : (typeof conversationId === 'string' && /@newsletter$/i.test(conversationId) ? conversationId : '');
+    const jid = normalizeChannelJid(candidate) || normalizeChannelJid(normalizeWhatsAppJid(candidate, conversationId));
+    if (!jid) throw new AgentError('WHATSAPP_JID_INVALID', 'Provide a channel JID (@newsletter) or run this from inside the target WhatsApp channel.');
+    return jid;
+  };
   const cleanChat = value => {
     const candidate = value ? String(value).trim() : String(conversationId || '');
-    const jid = normalizeWhatsAppJid(candidate, conversationId);
-    if (!jid || !/^(?:[1-9]\d{7,14}@s\.whatsapp\.net|[^@\s]+@g\.us)$/i.test(jid)) {
-      throw new AgentError('WHATSAPP_JID_INVALID', 'Provide a phone JID or group JID, or run this from inside the target chat.');
+    const jid = normalizeWhatsAppJid(candidate, conversationId) || candidate;
+    if (!jid || !/^(?:[1-9]\d{7,14}@(?:s\.whatsapp\.net|c\.us)|[^@\s]+@(?:g\.us|newsletter|lid|broadcast))$/i.test(jid)) {
+      throw new AgentError('WHATSAPP_JID_INVALID', 'Provide a valid WhatsApp JID (phone, LID, group, channel, or broadcast), or run this from inside the target chat.');
     }
-    return jid.endsWith('@g.us') ? normalizeGroupJid(jid) : jid.replace(/@c\.us$/i, '@s.whatsapp.net');
+    if (jid.endsWith('@g.us')) return normalizeGroupJid(jid);
+    if (jid.endsWith('@newsletter')) return normalizeChannelJid(jid);
+    return jid.replace(/@c\.us$/i, '@s.whatsapp.net');
   };
   if (action === 'set_policy') {
     if (args.dmPolicy !== undefined) next.dmPolicy = args.dmPolicy;
     if (args.groupPolicy !== undefined) next.groupPolicy = args.groupPolicy;
+    if (args.channelPolicy !== undefined) next.channelPolicy = args.channelPolicy;
     if (args.groupReadMode !== undefined) next.groupReadMode = args.groupReadMode;
     if (args.groupTaggerMode !== undefined || args.groupTaggerNumbers !== undefined) {
       next.groupTagging = {
@@ -1950,6 +1963,18 @@ async function manageChatAccess(args, { store, taskId, actorRole, conversationId
   } else if (action === 'unmute_group') {
     const jid = cleanGroup(args.groupJid ?? args.target);
     next.blockedGroupJids = next.blockedGroupJids.filter(x => x !== jid);
+  } else if (action === 'allow_channel') {
+    const jid = cleanChannel(args.channelJid ?? args.chatJid ?? args.target);
+    next.blockedChannelJids = next.blockedChannelJids.filter(x => x !== jid);
+    if (!next.channelJids.includes(jid)) next.channelJids.push(jid);
+    if (next.channelPolicy === 'disabled') next.channelPolicy = 'allowlist';
+  } else if (action === 'mute_channel') {
+    const jid = cleanChannel(args.channelJid ?? args.chatJid ?? args.target);
+    next.channelJids = next.channelJids.filter(x => x !== jid);
+    if (!next.blockedChannelJids.includes(jid)) next.blockedChannelJids.push(jid);
+  } else if (action === 'unmute_channel') {
+    const jid = cleanChannel(args.channelJid ?? args.chatJid ?? args.target);
+    next.blockedChannelJids = next.blockedChannelJids.filter(x => x !== jid);
   } else {
     throw new AgentError('INPUT_INVALID', 'Unsupported manage_chat_access action.');
   }
@@ -1962,6 +1987,7 @@ async function manageChatAccess(args, { store, taskId, actorRole, conversationId
   if (action === 'set_policy') {
     if (args.dmPolicy !== undefined && persisted.dmPolicy !== validated.dmPolicy) { verified = false; verifyDetail = `dmPolicy mismatch: expected ${validated.dmPolicy}, got ${persisted.dmPolicy}`; }
     if (args.groupPolicy !== undefined && persisted.groupPolicy !== validated.groupPolicy) { verified = false; verifyDetail = `groupPolicy mismatch: expected ${validated.groupPolicy}, got ${persisted.groupPolicy}`; }
+    if (args.channelPolicy !== undefined && persisted.channelPolicy !== validated.channelPolicy) { verified = false; verifyDetail = `channelPolicy mismatch: expected ${validated.channelPolicy}, got ${persisted.channelPolicy}`; }
     if (args.groupReadMode !== undefined && persisted.groupReadMode !== validated.groupReadMode) { verified = false; verifyDetail = `groupReadMode mismatch: expected ${validated.groupReadMode}, got ${persisted.groupReadMode}`; }
     if (args.nonOwnerTools !== undefined && persisted.nonOwnerTools !== validated.nonOwnerTools) { verified = false; verifyDetail = `nonOwnerTools mismatch: expected ${validated.nonOwnerTools}, got ${persisted.nonOwnerTools}`; }
     if (args.groupTaggerMode !== undefined && persisted.groupTagging?.mode !== validated.groupTagging?.mode) { verified = false; verifyDetail = `groupTagging.mode mismatch`; }
@@ -1999,8 +2025,17 @@ async function manageChatAccess(args, { store, taskId, actorRole, conversationId
   } else if (action === 'unmute_group') {
     const jid = cleanGroup(args.groupJid ?? args.target);
     if (persisted.blockedGroupJids.includes(jid)) { verified = false; verifyDetail = `unmute_group read-back failed for ${jid}`; }
+  } else if (action === 'allow_channel') {
+    const jid = cleanChannel(args.channelJid ?? args.chatJid ?? args.target);
+    if (!persisted.channelJids.includes(jid) || persisted.blockedChannelJids.includes(jid)) { verified = false; verifyDetail = `allow_channel read-back failed for ${jid}`; }
+  } else if (action === 'mute_channel') {
+    const jid = cleanChannel(args.channelJid ?? args.chatJid ?? args.target);
+    if (!persisted.blockedChannelJids.includes(jid) || persisted.channelJids.includes(jid)) { verified = false; verifyDetail = `mute_channel read-back failed for ${jid}`; }
+  } else if (action === 'unmute_channel') {
+    const jid = cleanChannel(args.channelJid ?? args.chatJid ?? args.target);
+    if (persisted.blockedChannelJids.includes(jid)) { verified = false; verifyDetail = `unmute_channel read-back failed for ${jid}`; }
   }
-  store.audit({ action: 'whatsapp.chatAccess.update', correlationId: taskId, details: { action, dmPolicy: persisted.dmPolicy, groupPolicy: persisted.groupPolicy, nonOwnerTools: persisted.nonOwnerTools, verified } });
+  store.audit({ action: 'whatsapp.chatAccess.update', correlationId: taskId, details: { action, dmPolicy: persisted.dmPolicy, groupPolicy: persisted.groupPolicy, channelPolicy: persisted.channelPolicy, nonOwnerTools: persisted.nonOwnerTools, verified } });
   if (!verified) {
     throw new AgentError('VERIFICATION_FAILED', `Saved chat access change (${action}) did not pass read-back verification: ${verifyDetail}`);
   }

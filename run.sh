@@ -22,6 +22,9 @@ if [ ! -d "$ROOT/node_modules" ] || [ "$MISSING_DEPS" = "1" ] || [ "${EMMA_FORCE
   elif command -v npm >/dev/null 2>&1; then
     echo "pnpm not found; installing dependencies with npm..."
     npm install --no-audit --no-fund
+    if [ "${EMMA_SKIP_LATEST_INSTALL:-0}" != "1" ] && command -v node >/dev/null 2>&1 && [ -f "$ROOT/scripts/check-updates.mjs" ]; then
+      node "$ROOT/scripts/check-updates.mjs" --install-latest || true
+    fi
   else
     echo "Neither pnpm >= 11.25.0 nor npm is available. Install pnpm or npm and rerun ./run.sh." >&2
     exit 1

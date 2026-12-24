@@ -512,6 +512,8 @@ export class WhatsAppAntiBanRegulator {
       isMessage
       && typeof chatId === 'string'
       && !chatId.endsWith('@g.us')
+      && !chatId.endsWith('@newsletter')
+      && !chatId.endsWith('@broadcast')
       && chatId.includes('@')
       && !this.engagedChats.has(chatId)
       && this.config.coldContactExtraGapMs > 0

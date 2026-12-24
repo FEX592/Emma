@@ -1,4 +1,4 @@
-import { DEFAULT_CHAT_ACCESS, normalizeGroupJid, policyForConversation, validateChatAccess } from '../server/lib/settings.mjs';
+import { DEFAULT_CHAT_ACCESS, normalizeChannelJid, normalizeGroupJid, policyForConversation, validateChatAccess } from '../server/lib/settings.mjs';
 import { parseBotLaunchCommand } from './quick-actions.mjs';
 
 export function phoneNumberFromJid(jid) {
@@ -13,13 +13,21 @@ export function isGroupJid(jid) {
   return typeof jid === 'string' && /^[^@\s]+@g\.us$/i.test(jid);
 }
 
+export function isChannelJid(jid) {
+  return typeof jid === 'string' && /^[^@\s]+@newsletter$/i.test(jid);
+}
+
+export function isBroadcastJid(jid) {
+  return typeof jid === 'string' && /^[^@\s]+@broadcast$/i.test(jid);
+}
+
 export function isAccessPolicyRequest(text) {
   const value = String(text || '');
   const hasActionAndDomain = /\b(?:private|allow|enable|add|remove|block|disable|grant|revoke|restrict|authorize|authorized|permission|permitted|access|manage|let|talk|text|chat|reply|respond|join|mute|unmute|tag|tags|tagged|tagging|trigger|triggers|turn\s+on|switch\s+to|set\s+up)\b/i.test(value)
-    && /\b(?:group|groups|gc|number|contact|people|person|dm|dms|privacy|private|tools|everyone)\b/i.test(value);
-  const changesPriorityOrPolicy = /\b(?:set|change|switch|update|reset|clear)\b[\s\S]{0,60}\b(?:(?:chat|chats|group|groups|dm|dms|reading)?\s*priorit(?:y|ies)|read\s*mode|polic(?:y|ies)|access|tagging|taggers?|non[- ]?owner\s+tools)\b/i.test(value);
+    && /\b(?:group|groups|gc|channel|channels|number|contact|people|person|dm|dms|privacy|private|tools|everyone)\b/i.test(value);
+  const changesPriorityOrPolicy = /\b(?:set|change|switch|update|reset|clear)\b[\s\S]{0,60}\b(?:(?:chat|chats|group|groups|channel|channels|dm|dms|reading)?\s*priorit(?:y|ies)|read\s*mode|polic(?:y|ies)|access|tagging|taggers?|non[- ]?owner\s+tools)\b/i.test(value);
   const mentionsTagOnlyRule = /\b(?:owners?[\s_-]*(?:tags?|mentions?)[\s_-]*only|only[\s_-]*owners?[\s_-]*(?:can\s+|may\s+)?(?:tag|mention)|tagged[\s_-]*only|owners?[\s_-]*only)\b/i.test(value)
-    && /\b(?:chat|chats|group|groups|gc|dm|dms|priorit(?:y|ies)|polic(?:y|ies)|mode|tag|tags|tagged|mention|mentions|reply|respond|set|switch|change)\b/i.test(value);
+    && /\b(?:chat|chats|group|groups|gc|channel|channels|dm|dms|priorit(?:y|ies)|polic(?:y|ies)|mode|tag|tags|tagged|mention|mentions|reply|respond|set|switch|change)\b/i.test(value);
   return hasActionAndDomain || changesPriorityOrPolicy || mentionsTagOnlyRule;
 }
 
@@ -27,12 +35,12 @@ export function isOwnerChatPolicyInstruction(text) {
   const value = String(text || '').trim();
   if (!value || value.length > 2000) return false;
   const interaction = String.raw`(?:chat|talk|message|reply|respond|contact|dm|join|tag|tags|tagged|mention|mentions|mentioned|trigger|triggers)`;
-  const target = String.raw`(?:group|groups|group\s+chat|groupchat|gc|chat|chats|dm|dms|contact|contacts|person|people|number|everyone|anyone|here|there|this|that|@[\w.-]+|\+?\d{8,15})`;
+  const target = String.raw`(?:group|groups|group\s+chat|groupchat|gc|channel|channels|chat|chats|dm|dms|contact|contacts|person|people|number|everyone|anyone|here|there|this|that|@[\w.-]+|\+?\d{8,15})`;
   const givesDirection = new RegExp(String.raw`\b(?:from\s+now\s+on|going\s+forward|please|i\s+want\s+you\s+to|you\s+can|you\s+may|you\s+should|you\s+must|only|exclusively|never|don't|do\s+not|stop|avoid)\b[\s\S]{0,120}\b${interaction}\b`, 'i');
   const changesAccess = new RegExp(String.raw`\b(?:allow|permit|whitelist|block|ban|unblock|mute|unmute|restrict|limit|enable|disable|grant|revoke|authorize|permission|permitted)\b[\s\S]{0,100}\b${target}\b`, 'i');
   const changesNamedContact = /\b(?:allow|permit|whitelist|block|ban|unblock|mute|unmute|restrict|limit|grant|revoke|authorize)\s+(?:(?:this|that|the)\s+)?[A-Z][\w'-]{1,}/i;
   const directsInteraction = new RegExp(String.raw`\b${interaction}\b[\s\S]{0,80}\b(?:only|exclusively|never|don't|do\s+not|stop|avoid|to|with|in)\b`, 'i');
-  const setsPolicyOrPriority = /\b(?:set|change|switch|update|reset|clear|make|keep)\b[\s\S]{0,80}\b(?:(?:chat|chats|group|groups|dm|dms|reading)?\s*priorit(?:y|ies)|read\s*mode|polic(?:y|ies)|access|tagging|taggers?|non[- ]?owner\s+tools|owners?[\s_-]*only|tagged[\s_-]*only|owner\s+(?:tags?|mentions?)\s+only)\b/i;
+  const setsPolicyOrPriority = /\b(?:set|change|switch|update|reset|clear|make|keep)\b[\s\S]{0,80}\b(?:(?:chat|chats|group|groups|channel|channels|dm|dms|reading)?\s*priorit(?:y|ies)|read\s*mode|polic(?:y|ies)|access|tagging|taggers?|non[- ]?owner\s+tools|owners?[\s_-]*only|tagged[\s_-]*only|owner\s+(?:tags?|mentions?)\s+only)\b/i;
   return givesDirection.test(value)
     || changesAccess.test(value)
     || changesNamedContact.test(value)
@@ -47,10 +55,15 @@ export function evaluateChatAccess({ senderNumber, chatId, text = '', ownerNumbe
   const normalizedPolicy = validateChatAccess(policy || DEFAULT_CHAT_ACCESS);
   const isOwner = Boolean(senderNumber && ownerNumbers.includes(senderNumber));
   const isGroup = isGroupJid(chatId);
-  const policyChatId = normalizeGroupJid(chatId) || chatId;
+  const isChannel = isChannelJid(chatId);
+  const isBroadcast = isBroadcastJid(chatId);
+  const policyChatId = normalizeGroupJid(chatId) || normalizeChannelJid(chatId) || chatId;
   if (isOwner) {
     if (isGroup && normalizedPolicy.blockedGroupJids.includes(policyChatId) && !isAccessPolicyRequest(text)) {
       return { allowed: false, isOwner: true, role: 'owner', reason: 'group_muted' };
+    }
+    if (isChannel && normalizedPolicy.blockedChannelJids.includes(policyChatId) && !isAccessPolicyRequest(text)) {
+      return { allowed: false, isOwner: true, role: 'owner', reason: 'channel_muted' };
     }
     return { allowed: true, isOwner: true, role: 'owner', reason: 'owner' };
   }
@@ -64,6 +77,17 @@ export function evaluateChatAccess({ senderNumber, chatId, text = '', ownerNumbe
       return { allowed: false, isOwner: false, role: 'none', reason: 'group_not_allowed' };
     }
     return { allowed: true, isOwner: false, role: 'participant', reason: 'group_allowed' };
+  }
+  if (isChannel) {
+    if (normalizedPolicy.blockedChannelJids.includes(policyChatId)) return { allowed: false, isOwner: false, role: 'none', reason: 'channel_muted' };
+    if (normalizedPolicy.channelPolicy === 'disabled') return { allowed: false, isOwner: false, role: 'none', reason: 'channels_disabled' };
+    if (normalizedPolicy.channelPolicy === 'allowlist' && !normalizedPolicy.channelJids.includes(policyChatId)) {
+      return { allowed: false, isOwner: false, role: 'none', reason: 'channel_not_allowed' };
+    }
+    return { allowed: true, isOwner: false, role: 'participant', reason: 'channel_allowed' };
+  }
+  if (isBroadcast) {
+    return { allowed: false, isOwner: false, role: 'none', reason: 'broadcast_owners_only' };
   }
   if (normalizedPolicy.dmPolicy === 'owners_only') return { allowed: false, isOwner: false, role: 'none', reason: 'owners_only' };
   if (normalizedPolicy.dmPolicy === 'allowlist' && (!senderNumber || !normalizedPolicy.directNumbers.includes(senderNumber))) {
@@ -517,6 +541,8 @@ export function evaluateInboundChatPolicy({
   isGroup: explicitIsGroup = null
 } = {}) {
   const isGroup = explicitIsGroup !== null ? Boolean(explicitIsGroup) : isGroupJid(chatId);
+  const isChannel = isChannelJid(chatId);
+  const isBroadcast = isBroadcastJid(chatId);
   const rawText = String(text ?? message?.text ?? event?.summary ?? event?.event ?? '');
   const cleanBody = stripQuotedPrefix(rawText);
   const hasOwnerConfig = Array.isArray(ownerNumbers);
@@ -539,8 +565,10 @@ export function evaluateInboundChatPolicy({
         reason: auth.reason,
         isOwner: auth.isOwner,
         isGroup,
+        isChannel,
+        isBroadcast,
         isTagged: false,
-        priority: isGroup ? 'ambient_adaptive' : 'direct_dm',
+        priority: isGroup ? 'ambient_adaptive' : (isChannel ? 'channel' : 'direct_dm'),
         chatSettings,
         auth
       };
@@ -561,6 +589,8 @@ export function evaluateInboundChatPolicy({
       reason: 'muted_chat',
       isOwner,
       isGroup,
+      isChannel,
+      isBroadcast,
       isTagged: false,
       priority: 'muted_chat',
       chatSettings,
@@ -588,13 +618,15 @@ export function evaluateInboundChatPolicy({
   const effectiveReadMode = customRules.readMode || baseReadMode;
   const priority = event
     ? 'whatsapp_event'
-    : (!isGroup
-        ? 'direct_dm'
-        : isTagged
-          ? 'tagged_group'
-          : chatPriority?.priority === 'muted'
-            ? 'muted_chat'
-            : (effectiveReadMode === 'random' ? 'ambient_random' : 'ambient_adaptive'));
+    : (isChannel
+        ? 'channel'
+        : (!isGroup
+            ? 'direct_dm'
+            : isTagged
+              ? 'tagged_group'
+              : chatPriority?.priority === 'muted'
+                ? 'muted_chat'
+                : (effectiveReadMode === 'random' ? 'ambient_random' : 'ambient_adaptive')));
 
   if (ownerPolicyInstruction) {
     return {
@@ -604,6 +636,8 @@ export function evaluateInboundChatPolicy({
       reason: 'owner_policy_instruction',
       isOwner,
       isGroup,
+      isChannel,
+      isBroadcast,
       isTagged,
       priority,
       chatSettings,
@@ -615,13 +649,13 @@ export function evaluateInboundChatPolicy({
 
   // Deterministic custom policy gating (global + per-chat)
   if (customRules.muted) {
-    return { allowed: true, filtered: true, source: 'custom_policy', reason: 'custom_policy_muted', isOwner, isGroup, isTagged, priority, chatSettings, customRules, auth };
+    return { allowed: true, filtered: true, source: 'custom_policy', reason: 'custom_policy_muted', isOwner, isGroup, isChannel, isBroadcast, isTagged, priority, chatSettings, customRules, auth };
   }
   if (isGroup && customRules.groupsDisabled) {
-    return { allowed: true, filtered: true, source: 'custom_policy', reason: 'custom_policy_groups_disabled', isOwner, isGroup, isTagged, priority, chatSettings, customRules, auth };
+    return { allowed: true, filtered: true, source: 'custom_policy', reason: 'custom_policy_groups_disabled', isOwner, isGroup, isChannel, isBroadcast, isTagged, priority, chatSettings, customRules, auth };
   }
-  if (!isGroup && customRules.dmsDisabled) {
-    return { allowed: true, filtered: true, source: 'custom_policy', reason: 'custom_policy_dms_disabled', isOwner, isGroup, isTagged, priority, chatSettings, customRules, auth };
+  if (!isGroup && !isChannel && !isBroadcast && customRules.dmsDisabled) {
+    return { allowed: true, filtered: true, source: 'custom_policy', reason: 'custom_policy_dms_disabled', isOwner, isGroup, isChannel, isBroadcast, isTagged, priority, chatSettings, customRules, auth };
   }
   if (customRules.ownersOnly && !isOwner) {
     return { allowed: true, filtered: true, source: 'custom_policy', reason: 'custom_policy_owners_only', isOwner, isGroup, isTagged, priority, chatSettings, customRules, auth };
@@ -733,6 +767,8 @@ export function evaluateInboundChatPolicy({
     reason: 'policy_ok',
     isOwner,
     isGroup,
+    isChannel,
+    isBroadcast,
     isTagged,
     effectiveReadMode,
     resolvedMediaOnly,
