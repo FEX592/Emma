@@ -38,23 +38,30 @@ async function setupGateway(extraSock = {}) {
       calls.push({ m: 'sendPoll', jid, question, options, opts });
       return { key: { id: `POLL-${calls.length}`, remoteJid: jid, fromMe: true } };
     },
-    sendImagePoll: async (jid, question, options, opts) => {
-      calls.push({ m: 'sendImagePoll', jid, question, options, opts });
+    sendImagePoll: async (jid, poll, opts) => {
+      assert.equal(typeof poll, 'object');
+      assert.ok(Array.isArray(poll?.values) && poll.values.length >= 2);
+      calls.push({ m: 'sendImagePoll', jid, poll, opts });
       return { key: { id: `IMG-POLL-${calls.length}`, remoteJid: jid, fromMe: true } };
     },
-    replyButton: async (jid, payload, quoted) => {
-      calls.push({ m: 'replyButton', jid, payload, quoted });
+    replyButton: async (jid, buttons, quotedOrOptions, maybeOptions) => {
+      assert.ok(Array.isArray(buttons) && buttons.length >= 1);
+      calls.push({ m: 'replyButton', jid, buttons, quotedOrOptions, maybeOptions });
       return { key: { id: `BTN-${calls.length}`, remoteJid: jid, fromMe: true } };
     },
-    sendRichButtonGrid: async (jid, text, footer, rows, quoted) => {
-      calls.push({ m: 'sendRichButtonGrid', jid, text, footer, rows, quoted });
+    sendRichButtonGrid: async (jid, grid, opts) => {
+      assert.equal(typeof grid, 'object');
+      assert.ok(Array.isArray(grid?.cards) && grid.cards.length >= 1);
+      calls.push({ m: 'sendRichButtonGrid', jid, grid, opts });
       return { key: { id: `GRID-${calls.length}`, remoteJid: jid, fromMe: true } };
     },
-    sendCarousel: async (jid, title, cards, quoted) => {
-      calls.push({ m: 'sendCarousel', jid, title, cards, quoted });
+    sendCarousel: async (jid, cards, quotedOrOptions, maybeOptions) => {
+      assert.ok(Array.isArray(cards) && cards.length >= 1);
+      calls.push({ m: 'sendCarousel', jid, cards, quotedOrOptions, maybeOptions });
       return { key: { id: `CAROUSEL-${calls.length}`, remoteJid: jid, fromMe: true } };
     },
     sendAlbumMessage: async (jid, media, opts) => {
+      assert.ok(Array.isArray(media) && media.length >= 2);
       calls.push({ m: 'sendAlbumMessage', jid, media, opts });
       return { key: { id: `ALBUM-${calls.length}`, remoteJid: jid, fromMe: true } };
     },
@@ -397,7 +404,7 @@ test('inspect_message & unified interact_message handle all message types cleanl
     option: 'Nuts'
   });
   assert.equal(addOpt.option, 'Nuts');
-  assert.ok(fix.calls.some(c => c.m === 'sendMessage' && c.content?.pollAddOption?.addOption === 'Nuts'));
+  assert.ok(fix.calls.some(c => c.m === 'sendMessage' && c.content?.pollAddOption?.addOption?.optionName === 'Nuts'));
 });
 
 test('WhatsApp channels (@newsletter): resolve, fetch_messages caching server_id, react routing, admin/post/poll actions & events', async t => {

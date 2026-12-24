@@ -398,6 +398,87 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
       if (filePath) await rm(filePath, { force: true }).catch(() => {});
     }
   };
+  const deliverModelSystemNotification = async ({
+    kind = 'system_notice',
+    chatId,
+    event = {},
+    quoteMessageId = null,
+    quoteFromMe = false,
+    dedupeKey = null,
+    inboundMessageId = null,
+    taskId = null,
+    allowOwnerPolicyChange = false,
+    allowAcceptedInbound = false,
+    allowSuppress = true,
+    allowVoice = true,
+    allowReaction = false,
+    fallbackText = ''
+  } = {}) => {
+    if (!chatId || shuttingDown) return { ok: false, skipped: true, reason: 'unavailable' };
+    const decision = typeof agent?.composeSystemNotification === 'function'
+      ? await agent.composeSystemNotification({
+          kind,
+          chatId,
+          event,
+          quoteMessageId,
+          fallbackText,
+          allowSuppress,
+          allowVoice,
+          allowReaction
+        })
+      : {
+          shouldSend: Boolean(!allowSuppress && fallbackText),
+          delivery: (!allowSuppress && fallbackText) ? 'text' : 'silent',
+          text: (!allowSuppress && fallbackText) ? String(fallbackText).trim() : '',
+          quote: Boolean(quoteMessageId),
+          reason: 'no_compose_helper',
+          modelDecided: false
+        };
+    if (!decision?.shouldSend || decision.delivery === 'silent') {
+      appLogger.route('System notification suppressed by model decision', {
+        kind,
+        chat: chatId,
+        reason: decision?.reason || 'suppressed'
+      });
+      return { ok: false, suppressed: true, decision };
+    }
+    if (decision.delivery === 'react' && quoteMessageId && decision.reactionEmoji && typeof selectedAdapter?.executeOperation === 'function') {
+      try {
+        const reactRes = await selectedAdapter.executeOperation({
+          operation: 'react',
+          jid: chatId,
+          messageId: quoteMessageId,
+          fromMe: Boolean(quoteFromMe),
+          emoji: decision.reactionEmoji
+        });
+        return { ok: Boolean(reactRes?.accepted), delivery: 'react', reactionEmoji: decision.reactionEmoji, decision };
+      } catch {}
+      if (!decision.text) return { ok: false, suppressed: true, decision };
+    }
+    const useQuote = decision.quote !== false && Boolean(quoteMessageId);
+    if (decision.delivery === 'voice') {
+      const voiceRes = await sendSafeVoiceReply(chatId, decision.speechText || decision.text, decision.emotion, taskId || kind, {
+        ...(useQuote ? { quotedMessageId: quoteMessageId, ...(quoteFromMe ? { fromMe: true } : {}) } : {}),
+        ...(dedupeKey ? { dedupeKey: `${dedupeKey}:voice` } : {}),
+        ...(inboundMessageId ? { inboundMessageId } : {}),
+        ...(taskId ? { taskId } : {}),
+        allowOwnerPolicyChange,
+        allowAcceptedInbound
+      });
+      if (voiceRes?.ok) return { ...voiceRes, text: decision.text, delivery: 'voice', decision };
+      if (!voiceRes?.fallbackText) return { ...voiceRes, delivery: 'voice', decision };
+    }
+    const sent = await sendSafeReply(chatId, decision.text, taskId || kind, {
+      ...(useQuote ? { quotedMessageId: quoteMessageId, ...(quoteFromMe ? { fromMe: true } : {}) } : {}),
+      ...(dedupeKey ? { dedupeKey } : {}),
+      ...(inboundMessageId ? { inboundMessageId } : {}),
+      ...(taskId ? { taskId } : {}),
+      kind,
+      allowOwnerPolicyChange,
+      allowAcceptedInbound
+    });
+    return { ...sent, delivery: 'text', text: sent?.text || decision.text, decision };
+  };
   const chatQueues = new Map();
   const activeTaskSlotHolders = new Map();
   const detachedTaskPromises = new Set();
@@ -815,20 +896,32 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
         const goal = limitText(child.goal, 220);
         const completed = status === 'completed';
         const result = completed && child.resultType !== 'no_reply' ? limitText(child.result, 700) : '';
-        const text = completed
-          ? `Background task completed: ${goal}${result ? `\n${result}` : ''}`
-          : `Background task failed: ${goal}\n${agentFailureReply(child.errorCode, child.id, {}, child.result || '')}`;
         const quote = lastBotMessageId || message.messageId || null;
-        const sent = await sendSafeReply(message.chatId, text, child.id, {
-          quotedMessageId: quote,
-          fromMe: Boolean(lastBotMessageId && quote === lastBotMessageId),
+        const sent = await deliverModelSystemNotification({
+          kind: completed ? 'background_task_completed' : 'background_task_failed',
+          chatId: message.chatId,
+          event: {
+            goal,
+            status: completed ? 'completed' : 'failed',
+            ...(result ? { result } : {}),
+            ...(!completed ? { diagnostic: agentFailureReply(child.errorCode, child.id, {}, child.result || '') } : {})
+          },
+          quoteMessageId: quote,
+          quoteFromMe: Boolean(lastBotMessageId && quote === lastBotMessageId),
           dedupeKey: `${message.chatId}:${child.id}:background:${completed ? 'completed' : 'failed'}`,
           taskId: child.id,
-          kind: 'task_update',
           allowOwnerPolicyChange,
-          allowAcceptedInbound
+          allowAcceptedInbound,
+          allowSuppress: completed && child.resultType === 'no_reply',
+          allowVoice: true,
+          allowReaction: Boolean(quote),
+          fallbackText: completed
+            ? (result || `Finished: ${goal}`)
+            : `Couldn't finish "${goal}" just now.`
         });
-        if (sent?.ok) recordSentMessage(sent.text || text, sent.messageId || null, sent.outboundEvent || null);
+        if (sent?.ok && sent.delivery !== 'react') {
+          recordSentMessage(sent.text || '', sent.messageId || null, sent.outboundEvent || null);
+        }
         return sent;
       };
 
@@ -1103,16 +1196,35 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
             store.diagnostic({ level: 'error', code: current.errorCode || 'WHATSAPP_AGENT_FAILED', summary: `Agent task failed before a WhatsApp reply could be sent${failure?.message ? `: ${failure.message}` : '.'}`, correlationId: task.id, details: failure?.details || {} });
             const diagnostic = agentFailureReply(current.errorCode, task.id, failure?.details, failure?.message);
             const safeFallback = 'Ugh, I hit a snag and could not finish that. Please try again in a moment.';
-            const reply = await agent.explainFailure(diagnostic, current.errorCode, safeFallback);
-            const failureRes = await sendSafeReply(message.chatId, reply, task.id, {
-              quotedMessageId: message.messageId || null,
-              dedupeKey: `${message.chatId}:${message.messageId}:failure`,
-              inboundMessageId: message.messageId,
-              taskId: task.id,
-              kind: 'failure',
-              allowOwnerPolicyChange,
-              allowAcceptedInbound
-            });
+            const failureRes = typeof agent?.composeSystemNotification === 'function'
+              ? await deliverModelSystemNotification({
+                  kind: 'task_failure',
+                  chatId: message.chatId,
+                  event: {
+                    goal: limitText(bodyText, 240),
+                    diagnostic,
+                    errorCode: current.errorCode || ''
+                  },
+                  quoteMessageId: message.messageId || null,
+                  dedupeKey: `${message.chatId}:${message.messageId}:failure`,
+                  inboundMessageId: message.messageId,
+                  taskId: task.id,
+                  allowOwnerPolicyChange,
+                  allowAcceptedInbound,
+                  allowSuppress: false,
+                  allowVoice: false,
+                  allowReaction: false,
+                  fallbackText: safeFallback
+                })
+              : await sendSafeReply(message.chatId, await agent.explainFailure(diagnostic, current.errorCode, safeFallback), task.id, {
+                  quotedMessageId: message.messageId || null,
+                  dedupeKey: `${message.chatId}:${message.messageId}:failure`,
+                  inboundMessageId: message.messageId,
+                  taskId: task.id,
+                  kind: 'failure',
+                  allowOwnerPolicyChange,
+                  allowAcceptedInbound
+                });
             const toolCompleted = store.listTaskTraces?.(task.id)?.some(trace => trace.event === 'tool.result') || false;
             const retryableProviderFailure = ['PROVIDER_TRANSIENT', 'PROVIDER_TIMEOUT', 'PROVIDER_UNREACHABLE'].includes(current.errorCode);
             const recoveryStatus = retryableProviderFailure && !toolCompleted ? 'retryable' : (failureRes?.ok ? 'completed' : 'needs_attention');
@@ -1478,20 +1590,30 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
       const goal = limitText(child.goal, 220);
       const completed = status === 'completed';
       const result = completed && child.resultType !== 'no_reply' ? limitText(child.result, 700) : '';
-      const text = completed
-        ? `Background task completed: ${goal}${result ? `\n${result}` : ''}`
-        : `Background task failed: ${goal}\n${agentFailureReply(child.errorCode, child.id, {}, child.result || '')}`;
       const quote = lastBotMessageId || null;
-      const sent = await sendSafeReply(event.chatId, text, child.id, {
-        quotedMessageId: quote,
-        fromMe: Boolean(quote),
+      const sent = await deliverModelSystemNotification({
+        kind: completed ? 'background_task_completed' : 'background_task_failed',
+        chatId: event.chatId,
+        event: {
+          goal,
+          status: completed ? 'completed' : 'failed',
+          ...(result ? { result } : {}),
+          ...(!completed ? { diagnostic: agentFailureReply(child.errorCode, child.id, {}, child.result || '') } : {})
+        },
+        quoteMessageId: quote,
+        quoteFromMe: Boolean(quote),
         dedupeKey: `${event.chatId}:${child.id}:background:${completed ? 'completed' : 'failed'}`,
         taskId: child.id,
-        kind: 'task_update',
         allowOwnerPolicyChange,
-        allowAcceptedInbound
+        allowAcceptedInbound,
+        allowSuppress: completed && child.resultType === 'no_reply',
+        allowVoice: true,
+        allowReaction: Boolean(quote),
+        fallbackText: completed
+          ? (result || `Finished: ${goal}`)
+          : `Couldn't finish "${goal}" just now.`
       });
-      if (sent?.ok) recordSentEventMsg(sent.text || text, sent.messageId || null);
+      if (sent?.ok && sent.delivery !== 'react') recordSentEventMsg(sent.text || '', sent.messageId || null);
       return sent;
     };
 
@@ -1640,12 +1762,28 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
     try {
       const shortBefore = notice.previousCommit ? notice.previousCommit.slice(0, 7) : null;
       const shortAfter = notice.targetCommit ? notice.targetCommit.slice(0, 7) : null;
-      const text = notice.kind === 'update' && notice.updated && shortBefore && shortAfter
-        ? `I pulled the latest updates (${shortBefore} -> ${shortAfter}), shut down cleanly, and restarted via ./run.sh—back online now!`
-        : 'Shut down completely and restarted cleanly via ./run.sh—I’m back online!';
-      await sendSafeReply(notice.conversationId, text, `restart-${Date.now()}`, {
+      const isUpdateRestart = notice.kind === 'update' && notice.updated && shortBefore && shortAfter;
+      const fallback = isUpdateRestart
+        ? `Pulled the latest updates (${shortBefore} -> ${shortAfter}) and restarted cleanly—back online.`
+        : 'Restarted cleanly and back online.';
+      await deliverModelSystemNotification({
+        kind: isUpdateRestart ? 'update_restart_complete' : 'restart_complete',
+        chatId: notice.conversationId,
+        event: {
+          restartKind: notice.kind || 'restart',
+          updated: Boolean(notice.updated),
+          ...(shortBefore ? { previousCommit: shortBefore } : {}),
+          ...(shortAfter ? { targetCommit: shortAfter } : {}),
+          source: notice.source || 'system'
+        },
         dedupeKey: `system-restart-complete:${notice.requestedAt || 'latest'}`,
-        kind: 'system_notice'
+        taskId: `restart-${Date.now()}`,
+        allowOwnerPolicyChange: true,
+        allowAcceptedInbound: true,
+        allowSuppress: true,
+        allowVoice: false,
+        allowReaction: false,
+        fallbackText: fallback
       });
     } finally {
       sendingRestartNotice = false;
@@ -1773,12 +1911,24 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
     if (selectedAdapter?.sendText) {
       if (userChat) {
         try {
-          const sent = await sendSafeReply(userChat, text, notification.taskId || notifId || 'capability', {
-            dedupeKey: `${userChat}:capnotif:${notification.dedupeKey}`,
-            taskId: notification.taskId || null,
+          const sent = await deliverModelSystemNotification({
             kind: 'capability_notification',
+            chatId: userChat,
+            event: {
+              audience: userIsOwnerChat ? 'owner' : 'user',
+              title: notification.title || '',
+              action: notification.action || '',
+              notificationKind: notification.kind || '',
+              summary: text
+            },
+            dedupeKey: `${userChat}:capnotif:${notification.dedupeKey}`,
+            taskId: notification.taskId || notifId || 'capability',
             allowOwnerPolicyChange: userIsOwnerChat,
-            allowAcceptedInbound: true
+            allowAcceptedInbound: true,
+            allowSuppress: true,
+            allowVoice: false,
+            allowReaction: false,
+            fallbackText: text
           });
           if (sent?.ok) {
             deliveredUser = true;
@@ -1788,12 +1938,25 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
       }
       if (ownerChat && !userIsOwnerChat && !deliveredOwner) {
         try {
-          const sentOwner = await sendSafeReply(ownerChat, text, notification.taskId || notifId || 'capability', {
-            dedupeKey: `${ownerChat}:capnotif:${notification.dedupeKey}`,
-            taskId: notification.taskId || null,
+          const sentOwner = await deliverModelSystemNotification({
             kind: 'capability_notification',
+            chatId: ownerChat,
+            event: {
+              audience: 'owner',
+              sourceChat: userChat || 'dashboard',
+              title: notification.title || '',
+              action: notification.action || '',
+              notificationKind: notification.kind || '',
+              summary: text
+            },
+            dedupeKey: `${ownerChat}:capnotif:${notification.dedupeKey}`,
+            taskId: notification.taskId || notifId || 'capability',
             allowOwnerPolicyChange: true,
-            allowAcceptedInbound: true
+            allowAcceptedInbound: true,
+            allowSuppress: true,
+            allowVoice: false,
+            allowReaction: false,
+            fallbackText: text
           });
           if (sentOwner?.ok) deliveredOwner = true;
         } catch {}
@@ -1822,12 +1985,26 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
     if (selectedAdapter?.sendText) {
       if (userChat) {
         try {
-          const sent = await sendSafeReply(userChat, text, notification.taskId || notifId || 'repair', {
-            dedupeKey: `${userChat}:repairnotif:${notification.dedupeKey}`,
-            taskId: notification.taskId || null,
+          const sent = await deliverModelSystemNotification({
             kind: 'repair_notification',
+            chatId: userChat,
+            event: {
+              audience: userIsOwnerChat ? 'owner' : 'user',
+              category: notification.category || '',
+              repairStatus: notification.repairStatus || '',
+              verified: Boolean(notification.verified),
+              problem: String(notification.problem || '').slice(0, 300),
+              actionTaken: String(notification.actionTaken || '').slice(0, 300),
+              summary: text
+            },
+            dedupeKey: `${userChat}:repairnotif:${notification.dedupeKey}`,
+            taskId: notification.taskId || notifId || 'repair',
             allowOwnerPolicyChange: userIsOwnerChat,
-            allowAcceptedInbound: true
+            allowAcceptedInbound: true,
+            allowSuppress: true,
+            allowVoice: false,
+            allowReaction: false,
+            fallbackText: text
           });
           if (sent?.ok) {
             deliveredUser = true;
@@ -1837,12 +2014,27 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
       }
       if (ownerChat && !userIsOwnerChat && !deliveredOwner) {
         try {
-          const sentOwner = await sendSafeReply(ownerChat, text, notification.taskId || notifId || 'repair', {
-            dedupeKey: `${ownerChat}:repairnotif:${notification.dedupeKey}`,
-            taskId: notification.taskId || null,
+          const sentOwner = await deliverModelSystemNotification({
             kind: 'repair_notification',
+            chatId: ownerChat,
+            event: {
+              audience: 'owner',
+              sourceChat: userChat || 'dashboard',
+              category: notification.category || '',
+              repairStatus: notification.repairStatus || '',
+              verified: Boolean(notification.verified),
+              problem: String(notification.problem || '').slice(0, 300),
+              actionTaken: String(notification.actionTaken || '').slice(0, 300),
+              summary: text
+            },
+            dedupeKey: `${ownerChat}:repairnotif:${notification.dedupeKey}`,
+            taskId: notification.taskId || notifId || 'repair',
             allowOwnerPolicyChange: true,
-            allowAcceptedInbound: true
+            allowAcceptedInbound: true,
+            allowSuppress: true,
+            allowVoice: false,
+            allowReaction: false,
+            fallbackText: text
           });
           if (sentOwner?.ok) deliveredOwner = true;
         } catch {}

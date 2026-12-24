@@ -132,7 +132,8 @@ export const ALL_WHATSAPP_INBOUND_EVENTS = [
   'newsletter.reaction',
   'newsletter-settings.update',
   'newsletter.status',
-  'newsletter.view'
+  'newsletter.view',
+  'fake-chat'
 ];
 const READ_ONLY_SAFE_SOCKET_METHODS = new Set([
   'onWhatsApp',
@@ -495,7 +496,8 @@ function eventCategoryForSocketEvent(eventName, isStub = false) {
     'blocklist.update': 'blocklist',
     'labels.edit': 'labels',
     'labels.association': 'labels',
-    'settings.update': 'settings'
+    'settings.update': 'settings',
+    'fake-chat': 'security'
   };
   if (map[eventName]) return map[eventName];
   if (String(eventName || '').startsWith('newsletter')) return 'newsletter';
@@ -626,6 +628,17 @@ function messageText(message) {
       return poll ? collectUserFacingMessageText(poll) : '';
     })()
     || content?.pollUpdateMessage?.name
+    || (() => {
+      const snap = content?.pollResultSnapshotMessage || content?.pollResultSnapshotMessageV3;
+      if (!snap) return '';
+      const rows = (Array.isArray(snap.pollVotes) ? snap.pollVotes : [])
+        .map(v => `${v?.optionName || 'Option'}: ${Number(v?.optionVoteCount ?? 0)}`)
+        .join(', ');
+      return `[poll results: ${snap.name || 'Poll'}${rows ? ` — ${rows}` : ''}]`;
+    })()
+    || (content?.pollAddOptionMessage?.addOption?.optionName
+      ? `[poll option added: ${content.pollAddOptionMessage.addOption.optionName}]`
+      : '')
     || (content?.locationMessage ? `[location: ${content.locationMessage.degreesLatitude}, ${content.locationMessage.degreesLongitude}]` : '')
     || liveLocationText
     || content?.buttonsResponseMessage?.selectedDisplayText
@@ -731,7 +744,8 @@ export function extractPollCreationData(message) {
     ['pollCreationMessageV2', 2],
     ['pollCreationMessageV3', 3],
     ['pollCreationMessageV4', 4],
-    ['pollCreationMessageV5', 5]
+    ['pollCreationMessageV5', 5],
+    ['pollCreationMessageV6', 6]
   ];
   let pollMsg = null;
   let version = 1;
@@ -749,17 +763,25 @@ export function extractPollCreationData(message) {
     const hash = name ? createHash('sha256').update(name).digest('hex') : '';
     return { name, hash, index };
   }).filter(opt => opt.name);
-  const encKey = pollMsg.encKey || unwrapped.messageContextInfo?.messageSecret || null;
+  const encKey = pollMsg.encKey || unwrapped.messageContextInfo?.messageSecret || message?.messageContextInfo?.messageSecret || null;
+  const isQuiz = pollMsg.pollType === 1 || pollMsg.pollType === 'QUIZ' || pollMsg.pollType === 'quiz' || version === 5;
+  const contentType = pollMsg.pollContentType;
+  const isImagePoll = contentType === 1 || String(contentType || '').toUpperCase() === 'IMAGE';
   return {
     question: String(pollMsg.name || '').trim(),
     selectableCount: Number.isInteger(Number(pollMsg.selectableOptionsCount)) ? Number(pollMsg.selectableOptionsCount) : 1,
     options,
     encKey: encKey ? Buffer.from(encKey) : null,
+    pollType: isQuiz ? 'quiz' : 'standard',
+    correctAnswer: pollMsg.correctAnswer?.optionName ? String(pollMsg.correctAnswer.optionName) : null,
+    hideVoter: Boolean(pollMsg.hideParticipantName),
+    canAddOption: Boolean(pollMsg.allowAddOption),
+    isImagePoll,
     version
   };
 }
 
-export function encryptPollVotePayload({ creationKey, creationMessage = null, selectedOptions = [], voterJid, meJid, encKey = null } = {}) {
+export function encryptPollVotePayload({ creationKey, creationMessage = null, selectedOptions = [], voterJid, pollCreatorJid: explicitCreatorJid = null, meJid, encKey = null } = {}) {
   const pollMsgId = String(creationKey?.id || '');
   if (!pollMsgId) {
     throw Object.assign(new Error('Poll creation message ID is required to encrypt vote.'), { code: 'WHATSAPP_POLL_KEY_INVALID' });
@@ -769,9 +791,10 @@ export function encryptPollVotePayload({ creationKey, creationMessage = null, se
   if (!pollEncKey || pollEncKey.length === 0) {
     throw Object.assign(new Error('Poll encryption key is required to encrypt vote.'), { code: 'WHATSAPP_POLL_KEY_INVALID' });
   }
-  const rawCreator = creationKey?.fromMe
-    ? (meJid || creationKey?.remoteJid || '')
-    : (creationKey?.participant || creationKey?.remoteJid || meJid || '');
+  const rawCreator = explicitCreatorJid
+    || (creationKey?.fromMe
+      ? (meJid || creationKey?.remoteJid || '')
+      : (creationKey?.participant || creationKey?.remoteJid || meJid || ''));
   const pollCreatorJid = jidNormalizedUser(String(rawCreator || ''));
   const normVoterJid = jidNormalizedUser(String(voterJid || meJid || ''));
   const rawChoices = Array.isArray(selectedOptions) ? selectedOptions : [selectedOptions];
@@ -882,7 +905,11 @@ export class BaileysAdapter {
     if (!key?.id) return;
     if (key.fromMe) this.recordSentMessageId(key.id);
     const remoteJid = resolvedJid || key.remoteJid || '';
-    const stored = { key: { ...key, ...(remoteJid ? { remoteJid } : {}) }, message: message || null };
+    const stored = {
+      key: { ...key, ...(remoteJid ? { remoteJid } : {}) },
+      rawKey: { ...key },
+      message: message || null
+    };
     const entries = [];
     if (remoteJid) entries.push(`${remoteJid}:${key.id}`);
     if (key.remoteJid && key.remoteJid !== remoteJid) entries.push(`${key.remoteJid}:${key.id}`);
@@ -919,6 +946,7 @@ export class BaileysAdapter {
     hideVoter = false,
     canAddOption = false,
     creatorJid = null,
+    rawRemoteJid = null,
     serverId = null
   } = {}) {
     if (!messageId) return null;
@@ -931,6 +959,7 @@ export class BaileysAdapter {
     const record = {
       messageId: String(messageId),
       jid: jid || existing?.jid || null,
+      rawRemoteJid: rawRemoteJid || existing?.rawRemoteJid || jid || null,
       question: question || existing?.question || '',
       options: normalizedOptions.length ? normalizedOptions : (existing?.options || []),
       selectableCount: Number.isInteger(Number(selectableCount)) ? Number(selectableCount) : (existing?.selectableCount || 1),
@@ -1024,11 +1053,122 @@ export class BaileysAdapter {
       if (stored?.key?.id && stored.key.remoteJid === jid) {
         return {
           key: { ...stored.key, remoteJid: stored.key.remoteJid || jid },
+          rawKey: stored.rawKey ? { ...stored.rawKey } : { ...stored.key, remoteJid: stored.key.remoteJid || jid },
           message: stored.message || null
         };
       }
     }
     return null;
+  }
+
+  getLatestPollRecord(jid) {
+    if (!jid || typeof jid !== 'string') return null;
+    for (const [, pollRec] of [...this.pollVotes.entries()].reverse()) {
+      if (pollRec?.messageId && (pollRec.jid === jid || pollRec.rawRemoteJid === jid)) {
+        const stored = this.recentMessages.get(`${jid}:${pollRec.messageId}`)
+          || (pollRec.rawRemoteJid ? this.recentMessages.get(`${pollRec.rawRemoteJid}:${pollRec.messageId}`) : null)
+          || this.recentMessages.get(`id:${pollRec.messageId}`);
+        if (stored?.key?.id) {
+          return {
+            key: { ...stored.key, remoteJid: stored.key.remoteJid || jid },
+            rawKey: stored.rawKey ? { ...stored.rawKey } : { ...stored.key },
+            message: stored.message || null,
+            pollRec
+          };
+        }
+        const syntheticKey = {
+          remoteJid: pollRec.rawRemoteJid || jid,
+          id: pollRec.messageId,
+          fromMe: Boolean(pollRec.creatorJid && [this.sock?.user?.id, this.sock?.user?.lid, this.authState?.creds?.me?.id, this.authState?.creds?.me?.lid].filter(Boolean).map(v => jidNormalizedUser(String(v))).includes(jidNormalizedUser(String(pollRec.creatorJid)))),
+          ...(jid.endsWith('@g.us') && pollRec.creatorJid ? { participant: pollRec.creatorJid } : {})
+        };
+        return { key: syntheticKey, rawKey: { ...syntheticKey }, message: null, pollRec };
+      }
+    }
+    for (const [, stored] of [...this.recentMessages.entries()].reverse()) {
+      if (stored?.key?.id && stored.key.remoteJid === jid && stored.message && extractPollCreationData(stored.message)) {
+        return {
+          key: { ...stored.key, remoteJid: stored.key.remoteJid || jid },
+          rawKey: stored.rawKey ? { ...stored.rawKey } : { ...stored.key },
+          message: stored.message
+        };
+      }
+    }
+    return null;
+  }
+
+  async resolvePollVoteIdentities({ jid, record, pollRec = null } = {}) {
+    const mePnRaw = identityJid(this.sock?.user?.id || this.authState?.creds?.me?.id || '');
+    const mePn = mePnRaw ? jidNormalizedUser(mePnRaw) : '';
+    const meLidRaw = identityJid(
+      this.sock?.user?.lid
+      || this.authState?.creds?.me?.lid
+      || (mePn ? this.phoneToLid.get(mePn) : '')
+      || ''
+    );
+    const meLid = meLidRaw ? jidNormalizedUser(meLidRaw) : '';
+    const rawKey = record?.rawKey || record?.key || {};
+    const targetIsGroup = Boolean(typeof jid === 'string' && jid.endsWith('@g.us'));
+    let wireTargetJid = rawKey.remoteJid || jid;
+    if (targetIsGroup) {
+      let groupMeta = this.getCachedGroupMetadata(jid);
+      if (!groupMeta && typeof this.sock?.groupMetadata === 'function') {
+        try {
+          groupMeta = await this.sock.groupMetadata(jid);
+          if (groupMeta) this.rememberGroupMetadata(groupMeta);
+        } catch {}
+      }
+      const addressingMode = groupMeta?.addressingMode
+        || (String(rawKey.participant || '').endsWith('@s.whatsapp.net') ? 'pn' : 'lid');
+      const useLid = addressingMode === 'lid' && Boolean(meLid);
+      const voterJid = jidNormalizedUser(useLid ? meLid : (mePn || meLid || jid));
+      let pollCreatorJid;
+      if (record?.key?.fromMe) {
+        pollCreatorJid = voterJid;
+      } else {
+        const rawCreator = rawKey.participant || pollRec?.creatorJid || record?.key?.participant || '';
+        const normCreator = rawCreator ? jidNormalizedUser(String(rawCreator)) : '';
+        if (useLid && normCreator.endsWith('@s.whatsapp.net')) {
+          const mappedLid = this.phoneToLid.get(identityJid(normCreator));
+          pollCreatorJid = mappedLid ? jidNormalizedUser(mappedLid) : normCreator;
+        } else if (!useLid && normCreator.endsWith('@lid')) {
+          const mappedPn = this.lidToPhone.get(identityJid(normCreator));
+          pollCreatorJid = mappedPn ? jidNormalizedUser(mappedPn) : normCreator;
+        } else {
+          pollCreatorJid = normCreator || voterJid;
+        }
+      }
+      const pollCreationKey = {
+        remoteJid: jid,
+        id: record.key.id,
+        fromMe: Boolean(record.key.fromMe),
+        ...(rawKey.participant || record.key.participant ? { participant: rawKey.participant || record.key.participant } : {})
+      };
+      return { wireTargetJid: jid, pollCreationKey, voterJid, pollCreatorJid, addressingMode, useLid };
+    }
+    const isLidDm = Boolean(
+      (typeof rawKey.remoteJid === 'string' && rawKey.remoteJid.endsWith('@lid'))
+      || (typeof pollRec?.rawRemoteJid === 'string' && pollRec.rawRemoteJid.endsWith('@lid'))
+      || (typeof jid === 'string' && jid.endsWith('@lid'))
+    );
+    if (isLidDm) {
+      wireTargetJid = (typeof rawKey.remoteJid === 'string' && rawKey.remoteJid.endsWith('@lid'))
+        ? rawKey.remoteJid
+        : ((typeof pollRec?.rawRemoteJid === 'string' && pollRec.rawRemoteJid.endsWith('@lid')) ? pollRec.rawRemoteJid : jid);
+    } else {
+      wireTargetJid = jid;
+    }
+    const useLid = isLidDm && Boolean(meLid);
+    const voterJid = jidNormalizedUser(useLid ? meLid : (mePn || meLid || wireTargetJid));
+    const pollCreatorJid = record?.key?.fromMe
+      ? voterJid
+      : jidNormalizedUser(String(isLidDm ? wireTargetJid : (pollRec?.creatorJid || rawKey.remoteJid || record?.key?.remoteJid || wireTargetJid)));
+    const pollCreationKey = {
+      remoteJid: wireTargetJid,
+      id: record.key.id,
+      fromMe: Boolean(record.key.fromMe)
+    };
+    return { wireTargetJid, pollCreationKey, voterJid, pollCreatorJid, addressingMode: useLid ? 'lid' : 'pn', useLid };
   }
 
   resolveMessageRecord({ jid, messageId, fromMe = false, participant = undefined }) {
@@ -1050,6 +1190,7 @@ export class BaileysAdapter {
           id: trimmed,
           ...(participant && !found.key?.participant ? { participant } : {})
         },
+        rawKey: found.rawKey ? { ...found.rawKey } : { ...found.key, remoteJid: found.key?.remoteJid || jid, id: trimmed },
         message: found.message || null
       };
     }
@@ -1912,7 +2053,7 @@ export class BaileysAdapter {
     return '';
   }
 
-  async normalizeSocketEvent(eventName, rawPayload) {
+  async normalizeSocketEvent(eventName, rawPayload, options = {}) {
     const timestamp = new Date().toISOString();
     const safeEventId = `${eventName}:${Date.now()}:${randomUUID().slice(0, 8)}`;
 
@@ -2239,34 +2380,61 @@ export class BaileysAdapter {
     if (eventName === 'poll.vote') {
       const items = Array.isArray(rawPayload) ? rawPayload : (rawPayload ? [rawPayload] : []);
       const first = items[0] || {};
-      const key = first.pollCreationMessageKey || {};
-      const chatId = key.remoteJid || null;
-      const voterRaw = first.voter || first.participant || chatId;
+      const key = first.pollCreationMessageKey || first.key || {};
+      const rawChat = key.remoteJid || null;
+      const chatId = rawChat?.endsWith('@lid')
+        ? (canonicalPhoneJid(key.remoteJidAlt) || await this.resolvePhoneJid(rawChat))
+        : rawChat;
+      const pollId = key.id || null;
+      const voterRaw = first.voterJid || first.voter || first.participant || first.pollUpdateMessageKey?.participant || first.pollUpdateMessageKey?.remoteJid || chatId;
       const voter = voterRaw ? await this.resolveEventParticipant({ id: voterRaw }, { groupJid: chatId?.endsWith('@g.us') ? chatId : null }) : null;
-      const fromSelf = Boolean(voter?.isSelf);
+      const fromSelf = Boolean(first.pollUpdateMessageKey?.fromMe || voter?.isSelf);
+      if (!options?.skipPollApply) {
+        this.applyInboundPollUpdates(eventName, items);
+      }
+      const pollRec = pollId ? (this.pollVotes.get(pollId) || null) : null;
+      const selectedOptions = this.resolvePollOptionNamesFromUpdate(pollRec, first);
+      const selectedOptionHashes = Array.isArray(first.selectedOptionHashes)
+        ? first.selectedOptionHashes.map(h => (Buffer.isBuffer(h) || h instanceof Uint8Array ? Buffer.from(h).toString('hex') : String(h)))
+        : [];
+      const unselectedOptions = Array.isArray(first.unselectedOptions) ? first.unselectedOptions : [];
+      const tally = pollRec ? this.computePollTally(pollRec) : null;
+      const isChannel = Boolean(chatId?.endsWith('@newsletter'));
       return {
-        eventId: `poll:${chatId || 'unknown'}:${key.id || 'poll'}:${jidUser(voter?.jid || '') || randomUUID().slice(0, 6)}:${Math.floor(Date.now() / 2000)}`,
+        eventId: `poll:${chatId || 'unknown'}:${pollId || 'poll'}:${jidUser(voter?.jid || '') || randomUUID().slice(0, 6)}:${Math.floor(Date.now() / 2000)}`,
         direction: 'inbound',
         event: eventName,
         socketEvent: eventName,
         eventCategory: 'poll_vote',
         protocolType: 'pollUpdateMessage',
-        chatType: chatCategoryFromJid(chatId),
+        chatType: isChannel ? 'newsletter' : chatCategoryFromJid(chatId),
         chatId,
         isGroup: Boolean(chatId?.endsWith('@g.us')),
+        isChannel,
         actorJid: voter?.jid || null,
         actorNumber: voter?.phoneNumber || null,
         actorName: voter?.name || '',
         senderJid: voter?.jid || null,
-        messageId: key.id || null,
+        messageId: pollId,
         participants: voter ? [voter] : [],
-        action: 'vote',
-        subject: await this.resolveGroupSubject(chatId),
-        summary: `${voter?.name || 'Someone'} voted on a poll (${Array.isArray(first.selectedOptions) ? first.selectedOptions.length : 0} option(s))`,
+        action: selectedOptions.length ? 'vote' : 'unvote',
+        subject: chatId?.endsWith('@g.us') ? await this.resolveGroupSubject(chatId) : '',
+        summary: selectedOptions.length
+          ? `${voter?.name || 'Someone'} voted on poll${pollRec?.question ? ` "${pollRec.question}"` : ''}: ${selectedOptions.join(', ')}`
+          : `${voter?.name || 'Someone'} cleared their vote on a poll`,
         timestamp,
         actionable: !fromSelf && Boolean(chatId),
         fromSelf,
-        data: sanitizeSocketResult({ pollMessageId: key.id || null, selectedOptionCount: Array.isArray(first.selectedOptions) ? first.selectedOptions.length : 0, items })
+        data: sanitizeSocketResult({
+          pollMessageId: pollId,
+          voterJid: voter?.jid || voterRaw || null,
+          selectedOptions,
+          selectedOptionHashes,
+          unselectedOptions,
+          selectedOptionCount: selectedOptions.length,
+          tally,
+          items
+        })
       };
     }
 
@@ -2280,11 +2448,23 @@ export class BaileysAdapter {
       const editedText = update.message ? messageText({ message: update.message }) : '';
       const hasEdit = Boolean(update.message);
       const hasPollUpdates = Array.isArray(update.pollUpdates) && update.pollUpdates.length > 0;
-      this.applyInboundPollUpdates(eventName, items);
+      if (hasPollUpdates && !options?.skipPollApply) {
+        this.applyInboundPollUpdates(eventName, items);
+      }
+      const pollRec = hasPollUpdates && key.id ? (this.pollVotes.get(key.id) || null) : null;
+      const normalizedPollUpdates = hasPollUpdates
+        ? update.pollUpdates.map(pu => ({
+            voterJid: pu?.voterJid || pu?.pollUpdateMessageKey?.participant || pu?.pollUpdateMessageKey?.remoteJid || null,
+            selectedOptions: this.resolvePollOptionNamesFromUpdate(pollRec, pu)
+          }))
+        : undefined;
+      const firstPollSelection = normalizedPollUpdates?.[0]?.selectedOptions || [];
+      const tally = pollRec ? this.computePollTally(pollRec) : undefined;
       const action = hasEdit ? 'message_edit' : (hasPollUpdates ? 'poll_update' : (update.status !== undefined ? `status_${update.status}` : 'message_update'));
       const rawSender = key.participantPn || key.participant || rawChat;
       const actor = rawSender ? await this.resolveEventParticipant({ id: rawSender }, { groupJid: chatId?.endsWith('@g.us') ? chatId : null }) : null;
       const fromSelf = Boolean(key.fromMe || actor?.isSelf || this.isSelfMessageId(key.id));
+      const isChannel = Boolean(chatId?.endsWith('@newsletter'));
       return {
         eventId: `msgupd:${chatId || 'unknown'}:${key.id || 'msg'}:${action}:${Math.floor(Date.now() / 2000)}`,
         direction: 'inbound',
@@ -2292,9 +2472,10 @@ export class BaileysAdapter {
         socketEvent: eventName,
         eventCategory: 'message_update',
         protocolType: hasEdit ? 'protocolMessage.MESSAGE_EDIT' : (hasPollUpdates ? 'pollUpdateMessage' : 'messages.update'),
-        chatType: chatCategoryFromJid(chatId),
+        chatType: isChannel ? 'newsletter' : chatCategoryFromJid(chatId),
         chatId,
         isGroup: Boolean(chatId?.endsWith('@g.us')),
+        isChannel,
         actorJid: actor?.jid || null,
         actorNumber: actor?.phoneNumber || null,
         actorName: actor?.name || '',
@@ -2302,14 +2483,23 @@ export class BaileysAdapter {
         messageId: key.id || null,
         participants: actor ? [actor] : [],
         action,
-        subject: await this.resolveGroupSubject(chatId),
+        subject: chatId?.endsWith('@g.us') ? await this.resolveGroupSubject(chatId) : '',
         summary: hasEdit
           ? `${actor?.name || 'Someone'} edited a message${editedText ? `: "${editedText.slice(0, 120)}"` : ''}`
-          : `${eventName} (${action})`,
+          : (hasPollUpdates
+              ? `Poll updated${pollRec?.question ? ` ("${pollRec.question}")` : ''}${firstPollSelection.length ? `: ${firstPollSelection.join(', ')}` : ''}`
+              : `${eventName} (${action})`),
         timestamp,
         actionable: false,
         fromSelf,
-        data: sanitizeSocketResult({ messageId: key.id || null, action, editedText: editedText || undefined, status: update.status ?? undefined, count: items.length })
+        data: sanitizeSocketResult({
+          messageId: key.id || null,
+          action,
+          editedText: editedText || undefined,
+          status: update.status ?? undefined,
+          ...(hasPollUpdates ? { pollUpdates: normalizedPollUpdates, selectedOptions: [...firstPollSelection], tally } : {}),
+          count: items.length
+        })
       };
     }
 
@@ -2589,25 +2779,520 @@ export class BaileysAdapter {
       };
     }
 
-    if (eventName === 'newsletter.live-update' && rawPayload && typeof rawPayload === 'object') {
-      const chJid = String(rawPayload.id || rawPayload.jid || '');
-      if (Array.isArray(rawPayload.messages)) {
-        for (const msg of rawPayload.messages) {
-          const srvId = msg?.server_id || msg?.serverId;
-          if (Array.isArray(msg?.votes)) {
-            for (const pollRec of this.pollVotes.values()) {
-              if (pollRec.jid === chJid && (!srvId || !pollRec.serverId || String(pollRec.serverId) === String(srvId))) {
-                for (const voteEntry of msg.votes) {
-                  if (voteEntry?.name) pollRec.channelTallies.set(String(voteEntry.name), Number(voteEntry.senderCount ?? voteEntry.count ?? 0));
-                }
-              }
-            }
-          }
-        }
+    if (eventName === 'newsletter.live-update') {
+      const payload = rawPayload && typeof rawPayload === 'object' ? rawPayload : {};
+      const chJid = String(payload.newsletter || payload.id || payload.jid || '') || null;
+      if (!options?.skipPollApply) {
+        this.applyInboundPollUpdates(eventName, payload);
       }
+      const messages = Array.isArray(payload.messages) ? payload.messages : [];
+      const firstMsg = messages[0] || {};
+      const totalVotes = messages.reduce((sum, m) => sum + (Array.isArray(m?.votes) ? m.votes.length : 0), 0);
+      const totalReactions = messages.reduce((sum, m) => sum + (Array.isArray(m?.reactions) ? m.reactions.length : 0), 0);
+      return {
+        eventId: `nl:live:${chJid || 'unknown'}:${firstMsg.serverId ?? firstMsg.server_id ?? 'batch'}:${Math.floor(Date.now() / 2000)}`,
+        direction: 'inbound',
+        event: eventName,
+        socketEvent: eventName,
+        eventCategory: 'newsletter',
+        protocolType: 'newsletter.live_update',
+        chatType: 'newsletter',
+        chatId: chJid,
+        isGroup: false,
+        isChannel: true,
+        actorJid: null,
+        actorNumber: null,
+        actorName: '',
+        senderJid: null,
+        messageId: firstMsg.serverId !== undefined ? String(firstMsg.serverId) : (firstMsg.server_id !== undefined ? String(firstMsg.server_id) : null),
+        participants: [],
+        action: 'live_update',
+        subject: '',
+        summary: `Channel live update (${messages.length} post(s)${totalReactions ? `, ${totalReactions} reaction update(s)` : ''}${totalVotes ? `, ${totalVotes} poll vote update(s)` : ''})`,
+        timestamp,
+        actionable: false,
+        fromSelf: false,
+        data: sanitizeSocketResult({ newsletter: chJid, messages })
+      };
     }
 
-    // Generic observational normalization for remaining events (chats.*, contacts.*, lid-mapping.update, blocklist.*, labels.*, settings.update, newsletter.*)
+    if (eventName === 'newsletter.reaction') {
+      const payload = rawPayload && typeof rawPayload === 'object' ? rawPayload : {};
+      const chJid = String(payload.id || payload.newsletter || payload.jid || '') || null;
+      const serverId = payload.server_id ?? payload.serverId ?? null;
+      const code = String(payload.reaction?.code || '');
+      return {
+        eventId: `nl:react:${chJid || 'unknown'}:${serverId || 'post'}:${code || 'clear'}:${Math.floor(Date.now() / 2000)}`,
+        direction: 'inbound',
+        event: eventName,
+        socketEvent: eventName,
+        eventCategory: 'newsletter',
+        protocolType: 'newsletter.reaction',
+        chatType: 'newsletter',
+        chatId: chJid,
+        isGroup: false,
+        isChannel: true,
+        actorJid: null,
+        actorNumber: null,
+        actorName: '',
+        senderJid: null,
+        messageId: serverId !== null ? String(serverId) : null,
+        participants: [],
+        action: code ? 'reaction' : 'reaction_removed',
+        subject: '',
+        summary: code ? `Channel post reaction ${code} (post ${serverId ?? 'unknown'})` : `Channel post reaction removed (post ${serverId ?? 'unknown'})`,
+        timestamp,
+        actionable: false,
+        fromSelf: false,
+        data: sanitizeSocketResult({ channelId: chJid, serverId, reaction: payload.reaction || null })
+      };
+    }
+
+    if (eventName === 'newsletter.view') {
+      const payload = rawPayload && typeof rawPayload === 'object' ? rawPayload : {};
+      const chJid = String(payload.id || payload.newsletter || payload.jid || '') || null;
+      const serverId = payload.server_id ?? payload.serverId ?? null;
+      const count = Number(payload.count ?? 0);
+      return {
+        eventId: `nl:view:${chJid || 'unknown'}:${serverId || 'post'}:${Math.floor(Date.now() / 3000)}`,
+        direction: 'inbound',
+        event: eventName,
+        socketEvent: eventName,
+        eventCategory: 'newsletter',
+        protocolType: 'newsletter.view',
+        chatType: 'newsletter',
+        chatId: chJid,
+        isGroup: false,
+        isChannel: true,
+        actorJid: null,
+        actorNumber: null,
+        actorName: '',
+        senderJid: null,
+        messageId: serverId !== null ? String(serverId) : null,
+        participants: [],
+        action: 'view',
+        subject: '',
+        summary: `Channel post view count: ${count} (post ${serverId ?? 'unknown'})`,
+        timestamp,
+        actionable: false,
+        fromSelf: false,
+        data: sanitizeSocketResult({ channelId: chJid, serverId, count })
+      };
+    }
+
+    if (eventName === 'newsletter-participants.update') {
+      const payload = rawPayload && typeof rawPayload === 'object' ? rawPayload : {};
+      const chJid = String(payload.id || payload.newsletter || payload.jid || '') || null;
+      const author = payload.author ? await this.resolveEventParticipant({ id: payload.author }) : null;
+      const targetUser = payload.user ? await this.resolveEventParticipant({ id: payload.user }) : null;
+      const action = String(payload.action || 'update');
+      const newRole = payload.new_role || payload.role || null;
+      return {
+        eventId: `nl:part:${chJid || 'unknown'}:${jidUser(targetUser?.jid || payload.user || '') || 'u'}:${action}:${Math.floor(Date.now() / 2000)}`,
+        direction: 'inbound',
+        event: eventName,
+        socketEvent: eventName,
+        eventCategory: 'newsletter',
+        protocolType: `newsletter.participant.${action}`,
+        chatType: 'newsletter',
+        chatId: chJid,
+        isGroup: false,
+        isChannel: true,
+        actorJid: author?.jid || payload.author || null,
+        actorNumber: author?.phoneNumber || null,
+        actorName: author?.name || '',
+        senderJid: author?.jid || payload.author || null,
+        messageId: null,
+        participants: targetUser ? [targetUser] : [],
+        action,
+        subject: '',
+        summary: `Channel participant ${action}${newRole ? ` (${newRole})` : ''}`,
+        timestamp,
+        actionable: false,
+        fromSelf: Boolean(author?.isSelf),
+        data: sanitizeSocketResult({ channelId: chJid, author: payload.author || null, user: payload.user || null, action, newRole })
+      };
+    }
+
+    if (eventName === 'newsletter-settings.update') {
+      const payload = rawPayload && typeof rawPayload === 'object' ? rawPayload : {};
+      const chJid = String(payload.id || payload.newsletter || payload.jid || '') || null;
+      const update = payload.update && typeof payload.update === 'object' ? payload.update : {};
+      const changedKeys = Object.keys(update);
+      return {
+        eventId: `nl:set:${chJid || 'unknown'}:${changedKeys.join(',') || 'settings'}:${Math.floor(Date.now() / 2000)}`,
+        direction: 'inbound',
+        event: eventName,
+        socketEvent: eventName,
+        eventCategory: 'newsletter',
+        protocolType: 'newsletter.settings',
+        chatType: 'newsletter',
+        chatId: chJid,
+        isGroup: false,
+        isChannel: true,
+        actorJid: null,
+        actorNumber: null,
+        actorName: '',
+        senderJid: null,
+        messageId: null,
+        participants: [],
+        action: changedKeys.length ? changedKeys.join(',') : 'settings_update',
+        subject: typeof update.name === 'string' ? update.name : '',
+        summary: `Channel settings updated${changedKeys.length ? ` (${changedKeys.join(', ')})` : ''}`,
+        timestamp,
+        actionable: false,
+        fromSelf: false,
+        data: sanitizeSocketResult({ channelId: chJid, update })
+      };
+    }
+
+    if (eventName === 'newsletter.status') {
+      const payload = rawPayload && typeof rawPayload === 'object' ? rawPayload : {};
+      const chJid = String(payload.id || payload.newsletter || payload.jid || '') || null;
+      const messageId = payload.messageId || (payload.serverId !== undefined ? String(payload.serverId) : null);
+      return {
+        eventId: `nl:status:${chJid || 'unknown'}:${messageId || randomUUID().slice(0, 6)}`,
+        direction: 'inbound',
+        event: eventName,
+        socketEvent: eventName,
+        eventCategory: 'newsletter',
+        protocolType: 'newsletter.status',
+        chatType: 'newsletter',
+        chatId: chJid,
+        isGroup: false,
+        isChannel: true,
+        actorJid: null,
+        actorNumber: null,
+        actorName: '',
+        senderJid: null,
+        messageId,
+        participants: [],
+        action: payload.isSender ? 'status_sent' : 'status_received',
+        subject: '',
+        summary: `Channel status update${payload.viewsCount !== undefined ? ` (${payload.viewsCount} views)` : ''}`,
+        timestamp,
+        actionable: false,
+        fromSelf: Boolean(payload.isSender),
+        data: sanitizeSocketResult(payload)
+      };
+    }
+
+    if (eventName === 'group.member-tag.update') {
+      const payload = rawPayload && typeof rawPayload === 'object' ? rawPayload : {};
+      const chatId = payload.groupId || payload.id || null;
+      const participantRaw = payload.participantAlt || payload.participant || null;
+      const [actor, subject] = await Promise.all([
+        participantRaw ? this.resolveEventParticipant({ id: participantRaw }, { groupJid: chatId }) : Promise.resolve(null),
+        this.resolveGroupSubject(chatId)
+      ]);
+      const label = typeof payload.label === 'string' ? payload.label : '';
+      return {
+        eventId: `gmtag:${chatId || 'unknown'}:${jidUser(actor?.jid || participantRaw || '') || 'u'}:${Math.floor(Date.now() / 2000)}`,
+        direction: 'inbound',
+        event: eventName,
+        socketEvent: eventName,
+        eventCategory: 'group_member_tag',
+        protocolType: 'protocolMessage.GROUP_MEMBER_LABEL_CHANGE',
+        chatType: chatCategoryFromJid(chatId),
+        chatId,
+        isGroup: Boolean(chatId?.endsWith('@g.us')),
+        actorJid: actor?.jid || participantRaw || null,
+        actorNumber: actor?.phoneNumber || null,
+        actorName: actor?.name || '',
+        senderJid: actor?.jid || participantRaw || null,
+        messageId: null,
+        participants: actor ? [actor] : [],
+        action: 'member_tag_update',
+        subject,
+        summary: `${actor?.name || 'Member'} tag updated to "${label}"${subject ? ` in ${subject}` : ''}`,
+        timestamp,
+        actionable: false,
+        fromSelf: Boolean(actor?.isSelf),
+        data: sanitizeSocketResult({ groupId: chatId, label, participant: actor || participantRaw || null, messageTimestamp: payload.messageTimestamp ?? null })
+      };
+    }
+
+    if (eventName.startsWith('chats.')) {
+      const items = Array.isArray(rawPayload) ? rawPayload : (rawPayload ? [rawPayload] : []);
+      const first = typeof items[0] === 'string' ? { id: items[0] } : (items[0] || {});
+      const rawChat = first.id || first.chatId || null;
+      const chatId = typeof rawChat === 'string' && rawChat.endsWith('@lid') ? await this.resolvePhoneJid(rawChat) : rawChat;
+      const subAction = eventName.split('.')[1] || 'update';
+      return {
+        eventId: `chat:${subAction}:${chatId || 'batch'}:${Math.floor(Date.now() / 2000)}`,
+        direction: 'inbound',
+        event: eventName,
+        socketEvent: eventName,
+        eventCategory: 'chat',
+        protocolType: eventName,
+        chatType: chatCategoryFromJid(chatId),
+        chatId,
+        isGroup: Boolean(chatId?.endsWith('@g.us')),
+        isChannel: Boolean(chatId?.endsWith('@newsletter')),
+        actorJid: null,
+        actorNumber: null,
+        actorName: '',
+        senderJid: null,
+        messageId: null,
+        participants: [],
+        action: subAction,
+        subject: chatId?.endsWith('@g.us') ? await this.resolveGroupSubject(chatId) : '',
+        summary: `Chat ${subAction}${items.length > 1 ? ` (${items.length} chats)` : ''}`,
+        timestamp,
+        actionable: false,
+        fromSelf: false,
+        data: sanitizeSocketResult({
+          count: items.length,
+          ...(eventName === 'chats.lock' ? { locked: Boolean(first.locked) } : {}),
+          ...(eventName === 'chats.delete' ? { ids: items.map(i => (typeof i === 'string' ? i : i?.id)).filter(Boolean).slice(0, 20) } : { items: items.slice(0, 10) })
+        })
+      };
+    }
+
+    if (eventName.startsWith('contacts.')) {
+      const items = Array.isArray(rawPayload) ? rawPayload : (rawPayload ? [rawPayload] : []);
+      const first = items[0] || {};
+      const rawChat = first.id || first.phoneNumber || null;
+      const chatId = typeof rawChat === 'string' && rawChat.endsWith('@lid') ? await this.resolvePhoneJid(rawChat) : rawChat;
+      const subAction = eventName.split('.')[1] || 'update';
+      return {
+        eventId: `contact:${subAction}:${chatId || 'batch'}:${Math.floor(Date.now() / 2000)}`,
+        direction: 'inbound',
+        event: eventName,
+        socketEvent: eventName,
+        eventCategory: 'contact',
+        protocolType: eventName,
+        chatType: chatCategoryFromJid(chatId),
+        chatId,
+        isGroup: false,
+        actorJid: chatId || null,
+        actorNumber: chatId ? jidUser(chatId) : null,
+        actorName: first.name || first.notify || first.verifiedName || '',
+        senderJid: chatId || null,
+        messageId: null,
+        participants: [],
+        action: subAction,
+        subject: '',
+        summary: `Contacts ${subAction} (${items.length})`,
+        timestamp,
+        actionable: false,
+        fromSelf: false,
+        data: sanitizeSocketResult({ count: items.length, items: items.slice(0, 10) })
+      };
+    }
+
+    if (eventName === 'blocklist.set' || eventName === 'blocklist.update') {
+      const payload = rawPayload && typeof rawPayload === 'object' ? rawPayload : {};
+      const list = Array.isArray(payload.blocklist) ? payload.blocklist : [];
+      const action = eventName === 'blocklist.set' ? 'set' : String(payload.type || 'update');
+      return {
+        eventId: `block:${action}:${list.length}:${Math.floor(Date.now() / 2000)}`,
+        direction: 'inbound',
+        event: eventName,
+        socketEvent: eventName,
+        eventCategory: 'blocklist',
+        protocolType: `blocklist.${action}`,
+        chatType: 'global',
+        chatId: list[0] || null,
+        isGroup: false,
+        actorJid: null,
+        actorNumber: null,
+        actorName: '',
+        senderJid: null,
+        messageId: null,
+        participants: [],
+        action,
+        subject: '',
+        summary: `Blocklist ${action} (${list.length} contact(s))`,
+        timestamp,
+        actionable: false,
+        fromSelf: false,
+        data: sanitizeSocketResult({ type: action, count: list.length, blocklist: list.slice(0, 25) })
+      };
+    }
+
+    if (eventName === 'labels.edit' || eventName === 'labels.association') {
+      const payload = rawPayload && typeof rawPayload === 'object' ? rawPayload : {};
+      const assoc = payload.association || {};
+      const chatId = assoc.chatId || null;
+      const action = eventName === 'labels.edit' ? (payload.deleted ? 'delete' : 'edit') : String(payload.type || 'update');
+      return {
+        eventId: `label:${action}:${payload.id || assoc.labelId || 'lbl'}:${Math.floor(Date.now() / 2000)}`,
+        direction: 'inbound',
+        event: eventName,
+        socketEvent: eventName,
+        eventCategory: 'labels',
+        protocolType: `${eventName}.${action}`,
+        chatType: chatId ? chatCategoryFromJid(chatId) : 'global',
+        chatId,
+        isGroup: Boolean(chatId?.endsWith('@g.us')),
+        actorJid: null,
+        actorNumber: null,
+        actorName: '',
+        senderJid: null,
+        messageId: assoc.messageId || null,
+        participants: [],
+        action,
+        subject: '',
+        summary: eventName === 'labels.edit'
+          ? `Label ${action}: ${payload.name || payload.id || 'label'}`
+          : `Label ${action} (${assoc.type || 'association'})`,
+        timestamp,
+        actionable: false,
+        fromSelf: false,
+        data: sanitizeSocketResult(payload)
+      };
+    }
+
+    if (eventName === 'settings.update') {
+      const payload = rawPayload && typeof rawPayload === 'object' ? rawPayload : {};
+      const setting = String(payload.setting || 'unknown');
+      return {
+        eventId: `settings:${setting}:${Math.floor(Date.now() / 2000)}`,
+        direction: 'inbound',
+        event: eventName,
+        socketEvent: eventName,
+        eventCategory: 'settings',
+        protocolType: `settings.${setting}`,
+        chatType: 'global',
+        chatId: null,
+        isGroup: false,
+        actorJid: null,
+        actorNumber: null,
+        actorName: '',
+        senderJid: null,
+        messageId: null,
+        participants: [],
+        action: setting,
+        subject: '',
+        summary: `Account setting updated: ${setting}`,
+        timestamp,
+        actionable: false,
+        fromSelf: false,
+        data: sanitizeSocketResult({ setting, value: payload.value })
+      };
+    }
+
+    if (eventName === 'messaging-history.status') {
+      const payload = rawPayload && typeof rawPayload === 'object' ? rawPayload : {};
+      const status = String(payload.status || 'unknown');
+      return {
+        eventId: `histstatus:${payload.syncType ?? 'sync'}:${status}:${Math.floor(Date.now() / 2000)}`,
+        direction: 'inbound',
+        event: eventName,
+        socketEvent: eventName,
+        eventCategory: 'history',
+        protocolType: `history.${status}`,
+        chatType: 'global',
+        chatId: null,
+        isGroup: false,
+        actorJid: null,
+        actorNumber: null,
+        actorName: '',
+        senderJid: null,
+        messageId: null,
+        participants: [],
+        action: status,
+        subject: '',
+        summary: `History sync ${status} (type ${payload.syncType ?? 'unknown'})`,
+        timestamp,
+        actionable: false,
+        fromSelf: false,
+        data: sanitizeSocketResult({ syncType: payload.syncType ?? null, status, explicit: Boolean(payload.explicit) })
+      };
+    }
+
+    if (eventName === 'messages.media-update') {
+      const items = Array.isArray(rawPayload) ? rawPayload : (rawPayload ? [rawPayload] : []);
+      const first = items[0] || {};
+      const key = first.key || {};
+      const chatId = key.remoteJid || null;
+      const errCode = first.error?.output?.statusCode ?? first.error?.statusCode ?? null;
+      return {
+        eventId: `mediaupd:${chatId || 'unknown'}:${key.id || 'media'}:${Math.floor(Date.now() / 2000)}`,
+        direction: 'inbound',
+        event: eventName,
+        socketEvent: eventName,
+        eventCategory: 'message_media',
+        protocolType: first.error ? 'media_retry.error' : 'media_retry.success',
+        chatType: chatCategoryFromJid(chatId),
+        chatId,
+        isGroup: Boolean(chatId?.endsWith('@g.us')),
+        actorJid: null,
+        actorNumber: null,
+        actorName: '',
+        senderJid: null,
+        messageId: key.id || null,
+        participants: [],
+        action: first.error ? 'retry_error' : 'retry_update',
+        subject: '',
+        summary: `Media update (${items.length})${errCode ? ` error ${errCode}` : ''}`,
+        timestamp,
+        actionable: false,
+        fromSelf: Boolean(key.fromMe),
+        data: sanitizeSocketResult({ count: items.length, errorStatusCode: errCode, messageIds: items.map(i => i?.key?.id).filter(Boolean).slice(0, 10) })
+      };
+    }
+
+    if (eventName === 'message-capping.update') {
+      const payload = rawPayload && typeof rawPayload === 'object' ? rawPayload : {};
+      return {
+        eventId: `msgcap:${Math.floor(Date.now() / 2000)}`,
+        direction: 'inbound',
+        event: eventName,
+        socketEvent: eventName,
+        eventCategory: 'message_update',
+        protocolType: 'message_capping.update',
+        chatType: 'global',
+        chatId: null,
+        isGroup: false,
+        actorJid: null,
+        actorNumber: null,
+        actorName: '',
+        senderJid: null,
+        messageId: null,
+        participants: [],
+        action: 'capping_update',
+        subject: '',
+        summary: 'Message capping info updated',
+        timestamp,
+        actionable: false,
+        fromSelf: false,
+        data: sanitizeSocketResult(payload)
+      };
+    }
+
+    if (eventName === 'fake-chat') {
+      const payload = rawPayload && typeof rawPayload === 'object' ? rawPayload : {};
+      const chatId = payload.jid || null;
+      const ids = Array.isArray(payload.ids) ? payload.ids : [];
+      return {
+        eventId: `fakechat:${chatId || 'unknown'}:${ids[0] || randomUUID().slice(0, 6)}`,
+        direction: 'inbound',
+        event: eventName,
+        socketEvent: eventName,
+        eventCategory: 'security',
+        protocolType: `fake_chat.${payload.type || 'receipt'}`,
+        chatType: chatCategoryFromJid(chatId),
+        chatId,
+        isGroup: Boolean(chatId?.endsWith('@g.us')),
+        actorJid: chatId,
+        actorNumber: chatId ? jidUser(chatId) : null,
+        actorName: '',
+        senderJid: chatId,
+        messageId: ids[0] || null,
+        participants: [],
+        action: String(payload.type || 'unknown_receipt'),
+        subject: '',
+        summary: `Unexpected receipt for unknown message ID(s) (${ids.length})`,
+        timestamp,
+        actionable: false,
+        fromSelf: false,
+        data: sanitizeSocketResult({ jid: chatId, ids, type: payload.type || null })
+      };
+    }
+
+    // Generic observational normalization for remaining events (e.g. lid-mapping.update)
     const firstItem = Array.isArray(rawPayload) ? (rawPayload[0] || {}) : (rawPayload && typeof rawPayload === 'object' ? rawPayload : {});
     const rawChat = firstItem?.id
       || firstItem?.chatId
@@ -2703,44 +3388,155 @@ export class BaileysAdapter {
     return normalized;
   }
 
+  ensurePollRecordForId(pollId, fallbackJid = null) {
+    if (!pollId) return null;
+    let pollRec = this.pollVotes.get(String(pollId)) || null;
+    if (pollRec) return pollRec;
+    const stored = (fallbackJid && this.recentMessages.get(`${fallbackJid}:${pollId}`))
+      || this.recentMessages.get(`id:${pollId}`);
+    if (!stored?.message) return null;
+    const extracted = extractPollCreationData(stored.message);
+    if (!extracted) return null;
+    const key = stored.key || {};
+    const meJid = this.sock?.user?.id || this.authState?.creds?.me?.id || null;
+    pollRec = this.recordPollCreation({
+      messageId: String(pollId),
+      jid: key.remoteJid || fallbackJid || null,
+      question: extracted.question,
+      options: extracted.options,
+      selectableCount: extracted.selectableCount,
+      encKey: extracted.encKey,
+      pollType: extracted.pollType,
+      correctAnswer: extracted.correctAnswer,
+      isImagePoll: extracted.isImagePoll,
+      hideVoter: extracted.hideVoter,
+      canAddOption: extracted.canAddOption,
+      creatorJid: key.fromMe ? (meJid || key.remoteJid || fallbackJid) : (key.participant || key.remoteJid || fallbackJid),
+      serverId: key.server_id || key.serverId || null
+    });
+    return pollRec;
+  }
+
+  resolvePollOptionNamesFromUpdate(pollRec, pu = {}) {
+    const hashMap = new Map((pollRec?.options || []).map(o => [String(o.hash || '').toLowerCase(), o.name]));
+    const rawHashes = (Array.isArray(pu.vote?.selectedOptions) && pu.vote.selectedOptions.length)
+      ? pu.vote.selectedOptions
+      : (Array.isArray(pu.selectedOptionHashes) ? pu.selectedOptionHashes : []);
+    if (rawHashes.length && hashMap.size) {
+      const fromHashes = rawHashes.map(item => {
+        const hex = (Buffer.isBuffer(item) || item instanceof Uint8Array)
+          ? Buffer.from(item).toString('hex').toLowerCase()
+          : String(item || '').trim().toLowerCase();
+        return hashMap.get(hex) || null;
+      }).filter(Boolean);
+      if (fromHashes.length) return fromHashes;
+    }
+    if (Array.isArray(pu.selectedOptions) && pu.selectedOptions.length) {
+      const clean = pu.selectedOptions
+        .map(item => {
+          if (Buffer.isBuffer(item) || item instanceof Uint8Array) {
+            const hex = Buffer.from(item).toString('hex').toLowerCase();
+            return hashMap.get(hex) || hex;
+          }
+          const str = String(item || '').trim();
+          return hashMap.get(str.toLowerCase()) || str;
+        })
+        .filter(item => item && item !== 'Unknown');
+      if (clean.length) return clean;
+    }
+    return [];
+  }
+
+  applySinglePollUpdate(pollId, fallbackJid, pu) {
+    if (!pollId || !pu || typeof pu !== 'object') return;
+    const pollRec = this.ensurePollRecordForId(pollId, fallbackJid);
+    if (!pollRec) return;
+    const meJid = this.sock?.user?.id || this.authState?.creds?.me?.id || '';
+    const meLid = this.sock?.user?.lid || this.authState?.creds?.me?.lid || '';
+    const voterFallback = pu.voterJid
+      || pu.voter
+      || (pu.pollUpdateMessageKey?.fromMe ? meJid : (pu.pollUpdateMessageKey?.participant || pu.pollUpdateMessageKey?.remoteJid || fallbackJid || ''));
+    const voterJid = jidNormalizedUser(String(voterFallback || 'unknown'));
+    const hasDecryptedPayload = Array.isArray(pu.selectedOptions) || Array.isArray(pu.selectedOptionHashes) || Array.isArray(pu.vote?.selectedOptions);
+    if (hasDecryptedPayload) {
+      const resolvedNames = this.resolvePollOptionNamesFromUpdate(pollRec, pu);
+      this.recordPollVote({ messageId: pollId, voterJid, selectedOptions: resolvedNames });
+      return;
+    }
+    const vote = pu.vote;
+    if (!vote?.encPayload || !vote?.encIv || !pollRec.encKey) return;
+    const creatorKeyJid = pollRec.creatorJid || pu.pollCreationMessageKey?.participant || pu.pollCreationMessageKey?.remoteJid || fallbackJid || '';
+    const creatorCandidates = [...new Set([
+      pu.pollCreationMessageKey?.fromMe ? meLid : null,
+      pu.pollCreationMessageKey?.fromMe ? meJid : null,
+      creatorKeyJid,
+      creatorKeyJid && String(creatorKeyJid).endsWith('@lid') ? this.lidToPhone.get(identityJid(creatorKeyJid)) : null,
+      creatorKeyJid && String(creatorKeyJid).endsWith('@s.whatsapp.net') ? this.phoneToLid.get(identityJid(creatorKeyJid)) : null
+    ].filter(Boolean).map(v => jidNormalizedUser(String(v))))];
+    const voterCandidates = [...new Set([
+      voterJid,
+      pu.pollUpdateMessageKey?.participant,
+      pu.pollUpdateMessageKey?.participantAlt,
+      pu.pollUpdateMessageKey?.remoteJid,
+      pu.pollUpdateMessageKey?.fromMe ? meLid : null,
+      pu.pollUpdateMessageKey?.fromMe ? meJid : null,
+      voterJid && voterJid.endsWith('@lid') ? this.lidToPhone.get(identityJid(voterJid)) : null,
+      voterJid && voterJid.endsWith('@s.whatsapp.net') ? this.phoneToLid.get(identityJid(voterJid)) : null
+    ].filter(Boolean).map(v => jidNormalizedUser(String(v))))];
+    for (const pollCreatorJid of creatorCandidates) {
+      for (const candidateVoter of voterCandidates) {
+        try {
+          const decrypted = decryptPollVote(
+            { encPayload: vote.encPayload, encIv: vote.encIv },
+            { pollCreatorJid, pollMsgId: pollId, pollEncKey: pollRec.encKey, voterJid: candidateVoter }
+          );
+          this.recordPollVote({ messageId: pollId, voterJid: candidateVoter, selectedOptions: decrypted?.selectedOptions || [] });
+          return;
+        } catch {}
+      }
+    }
+  }
+
   applyInboundPollUpdates(eventName, rawPayload) {
+    if (eventName === 'poll.vote') {
+      const items = Array.isArray(rawPayload) ? rawPayload : (rawPayload ? [rawPayload] : []);
+      for (const pu of items) {
+        const key = pu?.pollCreationMessageKey || pu?.key || {};
+        this.applySinglePollUpdate(key.id, key.remoteJid || null, pu);
+      }
+      return;
+    }
     if (eventName === 'messages.update') {
       const items = Array.isArray(rawPayload) ? rawPayload : (rawPayload ? [rawPayload] : []);
       for (const item of items) {
         const pollId = item?.key?.id;
         const pollUpdates = item?.update?.pollUpdates;
         if (!pollId || !Array.isArray(pollUpdates) || pollUpdates.length === 0) continue;
-        const pollRec = this.pollVotes.get(pollId);
-        if (!pollRec?.encKey) continue;
-        const creatorJid = jidNormalizedUser(String(pollRec.creatorJid || this.sock?.user?.id || this.authState?.creds?.me?.id || item.key.remoteJid || ''));
         for (const pu of pollUpdates) {
-          const vote = pu?.vote;
-          if (!vote?.encPayload || !vote?.encIv) continue;
-          const voterRaw = pu?.pollUpdateMessageKey?.fromMe
-            ? (this.sock?.user?.id || this.authState?.creds?.me?.id || '')
-            : (pu?.pollUpdateMessageKey?.participant || pu?.pollUpdateMessageKey?.remoteJid || '');
-          const voterJid = jidNormalizedUser(String(voterRaw || ''));
-          try {
-            const decrypted = decryptPollVote(
-              { encPayload: vote.encPayload, encIv: vote.encIv },
-              { pollCreatorJid: creatorJid, pollMsgId: pollId, pollEncKey: pollRec.encKey, voterJid }
-            );
-            this.recordPollVote({ messageId: pollId, voterJid, selectedOptions: decrypted?.selectedOptions || [] });
-          } catch {}
+          this.applySinglePollUpdate(pollId, item.key.remoteJid || null, {
+            ...pu,
+            pollCreationMessageKey: pu?.pollCreationMessageKey || item.key
+          });
         }
       }
       return;
     }
     if (eventName === 'newsletter.live-update' && rawPayload && typeof rawPayload === 'object') {
-      const chJid = String(rawPayload.id || rawPayload.jid || '');
+      const chJid = String(rawPayload.newsletter || rawPayload.id || rawPayload.jid || '');
       if (Array.isArray(rawPayload.messages)) {
         for (const msg of rawPayload.messages) {
-          const srvId = msg?.server_id || msg?.serverId;
-          if (Array.isArray(msg?.votes)) {
-            for (const pollRec of this.pollVotes.values()) {
-              if (pollRec.jid === chJid && (!srvId || !pollRec.serverId || String(pollRec.serverId) === String(srvId))) {
-                for (const voteEntry of msg.votes) {
-                  if (voteEntry?.name) pollRec.channelTallies.set(String(voteEntry.name), Number(voteEntry.senderCount ?? voteEntry.count ?? 0));
+          const srvId = msg?.serverId ?? msg?.server_id;
+          if (!Array.isArray(msg?.votes)) continue;
+          for (const pollRec of this.pollVotes.values()) {
+            if (pollRec.jid === chJid && (srvId === undefined || srvId === null || !pollRec.serverId || String(pollRec.serverId) === String(srvId))) {
+              for (const voteEntry of msg.votes) {
+                const count = Number(voteEntry?.count ?? voteEntry?.senderCount ?? 0);
+                if (voteEntry?.optionHash) {
+                  const hashHex = String(voteEntry.optionHash).toLowerCase();
+                  const matched = pollRec.options.find(o => String(o.hash || '').toLowerCase() === hashHex);
+                  pollRec.channelTallies.set(matched ? matched.name : hashHex, count);
+                } else if (voteEntry?.name) {
+                  pollRec.channelTallies.set(String(voteEntry.name), count);
                 }
               }
             }
@@ -2751,12 +3547,12 @@ export class BaileysAdapter {
   }
 
   async handleInboundSocketEvent(eventName, rawPayload) {
-    if (eventName === 'messages.update' || eventName === 'newsletter.live-update') {
+    if (eventName === 'messages.update' || eventName === 'poll.vote' || eventName === 'newsletter.live-update') {
       this.applyInboundPollUpdates(eventName, rawPayload);
     }
     if (!this.onEvent || typeof this.onEvent !== 'function') return null;
     try {
-      const normalized = await this.normalizeSocketEvent(eventName, rawPayload);
+      const normalized = await this.normalizeSocketEvent(eventName, rawPayload, { skipPollApply: true });
       if (!normalized) return null;
       await Promise.resolve(this.onEvent(normalized));
       return normalized;
@@ -3264,6 +4060,32 @@ export class BaileysAdapter {
       const senderJid = rawSender?.endsWith('@lid')
         ? await this.resolvePhoneJid(rawSender, { groupJid: jid?.endsWith('@g.us') ? jid : null })
         : (canonicalPhoneJid(rawSender) || rawSender);
+      const inboundPollCreation = message?.key?.id && jid ? extractPollCreationData(message) : null;
+      if (inboundPollCreation) {
+        const pollGroupMeta = jid.endsWith('@g.us') ? this.getCachedGroupMetadata(jid) : null;
+        const mePn = identityJid(this.sock?.user?.id || this.authState?.creds?.me?.id || '');
+        const meLid = identityJid(this.sock?.user?.lid || this.authState?.creds?.me?.lid || (mePn ? this.phoneToLid.get(mePn) : '') || '');
+        const isGroupLid = jid.endsWith('@g.us') && (pollGroupMeta?.addressingMode || 'lid') === 'lid' && Boolean(meLid);
+        const isDmLid = !jid.endsWith('@g.us') && Boolean(rawJid?.endsWith('@lid')) && Boolean(meLid);
+        this.recordPollCreation({
+          messageId: message.key.id,
+          jid,
+          rawRemoteJid: rawJid || jid,
+          question: inboundPollCreation.question,
+          options: inboundPollCreation.options,
+          selectableCount: inboundPollCreation.selectableCount,
+          encKey: inboundPollCreation.encKey,
+          pollType: inboundPollCreation.pollType,
+          correctAnswer: inboundPollCreation.correctAnswer,
+          isImagePoll: inboundPollCreation.isImagePoll,
+          hideVoter: inboundPollCreation.hideVoter,
+          canAddOption: inboundPollCreation.canAddOption,
+          creatorJid: message.key.fromMe
+            ? ((isGroupLid || isDmLid) ? meLid : (mePn || jid))
+            : (rawParticipant || rawJid || senderJid || jid),
+          serverId: key.server_id || key.serverId || null
+        });
+      }
       const pushName = typeof message?.pushName === 'string' ? message.pushName.trim() : '';
       if (pushName) {
         this.recordContactName(senderJid, pushName);
@@ -4192,6 +5014,16 @@ export class BaileysAdapter {
       let sent = null;
       let pollValues = [];
       let resolvedCorrectAnswer = null;
+      const pollQuotedRecord = quotedMessageId ? this.resolveMessageRecord({ jid, messageId: quotedMessageId, fromMe, participant }) : null;
+      const pollSendOpts = pollQuotedRecord ? { quoted: pollQuotedRecord.message || { key: pollQuotedRecord.key } } : {};
+      let pollEndDate = null;
+      if (endDate !== undefined && endDate !== null && endDate !== '') {
+        const parsedEnd = endDate instanceof Date ? endDate : new Date(endDate);
+        if (!Number.isNaN(parsedEnd.getTime())) pollEndDate = parsedEnd;
+      } else if (duration !== undefined && duration !== null && duration !== '') {
+        const sec = parseDurationSeconds(duration, 0);
+        if (sec > 0) pollEndDate = new Date(Date.now() + sec * 1000);
+      }
       if (isImagePoll && typeof this.sock.sendImagePoll === 'function') {
         const imgOptions = [];
         for (const item of rawOptions) {
@@ -4210,10 +5042,21 @@ export class BaileysAdapter {
         if (pollValues.length < 2) {
           throw Object.assign(new Error('Provide at least two valid image poll options.'), { code: 'WHATSAPP_POLL_OPTIONS_INVALID' });
         }
+        const pollMessageSecret = randomBytes(32);
+        const imagePollPayload = {
+          name: guardedTitle.text,
+          values: imgOptions,
+          selectableCount: selCount,
+          messageSecret: pollMessageSecret,
+          ...(pollEndDate ? { endDate: pollEndDate } : {}),
+          ...(hideVoter !== undefined && hideVoter !== '' ? { hideVoter: parseBoolFlag(hideVoter, false) } : {}),
+          ...(canAddOption !== undefined && canAddOption !== '' ? { canAddOption: parseBoolFlag(canAddOption, false) } : {})
+        };
         sent = await this.antiBan.schedule(
           { chatId: jid, kind: 'message', typing: false },
-          async () => this.sock.sendImagePoll(jid, guardedTitle.text, imgOptions, { selectableCount: selCount })
+          async () => this.sock.sendImagePoll(jid, imagePollPayload, pollSendOpts)
         );
+        if (sent) sent._emmaMessageSecret = pollMessageSecret;
       } else {
         pollValues = rawOptions
           .map(item => (typeof item === 'object' && item !== null ? String(item.name ?? item.optionName ?? item.text ?? '') : String(item || '')).trim())
@@ -4221,18 +5064,16 @@ export class BaileysAdapter {
         if (pollValues.length < 2) {
           throw Object.assign(new Error('Provide at least two poll options.'), { code: 'WHATSAPP_POLL_OPTIONS_INVALID' });
         }
-        const pollPayload = { name: guardedTitle.text, values: pollValues, selectableCount: selCount };
-        if (endDate !== undefined && endDate !== null && endDate !== '') {
-          const parsedEnd = endDate instanceof Date ? endDate : new Date(endDate);
-          if (!Number.isNaN(parsedEnd.getTime())) pollPayload.endDate = parsedEnd;
-        } else if (duration !== undefined && duration !== null && duration !== '') {
-          const sec = parseDurationSeconds(duration, 0);
-          if (sec > 0) pollPayload.endDate = new Date(Date.now() + sec * 1000);
-        }
+        const pollMessageSecret = randomBytes(32);
+        const pollPayload = { name: guardedTitle.text, values: pollValues, selectableCount: selCount, messageSecret: pollMessageSecret };
+        if (pollEndDate) pollPayload.endDate = pollEndDate;
         if (hideVoter !== undefined && hideVoter !== '') pollPayload.hideVoter = parseBoolFlag(hideVoter, false);
         if (canAddOption !== undefined && canAddOption !== '') pollPayload.canAddOption = parseBoolFlag(canAddOption, false);
         if (toAnnouncementGroup !== undefined && toAnnouncementGroup !== '') pollPayload.toAnnouncementGroup = parseBoolFlag(toAnnouncementGroup, false);
-        if (pollType !== undefined && pollType !== '') pollPayload.pollType = Number.isFinite(Number(pollType)) ? Number(pollType) : String(pollType);
+        const numericPollType = normalizedPollType === 'quiz'
+          ? 1
+          : (pollType !== undefined && pollType !== '' && Number.isFinite(Number(pollType)) ? Number(pollType) : 0);
+        if (pollType !== undefined && pollType !== '' || numericPollType === 1) pollPayload.pollType = numericPollType;
         if (correctAnswer !== undefined && correctAnswer !== null && String(correctAnswer).trim() !== '') {
           const trimmedAnswer = String(correctAnswer).trim();
           const ansIdx = Number(trimmedAnswer);
@@ -4241,19 +5082,30 @@ export class BaileysAdapter {
             : trimmedAnswer;
           pollPayload.correctAnswer = resolvedCorrectAnswer;
         }
+        if (numericPollType === 1 && !resolvedCorrectAnswer) {
+          throw Object.assign(new Error('Quiz polls (pollType=quiz/1) require a correctAnswer.'), { code: 'WHATSAPP_POLL_OPTIONS_INVALID' });
+        }
         sent = await this.antiBan.schedule(
           { chatId: jid, kind: 'message', typing: false },
-          async () => this.sock.sendMessage(jid, { poll: pollPayload })
+          async () => (Object.keys(pollSendOpts).length
+            ? this.sock.sendMessage(jid, { poll: pollPayload }, pollSendOpts)
+            : this.sock.sendMessage(jid, { poll: pollPayload }))
         );
+        if (sent) sent._emmaMessageSecret = pollMessageSecret;
       }
       const createdId = sent?.key?.id || null;
       if (createdId) {
         this.rememberMessageKey({ ...sent.key, fromMe: true }, sent, jid);
         const extracted = extractPollCreationData(sent?.message || sent);
-        const encKey = extracted?.encKey || randomBytes(32);
+        const encKey = extracted?.encKey || sent?._emmaMessageSecret || randomBytes(32);
+        const mePn = ownJid();
+        const meLid = identityJid(this.sock?.user?.lid || this.authState?.creds?.me?.lid || (mePn ? this.phoneToLid.get(mePn) : '') || '');
+        const groupMeta = jid.endsWith('@g.us') ? this.getCachedGroupMetadata(jid) : null;
+        const useLidCreator = Boolean(meLid) && (jid.endsWith('@lid') || (jid.endsWith('@g.us') && (groupMeta?.addressingMode || 'lid') === 'lid'));
         this.recordPollCreation({
           messageId: createdId,
           jid,
+          rawRemoteJid: sent?.key?.remoteJid || jid,
           question: guardedTitle.text,
           options: pollValues,
           selectableCount: selCount,
@@ -4263,7 +5115,7 @@ export class BaileysAdapter {
           isImagePoll,
           hideVoter: parseBoolFlag(hideVoter, false),
           canAddOption: parseBoolFlag(canAddOption, false),
-          creatorJid: ownJid() || jid,
+          creatorJid: useLidCreator ? meLid : (mePn || jid),
           serverId: sent?.key?.server_id || sent?.key?.serverId || null
         });
       }
@@ -4628,6 +5480,8 @@ export class BaileysAdapter {
         pfp: 'updateProfilePicturePrivacy',
         profile: 'updateProfilePicturePrivacy',
         status: 'updateStatusPrivacy',
+        bio: 'updateBioPrivacy',
+        about: 'updateBioPrivacy',
         groups_add: 'updateGroupsAddPrivacy',
         groups: 'updateGroupsAddPrivacy',
         groupadd: 'updateGroupsAddPrivacy',
@@ -4719,7 +5573,7 @@ export class BaileysAdapter {
       else if (act === 'unpin') mod = { pin: false };
       else if (act === 'archive') mod = { archive: true, lastMessages };
       else if (act === 'unarchive') mod = { archive: false, lastMessages };
-      else if (act === 'mute') mod = ['off', 'unmute', '0', 'false'].includes(String(duration ?? '').trim().toLowerCase()) ? { mute: null } : { mute: parseDurationSeconds(duration, 8 * 3600) * 1000 };
+      else if (act === 'mute') mod = ['off', 'unmute', '0', 'false'].includes(String(duration ?? '').trim().toLowerCase()) ? { mute: null } : { mute: Date.now() + parseDurationSeconds(duration, 8 * 3600) * 1000 };
       else if (act === 'unmute') mod = { mute: null };
       else if (act === 'mark_read') mod = { markRead: true, lastMessages };
       else if (act === 'mark_unread') mod = { markRead: false, lastMessages };
@@ -4742,6 +5596,19 @@ export class BaileysAdapter {
       }
       if (!targetGroupJid || !targetGroupJid.includes('@')) {
         targetGroupJid = requireJid();
+      }
+      const statusAct = String(action || 'send').trim().toLowerCase();
+      if (statusAct === 'delete' || statusAct === 'revoke') {
+        if (!targetGroupJid.endsWith('@g.us')) {
+          throw Object.assign(new Error('group_status delete requires a valid @g.us group JID.'), { code: 'WHATSAPP_JID_INVALID' });
+        }
+        const record = this.resolveMessageRecord({ jid: targetGroupJid, messageId: messageId || quotedMessageId || 'latest', fromMe: parseBoolFlag(fromMe, true), participant });
+        if (typeof this.sock.deleteGroupStatus !== 'function') {
+          throw Object.assign(new Error('deleteGroupStatus is not supported on this socket.'), { code: 'WHATSAPP_OPERATION_UNSUPPORTED' });
+        }
+        await this.antiBan.schedule({ chatId: targetGroupJid, kind: 'control' }, async () => this.sock.deleteGroupStatus(targetGroupJid, record.key));
+        this.emitOutboundEvent({ event: 'outbound.group_status', socketEvent: 'messages.delete', protocolType: 'groupStatusRevokeMessage', operation: 'group_status', action: 'delete', chatId: targetGroupJid, targetMessageId: record.key.id, summary: 'Deleted WhatsApp group status' });
+        return { jid: targetGroupJid, action: 'delete', targetMessageId: record.key.id, accepted: true };
       }
       const content = {};
       if (path && typeof path === 'string' && path.trim()) {
@@ -4768,10 +5635,14 @@ export class BaileysAdapter {
       if (privateName || privateEmoji) {
         content.private = { ...(privateName ? { name: String(privateName) } : {}), ...(privateEmoji ? { emoji: String(privateEmoji) } : {}) };
       }
+      if (!targetGroupJid.endsWith('@g.us')) {
+        throw Object.assign(new Error('group_status requires a valid @g.us group JID.'), { code: 'WHATSAPP_JID_INVALID' });
+      }
+      const { private: privateAudience, ...statusBody } = content;
       const sent = await this.antiBan.schedule({ chatId: targetGroupJid, kind: 'message', typing: false }, async () => (
         typeof this.sock.sendGroupStatus === 'function'
           ? this.sock.sendGroupStatus(targetGroupJid, content)
-          : this.sock.sendMessage(targetGroupJid, { groupStatusMessage: content })
+          : this.sock.sendMessage(targetGroupJid, { ...statusBody, groupStatus: true, ...(privateAudience !== undefined ? { private: privateAudience } : {}) })
       ));
       if (sent?.key?.id) this.rememberMessageKey({ ...sent.key, fromMe: true }, sent, targetGroupJid);
       this.emitOutboundEvent({ event: 'outbound.group_status', socketEvent: 'messages.upsert', protocolType: 'groupStatusMessage', operation: 'group_status', action: 'send', chatId: targetGroupJid, messageId: sent?.key?.id || null, summary: 'Posted WhatsApp group status' });
@@ -4914,8 +5785,9 @@ export class BaileysAdapter {
       if (act === 'update_picture') {
         if (typeof path !== 'string' || !path.trim()) throw Object.assign(new Error('An image path is required.'), { code: 'WHATSAPP_MEDIA_PATH_INVALID' });
         const buf = await readFile(path);
-        await this.sock.newsletterUpdatePicture(chJid, buf);
-        return { jid: chJid, action: 'update_picture', accepted: true };
+        const dims = isHd ? { hd: true } : undefined;
+        await (dims ? this.sock.newsletterUpdatePicture(chJid, buf, dims) : this.sock.newsletterUpdatePicture(chJid, buf));
+        return { jid: chJid, action: 'update_picture', hd: isHd, accepted: true };
       }
       if (act === 'remove_picture') {
         await this.sock.newsletterRemovePicture(chJid);
@@ -5548,7 +6420,20 @@ export class BaileysAdapter {
         const res = await this.sock.fetchDisappearingDuration(targetUser);
         return { jid: targetUser, action: 'disappearing', duration: sanitizeSocketResult(res) };
       }
-      throw Object.assign(new Error(`Unsupported contact_action "${act}". Use add, remove, or disappearing.`), { code: 'WHATSAPP_OPERATION_UNSUPPORTED' });
+      if (act === 'birthday' || act === 'set_birthday') {
+        const bday = rawOpArgs.birthday !== undefined ? rawOpArgs.birthday : (value !== undefined && value !== '' ? value : null);
+        if (typeof this.sock.setContactBirthday !== 'function') {
+          throw Object.assign(new Error('setContactBirthday is not supported on this socket.'), { code: 'WHATSAPP_OPERATION_UNSUPPORTED' });
+        }
+        const contactMeta = {
+          ...(fullName || name ? { fullName: String(fullName || name) } : {}),
+          ...(rawOpArgs.firstName ? { firstName: String(rawOpArgs.firstName) } : {}),
+          ...(rawOpArgs.username ? { username: String(rawOpArgs.username) } : {})
+        };
+        const res = await this.antiBan.schedule({ chatId: targetUser, kind: 'control' }, async () => this.sock.setContactBirthday(targetUser, bday === null ? null : String(bday), contactMeta));
+        return { jid: targetUser, action: 'birthday', birthday: bday, result: sanitizeSocketResult(res), accepted: true };
+      }
+      throw Object.assign(new Error(`Unsupported contact_action "${act}". Use add, remove, disappearing, or birthday.`), { code: 'WHATSAPP_OPERATION_UNSUPPORTED' });
     }
     if (op === 'ai_group') {
       const act = String(action || 'bots_list').trim().toLowerCase();
@@ -5609,7 +6494,9 @@ export class BaileysAdapter {
         return { action: 'cover_set', result: sanitizeSocketResult(res), accepted: true };
       }
       if (act === 'cover_remove') {
-        return { action: 'cover_remove', result: sanitizeSocketResult(await this.sock.removeCoverPhoto()), accepted: true };
+        const coverId = String(rawOpArgs.id ?? rawOpArgs.coverId ?? rawOpArgs.photoId ?? value ?? query ?? '').trim();
+        if (!coverId) throw Object.assign(new Error('Provide cover photo id for cover_remove.'), { code: 'INPUT_INVALID' });
+        return { action: 'cover_remove', id: coverId, result: sanitizeSocketResult(await this.sock.removeCoverPhoto(coverId)), accepted: true };
       }
       if (act === 'catalog') {
         return sanitizeSocketResult(await this.sock.getCatalog({ jid: jid || ownJid(), limit: Number(limit) || 10 }));
@@ -5644,6 +6531,23 @@ export class BaileysAdapter {
         const ids = productId ? [String(productId)] : (Array.isArray(jids) ? jids : []);
         return { action: 'product_delete', deleted: await this.sock.productDelete(ids), accepted: true };
       }
+      if (act === 'label_add' || act === 'create_label') {
+        const lblId = String(labelId ?? rawOpArgs.id ?? '').trim();
+        const lblName = String(name ?? label ?? title ?? '').trim();
+        if (!lblId || !lblName) throw Object.assign(new Error('Provide labelId/id and name/label for label_add.'), { code: 'INPUT_INVALID' });
+        if (typeof this.sock.addLabel !== 'function') {
+          throw Object.assign(new Error('addLabel is not supported on this socket.'), { code: 'WHATSAPP_OPERATION_UNSUPPORTED' });
+        }
+        const labelPayload = {
+          id: lblId,
+          name: lblName,
+          ...(rawOpArgs.color !== undefined ? { color: Number(rawOpArgs.color) } : {}),
+          ...(rawOpArgs.predefinedId !== undefined ? { predefinedId: Number(rawOpArgs.predefinedId) } : {}),
+          ...(rawOpArgs.deleted !== undefined ? { deleted: parseBoolFlag(rawOpArgs.deleted, false) } : {})
+        };
+        const target = jid || ownJid();
+        return { jid: target, label: labelPayload, result: await this.sock.addLabel(target, labelPayload), accepted: true };
+      }
       if (act === 'chat_label_add') {
         return { jid: requireJid(), labelId: String(labelId || label || ''), result: await this.sock.addChatLabel(jid, String(labelId || label || '')), accepted: true };
       }
@@ -5657,15 +6561,19 @@ export class BaileysAdapter {
         return { jid: requireJid(), messageId, labelId: String(labelId || label || ''), result: await this.sock.removeMessageLabel(jid, String(messageId), String(labelId || label || '')), accepted: true };
       }
       if (act === 'quick_reply_add') {
+        const qrTimestamp = rawOpArgs.timestamp !== undefined && rawOpArgs.timestamp !== '' ? String(rawOpArgs.timestamp) : undefined;
         const qr = await this.sock.addOrEditQuickReply({
           shortcut: String(shortcut || query || ''),
           message: String(text || description || ''),
+          ...(qrTimestamp ? { timestamp: qrTimestamp } : {}),
           ...(label ? { keywords: [String(label)] } : {})
         });
         return { action: 'quick_reply_add', result: sanitizeSocketResult(qr), accepted: true };
       }
       if (act === 'quick_reply_remove') {
-        return { action: 'quick_reply_remove', result: sanitizeSocketResult(await this.sock.removeQuickReply(String(shortcut || query || ''))), accepted: true };
+        const qrTimestamp = String(rawOpArgs.timestamp ?? value ?? shortcut ?? query ?? '').trim();
+        if (!qrTimestamp) throw Object.assign(new Error('Provide the quick reply timestamp for quick_reply_remove.'), { code: 'INPUT_INVALID' });
+        return { action: 'quick_reply_remove', timestamp: qrTimestamp, result: sanitizeSocketResult(await this.sock.removeQuickReply(qrTimestamp)), accepted: true };
       }
       throw Object.assign(new Error(`Unsupported business_action "${act}".`), { code: 'WHATSAPP_OPERATION_UNSUPPORTED' });
     }
@@ -5683,7 +6591,11 @@ export class BaileysAdapter {
       }
       if (act === 'check_number') {
         const targetPhone = String(phoneNumber || (Array.isArray(numbers) ? numbers[0] : numbers) || query || '').replace(/[^\d]/g, '');
-        return { phoneNumber: targetPhone, result: sanitizeSocketResult(await this.sock.checkNumberAvailable(targetPhone)) };
+        if (!targetPhone) throw Object.assign(new Error('Provide a phoneNumber for check_number.'), { code: 'PHONE_NUMBER_INVALID' });
+        const result = typeof this.sock.checkNumberAvailable === 'function'
+          ? await this.sock.checkNumberAvailable(targetPhone)
+          : await this.sock.onWhatsApp(targetPhone);
+        return { phoneNumber: targetPhone, result: sanitizeSocketResult(result) };
       }
       if (act === 'resync') {
         const cols = Array.isArray(collections) && collections.length ? collections : ['regular', 'critical_block', 'critical_unblock_low'];
@@ -5709,22 +6621,35 @@ export class BaileysAdapter {
       }
       if (act === 'reachability_get') return sanitizeSocketResult(await this.sock.getReachabilitySettings());
       if (act === 'reachability_set') {
-        return sanitizeSocketResult(await this.sock.setReachabilitySettings({
-          ...(allowNonContacts !== undefined ? { allowNonContacts: parseBoolFlag(allowNonContacts, true) } : {}),
-          ...(allow !== undefined ? { allow: parseBoolFlag(allow, true) } : {})
-        }));
+        const usersList = Array.isArray(rawOpArgs.users) && rawOpArgs.users.length
+          ? rawOpArgs.users
+          : (rawOpArgs.externalId && rawOpArgs.integratorId !== undefined
+            ? [{ externalId: String(rawOpArgs.externalId), integratorId: rawOpArgs.integratorId }]
+            : null);
+        if (!usersList) {
+          throw Object.assign(new Error('Provide users array ([{ externalId, integratorId }]) for reachability_set.'), { code: 'INPUT_INVALID' });
+        }
+        const enabledFlag = parseBoolFlag(rawOpArgs.enabled ?? allowNonContacts ?? allow, true) ? 'true' : 'false';
+        return sanitizeSocketResult(await this.sock.setReachabilitySettings(usersList, enabledFlag));
       }
       if (act === 'push_config_get') return sanitizeSocketResult(await this.sock.getPushConfig());
       if (act === 'push_config_set') {
         return sanitizeSocketResult(await this.sock.setPushConfig({ ...(value !== undefined ? { value } : {}), ...(enabled !== undefined ? { enabled: parseBoolFlag(enabled, true) } : {}) }));
       }
       if (act === 'disclosures') return sanitizeSocketResult(await this.sock.getUserDisclosures());
-      if (act === 'accept_tos') return sanitizeSocketResult(await this.sock.acceptTosNotice(String(noticeId || query || ''), String(noticeVersion || value || '1')));
-      if (act === 'chat_blocking_get') return sanitizeSocketResult(await this.sock.getChatBlockingStatus(requireJid()));
-      if (act === 'chat_blocking_set') return sanitizeSocketResult(await this.sock.updateChatBlockingStatus(requireJid(), parseBoolFlag(chatBlocking ?? enabled, true)));
+      if (act === 'accept_tos') return sanitizeSocketResult(await this.sock.acceptTosNotice(String(noticeId || query || ''), String(noticeVersion || value || '105')));
+      if (act === 'chat_blocking_get') return sanitizeSocketResult(await this.sock.getChatBlockingStatus());
+      if (act === 'chat_blocking_set') {
+        const rawAction = String(action === 'chat_blocking_set' ? (value ?? setting ?? '') : '').trim().toLowerCase();
+        const blockAction = rawAction === 'block' || rawAction === 'unblock'
+          ? rawAction
+          : (parseBoolFlag(chatBlocking ?? enabled, true) ? 'block' : 'unblock');
+        return sanitizeSocketResult(await this.sock.updateChatBlockingStatus(blockAction));
+      }
       if (act === 'group_call') {
         requireJid();
-        return sanitizeSocketResult(await this.sock.groupCall(jid, Array.isArray(jids) ? jids : [], { video: String(mediaType || '').toLowerCase() === 'video' }));
+        const isVideoCall = String(mediaType || '').toLowerCase() === 'video' || parseBoolFlag(rawOpArgs.isVideo ?? rawOpArgs.video, false);
+        return sanitizeSocketResult(await this.sock.groupCall(jid, Array.isArray(jids) ? jids : [], isVideoCall));
       }
       if (act === 'group_call_cancel') {
         return { action: 'group_call_cancel', result: sanitizeSocketResult(await this.sock.cancelGroupCall(requireJid(), String(callId || messageId || ''))), accepted: true };
@@ -6041,22 +6966,55 @@ export class BaileysAdapter {
     }
     if (op === 'vote_poll') {
       requireJid();
-      const targetPollId = messageId || quotedMessageId || 'latest';
-      const record = this.resolveMessageRecord({ jid, messageId: targetPollId, fromMe: parseBoolFlag(fromMe, false), participant });
-      let pollRec = this.pollVotes.get(record.key.id) || null;
-      if (!pollRec && record.message) {
-        const extracted = extractPollCreationData(record.message);
-        if (extracted) {
-          pollRec = this.recordPollCreation({
-            messageId: record.key.id,
-            jid,
-            question: extracted.question,
-            options: extracted.options,
-            selectableCount: extracted.selectableCount,
-            encKey: extracted.encKey,
-            creatorJid: record.key.fromMe ? ownJid() : (record.key.participant || jid)
-          });
-        }
+      if (jid.endsWith('@newsletter')) {
+        throw Object.assign(
+          new Error('Voting in WhatsApp channel (@newsletter) polls is not supported by the installed gitplog/Baileys pollUpdate API. Channel polls use server-side plaintext votes rather than E2EE pollUpdateMessage.'),
+          { code: 'WHATSAPP_CHANNEL_POLL_VOTE_UNSUPPORTED', recoverable: true }
+        );
+      }
+      const targetPollId = String(messageId || quotedMessageId || 'latest').trim();
+      const isLatestRef = ['latest', 'recent', 'last', 'quoted', 'current'].includes(targetPollId.toLowerCase());
+      const latestPoll = isLatestRef ? this.getLatestPollRecord(jid) : null;
+      if (isLatestRef && !latestPoll) {
+        throw Object.assign(
+          new Error('No cached poll was found in this chat to vote on. Quote the poll message or pass its exact messageId.'),
+          { code: 'WHATSAPP_POLL_NOT_FOUND', recoverable: true }
+        );
+      }
+      const record = latestPoll || this.resolveMessageRecord({ jid, messageId: targetPollId, fromMe: parseBoolFlag(fromMe, false), participant });
+      let pollRec = latestPoll?.pollRec || this.pollVotes.get(record.key.id) || null;
+      const extracted = record.message ? extractPollCreationData(record.message) : null;
+      if (!pollRec && extracted) {
+        pollRec = this.recordPollCreation({
+          messageId: record.key.id,
+          jid,
+          rawRemoteJid: record.rawKey?.remoteJid || record.key.remoteJid || jid,
+          question: extracted.question,
+          options: extracted.options,
+          selectableCount: extracted.selectableCount,
+          encKey: extracted.encKey,
+          pollType: extracted.pollType,
+          correctAnswer: extracted.correctAnswer,
+          isImagePoll: extracted.isImagePoll,
+          hideVoter: extracted.hideVoter,
+          canAddOption: extracted.canAddOption,
+          creatorJid: record.key.fromMe ? (ownJid() || jid) : (record.rawKey?.participant || record.key.participant || record.rawKey?.remoteJid || jid),
+          serverId: record.key.server_id || record.key.serverId || null
+        });
+      }
+      const explicitEncKey = pollEncKey ? Buffer.from(pollEncKey) : null;
+      if (!pollRec && !extracted && !explicitEncKey) {
+        throw Object.assign(
+          new Error(`Message "${record.key.id}" is not a recognized poll message. Quote the poll itself or pass the poll's messageId.`),
+          { code: 'WHATSAPP_POLL_NOT_FOUND', recoverable: true }
+        );
+      }
+      const encKeyToUse = pollRec?.encKey || extracted?.encKey || explicitEncKey;
+      if (!encKeyToUse || encKeyToUse.length === 0) {
+        throw Object.assign(
+          new Error(`Cannot vote on poll "${record.key.id}" because its encryption key (messageSecret) is missing. Ask someone to resend or forward the poll so Emma receives its key.`),
+          { code: 'WHATSAPP_POLL_KEY_MISSING', recoverable: true }
+        );
       }
       const rawSelection = Array.isArray(selectedOptions) && selectedOptions.length
         ? selectedOptions
@@ -6075,28 +7033,28 @@ export class BaileysAdapter {
         if (Number.isInteger(idx) && idx >= 1 && idx <= pollRec.options.length) return pollRec.options[idx - 1].name;
         return str;
       }).filter(Boolean);
-      const encKeyToUse = pollRec?.encKey || (pollEncKey ? Buffer.from(pollEncKey) : randomBytes(32));
-      const meJid = ownJid() || jid;
+      const identities = await this.resolvePollVoteIdentities({ jid, record, pollRec });
       const encryptedVote = encryptPollVotePayload({
-        creationKey: record.key,
+        creationKey: identities.pollCreationKey,
         creationMessage: record.message,
         selectedOptions: resolvedNames,
-        voterJid: meJid,
-        meJid,
+        voterJid: identities.voterJid,
+        pollCreatorJid: identities.pollCreatorJid,
+        meJid: identities.voterJid,
         encKey: encKeyToUse
       });
       const sent = await this.antiBan.schedule(
-        { chatId: jid, kind: 'control' },
-        async () => this.sock.sendMessage(jid, {
+        { chatId: identities.wireTargetJid, kind: 'control' },
+        async () => this.sock.sendMessage(identities.wireTargetJid, {
           pollUpdate: {
-            key: record.key,
+            key: identities.pollCreationKey,
             vote: encryptedVote,
             senderTimestampMs: Date.now()
           }
         })
       );
       if (pollRec) {
-        this.recordPollVote({ messageId: record.key.id, voterJid: meJid, selectedOptions: resolvedNames });
+        this.recordPollVote({ messageId: record.key.id, voterJid: identities.voterJid, selectedOptions: resolvedNames });
       }
       this.emitOutboundEvent({
         event: 'outbound.poll_vote',
@@ -6108,9 +7066,24 @@ export class BaileysAdapter {
         messageId: sent?.key?.id || null,
         targetMessageId: record.key.id,
         summary: `Voted in poll ${record.key.id}: ${resolvedNames.join(', ')}`,
-        data: { targetPollId: record.key.id, selectedOptions: resolvedNames }
+        data: {
+          targetPollId: record.key.id,
+          selectedOptions: resolvedNames,
+          voterJid: identities.voterJid,
+          pollCreatorJid: identities.pollCreatorJid,
+          addressingMode: identities.addressingMode
+        }
       });
-      return { jid, targetPollId: record.key.id, messageId: sent?.key?.id || null, selectedOptions: resolvedNames, accepted: true };
+      return {
+        jid: identities.wireTargetJid,
+        targetPollId: record.key.id,
+        messageId: sent?.key?.id || null,
+        selectedOptions: resolvedNames,
+        voterJid: identities.voterJid,
+        pollCreatorJid: identities.pollCreatorJid,
+        addressingMode: identities.addressingMode,
+        accepted: true
+      };
     }
     if (op === 'poll_results') {
       requireJid();
@@ -6126,7 +7099,14 @@ export class BaileysAdapter {
             question: extracted.question,
             options: extracted.options,
             selectableCount: extracted.selectableCount,
-            encKey: extracted.encKey
+            encKey: extracted.encKey,
+            pollType: extracted.pollType,
+            correctAnswer: extracted.correctAnswer,
+            isImagePoll: extracted.isImagePoll,
+            hideVoter: extracted.hideVoter,
+            canAddOption: extracted.canAddOption,
+            creatorJid: record.key.fromMe ? (ownJid() || jid) : (record.key.participant || jid),
+            serverId: record.key.server_id || record.key.serverId || null
           });
         }
       }
@@ -6147,14 +7127,15 @@ export class BaileysAdapter {
           async () => this.sock.sendMessage(jid, {
             pollResult: {
               name: tally.question || 'Poll Results',
-              values: tally.options.map(o => ({ optionName: o.name, optionVoteCount: o.count }))
+              pollType: tally.pollType === 'quiz' ? 1 : 0,
+              votes: tally.options.map(o => ({ name: o.name, voteCount: Number(o.count) || 0 }))
             }
           })
         );
         this.emitOutboundEvent({
           event: 'outbound.poll_snapshot',
           socketEvent: 'messages.upsert',
-          protocolType: 'pollResultSnapshotMessage',
+          protocolType: tally.pollType === 'quiz' ? 'pollResultSnapshotMessageV3' : 'pollResultSnapshotMessage',
           operation: 'poll_results',
           action: 'snapshot',
           chatId: jid,
@@ -6178,29 +7159,45 @@ export class BaileysAdapter {
       };
       const quotedRecord = quotedMessageId ? this.resolveMessageRecord({ jid, messageId: quotedMessageId, fromMe, participant }) : null;
       const quotedObj = quotedRecord ? (quotedRecord.message || { key: quotedRecord.key }) : undefined;
+      const sendOpts = quotedObj ? { quoted: quotedObj } : {};
+      const hasFullQuoted = Boolean(quotedObj?.key && quotedObj?.message);
       if (Array.isArray(album) && album.length > 0) {
         const mediaItems = [];
+        let hasBufferVideo = false;
         for (const item of album) {
           const itemPath = item?.path || item?.mediaPath || item?.url;
           if (!itemPath) continue;
-          const resolvedItemPath = /^https:\/\//i.test(itemPath) ? await cacheWhatsAppImage(itemPath, this.mediaDir) : itemPath;
-          const desc = inferMediaDescriptor(resolvedItemPath, item?.mediaType || item?.kind);
-          const buf = await readFile(resolvedItemPath);
+          const isRemote = /^https?:\/\//i.test(itemPath);
+          const desc = inferMediaDescriptor(isRemote ? itemPath : itemPath, item?.mediaType || item?.kind);
           const capText = item?.caption ? guardTextOrThrow(item.caption, 'album caption') : '';
-          mediaItems.push({ [desc.mediaType]: buf, ...(capText ? { caption: capText } : {}) });
+          if (desc.mediaType === 'video' && isRemote) {
+            mediaItems.push({ type: 'video', video: { url: itemPath }, ...(capText ? { caption: capText } : {}) });
+          } else {
+            const resolvedItemPath = /^https:\/\//i.test(itemPath) ? await cacheWhatsAppImage(itemPath, this.mediaDir) : itemPath;
+            const buf = await readFile(resolvedItemPath);
+            if (desc.mediaType === 'video') hasBufferVideo = true;
+            mediaItems.push({ [desc.mediaType]: buf, ...(capText ? { caption: capText } : {}) });
+          }
         }
         if (!mediaItems.length) throw Object.assign(new Error('Provide at least one valid media item in album.'), { code: 'WHATSAPP_MEDIA_PATH_INVALID' });
+        const canUseAlbumMethod = typeof this.sock.sendAlbumMessage === 'function' && mediaItems.length >= 2 && !hasBufferVideo;
         const sent = await this.antiBan.schedule(
           { chatId: jid, kind: 'message', typing: false },
-          async () => (typeof this.sock.sendAlbumMessage === 'function'
-            ? this.sock.sendAlbumMessage(jid, mediaItems, quotedObj ? { quoted: quotedObj } : {})
-            : this.sock.sendMessage(jid, mediaItems[0]))
+          async () => {
+            if (canUseAlbumMethod) return this.sock.sendAlbumMessage(jid, mediaItems, sendOpts);
+            let lastSent = null;
+            for (const item of mediaItems) {
+              lastSent = await this.sock.sendMessage(jid, item, sendOpts);
+            }
+            return lastSent;
+          }
         );
         if (sent?.key?.id) this.rememberMessageKey({ ...sent.key, fromMe: true }, sent, jid);
-        return { jid, mode: 'album', count: mediaItems.length, messageId: sent?.key?.id || null, accepted: true };
+        return { jid, mode: 'album', count: mediaItems.length, usedNativeAlbum: canUseAlbumMethod, messageId: sent?.key?.id || null, accepted: true };
       }
       if (Array.isArray(cards) && cards.length > 0) {
         const safeTitle = guardTextOrThrow(title || text || 'Cards', 'carousel title');
+        const safeFooter = guardTextOrThrow(footer || '', 'carousel footer');
         const safeCards = [];
         for (const card of cards) {
           const cardObj = {
@@ -6217,14 +7214,27 @@ export class BaileysAdapter {
           }
           safeCards.push(cardObj);
         }
+        const useRichGrid = parseBoolFlag(rawOpArgs.grid, false) && typeof this.sock.sendRichButtonGrid === 'function' && safeCards.every(c => Array.isArray(c.buttons) && c.buttons.length > 0);
+        const carouselOpts = {
+          ...(safeTitle ? { text: safeTitle } : {}),
+          ...(safeFooter ? { footer: safeFooter } : {})
+        };
         const sent = await this.antiBan.schedule(
           { chatId: jid, kind: 'message', typing: false },
-          async () => (typeof this.sock.sendCarousel === 'function'
-            ? this.sock.sendCarousel(jid, safeTitle, safeCards, quotedObj)
-            : this.sock.sendMessage(jid, { text: safeTitle }))
+          async () => {
+            if (useRichGrid) {
+              return this.sock.sendRichButtonGrid(jid, { text: safeTitle, ...(safeFooter ? { footer: safeFooter } : {}), cards: safeCards }, sendOpts);
+            }
+            if (typeof this.sock.sendCarousel === 'function') {
+              return hasFullQuoted
+                ? this.sock.sendCarousel(jid, safeCards, quotedObj, carouselOpts)
+                : this.sock.sendCarousel(jid, safeCards, carouselOpts);
+            }
+            return this.sock.sendMessage(jid, { text: safeTitle, ...(safeFooter ? { footer: safeFooter } : {}), cards: safeCards }, sendOpts);
+          }
         );
         if (sent?.key?.id) this.rememberMessageKey({ ...sent.key, fromMe: true }, sent, jid);
-        return { jid, mode: 'carousel', count: safeCards.length, messageId: sent?.key?.id || null, accepted: true };
+        return { jid, mode: useRichGrid ? 'grid' : 'carousel', count: safeCards.length, messageId: sent?.key?.id || null, accepted: true };
       }
       if (Array.isArray(sections) && sections.length > 0) {
         const safeTitle = guardTextOrThrow(title || '', 'list title');
@@ -6241,42 +7251,56 @@ export class BaileysAdapter {
         }));
         const sent = await this.antiBan.schedule(
           { chatId: jid, kind: 'message', typing: false },
-          async () => (typeof this.sock.sendRichButtonGrid === 'function'
-            ? this.sock.sendRichButtonGrid(jid, safeText, safeFooter, safeSections.flatMap(s => s.rows), quotedObj)
-            : this.sock.sendMessage(jid, { text: safeText, title: safeTitle, footer: safeFooter, buttonText: safeBtnText, sections: safeSections }))
+          async () => this.sock.sendMessage(jid, { text: safeText, title: safeTitle, footer: safeFooter, buttonText: safeBtnText, sections: safeSections }, sendOpts)
         );
         if (sent?.key?.id) this.rememberMessageKey({ ...sent.key, fromMe: true }, sent, jid);
         return { jid, mode: 'list', sectionsCount: safeSections.length, messageId: sent?.key?.id || null, accepted: true };
       }
       if (Array.isArray(nativeFlow) && nativeFlow.length > 0) {
+        const safeTitle = guardTextOrThrow(title || '', 'nativeFlow title');
         const safeText = guardTextOrThrow(text || caption || title || '', 'nativeFlow text');
         const safeFooter = guardTextOrThrow(footer || '', 'nativeFlow footer');
         const safeFlow = nativeFlow.map((btn, i) => ({
           ...btn,
           text: guardTextOrThrow(btn?.text || btn?.displayText || `Action ${i + 1}`, 'nativeFlow button text')
         }));
+        const btnOpts = {
+          ...(safeTitle ? { title: safeTitle } : {}),
+          ...(safeText ? { text: safeText } : {}),
+          ...(safeFooter ? { footer: safeFooter } : {})
+        };
         const sent = await this.antiBan.schedule(
           { chatId: jid, kind: 'message', typing: false },
           async () => (typeof this.sock.replyButton === 'function'
-            ? this.sock.replyButton(jid, { text: safeText, footer: safeFooter, buttons: safeFlow }, quotedObj)
-            : this.sock.sendMessage(jid, { text: safeText, footer: safeFooter, interactiveButtons: safeFlow }))
+            ? (hasFullQuoted
+              ? this.sock.replyButton(jid, safeFlow, quotedObj, btnOpts)
+              : this.sock.replyButton(jid, safeFlow, btnOpts))
+            : this.sock.sendMessage(jid, { text: safeText, footer: safeFooter, nativeFlow: safeFlow }, sendOpts))
         );
         if (sent?.key?.id) this.rememberMessageKey({ ...sent.key, fromMe: true }, sent, jid);
         return { jid, mode: 'nativeFlow', buttonsCount: safeFlow.length, messageId: sent?.key?.id || null, accepted: true };
       }
       const btnList = Array.isArray(buttons) ? buttons : (Array.isArray(rows) ? rows : []);
       if (btnList.length > 0) {
+        const safeTitle = guardTextOrThrow(title || '', 'buttons title');
         const safeText = guardTextOrThrow(text || caption || title || '', 'buttons text');
         const safeFooter = guardTextOrThrow(footer || '', 'buttons footer');
         const safeBtns = btnList.map((b, i) => ({
           text: guardTextOrThrow(b?.text || b?.title || b?.displayText || `Button ${i + 1}`, 'button text'),
           id: String(b?.id || b?.buttonId || `btn_${i}`)
         }));
+        const btnOpts = {
+          ...(safeTitle ? { title: safeTitle } : {}),
+          ...(safeText ? { text: safeText } : {}),
+          ...(safeFooter ? { footer: safeFooter } : {})
+        };
         const sent = await this.antiBan.schedule(
           { chatId: jid, kind: 'message', typing: false },
           async () => (typeof this.sock.replyButton === 'function'
-            ? this.sock.replyButton(jid, { text: safeText, footer: safeFooter, buttons: safeBtns }, quotedObj)
-            : this.sock.sendMessage(jid, { text: safeText, footer: safeFooter, buttons: safeBtns.map(b => ({ buttonId: b.id, buttonText: { displayText: b.text }, type: 1 })) }))
+            ? (hasFullQuoted
+              ? this.sock.replyButton(jid, safeBtns, quotedObj, btnOpts)
+              : this.sock.replyButton(jid, safeBtns, btnOpts))
+            : this.sock.sendMessage(jid, { text: safeText, footer: safeFooter, buttons: safeBtns.map(b => ({ buttonId: b.id, buttonText: { displayText: b.text }, type: 1 })) }, sendOpts))
         );
         if (sent?.key?.id) this.rememberMessageKey({ ...sent.key, fromMe: true }, sent, jid);
         return { jid, mode: 'buttons', buttonsCount: safeBtns.length, messageId: sent?.key?.id || null, accepted: true };
@@ -6337,7 +7361,12 @@ export class BaileysAdapter {
         const record = this.resolveMessageRecord({ jid, messageId: messageId || quotedMessageId || 'latest', fromMe: parseBoolFlag(fromMe, false), participant });
         const sent = await this.antiBan.schedule(
           { chatId: jid, kind: 'control' },
-          async () => this.sock.sendMessage(jid, { pollAddOption: { key: record.key, addOption: guardedOpt.text } })
+          async () => this.sock.sendMessage(jid, {
+            pollAddOption: {
+              pollCreationMessageKey: record.key,
+              addOption: { optionName: guardedOpt.text }
+            }
+          })
         );
         const pollRec = this.pollVotes.get(record.key.id);
         if (pollRec && !pollRec.options.some(o => o.name.toLowerCase() === guardedOpt.text.toLowerCase())) {
