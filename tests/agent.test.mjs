@@ -341,6 +341,36 @@ test('custom OpenAI-compatible provider normalizes NVIDIA NIM base URLs and pars
   assert.deepEqual(result, { type: 'final', text: 'NIM is reachable' });
 });
 
+test('provider sends JSON mode for triage and retries without it when an OpenAI-compatible API rejects the option', async () => {
+  let compatibleBody;
+  const compatible = new OpenAIProvider({
+    settings: { provider: 'custom', model: 'triage-model', endpoint: 'https://provider.example/v1', requestTimeoutMs: 1000 },
+    env: { CUSTOM_API_KEY: 'test' },
+    fetchImpl: async (_url, options) => {
+      compatibleBody = JSON.parse(options.body);
+      return new Response(JSON.stringify({ choices: [{ message: { content: '{"shouldReply":false,"decision":"ignore"}' } }] }), { status: 200 });
+    }
+  });
+  assert.deepEqual(await compatible.complete([{ role: 'system', content: 'Return JSON.' }, { role: 'user', content: 'ambient' }], [], { jsonMode: true }), { shouldReply: false, decision: 'ignore' });
+  assert.deepEqual(compatibleBody.response_format, { type: 'json_object' });
+
+  const bodies = [];
+  const fallback = new OpenAIProvider({
+    settings: { provider: 'custom', model: 'legacy-triage-model', endpoint: 'https://provider.example/v1', requestTimeoutMs: 1000 },
+    env: { CUSTOM_API_KEY: 'test' },
+    fetchImpl: async (_url, options) => {
+      const body = JSON.parse(options.body);
+      bodies.push(body);
+      if (body.response_format) return new Response(JSON.stringify({ error: { message: 'response_format json_object is not supported' } }), { status: 400 });
+      return new Response(JSON.stringify({ choices: [{ message: { content: '{"shouldReply":false,"decision":"watch"}' } }] }), { status: 200 });
+    }
+  });
+  assert.deepEqual(await fallback.complete([{ role: 'system', content: 'Return JSON.' }, { role: 'user', content: 'ambient' }], [], { jsonMode: true }), { shouldReply: false, decision: 'watch' });
+  assert.equal(bodies.length, 2);
+  assert.deepEqual(bodies[0].response_format, { type: 'json_object' });
+  assert.equal(bodies[1].response_format, undefined);
+});
+
 test('custom provider accepts standard assistant content and legacy function-call responses', async () => {
   const contentProvider = new OpenAIProvider({
     settings: { provider: 'custom', model: 'content-model', endpoint: 'https://provider.example/v1', requestTimeoutMs: 1000 },
