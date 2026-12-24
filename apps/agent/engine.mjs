@@ -5933,7 +5933,7 @@ Return EXACTLY ONE JSON object:
         taskRef: task.ref || taskId.slice(0, 8)
       }
     };
-    if (task.checkpoint && Object.keys(task.checkpoint).length > 0 && task.status === 'queued') {
+    if (task.checkpoint && Object.keys(task.checkpoint).length > 0 && ['queued', 'paused'].includes(task.status)) {
       context.messages.push({
         role: 'system',
         content: `Task resumed from persisted checkpoint (${task.progressPct || 0}%): ${safeJson(task.checkpoint)}. Continue cleanly without redoing already completed steps.`
@@ -7049,6 +7049,7 @@ Return EXACTLY ONE JSON object:
         } else {
           batchHadFailure = true;
           const error = normalizeError(entry.reason);
+          if (error.code === 'AGENT_LOOP_STUCK') throw fail(error);
           emitRepairNotificationsForTool(call.tool, effectiveArgs, null, { failed: true, error });
           consecutiveToolFailures += 1;
           totalToolFailures += 1;
