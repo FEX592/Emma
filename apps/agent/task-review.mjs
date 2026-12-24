@@ -1,4 +1,4 @@
-import { normalizeTodoList, summarizeTodoList } from './todo.mjs';
+import { getActiveTodoFocus, normalizeTodoList, reconcilePlanWithTodoList, summarizeTodoList } from './todo.mjs';
 import {
   isInteractMessageReadOnly,
   NEWSLETTER_READ_ONLY_ACTIONS,
@@ -55,9 +55,16 @@ export function stripGoalWrapper(rawGoal) {
 
 export function analyzeTaskRequirements(taskGoal, { activePlan = null, todoList = null, subtasks = [] } = {}) {
   const cleanGoal = stripGoalWrapper(taskGoal);
-  const planSteps = Array.isArray(activePlan)
+  const todoItems = normalizeTodoList(todoList);
+  const todoSummary = summarizeTodoList(todoItems);
+  const rawPlanSteps = Array.isArray(activePlan)
     ? activePlan
     : (Array.isArray(activePlan?.steps) ? activePlan.steps : []);
+  // Keep plan review reconciled with persistent TODO state so closing a TODO
+  // item never traps the agent in a stale OPEN_PLAN_STEPS rejection loop.
+  const planSteps = todoItems.length > 0 && rawPlanSteps.length > 0
+    ? reconcilePlanWithTodoList(rawPlanSteps, todoItems)
+    : rawPlanSteps;
   const openPlanSteps = planSteps
     .filter(step => {
       if (!step || typeof step !== 'object') return false;
@@ -66,9 +73,8 @@ export function analyzeTaskRequirements(taskGoal, { activePlan = null, todoList 
     })
     .map(step => String(step?.title || step?.description || step?.id || 'pending step').trim())
     .filter(Boolean);
-  const todoItems = normalizeTodoList(todoList);
-  const todoSummary = summarizeTodoList(todoItems);
   const openTodoItems = todoSummary.openItems.map(item => `[${item.status}] ${item.title}`);
+  const activeTodoFocus = getActiveTodoFocus(todoItems);
   const openSubtasks = (Array.isArray(subtasks) ? subtasks : [])
     .filter(sub => ['queued', 'running', 'paused', 'failed'].includes(String(sub?.status || '').toLowerCase()))
     .map(sub => ({
@@ -88,6 +94,7 @@ export function analyzeTaskRequirements(taskGoal, { activePlan = null, todoList 
     hasTodos: todoItems.length > 0,
     todoSummary,
     openTodoItems,
+    activeTodoFocus,
     openSubtasks
   };
 }
@@ -396,10 +403,13 @@ export function evaluateTaskConfirmation({
       });
     }
     if (reqs.openTodoItems.length > 0 && !claimsFailureOrBlocker && !acknowledgesPartial) {
+      const focusHint = reqs.activeTodoFocus
+        ? ` Focus next on [${reqs.activeTodoFocus.id}] "${reqs.activeTodoFocus.title}".`
+        : '';
       hardBlockers.push({
         code: 'OPEN_TODO_ITEMS',
         reason: `Persistent TODO list still has ${reqs.openTodoItems.length} unfinished item(s): ${reqs.openTodoItems.slice(0, 3).join('; ')}.`,
-        fix: 'Complete, skip, or update the remaining TODO items via manage_tasks (or honestly report what is blocked/pending) before sending the final response.'
+        fix: `Complete, skip, or update the remaining TODO items via manage_tasks (or honestly report what is blocked/pending) before sending the final response.${focusHint}`
       });
     }
     const isTraceOrVerifyGoal = TRACE_OR_INVESTIGATE_GOAL_RE.test(reqs.cleanGoal);

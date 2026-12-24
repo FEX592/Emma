@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Store } from '../apps/server/lib/store.mjs';
 import { WarmPythonPool } from '../apps/server/lib/worker-pool.mjs';
-import { AgentRuntime, OpenAIProvider, AgentError } from '../apps/agent/engine.mjs';
+import { AgentRuntime, OpenAIProvider, AgentError, validateProposal, toolsFor } from '../apps/agent/engine.mjs';
 import { evaluateTaskConfirmation } from '../apps/agent/task-review.mjs';
 
 const execFileAsync = promisify(execFile);
@@ -272,4 +272,169 @@ test('scripts/check-updates.mjs exits cleanly under non-TTY stdin without Refere
   });
   assert.equal(/ReferenceError/.test(stderr + stdout), false);
   assert.equal(/Non-interactive shell detected|up to date|Skipping update check/i.test(stdout + stderr), true);
+});
+
+test('AgentRuntime catches soft-failures (ok=false), non-zero exit commands, and canonical-reordered duplicate tool args', async t => {
+  const { workspace, store } = await makeTempEnv(t);
+
+  // 1) Soft failure (ok=false returned without throwing) trips AGENT_LOOP_STUCK within 4 repeats
+  let softStep = 0;
+  const softRuntime = new AgentRuntime({
+    workspace,
+    store,
+    settings: BASE_SETTINGS,
+    rethinkActions: false,
+    gateway: {
+      state: () => ({ state: 'paired', connected: true }),
+      capabilities: () => ['discover', 'group_metadata'],
+      async executeOperation() {
+        return { ok: false, error: 'SOFT_DENIED', message: 'Temporary rejection' };
+      }
+    },
+    provider: {
+      async complete() {
+        softStep += 1;
+        return {
+          type: 'tool_call',
+          tool: 'whatsapp_operation',
+          arguments: softStep % 2 === 0
+            ? { jid: '120363000000000001@g.us', operation: 'group_metadata' }
+            : { operation: 'group_metadata', jid: '120363000000000001@g.us' }
+        };
+      }
+    }
+  });
+  const softTask = makeTask(store, 'Soft failure test');
+  await assert.rejects(
+    () => softRuntime.run(softTask.id),
+    err => err?.code === 'AGENT_LOOP_STUCK'
+  );
+  assert.equal(softStep <= 4, true, `Expected soft failure break within 4 steps, got ${softStep}`);
+
+  // 2) Interleaved failing_tool -> todo_update -> failing_tool does NOT reset failure counter
+  let interleaveStep = 0;
+  const interleaveRuntime = new AgentRuntime({
+    workspace,
+    store,
+    settings: BASE_SETTINGS,
+    rethinkActions: false,
+    provider: {
+      async complete() {
+        interleaveStep += 1;
+        if (interleaveStep === 1) {
+          return {
+            type: 'tool_call',
+            tool: 'manage_tasks',
+            arguments: { action: 'todo_set', items: [{ id: 'i1', title: 'Read missing', status: 'in_progress' }] }
+          };
+        }
+        if (interleaveStep % 2 === 0) {
+          return {
+            type: 'tool_call',
+            tool: 'read_file',
+            arguments: { path: 'does-not-exist.txt' }
+          };
+        }
+        return {
+          type: 'tool_call',
+          tool: 'manage_tasks',
+          arguments: { action: 'todo_update', todoId: 'i1', status: 'pending', notes: `retry ${interleaveStep}` }
+        };
+      }
+    }
+  });
+  const interleaveTask = makeTask(store, 'Interleaved failure and todo');
+  await assert.rejects(
+    () => interleaveRuntime.run(interleaveTask.id),
+    err => err?.code === 'AGENT_LOOP_STUCK'
+  );
+  assert.equal(interleaveStep <= 12, true, `Expected interleaved failure break <= 12 steps, got ${interleaveStep}`);
+
+  // 3) Reworded plan_review with identical titles trips hashPlanTitles breaker
+  let planStep = 0;
+  const planRuntime = new AgentRuntime({
+    workspace,
+    store,
+    settings: BASE_SETTINGS,
+    rethinkActions: false,
+    provider: {
+      async complete() {
+        planStep += 1;
+        if (planStep % 2 === 0) {
+          return { type: 'tool_call', tool: 'list_files', arguments: { path: '.' } };
+        }
+        return {
+          type: 'plan_review',
+          steps: [{ title: 'Check workspace files', status: 'in_progress', notes: `Attempt ${planStep}` }]
+        };
+      }
+    }
+  });
+  const planTask = makeTask(store, 'Reworded plan loop');
+  await assert.rejects(
+    () => planRuntime.run(planTask.id),
+    err => err?.code === 'AGENT_LOOP_STUCK'
+  );
+
+  // 4) Non-zero shell exit loop breaks quickly
+  let nzStep = 0;
+  const nzRuntime = new AgentRuntime({
+    workspace,
+    store,
+    settings: BASE_SETTINGS,
+    rethinkActions: false,
+    provider: {
+      async complete() {
+        nzStep += 1;
+        return {
+          type: 'tool_call',
+          tool: 'run_command',
+          arguments: { command: `exit 2 # try ${nzStep}` }
+        };
+      }
+    }
+  });
+  const nzTask = makeTask(store, 'Nonzero command loop');
+  await assert.rejects(
+    () => nzRuntime.run(nzTask.id),
+    err => err?.code === 'AGENT_LOOP_STUCK'
+  );
+  assert.equal(nzStep <= 4, true, `Expected non-zero command loop break <= 4 steps, got ${nzStep}`);
+});
+
+test('validateProposal rejects cyclic emit_proposal nesting safely and recovered tool-call leaks propagate loop breaks', async t => {
+  const OWNER_TOOLS = toolsFor('owner');
+  let nested = { type: 'final', text: 'leaf' };
+  for (let i = 0; i < 10; i += 1) {
+    nested = { type: 'tool_call', tool: 'emit_proposal', arguments: nested };
+  }
+  assert.throws(
+    () => validateProposal(nested, 't-nest', 's-nest', OWNER_TOOLS),
+    err => err?.code === 'MODEL_PROPOSAL_INVALID' && /maximum depth/i.test(err.message)
+  );
+
+  const { workspace, store } = await makeTempEnv(t);
+  let step = 0;
+  const leakRuntime = new AgentRuntime({
+    workspace,
+    store,
+    settings: BASE_SETTINGS,
+    rethinkActions: false,
+    provider: {
+      async complete() {
+        step += 1;
+        // Emits raw tool JSON inside text (triggers guardOutboundText -> extractProposalFromTextOnly -> recoveredProposal)
+        return {
+          type: 'final',
+          text: '{"tool":"read_file","arguments":{"path":"missing.txt"}}'
+        };
+      }
+    }
+  });
+  const leakTask = makeTask(store, 'Recovered tool loop');
+  await assert.rejects(
+    () => leakRuntime.run(leakTask.id),
+    err => err?.code === 'WORKSPACE_NOT_FOUND' || err?.code === 'AGENT_LOOP_STUCK'
+  );
+  assert.equal(step <= 9, true, `Expected recovered tool failure to terminate instead of looping, ran ${step} steps`);
 });

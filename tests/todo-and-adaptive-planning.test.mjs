@@ -9,7 +9,9 @@ import {
   applyTodoAction,
   summarizeTodoList,
   mergePlanIntoTodoList,
-  estimateTodoProgressPct
+  estimateTodoProgressPct,
+  getActiveTodoFocus,
+  reconcilePlanWithTodoList
 } from '../apps/agent/todo.mjs';
 import { Store } from '../apps/server/lib/store.mjs';
 import { evaluateTaskConfirmation } from '../apps/agent/task-review.mjs';
@@ -281,6 +283,7 @@ test('AgentRuntime supports adaptive tool-assisted planning with persistent TODO
   assert.match(capturedPrompts[0], /make the smallest tool that fits dynamically/i);
   assert.match(capturedPrompts[0], /manage_capabilities\(action="stage_tool"\)/i);
   assert.match(capturedPrompts[2], /Persistent TODO list/i);
+  assert.match(capturedPrompts[2], /ACTIVE TODO LEASH/i);
   assert.match(capturedPrompts[2], /adapt\/revise the plan/i);
   assert.equal(finished.todoList.length, 2);
   assert.equal(finished.todoSummary.allDone, true);
@@ -605,5 +608,200 @@ test('evaluateTaskConfirmation allows discover dynamically without accepting it 
   });
   assert.equal(capabilityLookup.confirmed, true);
   assert.equal(capabilityLookup.hardBlockers.length, 0);
+});
+
+test('todo helpers deduplicate open items, preserve completed work on todo_set, focus next item, and reconcile activePlan', () => {
+  const initial = applyTodoAction([], {
+    action: 'todo_set',
+    items: [
+      { id: 't1', title: 'Inspect gateway logs', status: 'completed', evidence: 'Checked logs cleanly' },
+      { id: 't2', title: 'Fix retry handler', status: 'pending' },
+      { id: 't3', title: 'Verify with tests', status: 'in_progress' }
+    ]
+  });
+  const focus = getActiveTodoFocus(initial.todoList);
+  assert.equal(focus?.id, 't3', 'in_progress item wins focus before pending');
+
+  // todo_add skips open item matching by normalized title/punctuation
+  const dup = applyTodoAction(initial.todoList, {
+    action: 'todo_add',
+    title: 'fix retry handler!'
+  });
+  assert.equal(dup.changed, false);
+  assert.equal(dup.added.length, 0);
+  assert.deepEqual(dup.skippedDuplicates, ['fix retry handler!']);
+
+  // todo_set with preserveCompleted retains completed t1 unless replaceCompleted is explicitly enabled
+  const replacedPreserving = applyTodoAction(initial.todoList, {
+    action: 'todo_set',
+    items: [{ id: 't4', title: 'Restart gateway', status: 'pending' }]
+  }, { preserveCompleted: true });
+  assert.ok(replacedPreserving.todoList.some(item => item.id === 't1' && item.status === 'completed'));
+  assert.ok(replacedPreserving.todoList.some(item => item.title === 'Restart gateway'));
+
+  const replacedHard = applyTodoAction(initial.todoList, {
+    action: 'todo_set',
+    items: [{ id: 't4', title: 'Fresh start only', status: 'pending' }]
+  }, { preserveCompleted: false });
+  assert.equal(replacedHard.todoList.length, 1);
+
+  // reconcilePlanWithTodoList + evaluateTaskConfirmation clears OPEN_PLAN_STEPS once TODOs close
+  const reconciledPlan = reconcilePlanWithTodoList(
+    [
+      { id: 't1', order: 1, description: 'Inspect gateway logs', status: 'pending' },
+      { id: 't2', order: 2, description: 'Fix retry handler', status: 'in_progress' }
+    ],
+    [
+      { id: 't1', title: 'Inspect gateway logs', status: 'completed', evidence: 'OK' },
+      { id: 't2', title: 'Fix retry handler', status: 'completed', evidence: 'Patched' }
+    ]
+  );
+  assert.equal(reconciledPlan[0].status, 'completed');
+  assert.equal(reconciledPlan[1].status, 'completed');
+
+  const confirmation = evaluateTaskConfirmation({
+    task: { goal: 'Fix retry handler' },
+    context: {
+      activePlan: [
+        { id: 't1', order: 1, description: 'Inspect gateway logs', status: 'pending' },
+        { id: 't2', order: 2, description: 'Fix retry handler', status: 'in_progress' }
+      ],
+      todoList: [
+        { id: 't1', title: 'Inspect gateway logs', status: 'completed', evidence: 'OK' },
+        { id: 't2', title: 'Fix retry handler', status: 'completed', evidence: 'Patched' }
+      ],
+      toolResults: []
+    },
+    proposal: { type: 'final', text: 'Inspecting logs and patching the retry handler succeeded.' }
+  });
+  assert.equal(confirmation.hardBlockers.some(b => b.code === 'OPEN_PLAN_STEPS'), false);
+});
+
+test('AgentRuntime tight TODO leash stops TODO-only churn, open-TODO stagnation, and status flip-flops', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'emma-todo-leash-'));
+  await writeFile(join(dir, 'a.txt'), 'alpha');
+  const store = new Store(join(dir, 'emma.sqlite'));
+  await store.open();
+  t.after(async () => {
+    try { store.close(); } catch {}
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  // 1) Consecutive TODO-only churn stops within 4 turns and preserves focus checkpoint
+  let churnTurn = 0;
+  const churnRuntime = new AgentRuntime({
+    store,
+    workspace: dir,
+    rethinkActions: false,
+    provider: {
+      async complete() {
+        churnTurn += 1;
+        if (churnTurn === 1) {
+          return {
+            type: 'tool_call',
+            tool: 'manage_tasks',
+            arguments: { action: 'todo_set', items: [{ id: 'f1', title: 'Finish concrete step', status: 'in_progress' }] }
+          };
+        }
+        return {
+          type: 'tool_call',
+          tool: 'manage_tasks',
+          arguments: { action: 'todo_add', title: `Extra chore ${churnTurn}` }
+        };
+      }
+    }
+  });
+  const churnTask = store.createTask({
+    goal: 'Complete churn test',
+    actorId: 'whatsapp:owner@s.whatsapp.net',
+    actorRole: 'owner',
+    conversationId: '120363000000000001@g.us'
+  });
+  await assert.rejects(
+    () => churnRuntime.run(churnTask.id),
+    err => err?.code === 'AGENT_LOOP_STUCK' && /consecutive TODO-only/i.test(err.message)
+  );
+  assert.equal(churnTurn, 4);
+  const churnReloaded = store.getTask(churnTask.id);
+  assert.equal(churnReloaded.checkpoint?.activeTodoFocus?.id, 'f1');
+
+  // 2) Open TODO stagnation stops after 12 steps of varying read calls without closing open TODO
+  let stagTurn = 0;
+  const stagRuntime = new AgentRuntime({
+    store,
+    workspace: dir,
+    rethinkActions: false,
+    provider: {
+      async complete() {
+        stagTurn += 1;
+        if (stagTurn === 1) {
+          return {
+            type: 'tool_call',
+            tool: 'manage_tasks',
+            arguments: { action: 'todo_set', items: [{ id: 's1', title: 'Never closed step', status: 'in_progress' }] }
+          };
+        }
+        return {
+          type: 'tool_call',
+          tool: 'read_file',
+          arguments: { path: 'a.txt', startLine: stagTurn, endLine: stagTurn }
+        };
+      }
+    }
+  });
+  const stagTask = store.createTask({
+    goal: 'Stagnate with open TODO',
+    actorId: 'whatsapp:owner@s.whatsapp.net',
+    actorRole: 'owner',
+    conversationId: '120363000000000001@g.us'
+  });
+  await assert.rejects(
+    () => stagRuntime.run(stagTask.id),
+    err => err?.code === 'AGENT_LOOP_STUCK' && /No TODO item progressed/i.test(err.message)
+  );
+  assert.equal(stagTurn <= 14, true, `Expected stagnation break <= 14 steps, got ${stagTurn}`);
+
+  // 3) Flip-flopping a TODO item status (completed <-> in_progress) trips AGENT_LOOP_STUCK
+  let flipTurn = 0;
+  const flipRuntime = new AgentRuntime({
+    store,
+    workspace: dir,
+    rethinkActions: false,
+    provider: {
+      async complete() {
+        flipTurn += 1;
+        if (flipTurn === 1) {
+          return {
+            type: 'tool_call',
+            tool: 'manage_tasks',
+            arguments: { action: 'todo_set', items: [{ id: 'flip1', title: 'Toggle target', status: 'in_progress' }] }
+          };
+        }
+        if (flipTurn % 2 === 0) {
+          return {
+            type: 'tool_call',
+            tool: 'read_file',
+            arguments: { path: 'a.txt', startLine: flipTurn, endLine: flipTurn }
+          };
+        }
+        const cycleStatus = ((Math.floor(flipTurn / 2)) % 2 === 1) ? 'completed' : 'in_progress';
+        return {
+          type: 'tool_call',
+          tool: 'manage_tasks',
+          arguments: { action: 'todo_update', todoId: 'flip1', status: cycleStatus }
+        };
+      }
+    }
+  });
+  const flipTask = store.createTask({
+    goal: 'Flip TODO status endlessly',
+    actorId: 'whatsapp:owner@s.whatsapp.net',
+    actorRole: 'owner',
+    conversationId: '120363000000000001@g.us'
+  });
+  await assert.rejects(
+    () => flipRuntime.run(flipTask.id),
+    err => err?.code === 'AGENT_LOOP_STUCK' && /repeatedly flipped status/i.test(err.message)
+  );
 });
 

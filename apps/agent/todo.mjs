@@ -68,11 +68,19 @@ function makeShortId(index = 0) {
   }
 }
 
-function titleFingerprint(text) {
+export function isTodoStatusClosed(status) {
+  return CLOSED_STATUSES.has(normalizeTodoStatus(status, 'pending'));
+}
+
+export function todoTitleFingerprint(text) {
   return String(text || '')
     .toLowerCase()
     .replace(/[^a-z0-9]+/g, ' ')
     .trim();
+}
+
+function titleFingerprint(text) {
+  return todoTitleFingerprint(text);
 }
 
 export function normalizeTodoItem(raw, index = 0, { now = new Date().toISOString(), redactFn = null } = {}) {
@@ -191,7 +199,7 @@ function findTodoIndex(list, { todoId, title } = {}) {
   return -1;
 }
 
-export function applyTodoAction(currentList, payload = {}, { now = new Date().toISOString(), redactFn = null } = {}) {
+export function applyTodoAction(currentList, payload = {}, { now = new Date().toISOString(), redactFn = null, preserveCompleted = false, dedupeOpen = true } = {}) {
   const list = normalizeTodoList(currentList, { now, redactFn });
   const action = String(payload.action || 'list').trim().toLowerCase();
 
@@ -209,6 +217,34 @@ export function applyTodoAction(currentList, payload = {}, { now = new Date().to
       ? payload.items
       : (payload.item ? [payload.item] : (payload.title ? [{ id: payload.todoId, title: payload.title, status: payload.status, priority: payload.priority, notes: payload.notes ?? payload.note, evidence: payload.evidence }] : []));
     const nextList = normalizeTodoList(rawItems, { now, redactFn });
+    if (preserveCompleted && list.some(item => CLOSED_STATUSES.has(item.status))) {
+      const merged = [];
+      const matchedExisting = new Set();
+      for (const incoming of nextList) {
+        const fp = titleFingerprint(incoming.title);
+        const matchIdx = list.findIndex((prev, idx) => !matchedExisting.has(idx) && (prev.id === incoming.id || (fp && titleFingerprint(prev.title) === fp)));
+        if (matchIdx >= 0) {
+          matchedExisting.add(matchIdx);
+          const prev = list[matchIdx];
+          if (CLOSED_STATUSES.has(prev.status) && !CLOSED_STATUSES.has(incoming.status)) {
+            merged.push({
+              ...prev,
+              evidence: incoming.evidence || prev.evidence,
+              notes: incoming.notes || prev.notes
+            });
+            continue;
+          }
+        }
+        merged.push(incoming);
+      }
+      for (let i = 0; i < list.length && merged.length < MAX_TODO_ITEMS; i += 1) {
+        if (!matchedExisting.has(i) && CLOSED_STATUSES.has(list[i].status)) {
+          merged.push(list[i]);
+        }
+      }
+      const finalList = normalizeTodoList(merged, { now, redactFn });
+      return { changed: true, todoList: finalList, summary: summarizeTodoList(finalList) };
+    }
     return { changed: true, todoList: nextList, summary: summarizeTodoList(nextList) };
   }
 
@@ -221,9 +257,21 @@ export function applyTodoAction(currentList, payload = {}, { now = new Date().to
     }
     const nextList = [...list];
     const added = [];
+    const skippedDuplicates = [];
+    const openFingerprints = new Set(
+      list
+        .filter(item => !CLOSED_STATUSES.has(item.status))
+        .map(item => titleFingerprint(item.title))
+        .filter(Boolean)
+    );
     for (let i = 0; i < rawToAdd.length && nextList.length < MAX_TODO_ITEMS; i += 1) {
       const normalized = normalizeTodoItem(rawToAdd[i], nextList.length, { now, redactFn });
       if (!normalized) continue;
+      const fp = titleFingerprint(normalized.title);
+      if (dedupeOpen && fp && openFingerprints.has(fp)) {
+        skippedDuplicates.push(normalized.title);
+        continue;
+      }
       let id = normalized.id;
       while (nextList.some(existing => existing.id === id)) {
         id = makeShortId(nextList.length + i);
@@ -231,11 +279,21 @@ export function applyTodoAction(currentList, payload = {}, { now = new Date().to
       const created = { ...normalized, id };
       nextList.push(created);
       added.push(created);
+      if (fp && !CLOSED_STATUSES.has(created.status)) openFingerprints.add(fp);
+    }
+    if (!added.length && skippedDuplicates.length > 0) {
+      return { changed: false, added: [], skippedDuplicates, todoList: nextList, summary: summarizeTodoList(nextList) };
     }
     if (!added.length) {
       throw Object.assign(new Error('No valid TODO item with a non-empty title was provided.'), { code: 'TASK_INVALID' });
     }
-    return { changed: true, added, todoList: nextList, summary: summarizeTodoList(nextList) };
+    return {
+      changed: true,
+      added,
+      ...(skippedDuplicates.length ? { skippedDuplicates } : {}),
+      todoList: nextList,
+      summary: summarizeTodoList(nextList)
+    };
   }
 
   if (action === 'update' || action === 'todo_update') {
@@ -389,3 +447,55 @@ export function mergePlanIntoTodoList(existingTodoList, planSteps, { now = new D
 
   return normalizeTodoList(merged, { now, redactFn });
 }
+
+export function getActiveTodoFocus(todoList) {
+  const items = Array.isArray(todoList) ? todoList : [];
+  let firstPending = null;
+  let firstBlocked = null;
+  for (const item of items) {
+    if (!item || typeof item !== 'object') continue;
+    const status = normalizeTodoStatus(item.status, 'pending');
+    if (status === 'in_progress') {
+      return { id: item.id, title: String(item.title || '').slice(0, 180), status, priority: item.priority || 'normal' };
+    }
+    if (!firstPending && status === 'pending') {
+      firstPending = { id: item.id, title: String(item.title || '').slice(0, 180), status, priority: item.priority || 'normal' };
+    }
+    if (!firstBlocked && status === 'blocked') {
+      firstBlocked = { id: item.id, title: String(item.title || '').slice(0, 180), status, priority: item.priority || 'normal' };
+    }
+  }
+  return firstPending || firstBlocked || null;
+}
+
+export function reconcilePlanWithTodoList(activePlan, todoList) {
+  const steps = Array.isArray(activePlan) ? activePlan : [];
+  const todos = Array.isArray(todoList) ? todoList : [];
+  if (!steps.length || !todos.length) return steps;
+  return steps.map(step => {
+    if (!step || typeof step !== 'object') return step;
+    const stepId = step.id ? String(step.id).trim().toLowerCase() : '';
+    const fp = titleFingerprint(step.title || step.description || '');
+    const match = todos.find(item => {
+      if (!item || typeof item !== 'object') return false;
+      if (stepId && String(item.id || '').trim().toLowerCase() === stepId) return true;
+      return Boolean(fp && titleFingerprint(item.title) === fp);
+    });
+    if (!match) return step;
+    const nextStatus = normalizeTodoStatus(match.status, step.status || 'pending');
+    return {
+      ...step,
+      status: nextStatus,
+      ...(match.evidence ? { evidence: match.evidence } : {}),
+      ...(match.notes ? { notes: match.notes } : {})
+    };
+  });
+}
+
+export function computeTodoStateHash(todoList) {
+  const items = Array.isArray(todoList) ? todoList : [];
+  return items
+    .map(item => `${item?.id || ''}:${titleFingerprint(item?.title || '')}:${normalizeTodoStatus(item?.status, 'pending')}`)
+    .join('|');
+}
+

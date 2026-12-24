@@ -1072,7 +1072,7 @@ export class Store {
     };
   }
 
-  updateTaskTodoList(idOrRef, { action = 'list', items, item, todoId, title, matchTitle, status, priority, notes, note, evidence, findings, actorId = null, isOwner = false, syncProgress = true, trace = true } = {}) {
+  updateTaskTodoList(idOrRef, { action = 'list', items, item, todoId, title, matchTitle, status, priority, notes, note, evidence, findings, actorId = null, isOwner = false, syncProgress = true, trace = true, preserveCompleted = false, dedupeOpen = true } = {}) {
     const resolvedId = this.findTask(idOrRef) || idOrRef;
     const task = resolvedId ? this.getTask(resolvedId) : null;
     if (!task) throw Object.assign(new Error(`Task "${idOrRef}" was not found.`), { code: 'TASK_NOT_FOUND' });
@@ -1091,9 +1091,15 @@ export class Store {
       priority,
       notes: notes ?? note,
       evidence: evidence ?? findings
-    }, { now, redactFn: redact });
+    }, { now, redactFn: redact, preserveCompleted, dedupeOpen });
     if (!res.changed) {
-      return { changed: false, task, todoList: res.todoList, todoSummary: res.summary };
+      return {
+        changed: false,
+        task,
+        todoList: res.todoList,
+        todoSummary: res.summary,
+        ...(res.skippedDuplicates ? { skippedDuplicates: res.skippedDuplicates } : {})
+      };
     }
     const prevCheckpoint = task.checkpoint && typeof task.checkpoint === 'object' ? task.checkpoint : {};
     const patch = {
