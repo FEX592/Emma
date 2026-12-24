@@ -173,7 +173,11 @@ export const GATEWAY_CONVENIENCE_OPERATIONS = new Set([
   'inspect_message',
   'vote_poll',
   'poll_results',
-  'send_interactive'
+  'send_interactive',
+  'raw_send',
+  'raw_relay',
+  'raw_query',
+  'raw_node'
 ]);
 
 export const INTERACT_MESSAGE_READ_ONLY_ACTIONS = new Set([
@@ -615,7 +619,18 @@ export const WHATSAPP_OPERATION_ALIASES = new Map([
   ['album', 'send_interactive'],
   ['buttons', 'send_interactive'],
   ['list_message', 'send_interactive'],
-  ['channel', 'newsletter_action']
+  ['channel', 'newsletter_action'],
+  ['raw_send', 'raw_send'],
+  ['send_raw', 'raw_send'],
+  ['raw_message', 'raw_send'],
+  ['unrestricted_send', 'raw_send'],
+  ['raw_relay', 'raw_relay'],
+  ['relay_raw', 'raw_relay'],
+  ['raw_query', 'raw_query'],
+  ['iq_query', 'raw_query'],
+  ['raw_node', 'raw_node'],
+  ['raw_stanza', 'raw_node'],
+  ['send_node', 'raw_node']
 ]);
 
 export function resolveSupportedWhatsAppOperation(rawOp, liveCapabilities = null) {

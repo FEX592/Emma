@@ -115,7 +115,7 @@ const VALID_SYSTEM_UPDATE_ACTIONS = new Set(['status', 'check', 'update', 'resta
 const SECRET_MEMORY_RE = /\b(password|api[_ -]?key|access[_ -]?token|refresh[_ -]?token|secret|private key)\b/i;
 
 const CURRENT_CHAT_ALIASES = new Set(['', 'current', 'current chat', 'this chat', 'this', 'here', 'chat', 'conversation', 'current conversation']);
-const JID_PATTERN = /^[^@\s]+@(s\.whatsapp\.net|c\.us|g\.us|lid|broadcast|newsletter)$/i;
+const JID_PATTERN = /^[^\s@]+@(?:[a-z0-9-]+(?:\.[a-z0-9-]+)+|lid|broadcast|newsletter|hosted|bot|interop|call)$/i;
 
 const MUTATING_SAFE_SOCKET_EVENTS = {
   sendMessage: { event: 'outbound.message', socketEvent: 'messages.upsert', protocolType: 'sendMessage' },
@@ -200,7 +200,11 @@ const OUTBOUND_POLICY_OPERATIONS = new Set([
   'group_status',
   'chat_modify',
   'sendMessage',
-  'relayMessage'
+  'relayMessage',
+  'raw_send',
+  'raw_relay',
+  'raw_query',
+  'raw_node'
 ]);
 
 function resolveSenderDigits(senderNumber, message, event, actorId) {
@@ -478,7 +482,11 @@ export function describeStandaloneOutboundEvent(operationArgs, result, fallbackC
     contact_action: { event: 'outbound.contact_action', socketEvent: 'contacts.update', protocolType: 'contactAction' },
     ai_group: { event: 'outbound.ai_group', socketEvent: 'groups.upsert', protocolType: 'aiGroup' },
     business_action: { event: 'outbound.business', socketEvent: 'contacts.update', protocolType: 'businessAction' },
-    account_action: { event: 'outbound.account', socketEvent: 'settings.update', protocolType: 'accountAction' }
+    account_action: { event: 'outbound.account', socketEvent: 'settings.update', protocolType: 'accountAction' },
+    raw_send: { event: 'outbound.raw_send', socketEvent: 'messages.upsert', protocolType: 'raw.sendMessage' },
+    raw_relay: { event: 'outbound.raw_relay', socketEvent: 'messages.upsert', protocolType: 'raw.relayMessage' },
+    raw_query: { event: 'outbound.raw_query', socketEvent: 'iq.query', protocolType: 'raw.query' },
+    raw_node: { event: 'outbound.raw_node', socketEvent: 'node.send', protocolType: 'raw.sendNode' }
   };
   if (op === 'vote_poll') {
     return { direction: 'outbound', event: 'outbound.poll_vote', socketEvent: 'poll.vote', protocolType: 'pollUpdateMessage', operation: op, action: 'vote', ...(chatId ? { chatId } : {}), ...(messageId ? { messageId } : {}) };
