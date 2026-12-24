@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, rm, readFile, mkdir, symlink, writeFile, stat } from 'node:fs/promises';
+import { mkdtemp, rm, readFile, mkdir, symlink, writeFile, stat, utimes } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -47,6 +47,11 @@ test('proposal validation rejects malformed or unknown tool output', () => {
   assert.throws(() => validateProposal({ type: 'final' }, 't', 's'), { code: 'MODEL_PROPOSAL_INVALID' });
   assert.equal(validateProposal({ type: 'final', text: 'done' }, 't', 's').text, 'done');
   assert.deepEqual(validateProposal({ type: 'answer', content: 'alternate shape' }, 't', 's'), { taskId: 't', stepId: 's', type: 'final', intent: '', text: 'alternate shape' });
+});
+
+test('proposal validation rejects tool batches beyond the supported limit instead of truncating them', () => {
+  const calls = Array.from({ length: 257 }, () => ({ type: 'tool_call', tool: 'read_file', arguments: { path: 'brief.txt' } }));
+  assert.throws(() => validateProposal({ type: 'tool_calls', calls }, 't', 's'), { code: 'MODEL_PROPOSAL_INVALID' });
 });
 
 test('agent retries one malformed or empty model response with a schema correction', async t => {
@@ -369,6 +374,20 @@ test('provider sends JSON mode for triage and retries without it when an OpenAI-
   assert.equal(bodies.length, 2);
   assert.deepEqual(bodies[0].response_format, { type: 'json_object' });
   assert.equal(bodies[1].response_format, undefined);
+});
+
+test('OpenAI provider rejects a multi-tool response containing a malformed entry instead of executing a partial batch', async () => {
+  const provider = new OpenAIProvider({
+    settings: { provider: 'custom', model: 'batch-model', endpoint: 'https://provider.example/v1', requestTimeoutMs: 1000 },
+    env: { CUSTOM_API_KEY: 'test' },
+    fetchImpl: async () => new Response(JSON.stringify({ choices: [{ message: { tool_calls: [
+      { function: { name: 'read_file', arguments: '{"path":"brief.txt"}' } },
+      { function: { arguments: '{}' } }
+    ] } }] }), { status: 200 })
+  });
+  await assert.rejects(provider.complete([{ role: 'user', content: 'Read the brief.' }], [
+    { name: 'read_file', description: 'Read a file', arguments: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'] } }
+  ]), { code: 'MODEL_RESPONSE_INVALID' });
 });
 
 test('custom provider accepts standard assistant content and legacy function-call responses', async () => {
@@ -948,6 +967,50 @@ test('agent supports no_reply and suppresses redundant "has been sent successful
   assert.equal(validateProposal({ shouldReply: false }, 't', 's').type, 'no_reply');
 });
 
+test('failed fulfilled WhatsApp sends are not recorded as delivered outbound messages', async t => {
+  const { home, store } = await setup(); t.after(async () => { store.close(); await rm(home, { recursive: true, force: true }); });
+  const conversationId = '15551234567@s.whatsapp.net';
+  const callbacks = [];
+  const gateway = { async executeOperation() { return { ok: false, error: 'WHATSAPP_SEND_FAILED', message: 'Gateway rejected the send.' }; } };
+  let call = 0;
+  const provider = { async complete() {
+    call += 1;
+    return call === 1
+      ? { type: 'tool_call', tool: 'whatsapp_operation', arguments: { operation: 'send_text', text: 'failed-send-copy' } }
+      : { type: 'no_reply', reason: 'The send operation failed.' };
+  } };
+  const agent = new AgentRuntime({ store, settings, workspace: join(home, 'workspace'), provider, gateway });
+  const task = await agent.createTask({ goal: 'Try sending the message.', conversationId, onOutboundAction: (...args) => callbacks.push(args) });
+  for (let i = 0; i < 100 && !['completed', 'failed'].includes(store.getTask(task.id).status); i += 1) await new Promise(resolve => setTimeout(resolve, 10));
+  assert.equal(store.getTask(task.id).status, 'completed');
+  assert.equal(store.getTask(task.id).resultType, 'no_reply');
+  assert.deepEqual(callbacks, []);
+  assert.equal(store.listConversationMessages(conversationId).some(message => message.content === 'failed-send-copy'), false);
+});
+
+test('runtime prompt cache refreshes a same-length skills index edit', async t => {
+  const { home, store } = await setup(); t.after(async () => { store.close(); await rm(home, { recursive: true, force: true }); });
+  const workspace = join(home, 'workspace');
+  const indexPath = join(workspace, 'skills', 'index.md');
+  await mkdir(join(workspace, 'skills'), { recursive: true });
+  await writeFile(indexPath, 'Alpha index');
+  const prompts = [];
+  const provider = { async complete(messages) { prompts.push(messages[0].content); return { type: 'final', text: 'Done.' }; } };
+  const agent = new AgentRuntime({ store, settings, workspace, provider });
+  for (const goal of ['First run', 'Second run']) {
+    const task = await agent.createTask({ goal });
+    for (let i = 0; i < 100 && !['completed', 'failed'].includes(store.getTask(task.id).status); i += 1) await new Promise(resolve => setTimeout(resolve, 10));
+    assert.equal(store.getTask(task.id).status, 'completed');
+    if (goal === 'First run') {
+      await writeFile(indexPath, 'Bravo index');
+      const now = new Date(Date.now() + 2000);
+      await utimes(indexPath, now, now);
+    }
+  }
+  assert.match(prompts[0], /Alpha index/);
+  assert.match(prompts[1], /Bravo index/);
+});
+
 test('rethink response guardrail can request another pass, rewrite raw @ids, or choose silence', async t => {
   const { home, store } = await setup(); t.after(async () => { store.close(); await rm(home, { recursive: true, force: true }); });
   let step = 0;
@@ -997,6 +1060,29 @@ test('rethink response guardrail can request another pass, rewrite raw @ids, or 
   for (let i = 0; i < 50 && !['completed', 'failed'].includes(store.getTask(dmTask.id).status); i += 1) await new Promise(resolve => setTimeout(resolve, 10));
   assert.equal(store.getTask(dmTask.id).resultType, 'no_reply');
   assert.equal(store.getTask(dmTask.id).result, '');
+});
+
+test('pause requested while response review is awaiting prevents task completion', async t => {
+  const { home, store } = await setup(); t.after(async () => { store.close(); await rm(home, { recursive: true, force: true }); });
+  let reviewStarted;
+  const started = new Promise(resolve => { reviewStarted = resolve; });
+  let releaseReview;
+  const held = new Promise(resolve => { releaseReview = resolve; });
+  const provider = { async complete(messages) {
+    if (messages[0].content.includes('Pre-send response review guardrail')) {
+      reviewStarted();
+      await held;
+      return { action: 'send', text: 'Reviewed reply.' };
+    }
+    return { type: 'final', text: 'Draft reply.' };
+  } };
+  const agent = new AgentRuntime({ store, settings, workspace: join(home, 'workspace'), provider, reviewResponses: true });
+  const task = await agent.createTask({ goal: 'Please respond.', conversationId: '15551234567@s.whatsapp.net' });
+  await started;
+  store.controlTask(task.id, { action: 'pause', actorId: 'local-owner', isOwner: true });
+  releaseReview();
+  for (let i = 0; i < 100 && store.getTask(task.id).status !== 'paused'; i += 1) await new Promise(resolve => setTimeout(resolve, 10));
+  assert.equal(store.getTask(task.id).status, 'paused');
 });
 
 test('read_file supports startLine/endLine slicing and list_files supports recursive directory walks', async t => {

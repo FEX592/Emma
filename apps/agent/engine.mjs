@@ -1281,6 +1281,7 @@ export function validateProposal(rawValue, taskId, stepId, availableTools = TOOL
     : (Array.isArray(value.tool_calls) && value.tool_calls.length > 0 ? value.tool_calls : null);
   if (rawBatch) {
     if (rawBatch.length === 0) throw new AgentError('MODEL_PROPOSAL_INVALID', 'Model tool_calls list cannot be empty.');
+    if (rawBatch.length > 256) throw new AgentError('MODEL_PROPOSAL_INVALID', 'Model tool_calls list exceeds the maximum of 256 calls.');
     if (rawBatch.length === 1) {
       const normalized = parseToolCallObject(rawBatch[0]) || rawBatch[0];
       return validateProposal(normalized, taskId, stepId, availableTools, nextOptions);
@@ -3919,7 +3920,10 @@ function parseOpenAIProposal(payload) {
   const { message, fallbackText } = extractOpenAIMessage(payload);
   const inlineContent = normalizeContent(message.content) || normalizeContent(fallbackText);
   if (Array.isArray(message.tool_calls) && message.tool_calls.length > 1) {
-    const parsedCalls = message.tool_calls.map(tc => parseToolCallObject(tc)).filter(Boolean);
+    const parsedCalls = message.tool_calls.map(tc => parseToolCallObject(tc));
+    if (parsedCalls.some(call => !call || call.type !== 'tool_call')) {
+      throw new AgentError('MODEL_RESPONSE_INVALID', 'The provider returned a multi-tool response containing an invalid or non-tool entry.');
+    }
     const realToolCalls = parsedCalls.filter(call => call.type === 'tool_call');
     if (realToolCalls.length > 1) {
       return { type: 'tool_calls', calls: realToolCalls };
@@ -4316,12 +4320,13 @@ function runtimeSystemPrompt(root, tools = null, hardware = null) {
   const sysPromptPath = new URL('../../config/emma-system-prompt.md', import.meta.url).pathname;
   const sysPrompt = readCachedFileSync(sysPromptPath) || EMMA_SYSTEM_PROMPT;
   const toolsKey = Array.isArray(tools) ? tools.map(t => t.name).join(',') : '__none__';
-  const cacheKey = `${root}\u0000${toolsKey}\u0000${sysPrompt.length}`;
+  const skillIndex = preloadIndexOnly('skills/', root);
+  const socketIndex = preloadIndexOnly('sockets/', root);
+  const quickActionIndex = compactQuickActionIndex(root);
+  const staticInputs = `${sysPrompt}\u0000${toolsKey}\u0000${skillIndex}\u0000${socketIndex}\u0000${quickActionIndex}`;
+  const cacheKey = `${root}\u0000${createHash('sha256').update(staticInputs).digest('hex')}`;
   let staticPrefix = RUNTIME_SYS_PROMPT_CACHE.get(cacheKey);
   if (!staticPrefix) {
-    const skillIndex = preloadIndexOnly('skills/', root);
-    const socketIndex = preloadIndexOnly('sockets/', root);
-    const quickActionIndex = compactQuickActionIndex(root);
     const activeToolsSection = Array.isArray(tools)
       ? `\n\n## Active callable tools (${tools.length})\nCall ONLY: ${tools.map(t => t.name).join(', ') || '(none)'}. Call load_skill(name) to read full skill, socket, or quick-action docs on demand. NEVER call "final", "no_reply", "clarification", or "progress" as tool names, and never leak raw JSON tool calls or private reasoning into replies.`
       : '';
@@ -6380,6 +6385,8 @@ Return EXACTLY ONE JSON object:
           context.recentInboundMedia = this.store.listInboundMedia?.({ conversationId: task.conversationId, limit: 6, allChats: task.conversationId === 'local-dashboard' }) || context.recentInboundMedia;
         }
         if (['send_text', 'send_media', 'send_file', 'send_poll', 'vote_poll', 'send_interactive', 'send_location', 'sendMessage', 'relayMessage', 'interact_message'].includes(effectiveArgs?.operation)
+          && !classifyToolExecutionFailure(toolName, result).failed
+          && !classifyToolExecutionFailure(toolName, result).nonZeroExit
           && !(effectiveArgs?.operation === 'interact_message' && isInteractMessageReadOnly(effectiveArgs))) {
           const interactAct = effectiveArgs?.operation === 'interact_message' ? resolveEffectiveInteractAction(effectiveArgs) : '';
           const rawTarget = ['sendMessage', 'relayMessage'].includes(effectiveArgs?.operation) && Array.isArray(effectiveArgs?.socketArgs)
@@ -7357,6 +7364,8 @@ Return EXACTLY ONE JSON object:
             sentToCurrentChat,
             taskConfirmation
           });
+          const haltedDuringReview = checkCooperativeControl('after_response_review', { step });
+          if (haltedDuringReview) return haltedDuringReview;
           this.store.addTaskTrace({ taskId, stepId, event: `guardrail.${decision.action}`, details: { reason: decision.reason || decision.feedback || '' } });
           if (decision.action === 'silent') {
             return completeSilently(decision.reason || 'guardrail_silent');
