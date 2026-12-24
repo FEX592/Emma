@@ -445,7 +445,7 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
     const senderNumber = (typeof selectedAdapter?.resolvePhoneNumber === 'function'
       ? await selectedAdapter.resolvePhoneNumber(message?.senderJid, { groupJid: isGroupJid(message?.chatId) ? message.chatId : null })
       : null) || phoneNumberFromJid(message?.senderJid);
-    const isMediaOnly = Boolean(message?.meta?.isMediaOnly && message?.meta?.mediaKind);
+    const isMediaOnly = Boolean((message?.meta?.isMediaOnly || !message?.text) && message?.meta?.mediaKind);
     if ((!message?.text && !isMediaOnly) || !message?.chatId) return { skip: true };
 
     const senderLidUser = message?.meta?.senderLid ? String(message.meta.senderLid).split('@')[0].split(':')[0] : null;
@@ -589,6 +589,13 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
     if (readModeOnlyFilter) {
       updateInbound('ignored', null, inboundPolicy.reason || 'read_mode_filtered');
       selector.noteProcessedMessage(message.messageId);
+      appLogger.route('Inbound filtered by read mode before screening', {
+        chat: message.chatId,
+        sender: `${senderName} (${auth.role})`,
+        source: inboundPolicy.source,
+        reason: inboundPolicy.reason,
+        messageId: message?.messageId || undefined
+      });
       return { skip: true, policyFiltered: true, reason: inboundPolicy.reason, triggerResult };
     }
 
@@ -1226,6 +1233,12 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
             store.updateInboundMessage?.({ conversationId: message.chatId, messageId: message.messageId, status, error: error?.message || 'Unexpected inbound processing failure.' });
           }
           if (!shuttingDown) {
+            appLogger.error('ROUTE', 'Unexpected error handling inbound WhatsApp message', {
+              chat: message.chatId,
+              messageId: message?.messageId || undefined,
+              code: error?.code || 'WHATSAPP_INBOUND_FAILED',
+              error: error?.message || String(error)
+            });
             store.diagnostic({ level: 'error', code: error?.code || 'WHATSAPP_INBOUND_FAILED', summary: 'Unexpected error handling inbound WhatsApp message.', correlationId: message?.messageId });
           }
         }).finally(() => {
@@ -1238,6 +1251,15 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
       // Never let a running real task block a new message (chat, question, or stop/kill command) in the same chat/group.
       releaseExistingTaskSlots();
       drainInboundQueues();
+      if (queue.pending.includes(start)) {
+        appLogger.route('Queued inbound message behind active turn', {
+          chat: message.chatId,
+          messageId: message?.messageId || undefined,
+          chatActive: queue.active,
+          chatPending: queue.pending.length,
+          totalActive: activeInboundCount
+        });
+      }
     });
   };
   const preflightInboundEvent = async event => {

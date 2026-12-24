@@ -501,7 +501,7 @@ function isLikelyQuestion(text = '') {
 export function evaluateInboundChatPolicy({
   message = null,
   event = null,
-  text = '',
+  text = null,
   senderNumber = null,
   chatId = '',
   ownerNumbers = null,

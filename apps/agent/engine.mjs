@@ -4416,10 +4416,20 @@ Return STRICTLY ONE JSON object in this triage shape:
       await completeWithRecoveryRetry(this.provider, [{ role: 'system', content: triageSystemPrompt }, userMessage, ...extraMsgs], [], { logger: this.logger, purpose: 'inbound_screening', isStopping: () => this.stopping })
     );
 
+    this.logger?.info?.('MODEL', 'Screening inbound message', {
+      channel: isGroup ? 'group' : 'dm',
+      priority,
+      chat: chatId || undefined,
+      messageId: messageId || undefined
+    });
     let screened = await runScreenCall([]);
 
     // Recover cleanly if the model returned an unparseable screening response instead of silently dropping a message.
     if (screened.invalid) {
+      this.logger?.warn?.('MODEL', 'Retrying unparseable inbound screening output', {
+        chat: chatId || undefined,
+        messageId: messageId || undefined
+      });
       const retry = await runScreenCall([{
         role: 'user',
         content: 'Your previous triage output could not be parsed. Return ONLY one valid JSON object: {"shouldReply":true,"decision":"engage","isTask":false,"reply":"..."} or {"shouldReply":false,"decision":"watch","reason":"..."}.'
@@ -4581,7 +4591,7 @@ Return strictly one JSON object:
             verified: computedConfirmation.verifiedItems,
             missing: computedConfirmation.missingItems
           };
-      if (action === 'silent' || parsed?.shouldReply === false || parsed?.type === 'no_reply') {
+      if (['silent', 'no_reply', 'quiet', 'skip'].includes(action) || parsed?.shouldReply === false || parsed?.type === 'no_reply') {
         const silentReason = String(parsed?.reason || parsed?.intent || 'guardrail_silent');
         return { action: 'silent', reason: silentReason, confirmation };
       }
@@ -5285,6 +5295,9 @@ Return strictly ONE JSON object:
       return this.store.getTask(taskId);
     };
     const checkCooperativeControl = (phase = 'step', checkpointPatch = {}) => {
+      if (this.stopping) {
+        throw fail(new AgentError('TASK_INTERRUPTED', 'EMMA is shutting down cleanly.'));
+      }
       const latest = this.store.getTask(taskId);
       if (!latest) return null;
       if (latest.controlSignal === 'cancel') {
