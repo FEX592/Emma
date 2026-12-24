@@ -9,7 +9,14 @@ source "$ROOT/scripts/lib/runtime-env.sh"
 
 emma_prepare_runtime "$ROOT"
 
-if [ ! -d "$ROOT/node_modules" ] || [ "${EMMA_FORCE_INSTALL:-0}" = "1" ]; then
+MISSING_DEPS=0
+if [ -d "$ROOT/node_modules" ] && command -v node >/dev/null 2>&1; then
+  if ! node -e "const fs=require('fs'),p=require('path');const pkg=JSON.parse(fs.readFileSync('package.json','utf8'));for(const d of Object.keys(pkg.dependencies||{})){if(!fs.existsSync(p.join('node_modules',d,'package.json'))){console.log('Missing dependency: '+d);process.exit(1);}}"; then
+    MISSING_DEPS=1
+  fi
+fi
+
+if [ ! -d "$ROOT/node_modules" ] || [ "$MISSING_DEPS" = "1" ] || [ "${EMMA_FORCE_INSTALL:-0}" = "1" ]; then
   if emma_resolve_pnpm >/dev/null 2>&1; then
     bash "$ROOT/scripts/install.sh"
   elif command -v npm >/dev/null 2>&1; then
@@ -20,7 +27,7 @@ if [ ! -d "$ROOT/node_modules" ] || [ "${EMMA_FORCE_INSTALL:-0}" = "1" ]; then
     exit 1
   fi
 else
-  # node_modules exists: check for dependency updates without auto-overwriting.
+  # node_modules exists and has all dependencies: check for updates without auto-overwriting.
   echo "Checking for dependency updates..."
   if command -v node >/dev/null 2>&1; then
     node "$ROOT/scripts/check-updates.mjs" || true

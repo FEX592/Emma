@@ -170,6 +170,17 @@ export class WarmPythonPool {
       if (idx >= 0) this.idleQueue.splice(idx, 1);
       try { child.kill('SIGKILL'); } catch {}
       if (err) failCurrent(err);
+      if (!this.closed && this.waiters.length > 0 && this.workers.size < this.maxWorkers()) {
+        const next = this.waiters.shift();
+        try {
+          const fresh = this.#createWorker();
+          fresh.busy = true;
+          this.#setRef(fresh, true);
+          next.resolve(fresh);
+        } catch (spawnErr) {
+          next.reject(spawnErr);
+        }
+      }
     };
 
     resPipe.on('data', chunk => {

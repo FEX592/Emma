@@ -77,7 +77,7 @@ export function analyzeTaskRequirements(taskGoal, { activePlan = null, subtasks 
 function toolResultFailed(entry) {
   const res = entry?.result;
   if (!res || typeof res !== 'object') return false;
-  if (res.ok === false) return true;
+  if (res.ok === false || res.timedOut === true) return true;
   if (res.verified === false || res.verification?.verified === false) return true;
   if (typeof res.error === 'string' && res.error.trim()) return true;
   if (res.blockedByRethink === true) return true;

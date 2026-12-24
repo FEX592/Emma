@@ -264,7 +264,7 @@ const FILE_TOOL_DEFINITIONS = [
   { name: 'list_files', description: 'List files under the configured agent workspace root. Set recursive=true to inspect subdirectories quickly in one call.', arguments: { type: 'object', properties: { path: { type: 'string' }, recursive: { type: 'boolean', description: 'Walk subdirectories recursively (skips .git and node_modules unless directly inspected).' }, maxEntries: { type: 'integer', minimum: 1, maximum: 500, description: 'Maximum entries to return when recursive is true (default 200).' } } } },
   { name: 'read_file', description: 'Read a UTF-8 text file under the configured agent workspace root. For large files, pass optional 1-indexed startLine and endLine to read exact slices without truncation.', arguments: { type: 'object', required: ['path'], properties: { path: { type: 'string' }, startLine: { type: 'integer', minimum: 1 }, endLine: { type: 'integer', minimum: 1 } } } },
   { name: 'write_file', description: 'Create or replace a UTF-8 text file inside the configured agent workspace root.', arguments: { type: 'object', required: ['path', 'content'], properties: { path: { type: 'string' }, content: { type: 'string' } } } },
-  { name: 'run_command', description: 'Run any shell command directly as EMMA inside its existing dedicated Linux/proot environment. Use it to explore and operate that environment, manage packages/processes/services, run programs, and create or use scripts. No nested sandbox or command allowlist is applied. timeoutMs is optional; omit it for no timeout.', arguments: { type: 'object', required: ['command'], properties: { command: { type: 'string', minLength: 1 }, timeoutMs: { type: 'integer', minimum: 1 } } } },
+  { name: 'run_command', description: 'Run any shell command directly as EMMA inside its existing dedicated Linux/proot environment. Use it to explore and operate that environment, manage packages/processes/services, run programs, and create or use scripts. No nested sandbox or command allowlist is applied. timeoutMs is optional (default 120000 ms, max 600000 ms).', arguments: { type: 'object', required: ['command'], properties: { command: { type: 'string', minLength: 1 }, timeoutMs: { type: 'integer', minimum: 1 } } } },
   { name: 'run_python', description: 'Execute Python 3 code directly with the same EMMA environment, working directory, timeout, and output handling as run_command. Use for calculations, data processing, APIs, files, and automation scripts. The code runs with EMMA process permissions.', arguments: { type: 'object', required: ['code'], properties: { code: { type: 'string', minLength: 1, maxLength: 100000 }, timeoutMs: { type: 'integer', minimum: 1 } } } }
 ];
 const WHATSAPP_TOOL = { name: 'whatsapp_operation', description: 'Use the live WhatsApp gateway and EMMA\'s raw Baileys/gitplog socket with full freedom (ONLY pairing and connection-lifecycle methods/properties such as requestPairingCode, fetchQRCode, logout, end, connect, reconnect, disconnect, shutdown, ws, ev, authState, saveCreds are restricted). Set operation to discover to inspect every live callable method on the connected socket. Supported store & convenience operations: list_events (inspect persisted inbound AND outbound WhatsApp events), list_media, pull_media, send_text (supports mentions array including @all/@admins, hidetag, @Name tags, and optional quotedMessageId), send_media / send_file (supports caption, mentions/@all/@admins, hidetag, viewOnce, ptt, gifPlayback, asDocument, quotedMessageId), react, edit_message, delete_message, forward_message, detect_device, mark_read, read_chat_history, set_reading_priority, get_reading_priorities, send_poll (supports endDate, hideVoter, canAddOption, toAnnouncementGroup, pollType, correctAnswer), send_location, send_presence, send_vcard (single contact or exportGroup), send_event (native WhatsApp event or .ics calendar invite), send_link_preview, send_call_button, chat_customize (list|theme|bubble|wallpaper|wallpaper_reset), sticker_react (send|metadata), find_group, list_groups, group_metadata, group_online, group_update (subject|description|setting|lock_all|unlock_all|invite_code|revoke_invite|leave|ephemeral|approval_mode|member_add_mode|history|member_label), group_create, group_join, group_invite_info, group_requests (list|approve|reject), contact_lookup, contact_action (add|remove|disappearing), profile_picture, set_profile_picture, remove_profile_picture, update_profile, resolve_jid, fetch_status, privacy_settings, blocklist, favorites, pin_message, star_message, chat_modify (clear|pin|unpin|archive|unarchive|mute|unmute|mark_read|mark_unread), status_post, group_status, status_action, call_link, newsletter_action, community_action, ai_group, business_action, account_action, report_whatsapp, group_participants (add|remove|promote|demote), block_contact, unblock_contact. For ANY raw Baileys/gitplog socket method (including sendMessage, sendNode, query, sendRawMessage, assertSessions, uploadPreKeys, resyncAppState, chatModify, star, groupCreate, newsletterMetadata, communityMetadata, checkStatusWA, checkUsername, signalRepository.* methods, etc.), pass operation as the exact socket method name and positional args in socketArgs. Refer to groups and people by name unless raw IDs were explicitly requested.', arguments: { type: 'object', required: ['operation'], properties: { operation: { type: 'string', description: 'Store/gateway convenience operation or ANY live raw Baileys/gitplog socket method name (excluding pairing/connection lifecycle methods).' }, event: { type: 'string' }, direction: { type: 'string', enum: ['inbound', 'outbound'] }, actionableOnly: { type: 'boolean' }, query: { type: 'string' }, limit: { type: 'integer', minimum: 1, maximum: 50 }, jid: { type: 'string' }, target: { type: 'string' }, targetJid: { type: 'string' }, sourceJid: { type: 'string' }, text: { type: 'string' }, mediaId: { type: 'string' }, kind: { type: 'string', enum: ['image', 'video', 'audio', 'document', 'sticker'] }, messageId: { type: 'string' }, messageIds: { type: 'array', items: { type: 'string' } }, quotedMessageId: { type: 'string' }, priority: { type: 'string', enum: ['high', 'normal', 'low', 'muted'] }, reason: { type: 'string' }, emoji: { type: 'string' }, fromMe: { type: 'boolean' }, participant: { type: 'string' }, mediaType: { type: 'string', enum: ['image', 'video', 'audio', 'document', 'sticker'] }, path: { type: 'string' }, url: { type: 'string' }, title: { type: 'string' }, caption: { type: 'string' }, filename: { type: 'string' }, mimetype: { type: 'string' }, ptt: { type: 'boolean' }, gifPlayback: { type: 'boolean' }, asDocument: { type: 'boolean' }, asIcs: { type: 'boolean' }, exportGroup: { type: 'boolean' }, viewOnce: { type: 'boolean' }, hidetag: { type: 'boolean' }, hd: { type: 'boolean' }, download: { type: 'boolean' }, unpin: { type: 'boolean' }, star: { type: 'boolean' }, enabled: { type: 'boolean' }, action: { type: 'string' }, chatAction: { type: 'string' }, feature: { type: 'string' }, value: { type: 'string' }, inviteCode: { type: 'string' }, code: { type: 'string' }, link: { type: 'string' }, groupJid: { type: 'string' }, backgroundColor: { type: 'string' }, bubble: { type: 'string' }, theme: { type: 'string' }, dimLevel: { type: 'number' }, mode: { type: 'string' }, count: { type: 'integer', minimum: 1 }, privateName: { type: 'string' }, privateEmoji: { type: 'string' }, status: { type: 'string' }, bio: { type: 'string' }, label: { type: 'string' }, labelId: { type: 'string' }, shortcut: { type: 'string' }, phoneNumber: { type: 'string' }, email: { type: 'string' }, org: { type: 'string' }, username: { type: 'string' }, fullName: { type: 'string' }, notify: { type: 'string' }, botUser: { type: 'string' }, websites: { type: 'array', items: { type: 'string' } }, collections: { type: 'array', items: { type: 'string' } }, orderId: { type: 'string' }, token: { type: 'string' }, productId: { type: 'string' }, price: { type: 'number' }, currency: { type: 'string' }, chatBlocking: { type: 'boolean' }, allow: { type: 'boolean' }, allowNonContacts: { type: 'boolean' }, noticeId: { type: 'string' }, noticeVersion: { type: 'string' }, callId: { type: 'string' }, deviceJid: { type: 'string' }, startDate: { type: 'string' }, endDate: { type: 'string' }, callType: { type: 'string' }, isScheduleCall: { type: 'boolean' }, extraGuestsAllowed: { type: 'boolean' }, isCancelled: { type: 'boolean' }, hideVoter: { type: 'boolean' }, canAddOption: { type: 'boolean' }, toAnnouncementGroup: { type: 'boolean' }, pollType: { type: 'string' }, correctAnswer: { type: 'string' }, mentions: { type: 'array', items: { type: 'string' } }, jids: { type: 'array', items: { type: 'string' } }, socketArgs: { type: 'array', items: { type: 'string' } }, numbers: { type: 'array', items: { type: 'string' } }, participants: { type: 'array', items: { type: 'string' } }, participantAction: { type: 'string', enum: ['add', 'remove', 'promote', 'demote'] }, groupAction: { type: 'string', enum: ['subject', 'description', 'setting', 'lock_all', 'unlock_all', 'invite_code', 'revoke_invite', 'leave', 'ephemeral', 'approval_mode', 'member_add_mode', 'history', 'member_label'] }, subject: { type: 'string' }, description: { type: 'string' }, setting: { type: 'string', description: 'For group_update: announcement|not_announcement|locked|unlocked (setting), on|off (approval_mode/history), all_member_add|admin_add (member_add_mode), or 1d|7d|30d|off (ephemeral).' }, duration: { type: 'string', description: 'Duration seconds or string (e.g. 24h, 7d, 30d, 8h, off).' }, question: { type: 'string' }, options: { type: 'array', items: { type: 'string' } }, selectableCount: { type: 'integer', minimum: 1 }, latitude: { type: 'number' }, longitude: { type: 'number' }, name: { type: 'string' }, address: { type: 'string' }, state: { type: 'string', enum: ['available', 'unavailable', 'composing', 'recording', 'paused'] } } } };
@@ -1296,21 +1296,38 @@ async function runCommand(args, { workspace, store, taskId, activeChildren = nul
     };
     child.stdout.on('data', chunk => capture(stdout, chunk, value => { stdout = value; }, value => { stdoutTruncated ||= value; }));
     child.stderr.on('data', chunk => capture(stderr, chunk, value => { stderr = value; }, value => { stderrTruncated ||= value; }));
-    const timer = setTimeout(() => {
-      timedOut = true;
-      try { process.kill(-child.pid, 'SIGTERM'); } catch {}
-      killTimer = setTimeout(() => { try { process.kill(-child.pid, 'SIGKILL'); } catch {} }, 1500);
-      killTimer.unref?.();
-    }, timeoutMs);
-    child.once('error', error => {
-      cleanup();
-      rejectPromise(new AgentError('COMMAND_EXECUTION_FAILED', `The command could not start (${error.code || 'spawn error'}).`));
-    });
-    child.once('close', (exitCode, signal) => {
+    let settled = false;
+    const finalize = (exitCode, signal) => {
+      if (settled) return;
+      settled = true;
       cleanup();
       const result = { exitCode, signal, timedOut, stdout, stderr, stdoutTruncated, stderrTruncated };
       store.audit({ action: 'agent.command.finish', correlationId: taskId, outcome: timedOut ? 'timeout' : exitCode === 0 ? 'success' : 'nonzero', details: { exitCode, timedOut, stdoutTruncated, stderrTruncated } });
       resolvePromise(result);
+    };
+    const timer = setTimeout(() => {
+      timedOut = true;
+      try { process.kill(-child.pid, 'SIGTERM'); } catch {}
+      killTimer = setTimeout(() => {
+        try { process.kill(-child.pid, 'SIGKILL'); } catch {}
+        // If a detached descendant keeps stdio open, close pipes and settle so the task cannot hang forever.
+        setTimeout(() => {
+          if (settled) return;
+          try { child.stdout?.destroy(); } catch {}
+          try { child.stderr?.destroy(); } catch {}
+          finalize(null, 'SIGKILL');
+        }, 500).unref?.();
+      }, 1500);
+      killTimer.unref?.();
+    }, timeoutMs);
+    child.once('error', error => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      rejectPromise(new AgentError('COMMAND_EXECUTION_FAILED', `The command could not start (${error.code || 'spawn error'}).`));
+    });
+    child.once('close', (exitCode, signal) => {
+      finalize(exitCode, signal);
     });
   });
 }
@@ -3081,29 +3098,30 @@ export class OpenAIProvider {
         const reasoningEffort = effort || (includeTools ? 'medium' : 'low');
         let { response, payload } = await sendOnce(openAIRequestBody(this.settings.model, messages, tools, { includeTools, includeMedia, omitTemperature, inlineSystem, reasoningEffort, omitReasoning }));
 
-        if ((!response.ok || payload?.error) && [400, 404, 422].includes(response.status)) {
+        for (let compatPass = 0; compatPass < 3; compatPass += 1) {
+          const errStatus = Number(payload?.error?.code) || response.status;
+          if (!((!response.ok || payload?.error) && [400, 404, 422].includes(errStatus))) break;
           const detail = providerErrorDetail(payload);
           const isContextError = /context[_ ]?length|too many tokens|maximum context|prompt is too long|max_tokens/i.test(detail);
           const shouldOmitTemp = !omitTemperature && !isContextError && /temperature/i.test(detail);
           const shouldOmitReasoning = !omitReasoning && !isContextError && /reasoning[_ ]effort|reasoning.{0,24}(unsupported|unknown|invalid|unrecognized|not support)/i.test(detail);
           const shouldInlineSystem = !inlineSystem && !isContextError && /\b(system|developer)\b.{0,24}\b(role|unsupported|invalid|not support)\b/i.test(detail);
-          const shouldDropMedia = includeMedia && !isContextError && /\b(image|media|audio|vision|multimodal)\b/i.test(detail);
+          const shouldDropMedia = includeMedia && !isContextError && /image(?:_url|_data)?|input_audio|file_data|video_url|\b(?:media|audio|vision|multimodal)\b/i.test(detail);
           // NEVER silently drop tools on context-length, reasoning_effort, temperature, or system-role errors!
           const explicitlyRejectsTools = /\b(tool|tools|tool_choice|function|functions|function_call|input_schema)\b/i.test(detail)
             && /unsupported|not support|does not support|unknown|invalid|not allowed|not implemented/i.test(detail);
-          const canRetryWithoutTools = includeTools && !isContextError && !shouldOmitTemp && !shouldOmitReasoning && !shouldInlineSystem && explicitlyRejectsTools;
-          if (shouldOmitTemp || shouldOmitReasoning || shouldInlineSystem || shouldDropMedia || canRetryWithoutTools) {
-            if (shouldOmitTemp) { omitTemperature = true; caps.omitTemperature = true; }
-            if (shouldOmitReasoning) { omitReasoning = true; caps.omitReasoning = true; }
-            if (shouldInlineSystem) { inlineSystem = true; caps.inlineSystem = true; }
-            if (shouldDropMedia) { includeMedia = false; caps.dropMedia = true; }
-            if (canRetryWithoutTools) {
-              includeTools = false;
-              caps.omitTools = true;
-              console.warn(`[EMMA provider] Model ${base.model} rejected tools (${detail.slice(0, 160)}); continuing without tools.`);
-            }
-            ({ response, payload } = await sendOnce(openAIRequestBody(this.settings.model, messages, tools, { includeTools, includeMedia, omitTemperature, inlineSystem, reasoningEffort, omitReasoning })));
+          const canRetryWithoutTools = includeTools && !isContextError && !shouldOmitTemp && !shouldOmitReasoning && !shouldInlineSystem && !shouldDropMedia && explicitlyRejectsTools;
+          if (!(shouldOmitTemp || shouldOmitReasoning || shouldInlineSystem || shouldDropMedia || canRetryWithoutTools)) break;
+          if (shouldOmitTemp) { omitTemperature = true; caps.omitTemperature = true; }
+          if (shouldOmitReasoning) { omitReasoning = true; caps.omitReasoning = true; }
+          if (shouldInlineSystem) { inlineSystem = true; caps.inlineSystem = true; }
+          if (shouldDropMedia) { includeMedia = false; caps.dropMedia = true; }
+          if (canRetryWithoutTools) {
+            includeTools = false;
+            caps.omitTools = true;
+            console.warn(`[EMMA provider] Model ${base.model} rejected tools (${detail.slice(0, 160)}); continuing without tools.`);
           }
+          ({ response, payload } = await sendOnce(openAIRequestBody(this.settings.model, messages, tools, { includeTools, includeMedia, omitTemperature, inlineSystem, reasoningEffort, omitReasoning })));
         }
 
         if (!response.ok || payload?.error) throw buildProviderHttpError(response, payload, target, base);
@@ -3128,6 +3146,9 @@ export class OpenAIProvider {
         return await attemptRequest();
       } catch (error) {
         lastError = error;
+        if (error instanceof AgentError) {
+          error.details = { ...(error.details || {}), attemptsMade: attempt + 1 };
+        }
         const canRetry = error instanceof AgentError && error.retryable && ['PROVIDER_TRANSIENT', 'PROVIDER_TIMEOUT', 'PROVIDER_UNREACHABLE'].includes(error.code);
         if (!canRetry || attempt >= maxRetries) throw error;
         const retryAfter = Number.isFinite(error.retryAfterMs) && error.retryAfterMs > 0 ? Math.min(error.retryAfterMs, 5000) : 0;
@@ -3206,11 +3227,17 @@ function createSSEAccumulator({ onToken = null } = {}) {
       }
     }
     if (Array.isArray(delta?.tool_calls)) {
-      for (const tc of delta.tool_calls) {
-        const idx = Number.isInteger(tc?.index) ? tc.index : 0;
+      for (let pos = 0; pos < delta.tool_calls.length; pos += 1) {
+        const tc = delta.tool_calls[pos];
+        const idx = Number.isInteger(tc?.index) ? tc.index : pos;
         const current = toolMap.get(idx) || { id: tc?.id || '', type: 'function', function: { name: '', arguments: '' } };
+        if (tc?.id && !current.id) current.id = tc.id;
         if (tc?.function?.name) current.function.name += tc.function.name;
-        if (typeof tc?.function?.arguments === 'string') current.function.arguments += tc.function.arguments;
+        if (typeof tc?.function?.arguments === 'string') {
+          current.function.arguments += tc.function.arguments;
+        } else if (tc?.function?.arguments && typeof tc.function.arguments === 'object') {
+          current.function.arguments = JSON.stringify(tc.function.arguments);
+        }
         toolMap.set(idx, current);
       }
     }
@@ -3610,8 +3637,17 @@ function promptForTask(task, context, tools, workspace = null) {
   const timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
   const allowedNames = tools.map(x => x.name);
   const toolSet = new Set(allowedNames);
+  const allMessages = Array.isArray(context.messages) ? context.messages : [];
+  const PROMPT_MESSAGE_KEEP = 24;
+  const boundedMessages = allMessages.length > PROMPT_MESSAGE_KEEP
+    ? [
+        ...allMessages.slice(0, 1),
+        { role: 'system', content: `[${allMessages.length - PROMPT_MESSAGE_KEEP} earlier task note(s) omitted to keep prompt context bounded.]` },
+        ...allMessages.slice(-(PROMPT_MESSAGE_KEEP - 1))
+      ]
+    : allMessages;
   const observed = {
-    messages: context.messages,
+    messages: boundedMessages,
     toolResults: context.toolResults.slice(-PROMPT_RESULT_KEEP).map(entry => ({
       step: entry.step,
       tool: entry.tool,
@@ -3943,7 +3979,8 @@ async function completeWithRecoveryRetry(provider, messages, tools, { logger = n
       return await provider.complete(messages, tools);
     } catch (error) {
       const retryableCodes = new Set(['PROVIDER_TRANSIENT', 'PROVIDER_TIMEOUT', 'PROVIDER_UNREACHABLE']);
-      if (!error?.retryable || !retryableCodes.has(error?.code) || retries >= 1 || isStopping()) throw error;
+      const alreadyRetriedInProvider = Number(error?.details?.attemptsMade) > 1;
+      if (!error?.retryable || !retryableCodes.has(error?.code) || alreadyRetriedInProvider || retries >= 1 || isStopping()) throw error;
       retries += 1;
       const delayMs = Number.isFinite(error.retryAfterMs) && error.retryAfterMs > 0 ? Math.min(error.retryAfterMs, 5000) : 1000;
       if (taskId) store?.addTaskTrace?.({ taskId, stepId: randomUUID(), event: 'model.retry', details: { step, purpose, retry: retries, code: error.code, delayMs } });
@@ -5615,10 +5652,16 @@ Return strictly ONE JSON object:
           }
         } else {
           actionRethinkRounds += 1;
+          const blockKey = `${signature}\u0000${rethink.reason || 'model_rethink'}`;
+          const blockCount = (blockedSigCounts.get(blockKey) || 0) + 1;
+          blockedSigCounts.set(blockKey, blockCount);
           context.rethinkHistory.push({ step, tool: call.tool, reason: rethink.reason, feedback: rethink.feedback });
           syncGuardrailState();
           this.logger?.warn?.('AGENT', `Pre-action rethink blocked ${call.tool}`, { taskId: taskId.slice(0, 8), step, code: rethink.code, reason: rethink.reason });
           this.store.addTaskTrace({ taskId, stepId, event: 'tool.rethink_blocked', details: { tool: call.tool, code: rethink.code || 'ACTION_RETHINK_BLOCKED', reason: rethink.reason, deterministic: false } });
+          if (blockCount >= 3) {
+            throw fail(new AgentError(rethink.code || 'ACTION_RETHINK_BLOCKED', rethink.feedback));
+          }
         }
         context.messages.push({ role: 'system', content: rethink.feedback });
         context.toolResults.push({
@@ -5685,8 +5728,24 @@ Return strictly ONE JSON object:
           quickActionStepRunner
         });
         context.toolResults.push({ step, tool: call.tool, args: compactArgs(effectiveArgs), result });
-        consecutiveToolFailures = 0;
-        syncGuardrailState();
+        if (['run_command', 'run_python'].includes(call.tool) && result?.timedOut === true) {
+          consecutiveToolFailures += 1;
+          totalToolFailures += 1;
+          const timeoutKey = `${signature}\u0000COMMAND_TIMEOUT`;
+          const sameErrCount = (identicalErrorCounts.get(timeoutKey) || 0) + 1;
+          identicalErrorCounts.set(timeoutKey, sameErrCount);
+          syncGuardrailState();
+          const interleavedSameErr = sameErrCount >= MAX_IDENTICAL_ERROR_FAILURES && sameErrCount > consecutiveToolFailures;
+          const giveUp = consecutiveToolFailures >= MAX_CONSECUTIVE_TOOL_FAILURES
+            || totalToolFailures >= MAX_TOTAL_TOOL_FAILURES
+            || interleavedSameErr;
+          if (giveUp) {
+            throw fail(new AgentError('AGENT_LOOP_STUCK', `Repeated command timeouts prevented progress (${call.tool} timed out ${sameErrCount}x; ${consecutiveToolFailures} consecutive / ${totalToolFailures} total failures).`));
+          }
+        } else {
+          consecutiveToolFailures = 0;
+          syncGuardrailState();
+        }
         applyToolSideEffects(call.tool, effectiveArgs, result);
         if (call.tool !== 'manage_tasks') {
           const currentTaskState = this.store.getTask(taskId);
@@ -5823,8 +5882,10 @@ Return strictly ONE JSON object:
           blockedCalls.push(call);
           continue;
         }
-        deterministicRethinkBlocks = 0;
         candidates.push({ call, effectiveArgs, signature, deterministic });
+      }
+      if (blockedCalls.length === 0 && candidates.length > 0) {
+        deterministicRethinkBlocks = 0;
       }
 
       const allowModelRethinkBatch = !context.screeningContext?.directQuickAction
@@ -5856,10 +5917,16 @@ Return strictly ONE JSON object:
             : { action: 'proceed', reason: 'rethink_fallback_proceed' };
           if (rethink && rethink.action !== 'proceed') {
             actionRethinkRounds += 1;
+            const blockKey = `${item.signature}\u0000${rethink.reason || 'model_rethink'}`;
+            const blockCount = (blockedSigCounts.get(blockKey) || 0) + 1;
+            blockedSigCounts.set(blockKey, blockCount);
             context.rethinkHistory.push({ step, tool: item.call.tool, reason: rethink.reason, feedback: rethink.feedback });
             syncGuardrailState();
             this.logger?.warn?.('AGENT', `Pre-action rethink blocked ${item.call.tool}`, { taskId: taskId.slice(0, 8), step, code: rethink.code, reason: rethink.reason });
             this.store.addTaskTrace({ taskId, stepId, event: 'tool.rethink_blocked', details: { tool: item.call.tool, code: rethink.code || 'ACTION_RETHINK_BLOCKED', reason: rethink.reason, deterministic: false } });
+            if (blockCount >= 3) {
+              throw fail(new AgentError(rethink.code || 'ACTION_RETHINK_BLOCKED', rethink.feedback));
+            }
             context.messages.push({ role: 'system', content: rethink.feedback });
             context.toolResults.push({
               step,
@@ -5943,6 +6010,7 @@ Return strictly ONE JSON object:
       );
 
       let lastExecutedTool = prepared[0].call.tool;
+      let batchHadFailure = false;
       for (let i = 0; i < prepared.length; i += 1) {
         const { call, effectiveArgs, signature } = prepared[i];
         lastExecutedTool = call.tool;
@@ -5950,8 +6018,22 @@ Return strictly ONE JSON object:
         if (entry.status === 'fulfilled') {
           const result = entry.value;
           context.toolResults.push({ step, tool: call.tool, args: compactArgs(effectiveArgs), result });
-          consecutiveToolFailures = 0;
-          syncGuardrailState();
+          if (['run_command', 'run_python'].includes(call.tool) && result?.timedOut === true) {
+            batchHadFailure = true;
+            consecutiveToolFailures += 1;
+            totalToolFailures += 1;
+            const timeoutKey = `${signature}\u0000COMMAND_TIMEOUT`;
+            const sameErrCount = (identicalErrorCounts.get(timeoutKey) || 0) + 1;
+            identicalErrorCounts.set(timeoutKey, sameErrCount);
+            syncGuardrailState();
+            const interleavedSameErr = sameErrCount >= MAX_IDENTICAL_ERROR_FAILURES && sameErrCount > consecutiveToolFailures;
+            const giveUp = consecutiveToolFailures >= MAX_CONSECUTIVE_TOOL_FAILURES
+              || totalToolFailures >= MAX_TOTAL_TOOL_FAILURES
+              || interleavedSameErr;
+            if (giveUp) {
+              throw fail(new AgentError('AGENT_LOOP_STUCK', `Repeated command timeouts prevented progress (${call.tool} timed out ${sameErrCount}x; ${consecutiveToolFailures} consecutive / ${totalToolFailures} total failures).`));
+            }
+          }
           applyToolSideEffects(call.tool, effectiveArgs, result);
           const traceResult = ['run_command', 'run_python'].includes(call.tool)
             ? { ...result, stdout: result.stdout ? '[captured output]' : '', stderr: result.stderr ? '[captured output]' : '' }
@@ -5960,6 +6042,7 @@ Return strictly ONE JSON object:
               : { ...result, content: result?.content ? '[REDACTED]' : undefined };
           this.store.addTaskTrace({ taskId, stepId, event: 'tool.result', details: { tool: call.tool, args: effectiveArgs, result: traceResult } });
         } else {
+          batchHadFailure = true;
           const error = normalizeError(entry.reason);
           consecutiveToolFailures += 1;
           totalToolFailures += 1;
@@ -5996,6 +6079,10 @@ Return strictly ONE JSON object:
           context.toolResults.push({ step, tool: call.tool, args: compactArgs(call.arguments), result: { ok: false, error: error.code, message: error.message, retryable: error.retryable, hint } });
         }
       }
+      if (!batchHadFailure) {
+        consecutiveToolFailures = 0;
+      }
+      syncGuardrailState();
       if (prepared.some(p => p.call.tool !== 'manage_tasks')) {
         const currentTaskState = this.store.getTask(taskId);
         if (currentTaskState && currentTaskState.status === 'running') {
@@ -6089,7 +6176,6 @@ Return strictly ONE JSON object:
           if (normalized.code === 'CAPABILITY_UNSUPPORTED' && unsupportedCapabilityCount < 2 && context.toolResults.length > 0 && consecutiveToolFailures + 1 < MAX_CONSECUTIVE_TOOL_FAILURES) {
             consecutiveToolFailures += 1;
             totalToolFailures += 1;
-            unsupportedCapabilityCount += 1;
             syncGuardrailState();
             this.store.addTaskTrace({ taskId, stepId, event: 'tool.error', details: { tool: normalized.details?.tool || 'unknown', code: normalized.code, message: normalized.message, recoverable: true } });
             context.toolResults.push({ step, tool: normalized.details?.tool || 'unknown', args: {}, result: { ok: false, error: normalized.code, message: normalized.message, hint: `Use ONLY one of [${allowedList}] and ONLY verified supported whatsapp_operation values; never retry unsupported tools or operations.` } });

@@ -1,16 +1,20 @@
 import { readFile } from 'node:fs/promises';
 import { execSync } from 'node:child_process';
 import readline from 'node:readline';
-import { resolve } from 'node:path';
+import { join, resolve } from 'node:path';
 
 async function promptUser(query) {
   const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
-  return new Promise(resolve => {
+  return new Promise(resolvePrompt => {
     rl.question(query, answer => {
       rl.close();
-      resolve(answer.trim());
+      resolvePrompt(answer.trim());
     });
   });
+}
+
+function detectPnpm() {
+  try { execSync('pnpm --version', { stdio: 'ignore' }); return true; } catch { return false; }
 }
 
 async function main() {
@@ -26,12 +30,10 @@ async function main() {
   const depNames = Object.keys(deps);
   if (depNames.length === 0) return;
 
+  const hasPnpm = detectPnpm();
   console.log('Inspecting installed dependencies for updates...');
   let outdatedRaw = '';
   try {
-    const hasPnpm = (() => {
-      try { execSync('pnpm --version', { stdio: 'ignore' }); return true; } catch { return false; }
-    })();
     const cmd = hasPnpm ? 'pnpm outdated --json' : 'npm outdated --json';
     outdatedRaw = execSync(cmd, { cwd: root, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
   } catch (err) {
@@ -43,16 +45,17 @@ async function main() {
     return;
   }
 
-  let outdatedObj = {};
+  let outdatedParsed;
   try {
-    outdatedObj = JSON.parse(outdatedRaw);
+    outdatedParsed = JSON.parse(outdatedRaw);
   } catch {
-    // some managers return plain text or different json format
-    console.log('Updates are available.');
+    console.log('Could not parse dependency update output; continuing with existing dependencies.');
     return;
   }
 
-  const outdatedEntries = Object.entries(outdatedObj);
+  const outdatedEntries = Array.isArray(outdatedParsed)
+    ? outdatedParsed.filter(item => item && item.name).map(item => [item.name, item])
+    : (outdatedParsed && typeof outdatedParsed === 'object' ? Object.entries(outdatedParsed) : []);
   if (outdatedEntries.length === 0) {
     console.log('All dependencies are up to date.');
     return;
@@ -60,9 +63,14 @@ async function main() {
 
   console.log('\nAvailable dependency updates:');
   for (const [name, info] of outdatedEntries) {
-    const current = info.current || info.wanted || 'unknown';
-    const latest = info.latest || 'unknown';
+    const current = info?.current || info?.wanted || 'unknown';
+    const latest = info?.latest || 'unknown';
     console.log(` - ${name}: current ${current} -> latest ${latest}`);
+  }
+
+  if (!process.stdin.isTTY) {
+    console.log('Non-interactive shell detected; skipping dependency update prompt.');
+    return;
   }
 
   const choice = (await promptUser('\nDo you want to apply these updates? [Y]es / [N]o / [S]elect: ')).toUpperCase();
@@ -70,10 +78,6 @@ async function main() {
     console.log('Skipping updates, continuing with existing dependencies...');
     return;
   }
-
-  const hasPnpm = (() => {
-    try { execSync('pnpm --version', { stdio: 'ignore' }); return true; } catch { return false; }
-  })();
 
   if (choice === 'S' || choice === 'SELECT') {
     const selectedList = [];
