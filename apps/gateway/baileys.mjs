@@ -24,7 +24,7 @@ import {
   isPairingConnectionSocketMethodBlocked,
   isValidSocketMethodPath
 } from '../agent/outbound-guard.mjs';
-import { typingDelayMs, WhatsAppAntiBanRegulator } from './anti-ban.mjs';
+import { typingDelayMs, computeNaturalRecordingDurationMs, WhatsAppAntiBanRegulator } from './anti-ban.mjs';
 
 dns.setDefaultResultOrder?.('ipv4first');
 net.setDefaultAutoSelectFamilyAttemptTimeout?.(5000);
@@ -3305,7 +3305,8 @@ export class BaileysAdapter {
       theme, bubble, dimLevel, mode, count, stickerPayload, phoneNumber,
       botUser, username, fullName, notify, websites, hours, orderId, token,
       productId, price, currency, labelId, shortcut, collections,
-      chatBlocking, allow, allowNonContacts, noticeId, noticeVersion, callId, deviceJid
+      chatBlocking, allow, allowNonContacts, noticeId, noticeVersion, callId, deviceJid,
+      speechText, durationMs
     } = rawOpArgs || {};
     if (!this.sock || this.status !== 'paired') throw Object.assign(new Error('Baileys session is not connected.'), { code: 'SESSION_NOT_PAIRED' });
     const op = typeof operation === 'string' ? operation.trim() : '';
@@ -3438,14 +3439,29 @@ export class BaileysAdapter {
         const quotedRecord = this.resolveMessageRecord({ jid, messageId: quotedMessageId, fromMe, participant });
         sendOptions.quoted = quotedRecord.message ? quotedRecord.message : { key: quotedRecord.key };
       }
+      const isVoiceNoteOut = effectiveType === 'audio' && Boolean(content.ptt);
       const sent = await this.antiBan.schedule(
-        { chatId: jid, kind: 'message', text: content.caption || '', typing: false },
+        isVoiceNoteOut
+          ? {
+              chatId: jid,
+              kind: 'message',
+              text: speechText || content.caption || '',
+              typing: true,
+              presenceState: 'recording',
+              presenceDurationMs: computeNaturalRecordingDurationMs({
+                durationMs: Number.isFinite(Number(durationMs)) && Number(durationMs) > 0 ? Number(durationMs) : null,
+                audio: data,
+                audioBytes: data.length,
+                text: speechText || content.caption || ''
+              }),
+              sendPresence: (state, targetJid) => this.sendTyping(targetJid, state)
+            }
+          : { chatId: jid, kind: 'message', text: content.caption || '', typing: false },
         async () => withOperationTimeout(() => (Object.keys(sendOptions).length
           ? this.sock.sendMessage(jid, content, sendOptions)
           : this.sock.sendMessage(jid, content)))
       );
       if (sent?.key?.id) this.rememberMessageKey({ ...sent.key, fromMe: true }, sent, jid);
-      const isVoiceNoteOut = effectiveType === 'audio' && Boolean(content.ptt);
       this.emitOutboundEvent({
         event: isVoiceNoteOut ? 'outbound.voice_note' : 'outbound.media',
         socketEvent: 'messages.upsert',

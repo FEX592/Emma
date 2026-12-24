@@ -1,4 +1,10 @@
-const EXPLICIT_ACTION_TASK_RE = /\b(?:fix|debug|diagnose|repair|troubleshoot|investigate|edit|modify|rewrite|write|create|delete|remove|update|configure|set\s+up|setup|schedule|trigger|send|forward|reply|react|pin|star|mute|unmute|block|unblock|allow|disallow|promote|demote|kick|pull|download|upload|run|execute|test|lint|compile|build|install|check|inspect|verify|confirm|restart|audit|search|find|list)\b/i;
+import { normalizeTodoList, summarizeTodoList } from './todo.mjs';
+
+const EXPLICIT_ACTION_TASK_RE = /\b(?:fix|debug|diagnose|repair|troubleshoot|investigate|trace|edit|modify|rewrite|write|create|delete|remove|update|configure|set\s+up|setup|schedule|trigger|send|forward|reply|react|pin|star|mute|unmute|block|unblock|allow|disallow|promote|demote|kick|pull|download|upload|run|execute|test|lint|compile|build|install|check|inspect|verify|confirm|restart|audit|search|find|list)\b/i;
+
+const TRACE_OR_INVESTIGATE_GOAL_RE = /\b(?:trace|debug|diagnose|investigate|troubleshoot|root\s*cause|why\s+(?:did|is|does|was|are|aren['’]t|didn['’]t|doesn['’]t|isn['’]t|won['’]t|can['’]t)|verify|confirm|audit|check\s+(?:why|what\s+happened|if|whether|logs?|errors?|failures?|state|status))\b/i;
+
+const CAPABILITY_LOOKUP_GOAL_RE = /\b(?:what\s+(?:can|capabilities|methods|operations)|list\s+(?:capabilities|methods|operations|tools)|available\s+(?:capabilities|methods|operations|socket)|capability\s+list)\b/i;
 
 const CODE_OR_DEBUG_GOAL_RE = /\b(?:debug|fix|bug|error|fail(?:ed|ing|ure)?|issue|broken|crash|traceback|exception|lint|test|compile|syntax|diagnostic|diagnostics|repair|code|script|patch|refactor)\b/i;
 
@@ -41,7 +47,7 @@ export function stripGoalWrapper(rawGoal) {
   return text.trim();
 }
 
-export function analyzeTaskRequirements(taskGoal, { activePlan = null, subtasks = [] } = {}) {
+export function analyzeTaskRequirements(taskGoal, { activePlan = null, todoList = null, subtasks = [] } = {}) {
   const cleanGoal = stripGoalWrapper(taskGoal);
   const planSteps = Array.isArray(activePlan)
     ? activePlan
@@ -54,6 +60,9 @@ export function analyzeTaskRequirements(taskGoal, { activePlan = null, subtasks 
     })
     .map(step => String(step?.title || step?.description || step?.id || 'pending step').trim())
     .filter(Boolean);
+  const todoItems = normalizeTodoList(todoList);
+  const todoSummary = summarizeTodoList(todoItems);
+  const openTodoItems = todoSummary.openItems.map(item => `[${item.status}] ${item.title}`);
   const openSubtasks = (Array.isArray(subtasks) ? subtasks : [])
     .filter(sub => ['queued', 'running', 'paused', 'failed'].includes(String(sub?.status || '').toLowerCase()))
     .map(sub => ({
@@ -70,6 +79,9 @@ export function analyzeTaskRequirements(taskGoal, { activePlan = null, subtasks 
     hasPlan: planSteps.length > 0,
     planSteps: planSteps.slice(0, 12),
     openPlanSteps,
+    hasTodos: todoItems.length > 0,
+    todoSummary,
+    openTodoItems,
     openSubtasks
   };
 }
@@ -172,6 +184,7 @@ function classifyMutation(entry) {
     if (['create', 'update', 'pause', 'resume', 'cancel', 'delete', 'complete', 'fail', 'retry', 'checkpoint'].includes(action)) {
       return { kind: 'task', verifiedInline: hasInlineVerification(entry) };
     }
+    // Dynamic TODO list mutations are internal tracking records; they should not force a redundant read-back mutation warning.
     return null;
   }
   if (tool === 'quick_action' && ['create', 'edit', 'save', 'delete'].includes(String(args.action || '').toLowerCase())) {
@@ -192,6 +205,11 @@ function classifyMutation(entry) {
   return null;
 }
 
+function isDiscoverEntry(entry) {
+  return String(entry?.tool || '') === 'whatsapp_operation'
+    && String(entry?.args?.operation || '').trim().toLowerCase() === 'discover';
+}
+
 function isVerificationCall(entry) {
   if (!entry || toolResultFailed(entry)) return false;
   const tool = String(entry.tool || '');
@@ -200,10 +218,12 @@ function isVerificationCall(entry) {
   if (tool === 'quick_action' && ['run', 'inspect', 'list', 'find'].includes(String(args.action || '').toLowerCase())) return true;
   if (tool === 'manage_whatsapp_triggers' && ['list', 'get'].includes(String(args.action || '').toLowerCase())) return true;
   if (tool === 'manage_scheduled_task' && ['list', 'get', 'status'].includes(String(args.action || '').toLowerCase())) return true;
-  if (tool === 'manage_tasks' && ['list', 'get', 'status', 'inspect'].includes(String(args.action || '').toLowerCase())) return true;
+  if (tool === 'manage_tasks' && ['list', 'get', 'status', 'inspect', 'todo_list'].includes(String(args.action || '').toLowerCase())) return true;
   if (tool === 'manage_system_update' && ['status', 'check'].includes(String(args.action || '').toLowerCase())) return true;
   if (tool === 'whatsapp_operation') {
     const op = String(args.operation || '').trim();
+    // Capability discovery only lists exposed methods; it never verifies live state, logs, or mutations.
+    if (op.toLowerCase() === 'discover') return false;
     if (WHATSAPP_READ_ONLY_OPS.has(op)) return true;
     if (op === 'group_update' && ['invite_code', 'info', 'metadata'].includes(String(args.groupAction || '').toLowerCase())) return true;
     if (op === 'group_requests' && ['list', 'get'].includes(String(args.action || '').toLowerCase())) return true;
@@ -238,6 +258,7 @@ export function evaluateTaskConfirmation({
   const proposalType = String(proposal?.type || 'final').toLowerCase();
   const reqs = analyzeTaskRequirements(goal, {
     activePlan: context?.activePlan || null,
+    todoList: context?.todoList ?? task?.todoList ?? null,
     subtasks
   });
   const toolResults = Array.isArray(context?.toolResults) ? context.toolResults : [];
@@ -257,10 +278,14 @@ export function evaluateTaskConfirmation({
   const unresolvedErrors = [];
   let succeededToolsCount = 0;
   let failedToolsCount = 0;
+  let usedDiscover = false;
+  let nonDiscoverSuccesses = 0;
   for (let i = 0; i < toolResults.length; i += 1) {
     const entry = toolResults[i];
     if (!toolResultFailed(entry)) {
       succeededToolsCount += 1;
+      if (isDiscoverEntry(entry)) usedDiscover = true;
+      else nonDiscoverSuccesses += 1;
       continue;
     }
     failedToolsCount += 1;
@@ -324,6 +349,9 @@ export function evaluateTaskConfirmation({
   if (reqs.hasPlan && reqs.openPlanSteps.length === 0) {
     verifiedItems.push('All active plan steps completed');
   }
+  if (reqs.hasTodos && reqs.openTodoItems.length === 0) {
+    verifiedItems.push('All persistent TODO items completed');
+  }
   if (reqs.openSubtasks.length === 0 && subtasks.length > 0) {
     verifiedItems.push('All child subtasks completed');
   }
@@ -353,6 +381,22 @@ export function evaluateTaskConfirmation({
         code: 'OPEN_PLAN_STEPS',
         reason: `Active plan still has ${reqs.openPlanSteps.length} unfinished step(s): ${reqs.openPlanSteps.slice(0, 3).join('; ')}.`,
         fix: 'Complete or update the remaining plan steps (or state clearly what remains unfinished) before sending the final response.'
+      });
+    }
+    if (reqs.openTodoItems.length > 0 && !claimsFailureOrBlocker && !acknowledgesPartial) {
+      hardBlockers.push({
+        code: 'OPEN_TODO_ITEMS',
+        reason: `Persistent TODO list still has ${reqs.openTodoItems.length} unfinished item(s): ${reqs.openTodoItems.slice(0, 3).join('; ')}.`,
+        fix: 'Complete, skip, or update the remaining TODO items via manage_tasks (or honestly report what is blocked/pending) before sending the final response.'
+      });
+    }
+    const isTraceOrVerifyGoal = TRACE_OR_INVESTIGATE_GOAL_RE.test(reqs.cleanGoal);
+    const isCapabilityLookupGoal = CAPABILITY_LOOKUP_GOAL_RE.test(reqs.cleanGoal);
+    if (usedDiscover && nonDiscoverSuccesses === 0 && (isTraceOrVerifyGoal || claimsVerification) && !isCapabilityLookupGoal && !claimsFailureOrBlocker && !acknowledgesPartial) {
+      hardBlockers.push({
+        code: 'DISCOVER_ONLY_NOT_FINAL_TRUTH',
+        reason: 'Used whatsapp_operation(operation="discover") as the only succeeding check when tracing/verifying something, without checking actual runtime state, logs, code, or live data.',
+        fix: 'Using discover dynamically is fine as a capability reference, never as the final source of truth. Keep tracing directly with real tools (read_file, list_files, run_command, run_python, diagnose, search_memory, search_episodes, or direct read-only whatsapp_operation calls like group_metadata, read_chat_history, list_events, list_media, contact_lookup, resolve_jid) before concluding.'
       });
     }
     const unverifiedCodeMutations = unverifiedMutations.filter(m => m.kind === 'code');
@@ -440,6 +484,8 @@ export function evaluateTaskConfirmation({
       unresolvedErrors,
       unverifiedMutations,
       openPlanSteps: reqs.openPlanSteps,
+      openTodoItems: reqs.openTodoItems,
+      todoSummary: reqs.todoSummary,
       openSubtasks: reqs.openSubtasks
     }
   };

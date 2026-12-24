@@ -63,21 +63,106 @@ export function computeNaturalTypingDurationMs(
 }
 
 /**
- * Emits `composing`, waits for the full typing duration (refreshing `composing`
- * if duration exceeds WhatsApp's ~10s presence window), then emits `paused`.
+ * Extracts exact duration in milliseconds from an OGG/Opus audio buffer by reading
+ * the final page's 48 kHz granule position. Returns null if not valid OGG/Opus.
+ */
+export function extractOggOpusDurationMs(buffer) {
+  if (!buffer || (!Buffer.isBuffer(buffer) && !(buffer instanceof Uint8Array)) || buffer.length < 28) {
+    return null;
+  }
+  const view = Buffer.isBuffer(buffer) ? buffer : Buffer.from(buffer.buffer, buffer.byteOffset, buffer.byteLength);
+  if (view.toString('ascii', 0, 4) !== 'OggS') return null;
+  // OpusHead pre-skip sits in the first packet (48 kHz clock).
+  let preSkip = 0;
+  const opusHeadIdx = view.indexOf(Buffer.from('OpusHead', 'ascii'), 0);
+  if (opusHeadIdx >= 0 && opusHeadIdx + 12 <= view.length) {
+    preSkip = view.readUInt16LE(opusHeadIdx + 10);
+  } else {
+    return null;
+  }
+  // Scan backward from end for the last OggS capture pattern.
+  let lastGranule = null;
+  for (let i = view.length - 27; i >= 0; i -= 1) {
+    if (view[i] === 0x4f && view[i + 1] === 0x67 && view[i + 2] === 0x67 && view[i + 3] === 0x53) {
+      try {
+        const g = view.readBigInt64LE(i + 6);
+        if (g >= 0n) {
+          lastGranule = g;
+          break;
+        }
+      } catch {}
+    }
+  }
+  if (lastGranule === null) return null;
+  const samples = Number(lastGranule) - preSkip;
+  if (!Number.isFinite(samples) || samples <= 0) return null;
+  return Math.max(100, Math.round((samples / 48_000) * 1000));
+}
+
+/**
+ * Computes a natural recording indicator duration matching the length of a voice note.
+ * Prefers explicit durationMs, then exact OGG/Opus duration, then audio byte length,
+ * and finally spoken text length as fallback.
+ */
+export function computeNaturalRecordingDurationMs({
+  durationMs = null,
+  audio = null,
+  audioBytes = 0,
+  text = '',
+  minMs = 1200,
+  maxMs = 25_000,
+  bytesPerSec = 4000,
+  msPerChar = 65,
+  jitterRatio = 0.08,
+  random = Math.random
+} = {}) {
+  const safeMin = Math.max(0, Number(minMs) || 0);
+  const safeMax = Math.max(safeMin, Number(maxMs) || safeMin);
+  let baseMs = null;
+
+  if (typeof durationMs === 'number' && Number.isFinite(durationMs) && durationMs > 0) {
+    baseMs = durationMs;
+  } else {
+    const oggMs = extractOggOpusDurationMs(audio);
+    if (oggMs !== null && oggMs > 0) {
+      baseMs = oggMs;
+    } else if (Number.isFinite(Number(audioBytes)) && Number(audioBytes) > 0) {
+      baseMs = (Number(audioBytes) / Math.max(500, Number(bytesPerSec) || 4000)) * 1000;
+    } else if (audio && typeof audio.length === 'number' && audio.length > 0) {
+      baseMs = (audio.length / Math.max(500, Number(bytesPerSec) || 4000)) * 1000;
+    } else {
+      const chars = [...String(text || '').trim()].length;
+      if (chars > 0) {
+        baseMs = 450 + chars * Math.max(20, Number(msPerChar) || 65);
+      }
+    }
+  }
+
+  if (baseMs === null || !Number.isFinite(baseMs) || baseMs <= 0) return safeMin;
+  const clamped = Math.min(safeMax, Math.max(safeMin, Math.round(baseMs)));
+  const ratio = Math.max(0, Math.min(0.3, Number(jitterRatio) || 0));
+  const jitter = 1 + (clampRandom(random()) * 2 - 1) * ratio;
+  return Math.max(safeMin, Math.min(safeMax + 500, Math.round(clamped * jitter)));
+}
+
+/**
+ * Emits a presence indicator (`composing` or `recording`), waits for the full natural
+ * duration (refreshing periodically before WhatsApp's ~10s window expires), then emits `paused`.
  * Presence failures are tolerated so replies still deliver reliably.
  */
 export async function runWithNaturalTyping({
   jid,
   text,
   sendPresence,
+  presenceState = 'composing',
   durationMs = null,
   typingOptions = {},
   refreshIntervalMs = DEFAULT_TYPING_REFRESH_MS,
   sleep = defaultSleep,
   signal = null
 } = {}) {
-  if (!jid || typeof sendPresence !== 'function') return { durationMs: 0, pulses: 0 };
+  if (!jid || typeof sendPresence !== 'function') return { durationMs: 0, pulses: 0, presenceState };
+  const activeState = presenceState === 'recording' ? 'recording' : 'composing';
   const totalMs = Math.max(
     0,
     Math.round(
@@ -92,24 +177,59 @@ export async function runWithNaturalTyping({
   const tryPresence = async state => {
     try {
       await sendPresence(state, jid);
-      if (state === 'composing') pulses += 1;
+      if (state === activeState) pulses += 1;
     } catch {
       // Presence unavailability must never block an outbound message.
     }
   };
 
-  await tryPresence('composing');
+  await tryPresence(activeState);
   let remaining = totalMs;
   while (remaining > 0) {
     const chunk = Math.min(remaining, safeRefresh);
     await sleep(chunk, signal);
     remaining -= chunk;
     if (remaining > 0) {
-      await tryPresence('composing');
+      await tryPresence(activeState);
     }
   }
   await tryPresence('paused');
-  return { durationMs: totalMs, pulses };
+  return { durationMs: totalMs, pulses, presenceState: activeState };
+}
+
+/**
+ * Emits `recording`, waits for a natural duration proportional to the voice note length
+ * (refreshing before WhatsApp's ~10s presence timeout), then emits `paused`.
+ */
+export async function runWithNaturalRecording({
+  jid,
+  audio = null,
+  audioBytes = 0,
+  text = '',
+  sendPresence,
+  durationMs = null,
+  recordingOptions = {},
+  refreshIntervalMs = DEFAULT_TYPING_REFRESH_MS,
+  sleep = defaultSleep,
+  signal = null
+} = {}) {
+  const totalMs = computeNaturalRecordingDurationMs({
+    durationMs,
+    audio,
+    audioBytes,
+    text,
+    ...recordingOptions
+  });
+  return runWithNaturalTyping({
+    jid,
+    text,
+    sendPresence,
+    presenceState: 'recording',
+    durationMs: totalMs,
+    refreshIntervalMs,
+    sleep,
+    signal
+  });
 }
 
 export function extractRateLimitSignal(error) {
@@ -360,6 +480,8 @@ export class WhatsAppAntiBanRegulator {
     kind,
     text,
     typing,
+    presenceState = 'composing',
+    presenceDurationMs = null,
     sendPresence,
     normalizedText
   }) {
@@ -368,7 +490,11 @@ export class WhatsAppAntiBanRegulator {
     const nowBefore = this.now();
     this.pruneWindows(nowBefore);
 
-    let typingMs = willType ? this.computeTypingMs(text) : 0;
+    let typingMs = willType
+      ? (typeof presenceDurationMs === 'number' && Number.isFinite(presenceDurationMs) && presenceDurationMs >= 0
+          ? Math.round(presenceDurationMs)
+          : this.computeTypingMs(text))
+      : 0;
 
     // Enforce inbound dwell floor so responses never fire unnaturally instantaneously.
     if (isMessage && chatId && this.lastInboundByChat.has(chatId)) {
@@ -432,6 +558,7 @@ export class WhatsAppAntiBanRegulator {
         jid: chatId,
         text,
         sendPresence,
+        presenceState,
         durationMs: typingMs,
         refreshIntervalMs: this.config.typingRefreshIntervalMs,
         sleep: this.sleep,
@@ -462,6 +589,8 @@ export class WhatsAppAntiBanRegulator {
     kind = 'message',
     text = '',
     typing = false,
+    presenceState = 'composing',
+    presenceDurationMs = null,
     sendPresence = null
   } = {}, taskFn) {
     const queueKey = String(chatId || '_global');
@@ -506,6 +635,8 @@ export class WhatsAppAntiBanRegulator {
             kind,
             text,
             typing,
+            presenceState,
+            presenceDurationMs,
             sendPresence,
             normalizedText
           });

@@ -4,7 +4,7 @@ import { extname, join, resolve, sep } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { PairingCoordinator } from '../gateway/pairing.mjs';
 import { BaileysAdapter } from '../gateway/baileys.mjs';
-import { runWithNaturalTyping } from '../gateway/anti-ban.mjs';
+import { runWithNaturalTyping, runWithNaturalRecording } from '../gateway/anti-ban.mjs';
 import { Store } from './lib/store.mjs';
 import { createLogger } from './lib/logger.mjs';
 import { redact, safeError, newSessionSecret, cookieValue, constantTimeEqual, isAllowedHost } from './lib/security.mjs';
@@ -304,7 +304,28 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
         const claim = store.claimOutbound?.({ dedupeKey, conversationId: chatId, inboundMessageId: options.inboundMessageId || null, taskId: options.taskId || correlationId || null, kind: 'voice' });
         if (claim && !claim.claimed) return { ok: false, duplicate: true };
       }
-      const sent = await selectedAdapter.executeOperation({ operation: 'send_media', jid: chatId, mediaType: 'audio', path: filePath, ptt: true, mimetype: generated.mimetype, quotedMessageId: options.quotedMessageId || undefined, fromMe: Boolean(options.fromMe) });
+      if (!selectedAdapter.sendTextWithTyping && typeof selectedAdapter.sendTyping === 'function') {
+        await runWithNaturalRecording({
+          jid: chatId,
+          audio: generated.audio,
+          audioBytes: generated.audio?.length || 0,
+          text: speechText,
+          durationMs: generated.durationMs || null,
+          sendPresence: (state, targetJid) => selectedAdapter.sendTyping(targetJid, state)
+        });
+      }
+      const sent = await selectedAdapter.executeOperation({
+        operation: 'send_media',
+        jid: chatId,
+        mediaType: 'audio',
+        path: filePath,
+        ptt: true,
+        mimetype: generated.mimetype,
+        speechText,
+        ...(generated.durationMs ? { durationMs: generated.durationMs } : {}),
+        quotedMessageId: options.quotedMessageId || undefined,
+        fromMe: Boolean(options.fromMe)
+      });
       store.finishOutbound?.({ dedupeKey, status: 'sent', sentMessageId: sent?.messageId || null });
       const outboundEvent = {
         direction: 'outbound',
@@ -756,24 +777,7 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
       updateInbound('ignored', null, `Destination denied: ${taskDestination.reason}`);
       return;
     }
-    if (!quietAction) {
-      try { await selectedAdapter.sendTyping?.(message.chatId, 'composing'); }
-      catch { store.diagnostic({ level: 'warn', code: 'WHATSAPP_TYPING_FAILED', summary: 'The agent could not start the WhatsApp typing indicator.', correlationId: message.messageId }); }
-    }
-
-    let typingKeepalive = !quietAction && typeof selectedAdapter.sendTyping === 'function'
-      ? setInterval(() => {
-          if (shuttingDown || activeRepliesByChat.has(message.chatId)) return;
-          Promise.resolve(selectedAdapter.sendTyping(message.chatId, 'composing')).catch(() => {});
-        }, 9_000)
-      : null;
-    typingKeepalive?.unref?.();
-    const stopTypingKeepalive = () => {
-      if (typingKeepalive) {
-        clearInterval(typingKeepalive);
-        typingKeepalive = null;
-      }
-    };
+    const stopTypingKeepalive = () => {};
 
     try {
       const initialSent = [];
@@ -982,9 +986,6 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
           const current = store.getTask(task.id);
           if (current?.status === 'completed') {
             if (current.resultType === 'no_reply' || !String(current.result || '').trim()) {
-              if (!quietAction) {
-                try { await selectedAdapter.sendTyping?.(message.chatId, 'paused'); } catch {}
-              }
               updateInbound('completed', task.id);
               selector.noteProcessedMessage(message.messageId);
               return;
@@ -1084,9 +1085,6 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
             return;
           }
           if (current?.status === 'cancelled' || current?.status === 'paused') {
-            if (!quietAction) {
-              try { await selectedAdapter.sendTyping?.(message.chatId, 'paused'); } catch {}
-            }
             selector.noteProcessedMessage(message.messageId);
             updateInbound('completed', task.id, current.status === 'cancelled' ? 'Task cancelled cooperatively.' : 'Task paused cooperatively.');
             return;

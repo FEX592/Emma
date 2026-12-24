@@ -148,19 +148,29 @@ test('untagged group message in tagged_only mode logs read-mode filter instead o
   assert.match(cap.text(), /Inbound filtered by read mode before screening/);
 });
 
-test('second message arriving while first message is still screening logs queued wait', async t => {
+test('second message arriving while first message is still screening runs concurrently in the same group', async t => {
   const home = await mkdtemp(join(tmpdir(), 'emma-queue-log-'));
   const sent = [];
   const cap = makeCaptureLogger();
   const adapter = makeAdapter(sent);
   let releaseFirst;
   let markFirstStarted;
+  let markSecondReplied;
   const firstStarted = new Promise(r => { markFirstStarted = r; });
   const firstGate = new Promise(r => { releaseFirst = r; });
+  const secondReplied = new Promise(r => { markSecondReplied = r; });
+  const origSendText = adapter.sendText.bind(adapter);
+  adapter.sendText = async (target, text, opts) => {
+    const res = await origSendText(target, text, opts);
+    if (String(text).includes('Second done')) markSecondReplied();
+    return res;
+  };
   const provider = {
     async complete(messages) {
       const user = String(messages?.[1]?.content || '');
-      if (user.includes('first-slow')) {
+      let msgId = null;
+      try { msgId = JSON.parse(user)?.messageId || null; } catch {}
+      if (msgId === 'Q-1') {
         markFirstStarted();
         await firstGate;
         return { shouldReply: true, decision: 'engage', isTask: false, reply: 'First done' };
@@ -192,10 +202,13 @@ test('second message arriving while first message is still screening logs queued
   const p1 = adapter.onMessage({ messageId: 'Q-1', senderJid: OWNER_DM, chatId: GROUP_JID, text: 'Emma first-slow' });
   await firstStarted;
   const p2 = adapter.onMessage({ messageId: 'Q-2', senderJid: OWNER_DM, chatId: GROUP_JID, text: 'Emma arise' });
-  await new Promise(r => setTimeout(r, 20));
+  await Promise.race([
+    secondReplied,
+    new Promise((_, reject) => setTimeout(() => reject(new Error('Second message blocked behind first screening!')), 2000))
+  ]);
+  assert.equal(sent.length, 1, 'Second message replied while first was still screening');
   releaseFirst();
   await Promise.all([p1, p2]);
 
-  assert.match(cap.text(), /Queued inbound message behind active turn/);
   assert.equal(sent.length, 2);
 });

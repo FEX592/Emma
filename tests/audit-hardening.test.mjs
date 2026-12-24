@@ -261,16 +261,25 @@ test('runtimeTriageSystemPrompt stays compact and guardOutboundText scrubs raw W
   assert.equal(guarded.text, 'Reached +15551234567 successfully.');
 });
 
-test('computeParallelProfile enforces one active turn per chat', () => {
-  const profile = computeParallelProfile({
+test('computeParallelProfile scales concurrent per-chat turns and throttles under critical pressure', () => {
+  const healthy = computeParallelProfile({
     cpu: { cores: 16, arch: 'x64', load1: 0.1, loadPerCore: 0.01 },
     memory: { totalBytes: 16 * 1024 ** 3, freeBytes: 12 * 1024 ** 3, availableBytes: 12 * 1024 ** 3, usedRatio: 0.25 },
     disk: { unknown: false, freeBytes: 50 * 1024 ** 3, totalBytes: 100 * 1024 ** 3, usedRatio: 0.5 },
     gpu: { available: false },
     eventLoopLagMs: 1
   });
-  assert.equal(profile.inboundPerChat, 1);
-  assert.ok(profile.inboundTotal >= 2, 'different chats can still run concurrently');
+  assert.ok(healthy.inboundPerChat >= 2, 'healthy hardware processes multiple messages per chat concurrently');
+  assert.ok(healthy.inboundTotal >= healthy.inboundPerChat, 'total inbound capacity covers per-chat concurrency');
+
+  const critical = computeParallelProfile({
+    cpu: { cores: 2, arch: 'x64', load1: 4.5, loadPerCore: 2.25 },
+    memory: { totalBytes: 512 * 1024 ** 2, freeBytes: 24 * 1024 ** 2, availableBytes: 24 * 1024 ** 2, usedRatio: 0.95 },
+    disk: { unknown: false, freeBytes: 100 * 1024 ** 2, totalBytes: 10 * 1024 ** 3, usedRatio: 0.99 },
+    gpu: { available: false },
+    eventLoopLagMs: 250
+  });
+  assert.equal(critical.inboundPerChat, 1);
 });
 
 test('WhatsApp screenshots are removed and doctor script runs cleanly offline', () => {

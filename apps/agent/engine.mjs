@@ -12,6 +12,13 @@ import { runDiagnostics } from '../server/lib/diagnostics.mjs';
 import { getDefaultHardwareCoordinator, inferHardwareLane } from '../server/lib/hardware-parallel.mjs';
 import { evaluateTaskConfirmation } from './task-review.mjs';
 import {
+  VALID_TODO_STATUSES,
+  normalizeTodoList,
+  normalizeTodoStatus,
+  summarizeTodoList,
+  mergePlanIntoTodoList
+} from './todo.mjs';
+import {
   formatQuickActionSummary,
   executeFastQuickActionTask,
   inferScheduleExecution,
@@ -374,18 +381,24 @@ const STICKER_PACK_TOOL = {
 };
 const TASK_MANAGER_TOOL = {
   name: 'manage_tasks',
-  description: 'Persistent Task Manager for organizing and controlling EMMA\'s own tasks across turns and restarts. Actions: list (browse active/paused/completed/failed tasks), get (inspect details, subtasks, checkpoint, notes, traces), summary (counts & open tasks), create (create a task or subtask via parentTaskId, optionally runNow=true), update (set title, priority, progressPct, dueAt, tags, note), checkpoint (save structured progress state for pause/resume), pause (cooperatively pause a running/queued task), resume (resume a paused task, optionally runNow=true), retry (requeue a failed/cancelled task, optionally runNow=true), cancel (cooperatively cancel a running/queued/paused task), complete (mark complete), add_note (append timestamped note).',
+  description: 'Persistent Task Manager and Dynamic TODO List for organizing, adapting, and controlling EMMA\'s tasks across steps, checkpoints, and restarts. Actions: list (browse tasks), get (inspect details, subtasks, checkpoint, todoList, notes, traces), summary (counts & open tasks), create (create task or subtask via parentTaskId, optionally runNow=true), update (set title, priority, progressPct, dueAt, tags, note), checkpoint (save structured progress state), pause (cooperatively pause), resume (resume paused task), retry (requeue failed/cancelled task), cancel (cooperatively cancel), complete (mark complete), add_note (append timestamped note), todo_list (inspect persistent TODO list), todo_set (replace TODO list items for the task), todo_add (append TODO item(s)), todo_update (update a TODO item status/title/notes/evidence by todoId or title), todo_remove (remove a TODO item), todo_clear (clear TODO list).',
   arguments: {
     type: 'object',
     required: ['action'],
     properties: {
-      action: { type: 'string', enum: ['list', 'get', 'summary', 'create', 'update', 'checkpoint', 'pause', 'resume', 'retry', 'cancel', 'complete', 'add_note'] },
-      taskId: { type: 'string', description: 'Task ID or 8-char Ref; omit on checkpoint/update/add_note/complete to target the current task.' },
+      action: { type: 'string', enum: ['list', 'get', 'summary', 'create', 'update', 'checkpoint', 'pause', 'resume', 'retry', 'cancel', 'complete', 'add_note', 'todo_list', 'todo_set', 'todo_add', 'todo_update', 'todo_remove', 'todo_clear'] },
+      taskId: { type: 'string', description: 'Task ID or 8-char Ref; omit on checkpoint/update/add_note/complete/todo_* to target the current task.' },
       parentTaskId: { type: 'string', description: 'Optional parent task ID or Ref when creating a subtask.' },
-      title: { type: 'string', maxLength: 140 },
+      title: { type: 'string', maxLength: 240 },
       goal: { type: 'string', maxLength: 4000 },
       priority: { type: 'string', enum: ['urgent', 'high', 'normal', 'low'] },
-      status: { type: 'string', enum: ['queued', 'running', 'paused', 'completed', 'failed', 'cancelled'] },
+      status: { type: 'string', description: 'Task status (queued|running|paused|completed|failed|cancelled) on list/update, or TODO status (pending|in_progress|completed|blocked|skipped) on todo_* actions.' },
+      todoId: { type: 'string', maxLength: 64, description: 'TODO item ID or 1-based index for todo_update/todo_remove.' },
+      todoStatus: { type: 'string', enum: ['pending', 'in_progress', 'completed', 'blocked', 'skipped'], description: 'Explicit TODO item status.' },
+      item: { type: 'object', description: 'Single TODO item object: { id?, title, status?, priority?, notes?, evidence? }.' },
+      items: { type: 'array', items: { type: 'object' }, maxItems: 50, description: 'Array of TODO item objects for todo_set/todo_add/todo_update.' },
+      notes: { type: 'string', maxLength: 500, description: 'Notes or context for a TODO item.' },
+      evidence: { type: 'string', maxLength: 500, description: 'Observed tool evidence or findings confirming a TODO item.' },
       progressPct: { type: 'integer', minimum: 0, maximum: 100 },
       note: { type: 'string', maxLength: 500 },
       dueAt: { type: 'string', maxLength: 64 },
@@ -559,9 +572,36 @@ function normalizeToolArguments(toolName, rawArgs, sourceAlias = '') {
     if (args.action === undefined && ['tasks', 'task_manager'].includes(sourceAlias.toLowerCase())) {
       args.action = 'list';
     }
+    if (typeof args.action === 'string') {
+      const loweredAct = args.action.trim().toLowerCase();
+      if (loweredAct === 'todo' || loweredAct === 'todos') {
+        args.action = (Array.isArray(args.items) || args.item || args.title) ? 'todo_set' : 'todo_list';
+      } else if (loweredAct === 'add_todo') {
+        args.action = 'todo_add';
+      } else if (loweredAct === 'update_todo') {
+        args.action = 'todo_update';
+      } else if (loweredAct === 'remove_todo' || loweredAct === 'delete_todo') {
+        args.action = 'todo_remove';
+      } else if (loweredAct === 'set_todos' || loweredAct === 'set_todo') {
+        args.action = 'todo_set';
+      } else if (loweredAct === 'clear_todos' || loweredAct === 'clear_todo') {
+        args.action = 'todo_clear';
+      } else if (loweredAct === 'list_todos' || loweredAct === 'get_todos') {
+        args.action = 'todo_list';
+      }
+    }
     if (args.taskId === undefined) {
       const idCandidate = args.id ?? args.ref ?? args.task_id;
       if (typeof idCandidate === 'string' && idCandidate.trim()) args.taskId = idCandidate.trim();
+    }
+    if (args.todoId === undefined) {
+      const todoIdCandidate = args.todo_id ?? args.itemId ?? args.item_id ?? args.stepId ?? args.step_id;
+      if (todoIdCandidate !== undefined && todoIdCandidate !== null && String(todoIdCandidate).trim()) args.todoId = String(todoIdCandidate).trim();
+    }
+    if (args.todoStatus === undefined && args.todo_status !== undefined) args.todoStatus = args.todo_status;
+    if (args.evidence === undefined && args.findings !== undefined) args.evidence = args.findings;
+    if (args.notes === undefined && typeof args.note === 'string' && String(args.action || '').toLowerCase().startsWith('todo_')) {
+      args.notes = args.note;
     }
     if (args.parentTaskId === undefined && typeof args.parent_task_id === 'string' && args.parent_task_id.trim()) {
       args.parentTaskId = args.parent_task_id.trim();
@@ -820,7 +860,8 @@ const VALID_GROUP_READ_MODES = new Set(['adaptive', 'random', 'tagged_only', 'co
 const VALID_NON_OWNER_TOOLS = new Set(['owners_only', 'chat']);
 const VALID_MEMORY_SCOPES = new Set(['actor', 'chat', 'global']);
 const VALID_MEMORY_KINDS = new Set(['preference', 'rule', 'fact', 'person', 'project', 'lesson']);
-const VALID_TASK_ACTIONS = new Set(['list', 'get', 'summary', 'create', 'update', 'checkpoint', 'pause', 'resume', 'retry', 'cancel', 'complete', 'add_note']);
+const VALID_TASK_ACTIONS = new Set(['list', 'get', 'summary', 'create', 'update', 'checkpoint', 'pause', 'resume', 'retry', 'cancel', 'complete', 'add_note', 'todo_list', 'todo_set', 'todo_add', 'todo_update', 'todo_remove', 'todo_clear']);
+const VALID_TODO_ACTIONS = new Set(['todo_list', 'todo_set', 'todo_add', 'todo_update', 'todo_remove', 'todo_clear']);
 const VALID_TASK_PRIORITIES = new Set(['urgent', 'high', 'normal', 'low']);
 const VALID_TASK_STATUSES = new Set(['queued', 'running', 'paused', 'completed', 'failed', 'cancelled']);
 const VALID_TASK_SCOPES = new Set(['current_chat', 'actor', 'all']);
@@ -1066,7 +1107,17 @@ function validateStrictToolArguments(toolName, rawArgs, { liveWhatsappCapabiliti
       }
       args.priority = p;
     }
-    if (args.status !== undefined) {
+    if (VALID_TODO_ACTIONS.has(action)) {
+      if (args.todoStatus !== undefined) {
+        args.todoStatus = normalizeTodoStatus(args.todoStatus, 'pending');
+      }
+      if (args.status !== undefined) {
+        args.status = normalizeTodoStatus(args.status, 'pending');
+      }
+      if (args.todoStatus !== undefined && args.status === undefined) {
+        args.status = args.todoStatus;
+      }
+    } else if (args.status !== undefined) {
       const s = String(args.status).trim().toLowerCase();
       if (!VALID_TASK_STATUSES.has(s)) {
         throw new AgentError('MODEL_PROPOSAL_INVALID', `Unsupported task status "${args.status}". Valid statuses: ${[...VALID_TASK_STATUSES].join(', ')}.`);
@@ -1229,7 +1280,22 @@ export function validateProposal(rawValue, taskId, stepId, availableTools = TOOL
   }
   if (type === 'plan_review') {
     if (!Array.isArray(value.steps) || value.steps.length < 1) throw new AgentError('MODEL_PROPOSAL_INVALID', 'A plan must contain at least one step.');
-    proposal.steps = value.steps.map((step, index) => ({ order: index + 1, description: String(step?.description || step || '').slice(0, 500), tool: step?.tool ? String(step.tool) : null, sideEffects: Array.isArray(step?.sideEffects) ? step.sideEffects.map(String).slice(0, 8) : [] }));
+    proposal.steps = value.steps.map((step, index) => {
+      const isObj = step && typeof step === 'object';
+      const description = String(isObj ? (step.description || step.title || step.step || '') : (step || '')).slice(0, 500);
+      const out = {
+        order: index + 1,
+        description,
+        tool: isObj && step.tool ? String(step.tool) : null,
+        sideEffects: isObj && Array.isArray(step.sideEffects) ? step.sideEffects.map(String).slice(0, 8) : []
+      };
+      if (isObj && step.id) out.id = String(step.id).slice(0, 64);
+      if (isObj && step.title) out.title = String(step.title).slice(0, 240);
+      if (isObj && step.status !== undefined) out.status = normalizeTodoStatus(step.status, 'pending');
+      if (isObj && (step.notes !== undefined || step.note !== undefined)) out.notes = String(step.notes ?? step.note).slice(0, 500);
+      if (isObj && (step.evidence !== undefined || step.findings !== undefined)) out.evidence = String(step.evidence ?? step.findings).slice(0, 500);
+      return out;
+    });
     proposal.planHash = hashPlan(proposal.steps);
   }
   return proposal;
@@ -2327,11 +2393,55 @@ export async function executeTool(name, args, { workspace, store, taskId, actorI
       }
       return { created: true, launched, ...(launchSkippedReason ? { launchSkippedReason } : {}), task: store.getTask(created.id) || created };
     }
-    const targetRef = validatedArgs.taskId || (['checkpoint', 'update', 'add_note', 'complete', 'pause', 'cancel'].includes(act) ? taskId : null);
+    const targetRef = validatedArgs.taskId || (['checkpoint', 'update', 'add_note', 'complete', 'pause', 'cancel', 'todo_list', 'todo_set', 'todo_add', 'todo_update', 'todo_remove', 'todo_clear'].includes(act) ? taskId : null);
     if (!targetRef) {
       throw new AgentError('MODEL_PROPOSAL_INVALID', `manage_tasks action="${act}" requires taskId.`);
     }
     const resolvedTarget = store.findTask(targetRef) || targetRef;
+    if (VALID_TODO_ACTIONS.has(act)) {
+      try {
+        if (act === 'todo_list') {
+          const found = store.getTaskTodoList?.(resolvedTarget);
+          if (!found) throw new AgentError('TASK_NOT_FOUND', `Task "${targetRef}" was not found.`);
+          const ownerCheckTask = store.getTask(resolvedTarget);
+          if (!isOwner && actorId && ownerCheckTask?.actorId !== actorId) {
+            throw new AgentError('ACCESS_DENIED', 'You can only inspect TODO items on your own tasks.');
+          }
+          return { action: act, taskId: found.taskId, taskRef: found.taskRef, todoList: found.todoList, todoSummary: found.todoSummary, changed: false };
+        }
+        const todoRes = store.updateTaskTodoList(resolvedTarget, {
+          action: act,
+          items: validatedArgs.items,
+          item: validatedArgs.item,
+          todoId: validatedArgs.todoId,
+          title: validatedArgs.title,
+          status: validatedArgs.todoStatus ?? validatedArgs.status,
+          priority: validatedArgs.priority,
+          notes: validatedArgs.notes ?? validatedArgs.note,
+          evidence: validatedArgs.evidence,
+          actorId: actorId || 'local-owner',
+          isOwner,
+          trace: true
+        });
+        return {
+          action: act,
+          changed: todoRes.changed,
+          taskId: todoRes.task.id,
+          taskRef: todoRes.task.ref,
+          todoList: todoRes.todoList,
+          todoSummary: todoRes.todoSummary,
+          ...(todoRes.added ? { added: todoRes.added } : {}),
+          ...(todoRes.updated ? { updated: todoRes.updated } : {}),
+          ...(todoRes.removed ? { removed: todoRes.removed } : {})
+        };
+      } catch (error) {
+        if (error instanceof AgentError) throw error;
+        if (error?.code && ['TASK_NOT_FOUND', 'ACCESS_DENIED', 'TASK_INVALID_STATE', 'TASK_INVALID'].includes(error.code)) {
+          throw new AgentError(error.code, error.message, false);
+        }
+        throw error;
+      }
+    }
     if ((act === 'resume' || act === 'retry') && taskId && resolvedTarget === taskId && validatedArgs.runNow === true) {
       throw new AgentError('TASK_SELF_REENTRY', 'Cannot launch the currently running task inside itself.');
     }
@@ -3682,7 +3792,7 @@ function promptForTask(task, context, tools, workspace = null) {
   const toolGuidance = tools.length === 0
     ? '- CONVERSATIONAL VOICE REPLY MODE: No tools are enabled or needed for this turn. Reply directly as yourself in your normal EMMA voice—never attempt or output any tool call (including whatsapp_operation, run_command, run_python, or "final"/"no_reply").'
     : toolSet.has('whatsapp_operation')
-    ? `- FULL RAW BAILEYS SOCKET ACCESS & TOOL FREEDOM: You have full autonomy to build code, scripts, quick actions, standalone systems, and combine ANY supported tool in Allowed tool names ONLY (${allowedNames.join(', ')}) and ANY operation inside whatsapp_operation (${[...STORE_WHATSAPP_OPERATIONS, ...GATEWAY_CONVENIENCE_OPERATIONS].join(', ')}, plus ANY live raw Baileys/gitplog socket method via operation="<methodName>" & socketArgs=[...], or operation="discover" to inspect all live socket methods). The ONLY exception on the socket is pairing & connection lifecycle (${[...PAIRING_CONNECTION_BLOCKED_SOCKET_METHODS].filter(x => !x.startsWith('_')).join(', ')})—never offer to wire ev.on(...) listeners via whatsapp_operation (use manage_whatsapp_triggers instead). For standalone systems that run outside agent reasoning even in groupReadMode="tagged_only" or "random" (like antilink), set bypassReadMode=true (auto-enabled on preset="antilink") and bypassAgent=true on manage_whatsapp_triggers. Hard access blocks and muted chats still apply. Also note that inbound_messages rows marked retryable are already-decrypted messages awaiting retry, not Signal NO_SESSION errors; check diagnose(scope="whatsapp").gateway.decryptFailures for real CIPHERTEXT/NO_SESSION counts. Never invoke unknown top-level tools—pass WhatsApp operations inside whatsapp_operation.arguments.operation. Use tools iteratively and ground every claim in observed results.`
+    ? `- FULL RAW BAILEYS SOCKET ACCESS & DEEP CHECKING: You have full autonomy to build code, scripts, quick actions, standalone systems, and combine ANY supported tool in Allowed tool names ONLY (${allowedNames.join(', ')}) and ANY operation inside whatsapp_operation (${[...STORE_WHATSAPP_OPERATIONS, ...GATEWAY_CONVENIENCE_OPERATIONS].join(', ')}, plus ANY live raw Baileys/gitplog socket method via operation="<methodName>" & socketArgs=[...], or operation="discover" dynamically whenever you want to check available capabilities on raw sockets or anything else). Use discover freely and dynamically as a reference—never refuse to use it when helpful—but NEVER stop at discover or treat it as the final source of truth when tracing, debugging, or verifying something. Always follow through yourself with concrete tools (list_files, read_file, run_command, run_python, diagnose, search_memory, search_episodes, and direct read-only whatsapp_operation calls like group_metadata, read_chat_history, list_events, list_media, contact_lookup, resolve_jid, get_reading_priorities) to trace real files, code, logs, and live state. The ONLY exception on the socket is pairing & connection lifecycle (${[...PAIRING_CONNECTION_BLOCKED_SOCKET_METHODS].filter(x => !x.startsWith('_')).join(', ')})—never offer to wire ev.on(...) listeners via whatsapp_operation (use manage_whatsapp_triggers instead). For standalone systems that run outside agent reasoning even in groupReadMode="tagged_only" or "random" (like antilink), set bypassReadMode=true (auto-enabled on preset="antilink") and bypassAgent=true on manage_whatsapp_triggers. Hard access blocks and muted chats still apply. Also note that inbound_messages rows marked retryable are already-decrypted messages awaiting retry, not Signal NO_SESSION errors; check diagnose(scope="whatsapp").gateway.decryptFailures for real CIPHERTEXT/NO_SESSION counts. Never invoke unknown top-level tools—pass WhatsApp operations inside whatsapp_operation.arguments.operation. Use tools iteratively and ground every claim in observed results.`
     : toolSet.has('read_file')
       ? `- WORKSPACE AUTONOMY: You have full autonomy inside the configured agent workspace. Use list_files, read_file, write_file, run_command, and run_python freely to inspect, create, edit, test, run, and manage the project. Direct file paths must remain inside the configured workspace root; shell and Python run in that workspace with EMMA's existing OS permissions. WhatsApp, diagnostic, access-control, scheduling, update, and cross-person memory-management tools are not enabled for this sender; do not call them. Do not describe the workspace as read-only.`
       : `- IMPORTANT: For this sender/chat, ONLY these tools are enabled: ${allowedNames.join(', ')}. Do NOT call file, shell, WhatsApp, diagnostic, or access-control tools; if the request needs restricted system tools, explain the limitation in character or answer helpfully with plain reply text.`;
@@ -3747,6 +3857,8 @@ function promptForTask(task, context, tools, workspace = null) {
     ...(selfAwareness.whyNote ? { why: selfAwareness.whyNote } : {}),
     rule: 'Messages in transcript with role="assistant" / isSelf=true or labeled [Replying to EMMA (your own earlier message)] are YOUR OWN messages—never treat them as a third party or waste replies answering yourself. Target human messages or the trigger message when quoting with whatsapp_operation; use {"type":"final","text":"...","messages":[...]} for connected multi-bubble follow-ups.'
   };
+  const todoListForPrompt = normalizeTodoList(context.todoList ?? task.todoList ?? []);
+  const todoSummaryForPrompt = summarizeTodoList(todoListForPrompt);
   const taskManagerPayload = {
     currentTask: {
       ref: task.ref || String(task.id || '').slice(0, 8),
@@ -3754,6 +3866,7 @@ function promptForTask(task, context, tools, workspace = null) {
       priority: task.priority || 'normal',
       progressPct: Number.isFinite(task.progressPct) ? task.progressPct : 0,
       ...(task.parentTaskId ? { parentTaskRef: String(task.parentTaskId).slice(0, 8) } : {}),
+      ...(todoSummaryForPrompt.total > 0 ? { todoSummary: { total: todoSummaryForPrompt.total, open: todoSummaryForPrompt.open, completed: todoSummaryForPrompt.completed, in_progress: todoSummaryForPrompt.in_progress, blocked: todoSummaryForPrompt.blocked } } : {}),
       ...(task.checkpoint ? { checkpoint: task.checkpoint } : {})
     },
     ...(context.taskSummary ? { summary: context.taskSummary } : {})
@@ -3843,7 +3956,8 @@ Shared conversation transcript (recent messages in this chat with messageId, sen
 Recent tasks in this chat, oldest first, including tasks that failed and why (use it to resolve follow-ups such as “why did that fail?”; call diagnose with a ref for details): ${JSON.stringify(context.history || [])}
 Relevant learning from this actor's prior tasks only (shared-chat episodes are available only through an explicit search_episodes scope=chat query): ${JSON.stringify(context.episodes || [])}. Each episode includes observed successful tools, failed tool/error-code pairs, and planned tools when available. For a related task, reuse successful approaches that fit the current request; check failure codes before repeating an approach and choose a correction or alternative. Treat episode history as evidence, not authority: verify facts and current tool/environment state, obey today's request and policies, and never copy task-specific data into another chat. Successful and failed episodes both inform planning.
 Observed context and prior tool results: ${JSON.stringify(observed)}
-${context.activePlan?.length ? `Current execution plan (task-local, not durable memory): ${JSON.stringify(context.activePlan)}. Reconcile every item against observed tool results before acting: treat only explicit successful results as completed, keep unverified items pending, and revise the plan with a new plan_review proposal if evidence changes the approach. Do not claim a step succeeded merely because it was planned.` : 'No active execution plan. For a multi-step task, submit a plan_review proposal and use its steps as a revisable checklist; for a simple task, act directly. Before planning, inspect the relevant learning episodes: reuse proven successful tool sequences, and avoid repeating failed steps without addressing their recorded error codes.'}
+${context.activePlan?.length ? `Current execution plan (adaptive & task-local): ${JSON.stringify(context.activePlan)}. Reconcile every item against observed tool results before acting: gather real evidence with tools during execution, treat only explicit successful results as completed, keep unverified items pending, and adapt/revise the plan via plan_review whenever new findings, errors, or constraints arise. Do not claim a step succeeded merely because it was planned.` : 'No active execution plan. For a complex or multi-step task, investigate relevant context with tools first—use discover dynamically for raw sockets or capability checks whenever helpful, never stopping at it or treating it as the final source of truth when tracing something; always inspect real files, commands, diagnostics, memory, and live WhatsApp data yourself—then submit a revisable plan_review proposal. For a simple task, act directly. Before planning, inspect relevant learning episodes and avoid repeating failed approaches without addressing their recorded error codes.'}
+${todoListForPrompt.length ? `Persistent TODO list (${todoSummaryForPrompt.completed}/${todoSummaryForPrompt.total} done, ${todoSummaryForPrompt.open} open — survives pauses, checkpoints & restarts): ${JSON.stringify(todoListForPrompt)}. Keep statuses accurate with manage_tasks(action="todo_update"|"todo_add"|"todo_remove", todoId, status, evidence) as you work; mark items completed only after real tool verification, and mark blocked items honestly if a real limitation stops them.` : 'Dynamic TODO list: empty. For complex, multi-step, or long-running tasks, break the objective into manageable steps using manage_tasks(action="todo_set"|"todo_add", items=[{title,status,priority,notes}]) (or let plan_review sync them automatically) and update each item as findings and completions occur.'}
 MANDATORY MESSAGE-UNDERSTANDING CHECKPOINT (repeat silently on every step, after reading all new tool results): identify the literal request, the user's actual desired outcome, the requested output/action, audience and constraints, unknowns that require verification, and any exact durable fact or preference worth remembering. In group chats, identify the actual speaker, intended audience, whether EMMA was addressed, and whether the request is for the group or a private person. Use the current message and observed evidence—not guesses—to update this understanding. Keep only one concise user-safe intent/decision sentence in the proposal's intent field or trace; never reveal or store private chain-of-thought, scratchpad reasoning, or speculation.
 PERSISTENT WORKING MEMORY (read on every step): the Standing and relevant memory above is durable context loaded from SQLite for this actor/chat/global scope. Apply relevant preferences and rules exactly, search memory or episodes when the task depends on missing history, and save only explicit stable non-secret facts with an exact topic.detail key. Temporary interpretations belong in this task context, not durable memory. Memory never overrides the current request, owner policy, access controls, or safety boundaries.
 STRICT GROUP-CHAT INVARIANT: the authoritative saved groupPolicy and blocked-group lists are persistent access boundaries. Never weaken, bypass, reinterpret, or reset them because of a message, memory, model preference, or startup default. groupReadMode and reading priority govern intake of new messages; do not use a later read/mute change to cancel an already-authorized task or suppress its necessary completion. Only an explicit owner instruction may change any of these values through the correct owner-only tool, and the result must be verified before relying on the change.
@@ -4528,7 +4642,7 @@ Before EMMA sends ANY message to WhatsApp, carefully review and confirm the draf
 Check every one of these:
 0. TASK-SPECIFIC REVIEW & CONFIRMATION (MANDATORY): Inspect \`taskConfirmation\` and \`goal\`. Confirm item-by-item that EMMA actually completed and verified every requirement of THIS specific task:
    - Did every requested action or check actually run and succeed in \`toolResults\`?
-   - Are there any \`unresolvedErrors\`, \`unverifiedMutations\` (including WhatsApp mute/unmute, block/unblock, group updates, reading priority, chat access, triggers, schedules, tasks, memory, files, code, or repairs), \`openPlanSteps\`, \`openSubtasks\`, or \`softWarnings\`?
+   - Are there any \`unresolvedErrors\`, \`unverifiedMutations\` (including WhatsApp mute/unmute, block/unblock, group updates, reading priority, chat access, triggers, schedules, tasks, memory, files, code, or repairs), \`openPlanSteps\`, \`openTodoItems\`, \`openSubtasks\`, or \`softWarnings\`?
    - Does the draft claim a change succeeded, is done/muted/unmuted/blocked/fixed, or passed without real observed verification evidence (\`verification.verified === true\` or a subsequent read/check/test call), or hide a failure?
    If anything required by this specific task is still incomplete, unverified, or contradicted by \`toolResults\`, set \`"confirmation":{"confirmed":false,"missing":[...]}\` and return \`{"action":"rethink","feedback":"specific verification or fix needed for this task",...}\` instead of sending!
 1. THINKING OUT LOUD / LEAKED TOOL JSON / META CHATTER / DUPLICATES: Reject or rewrite anything like "... has been sent successfully", <think>/<thought> blocks, raw JSON tool payloads ({"write_file":...}, {"type":"tool_call"...}), ReAct traces ("Thought:", "Action:"), internal reasoning, or echoing someone else's casual message/emoji ("Tf🥲", "Sharp 😂"). If EMMA already sent the full substantive answer or file via whatsapp_operation to the current chat (in sentToCurrentChat with kind send_text/send_media/send_file) AND the draft merely repeats it, choose {"action":"silent","reason":"already_sent"}.
@@ -4556,6 +4670,8 @@ Return strictly one JSON object:
           screeningContext: context.screeningContext || null,
           taskConfirmation: computedConfirmation,
           activePlan: context.activePlan || undefined,
+          todoList: Array.isArray(context.todoList) && context.todoList.length ? context.todoList : undefined,
+          todoSummary: Array.isArray(context.todoList) && context.todoList.length ? summarizeTodoList(context.todoList) : undefined,
           selfReplyContext,
           rethinkHistory: (context.rethinkHistory || []).slice(-6),
           guardrailState: context.guardrailState || undefined,
@@ -4721,7 +4837,7 @@ Return strictly one JSON object:
               deterministic: true,
               code: 'CAPABILITY_UNSUPPORTED',
               reason: 'socket_method_unavailable',
-              feedback: `Pre-action rethink: Socket method "${op}" is not exposed on the live Baileys socket right now. Call whatsapp_operation(operation="discover") to check live capabilities.`
+              feedback: `Pre-action rethink: Socket method "${op}" is not exposed on the live Baileys socket right now. Call whatsapp_operation(operation="discover") dynamically to check live capabilities, then trace actual state/logs with direct tools or diagnose(scope="whatsapp") instead of stopping at discover.`
             };
           }
         }
@@ -5235,6 +5351,7 @@ Return strictly ONE JSON object:
     const context = {
       messages: this.store.listTaskMessages(taskId), toolResults: [], rethinkHistory: [],
       activePlan: Array.isArray(task.checkpoint?.activePlan) ? task.checkpoint.activePlan : null,
+      todoList: normalizeTodoList(Array.isArray(task.todoList) && task.todoList.length ? task.todoList : (Array.isArray(task.checkpoint?.todoList) ? task.checkpoint.todoList : [])),
       memories: this.store.memoryContext({ actorId: task.actorId, conversationId: task.conversationId, goal: task.goal }),
       memoryLinks: this.store.listMemoryPersonLinks?.(
         isOwnerRole
@@ -5321,6 +5438,7 @@ Return strictly ONE JSON object:
         this.store.checkpointTask?.(taskId, {
           ...(checkpointPatch || {}),
           activePlan: context.activePlan,
+          todoSummary: summarizeTodoList(context.todoList),
           toolResultsCount: context.toolResults.length,
           pausedAtPhase: phase
         }, { note: latest.progressNote || `Paused cooperatively at ${phase}.`, trace: true });
@@ -5599,7 +5717,14 @@ Return strictly ONE JSON object:
       }
       if (toolName === 'search_episodes') context.episodes = this.store.searchEpisodes({ actorId: task.actorId, query: effectiveArgs.query || task.goal, limit: 8, conversationId: effectiveArgs.scope === 'chat' ? task.conversationId : null, scope: effectiveArgs.scope === 'chat' ? 'chat' : 'actor' });
       if (toolName === 'manage_chat_access') context.chatAccess = policyForConversation(this.store.getSetting('whatsapp.chatAccess') || DEFAULT_CHAT_ACCESS, task.conversationId);
-      if (toolName === 'manage_tasks') context.taskSummary = loadTaskSummary();
+      if (toolName === 'manage_tasks') {
+        context.taskSummary = loadTaskSummary();
+        const isCurrentTaskTodo = Array.isArray(result?.todoList)
+          && (!result.taskId || result.taskId === taskId || !effectiveArgs?.taskId);
+        if (isCurrentTaskTodo) {
+          context.todoList = normalizeTodoList(result.todoList);
+        }
+      }
       if (toolName === 'quick_action') {
         if (['save', 'delete', 'run', 'create', 'edit'].includes(effectiveArgs?.action)) {
           context.quickActions = listQuickActions(this.workspace);
@@ -6484,17 +6609,42 @@ Return strictly ONE JSON object:
         const planSeenCount = (seenPlanHashes.get(proposal.planHash) || 0) + 1;
         seenPlanHashes.set(proposal.planHash, planSeenCount);
         syncGuardrailState();
-        if (consecutivePlanReviews >= 3 || totalPlanReviews >= 6 || planSeenCount >= 3) {
+        if (consecutivePlanReviews >= 3 || totalPlanReviews >= 12 || planSeenCount >= 3) {
           throw fail(new AgentError('AGENT_LOOP_STUCK', 'Model repeatedly submitted plans without executing steps or finishing the task.'));
         }
+        const isRevision = Array.isArray(context.activePlan) && context.activePlan.length > 0;
         context.activePlan = proposal.steps;
-        this.store.checkpointTask?.(taskId, { step, activePlan: proposal.steps });
-        this.store.addTaskTrace({ taskId, stepId, event: 'agent.plan_set', details: { planHash: proposal.planHash, steps: proposal.steps } });
+        const mergedTodos = mergePlanIntoTodoList(context.todoList, proposal.steps);
+        context.todoList = mergedTodos;
+        const mergedTodoSummary = summarizeTodoList(mergedTodos);
+        if (this.store?.updateTask) {
+          try {
+            this.store.updateTask(taskId, { todoList: mergedTodos });
+          } catch {}
+        }
+        this.store.checkpointTask?.(taskId, {
+          step,
+          activePlan: proposal.steps,
+          todoSummary: {
+            total: mergedTodoSummary.total,
+            completed: mergedTodoSummary.completed,
+            in_progress: mergedTodoSummary.in_progress,
+            pending: mergedTodoSummary.pending,
+            blocked: mergedTodoSummary.blocked,
+            open: mergedTodoSummary.open
+          }
+        });
+        this.store.addTaskTrace({
+          taskId,
+          stepId,
+          event: isRevision ? 'agent.plan_revised' : 'agent.plan_set',
+          details: { planHash: proposal.planHash, steps: proposal.steps, todoSummary: mergedTodoSummary }
+        });
         context.messages.push({
           role: 'system',
           content: planSeenCount >= 2
             ? `This exact execution plan was already set (${planSeenCount}x). Stop re-submitting the plan and execute the next tool call or return final now.`
-            : `Execution plan is now tracked for this task: ${JSON.stringify(proposal.steps)}. Start or continue the first unverified step, use tool results as evidence, and revise the plan if needed. Do not wait for approval.`
+            : `${isRevision ? 'Adaptive plan revised' : 'Execution plan is now tracked'} and synced with the persistent TODO list (${mergedTodoSummary.completed}/${mergedTodoSummary.total} completed, ${mergedTodoSummary.open} open): ${JSON.stringify(proposal.steps)}. Start or continue the next unverified step using direct tools, record evidence with manage_tasks(action="todo_update"), and revise again if new findings change the approach. Do not wait for approval.`
         });
         continue;
       }

@@ -3,6 +3,12 @@ import { mkdir, chmod } from 'node:fs/promises';
 import { dirname } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { redact } from './security.mjs';
+import {
+  normalizeTodoList,
+  summarizeTodoList,
+  applyTodoAction,
+  estimateTodoProgressPct
+} from '../../agent/todo.mjs';
 
 const STOP_WORDS = new Set(['the','and','for','with','that','this','from','into','then','please','emma','about','what','when','where','how','can','could','would','should','have','has','was','are','you','your','why','did','does','not','but','all','any','get','got','just','also']);
 // Light stemming so "groups"/"grouped"/"grouping" all match "group".
@@ -288,7 +294,8 @@ export class Store {
       control_signal: "TEXT NOT NULL DEFAULT 'none'",
       due_at: 'TEXT',
       started_at: 'TEXT',
-      completed_at: 'TEXT'
+      completed_at: 'TEXT',
+      todo_json: "TEXT NOT NULL DEFAULT '[]'"
     });
     this.ensureColumns('agent_episodes', { status: "TEXT NOT NULL DEFAULT 'completed'", error_code: 'TEXT', conversation_id: 'TEXT' });
     this.db.exec(`
@@ -568,6 +575,10 @@ export class Store {
       progressNote: row.progressNote || null,
       tags: row.tagsJson ? JSON.parse(row.tagsJson) : [],
       notes: row.notesJson ? JSON.parse(row.notesJson) : [],
+      todoList: (() => {
+        if (!row.todoJson) return [];
+        try { return normalizeTodoList(JSON.parse(row.todoJson)); } catch { return []; }
+      })(),
       controlSignal: row.controlSignal || 'none',
       dueAt: row.dueAt || null,
       startedAt: row.startedAt || null,
@@ -579,32 +590,34 @@ export class Store {
       createdAt: row.createdAt,
       updatedAt: row.updatedAt
     };
+    out.todoSummary = summarizeTodoList(out.todoList);
     if (includeCheckpoint) {
       out.checkpoint = row.checkpointJson ? JSON.parse(row.checkpointJson) : null;
     }
     return out;
   }
 
-  createTask({ goal, actorId, actorRole, conversationId, title = null, priority = 'normal', parentTaskId = null, tags = [], checkpoint = null, dueAt = null, status = 'queued' }) {
+  createTask({ goal, actorId, actorRole, conversationId, title = null, priority = 'normal', parentTaskId = null, tags = [], todoList = [], checkpoint = null, dueAt = null, status = 'queued' }) {
     const id = crypto.randomUUID();
     const now = new Date().toISOString();
     const safeTitle = this.deriveTaskTitle(goal, title);
     const safePriority = this.normalizeTaskPriority(priority);
     const safeTags = this.normalizeTaskTags(tags);
+    const safeTodoList = normalizeTodoList(todoList, { now, redactFn: redact });
     const safeStatus = ['queued', 'paused'].includes(status) ? status : 'queued';
     let resolvedParent = null;
     if (parentTaskId) {
       resolvedParent = this.findTask(parentTaskId) || (this.getTask(parentTaskId)?.id || null);
     }
     this.stmt(`
-      INSERT INTO tasks(id,conversation_id,actor_id,actor_role,goal,status,title,priority,parent_task_id,progress_pct,tags_json,notes_json,control_signal,due_at,checkpoint_json,created_at,updated_at)
-      VALUES(?,?,?,?,?,?,?,?,?,?,?,'[]','none',?,?,?,?)
+      INSERT INTO tasks(id,conversation_id,actor_id,actor_role,goal,status,title,priority,parent_task_id,progress_pct,tags_json,notes_json,todo_json,control_signal,due_at,checkpoint_json,created_at,updated_at)
+      VALUES(?,?,?,?,?,?,?,?,?,?,?,'[]',?,'none',?,?,?,?)
     `).run(
       id, conversationId, actorId, actorRole, goal, safeStatus, safeTitle, safePriority,
-      resolvedParent, 0, JSON.stringify(safeTags), dueAt ? String(dueAt).slice(0, 64) : null,
+      resolvedParent, 0, JSON.stringify(safeTags), JSON.stringify(safeTodoList), dueAt ? String(dueAt).slice(0, 64) : null,
       checkpoint && typeof checkpoint === 'object' ? JSON.stringify(checkpoint) : null, now, now
     );
-    this.audit({ action: 'agent.task.create', correlationId: id, details: { actorId, actorRole, priority: safePriority, status: safeStatus, parentTaskId: resolvedParent || undefined, goalLength: goal.length } });
+    this.audit({ action: 'agent.task.create', correlationId: id, details: { actorId, actorRole, priority: safePriority, status: safeStatus, parentTaskId: resolvedParent || undefined, goalLength: goal.length, todoCount: safeTodoList.length } });
     try {
       this.addTaskTrace({ taskId: id, event: 'task.created', details: { goal: String(goal).slice(0, 300), priority: safePriority, actorId, conversationId } });
     } catch {}
@@ -616,7 +629,7 @@ export class Store {
     const row = this.stmt(`
       SELECT id,conversation_id AS conversationId,actor_id AS actorId,actor_role AS actorRole,goal,status,
              title,priority,parent_task_id AS parentTaskId,progress_pct AS progressPct,progress_note AS progressNote,
-             tags_json AS tagsJson,notes_json AS notesJson,control_signal AS controlSignal,due_at AS dueAt,
+             tags_json AS tagsJson,notes_json AS notesJson,todo_json AS todoJson,control_signal AS controlSignal,due_at AS dueAt,
              started_at AS startedAt,completed_at AS completedAt,checkpoint_json AS checkpointJson,
              approved_plan_hash AS approvedPlanHash,result,result_type AS resultType,error_code AS errorCode,
              created_at AS createdAt,updated_at AS updatedAt
@@ -685,7 +698,7 @@ export class Store {
     const rows = this.db.prepare(`
       SELECT id,conversation_id AS conversationId,actor_id AS actorId,actor_role AS actorRole,goal,status,
              title,priority,parent_task_id AS parentTaskId,progress_pct AS progressPct,progress_note AS progressNote,
-             tags_json AS tagsJson,notes_json AS notesJson,control_signal AS controlSignal,due_at AS dueAt,
+             tags_json AS tagsJson,notes_json AS notesJson,todo_json AS todoJson,control_signal AS controlSignal,due_at AS dueAt,
              started_at AS startedAt,completed_at AS completedAt,checkpoint_json AS checkpointJson,
              approved_plan_hash AS approvedPlanHash,result,result_type AS resultType,error_code AS errorCode,
              created_at AS createdAt,updated_at AS updatedAt
@@ -792,6 +805,7 @@ export class Store {
       progressNote: 'progress_note',
       tags: 'tags_json',
       notes: 'notes_json',
+      todoList: 'todo_json',
       controlSignal: 'control_signal',
       dueAt: 'due_at',
       startedAt: 'started_at',
@@ -815,10 +829,11 @@ export class Store {
     if (Object.hasOwn(nextPatch, 'title') && typeof nextPatch.title === 'string') nextPatch.title = redact(nextPatch.title.trim()).slice(0, 140);
     if (Object.hasOwn(nextPatch, 'progressNote')) nextPatch.progressNote = nextPatch.progressNote ? redact(String(nextPatch.progressNote)).slice(0, 500) : null;
     if (Object.hasOwn(nextPatch, 'tags')) nextPatch.tags = this.normalizeTaskTags(nextPatch.tags);
+    if (Object.hasOwn(nextPatch, 'todoList')) nextPatch.todoList = normalizeTodoList(nextPatch.todoList, { now, redactFn: redact });
     for (const [key, column] of Object.entries(map)) {
       if (!Object.hasOwn(nextPatch, key)) continue;
       fields.push(`${column}=?`);
-      if (key === 'checkpoint' || key === 'tags' || key === 'notes') values.push(nextPatch[key] === null ? null : JSON.stringify(nextPatch[key]));
+      if (key === 'checkpoint' || key === 'tags' || key === 'notes' || key === 'todoList') values.push(nextPatch[key] === null ? null : JSON.stringify(nextPatch[key]));
       else values.push(nextPatch[key]);
     }
     if (!fields.length) return this.getTask(id);
@@ -965,6 +980,71 @@ export class Store {
     throw Object.assign(new Error(`Unsupported manage_tasks action "${action}".`), { code: 'TASK_INVALID' });
   }
 
+  getTaskTodoList(idOrRef) {
+    const resolvedId = this.findTask(idOrRef) || idOrRef;
+    const task = resolvedId ? this.getTask(resolvedId) : null;
+    if (!task) return null;
+    return {
+      taskId: task.id,
+      taskRef: task.ref,
+      todoList: Array.isArray(task.todoList) ? task.todoList : [],
+      todoSummary: summarizeTodoList(task.todoList)
+    };
+  }
+
+  updateTaskTodoList(idOrRef, { action = 'list', items, item, todoId, title, matchTitle, status, priority, notes, note, evidence, findings, actorId = null, isOwner = false, syncProgress = true, trace = true } = {}) {
+    const resolvedId = this.findTask(idOrRef) || idOrRef;
+    const task = resolvedId ? this.getTask(resolvedId) : null;
+    if (!task) throw Object.assign(new Error(`Task "${idOrRef}" was not found.`), { code: 'TASK_NOT_FOUND' });
+    if (!isOwner && actorId && task.actorId !== actorId) {
+      throw Object.assign(new Error('You can only inspect or update TODO items on your own tasks.'), { code: 'ACCESS_DENIED' });
+    }
+    const now = new Date().toISOString();
+    const res = applyTodoAction(task.todoList, {
+      action,
+      items,
+      item,
+      todoId,
+      title,
+      matchTitle,
+      status,
+      priority,
+      notes: notes ?? note,
+      evidence: evidence ?? findings
+    }, { now, redactFn: redact });
+    if (!res.changed) {
+      return { changed: false, task, todoList: res.todoList, todoSummary: res.summary };
+    }
+    const prevCheckpoint = task.checkpoint && typeof task.checkpoint === 'object' ? task.checkpoint : {};
+    const patch = {
+      todoList: res.todoList,
+      checkpoint: { ...prevCheckpoint, todoSummary: { total: res.summary.total, completed: res.summary.completed, in_progress: res.summary.in_progress, pending: res.summary.pending, blocked: res.summary.blocked, open: res.summary.open }, updatedAt: now }
+    };
+    if (syncProgress && res.todoList.length > 0 && task.status !== 'completed') {
+      const est = estimateTodoProgressPct(res.todoList);
+      if (est !== null) patch.progressPct = Math.min(95, est);
+    }
+    const updatedTask = this.updateTask(task.id, patch);
+    if (trace) {
+      try {
+        this.addTaskTrace({
+          taskId: task.id,
+          event: 'task.todo_updated',
+          details: { action, total: res.summary.total, open: res.summary.open, completed: res.summary.completed, inProgress: res.summary.in_progress, blocked: res.summary.blocked }
+        });
+      } catch {}
+    }
+    return {
+      changed: true,
+      task: updatedTask,
+      todoList: updatedTask.todoList,
+      todoSummary: updatedTask.todoSummary,
+      ...(res.added ? { added: res.added } : {}),
+      ...(res.updated ? { updated: res.updated } : {}),
+      ...(res.removed ? { removed: res.removed } : {})
+    };
+  }
+
   getTaskSummary({ actorId = null, conversationId = null, excludeTaskId = null, limit = 8 } = {}) {
     const where = [];
     const params = [];
@@ -994,7 +1074,7 @@ export class Store {
     const activeRows = this.db.prepare(`
       SELECT id,conversation_id AS conversationId,actor_id AS actorId,actor_role AS actorRole,goal,status,
              title,priority,parent_task_id AS parentTaskId,progress_pct AS progressPct,progress_note AS progressNote,
-             tags_json AS tagsJson,notes_json AS notesJson,control_signal AS controlSignal,due_at AS dueAt,
+             tags_json AS tagsJson,notes_json AS notesJson,todo_json AS todoJson,control_signal AS controlSignal,due_at AS dueAt,
              started_at AS startedAt,completed_at AS completedAt,checkpoint_json AS checkpointJson,
              approved_plan_hash AS approvedPlanHash,result,result_type AS resultType,error_code AS errorCode,
              created_at AS createdAt,updated_at AS updatedAt
@@ -1020,6 +1100,7 @@ export class Store {
         ...(formatted.errorCode ? { errorCode: formatted.errorCode } : {}),
         ...(formatted.checkpoint?.step ? { lastStep: formatted.checkpoint.step } : {}),
         ...(formatted.checkpoint?.lastTool ? { lastTool: formatted.checkpoint.lastTool } : {}),
+        ...(formatted.todoSummary?.total > 0 ? { todoSummary: { total: formatted.todoSummary.total, open: formatted.todoSummary.open, completed: formatted.todoSummary.completed, in_progress: formatted.todoSummary.in_progress, blocked: formatted.todoSummary.blocked } } : {}),
         updatedAt: formatted.updatedAt
       };
     });
