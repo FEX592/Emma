@@ -278,6 +278,8 @@ test('AgentRuntime supports adaptive tool-assisted planning with persistent TODO
   assert.equal(finished.status, 'completed');
   assert.match(capturedPrompts[0], /never stop at discover or treat it as the final source of truth/i);
   assert.match(capturedPrompts[0], /raw sockets or anything else/i);
+  assert.match(capturedPrompts[0], /make the smallest tool that fits dynamically/i);
+  assert.match(capturedPrompts[0], /manage_capabilities\(action="stage_tool"\)/i);
   assert.match(capturedPrompts[2], /Persistent TODO list/i);
   assert.match(capturedPrompts[2], /adapt\/revise the plan/i);
   assert.equal(finished.todoList.length, 2);

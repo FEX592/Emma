@@ -1,4 +1,9 @@
 import { normalizeTodoList, summarizeTodoList } from './todo.mjs';
+import {
+  isInteractMessageReadOnly,
+  NEWSLETTER_READ_ONLY_ACTIONS,
+  resolveEffectiveInteractAction
+} from './outbound-guard.mjs';
 
 const EXPLICIT_ACTION_TASK_RE = /\b(?:fix|debug|diagnose|repair|troubleshoot|investigate|trace|edit|modify|rewrite|write|create|delete|remove|update|configure|set\s+up|setup|schedule|trigger|send|forward|reply|react|pin|star|mute|unmute|block|unblock|allow|disallow|promote|demote|kick|pull|download|upload|run|execute|test|lint|compile|build|install|check|inspect|verify|confirm|restart|audit|search|find|list)\b/i;
 
@@ -20,12 +25,13 @@ const WHATSAPP_READ_ONLY_OPS = new Set([
   'get_reading_priorities', 'read_chat_history', 'group_metadata', 'group_info', 'find_group',
   'list_groups', 'contact_lookup', 'list_events', 'list_media', 'discover',
   'profile_picture', 'fetch_status', 'resolve_jid', 'group_online', 'pull_media',
+  'inspect_message', 'detect_device',
   'list_blocked', 'blocklist', 'fetch_blocklist', 'fetchBlocklist', 'get_chat', 'chat_info',
   'get_status', 'get_privacy_settings'
 ]);
 
 const WHATSAPP_DELIVERY_OPS = new Set([
-  'send_text', 'send_media', 'send_file', 'send_poll', 'send_location',
+  'send_text', 'send_media', 'send_file', 'send_poll', 'vote_poll', 'send_interactive', 'send_location',
   'send_contact', 'react', 'forward_message', 'send_presence', 'mark_read'
 ]);
 
@@ -150,14 +156,17 @@ function classifyMutation(entry) {
   if (tool === 'whatsapp_operation') {
     const op = String(args.operation || '').trim();
     if (WHATSAPP_READ_ONLY_OPS.has(op)) return null;
+    if (op === 'poll_results' && args.publish !== true && String(args.action || '').toLowerCase() !== 'snapshot') return null;
+    if (op === 'interact_message' && isInteractMessageReadOnly(args)) return null;
     if (op === 'group_update' && ['invite_code', 'info', 'metadata'].includes(String(args.groupAction || '').toLowerCase())) return null;
     if (op === 'group_requests' && ['list', 'get'].includes(String(args.action || '').toLowerCase())) return null;
-    if (['community_action', 'status_action', 'newsletter_action'].includes(op) && ['list', 'get', 'read', 'info', 'metadata'].includes(String(args.action || '').toLowerCase())) return null;
+    if (op === 'newsletter_action' && NEWSLETTER_READ_ONLY_ACTIONS.has(String(args.action || 'info').toLowerCase())) return null;
+    if (['community_action', 'status_action'].includes(op) && ['list', 'get', 'read', 'info', 'metadata'].includes(String(args.action || '').toLowerCase())) return null;
     if (op === 'privacy_settings' && (!args.action || ['get', 'list', 'read'].includes(String(args.action || '').toLowerCase()))) return null;
-    if (WHATSAPP_DELIVERY_OPS.has(op)) {
+    if (WHATSAPP_DELIVERY_OPS.has(op) || op === 'poll_results' || (op === 'interact_message' && ['react', 'unreact', 'reply', 'quote', 'respond', 'forward', 'fw', 'vote', 'vote_poll', 'answer_poll', 'poll_snapshot', 'snapshot'].includes(resolveEffectiveInteractAction(args)))) {
       return { kind: 'whatsapp_delivery', verifiedInline: hasDeliveryReceipt(entry) };
     }
-    if (WHATSAPP_STATE_MUTATION_OPS.has(op) || (args.socketMethod && RAW_SOCKET_MUTATION_RE.test(String(args.socketMethod)))) {
+    if (WHATSAPP_STATE_MUTATION_OPS.has(op) || op === 'interact_message' || (args.socketMethod && RAW_SOCKET_MUTATION_RE.test(String(args.socketMethod)))) {
       return { kind: 'whatsapp', verifiedInline: hasInlineVerification(entry) };
     }
     if (op && !op.startsWith('get_') && !op.startsWith('list_') && !op.startsWith('fetch') && !op.startsWith('find_')) {
@@ -225,9 +234,12 @@ function isVerificationCall(entry) {
     // Capability discovery only lists exposed methods; it never verifies live state, logs, or mutations.
     if (op.toLowerCase() === 'discover') return false;
     if (WHATSAPP_READ_ONLY_OPS.has(op)) return true;
+    if (op === 'poll_results' && args.publish !== true && String(args.action || '').toLowerCase() !== 'snapshot') return true;
+    if (op === 'interact_message' && isInteractMessageReadOnly(args)) return true;
     if (op === 'group_update' && ['invite_code', 'info', 'metadata'].includes(String(args.groupAction || '').toLowerCase())) return true;
     if (op === 'group_requests' && ['list', 'get'].includes(String(args.action || '').toLowerCase())) return true;
-    if (['community_action', 'status_action', 'newsletter_action'].includes(op) && ['list', 'get', 'read', 'info', 'metadata'].includes(String(args.action || '').toLowerCase())) return true;
+    if (op === 'newsletter_action' && NEWSLETTER_READ_ONLY_ACTIONS.has(String(args.action || 'info').toLowerCase())) return true;
+    if (['community_action', 'status_action'].includes(op) && ['list', 'get', 'read', 'info', 'metadata'].includes(String(args.action || '').toLowerCase())) return true;
     if (op === 'privacy_settings' && (!args.action || ['get', 'list', 'read'].includes(String(args.action || '').toLowerCase()))) return true;
   }
   return false;

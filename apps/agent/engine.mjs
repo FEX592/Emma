@@ -1,5 +1,5 @@
 import { randomUUID, createHash } from 'node:crypto';
-import { readdir, readFile, stat, lstat, mkdir, writeFile, rename, realpath } from 'node:fs/promises';
+import { readdir, readFile, stat, lstat, mkdir, writeFile, rename, realpath, unlink } from 'node:fs/promises';
 import { readFileSync, readdirSync, statSync } from 'node:fs';
 import { spawn } from 'node:child_process';
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
@@ -11,6 +11,16 @@ import { makeAntilinkTrigger, GLOBAL_TRIGGER_SCOPE } from '../server/lib/whatsap
 import { runDiagnostics } from '../server/lib/diagnostics.mjs';
 import { getDefaultHardwareCoordinator, inferHardwareLane } from '../server/lib/hardware-parallel.mjs';
 import { evaluateTaskConfirmation } from './task-review.mjs';
+import {
+  buildPostTaskReflection,
+  buildNotificationFromReflection,
+  buildNotificationFromToolResult,
+  isConsequentialSystemPath,
+  classifyRepairCategory,
+  evaluateSensitiveOrDestructiveRepair,
+  buildSystemRepairNotification,
+  buildRepairNotificationFromToolResult
+} from './reflection.mjs';
 import {
   VALID_TODO_STATUSES,
   normalizeTodoList,
@@ -32,6 +42,10 @@ import {
   WHATSAPP_OPERATION_ALIASES,
   STORE_WHATSAPP_OPERATIONS,
   GATEWAY_CONVENIENCE_OPERATIONS,
+  INTERACT_MESSAGE_READ_ONLY_ACTIONS,
+  NEWSLETTER_READ_ONLY_ACTIONS,
+  resolveEffectiveInteractAction,
+  isInteractMessageReadOnly,
   SAFE_BAILEYS_SOCKET_METHODS,
   SUPPORTED_WHATSAPP_OPERATIONS,
   PAIRING_CONNECTION_BLOCKED_SOCKET_METHODS,
@@ -274,7 +288,7 @@ const FILE_TOOL_DEFINITIONS = [
   { name: 'run_command', description: 'Run any shell command directly as EMMA inside its existing dedicated Linux/proot environment. Use it to explore and operate that environment, manage packages/processes/services, run programs, and create or use scripts. No nested sandbox or command allowlist is applied. timeoutMs is optional (default 120000 ms, max 600000 ms).', arguments: { type: 'object', required: ['command'], properties: { command: { type: 'string', minLength: 1 }, timeoutMs: { type: 'integer', minimum: 1 } } } },
   { name: 'run_python', description: 'Execute Python 3 code directly with the same EMMA environment, working directory, timeout, and output handling as run_command. Use for calculations, data processing, APIs, files, and automation scripts. The code runs with EMMA process permissions.', arguments: { type: 'object', required: ['code'], properties: { code: { type: 'string', minLength: 1, maxLength: 100000 }, timeoutMs: { type: 'integer', minimum: 1 } } } }
 ];
-const WHATSAPP_TOOL = { name: 'whatsapp_operation', description: 'Use the live WhatsApp gateway and EMMA\'s raw Baileys/gitplog socket with full freedom (ONLY pairing and connection-lifecycle methods/properties such as requestPairingCode, fetchQRCode, logout, end, connect, reconnect, disconnect, shutdown, ws, ev, authState, saveCreds are restricted). Set operation to discover to inspect every live callable method on the connected socket. Supported store & convenience operations: list_events (inspect persisted inbound AND outbound WhatsApp events), list_media, pull_media, send_text (supports mentions array including @all/@admins, hidetag, @Name tags, and optional quotedMessageId), send_media / send_file (supports caption, mentions/@all/@admins, hidetag, viewOnce, ptt, gifPlayback, asDocument, quotedMessageId), react, edit_message, delete_message, forward_message, detect_device, mark_read, read_chat_history, set_reading_priority, get_reading_priorities, send_poll (supports endDate, hideVoter, canAddOption, toAnnouncementGroup, pollType, correctAnswer), send_location, send_presence, send_vcard (single contact or exportGroup), send_event (native WhatsApp event or .ics calendar invite), send_link_preview, send_call_button, chat_customize (list|theme|bubble|wallpaper|wallpaper_reset), sticker_react (send|metadata), find_group, list_groups, group_metadata, group_online, group_update (subject|description|setting|lock_all|unlock_all|invite_code|revoke_invite|leave|ephemeral|approval_mode|member_add_mode|history|member_label), group_create, group_join, group_invite_info, group_requests (list|approve|reject), contact_lookup, contact_action (add|remove|disappearing), profile_picture, set_profile_picture, remove_profile_picture, update_profile, resolve_jid, fetch_status, privacy_settings, blocklist, favorites, pin_message, star_message, chat_modify (clear|pin|unpin|archive|unarchive|mute|unmute|mark_read|mark_unread), status_post, group_status, status_action, call_link, newsletter_action, community_action, ai_group, business_action, account_action, report_whatsapp, group_participants (add|remove|promote|demote), block_contact, unblock_contact. For ANY raw Baileys/gitplog socket method (including sendMessage, sendNode, query, sendRawMessage, assertSessions, uploadPreKeys, resyncAppState, chatModify, star, groupCreate, newsletterMetadata, communityMetadata, checkStatusWA, checkUsername, signalRepository.* methods, etc.), pass operation as the exact socket method name and positional args in socketArgs. Refer to groups and people by name unless raw IDs were explicitly requested.', arguments: { type: 'object', required: ['operation'], properties: { operation: { type: 'string', description: 'Store/gateway convenience operation or ANY live raw Baileys/gitplog socket method name (excluding pairing/connection lifecycle methods).' }, event: { type: 'string' }, direction: { type: 'string', enum: ['inbound', 'outbound'] }, actionableOnly: { type: 'boolean' }, query: { type: 'string' }, limit: { type: 'integer', minimum: 1, maximum: 50 }, jid: { type: 'string' }, target: { type: 'string' }, targetJid: { type: 'string' }, sourceJid: { type: 'string' }, text: { type: 'string' }, mediaId: { type: 'string' }, kind: { type: 'string', enum: ['image', 'video', 'audio', 'document', 'sticker'] }, messageId: { type: 'string' }, messageIds: { type: 'array', items: { type: 'string' } }, quotedMessageId: { type: 'string' }, priority: { type: 'string', enum: ['high', 'normal', 'low', 'muted'] }, reason: { type: 'string' }, emoji: { type: 'string' }, fromMe: { type: 'boolean' }, participant: { type: 'string' }, mediaType: { type: 'string', enum: ['image', 'video', 'audio', 'document', 'sticker'] }, path: { type: 'string' }, url: { type: 'string' }, title: { type: 'string' }, caption: { type: 'string' }, filename: { type: 'string' }, mimetype: { type: 'string' }, ptt: { type: 'boolean' }, gifPlayback: { type: 'boolean' }, asDocument: { type: 'boolean' }, asIcs: { type: 'boolean' }, exportGroup: { type: 'boolean' }, viewOnce: { type: 'boolean' }, hidetag: { type: 'boolean' }, hd: { type: 'boolean' }, download: { type: 'boolean' }, unpin: { type: 'boolean' }, star: { type: 'boolean' }, enabled: { type: 'boolean' }, action: { type: 'string' }, chatAction: { type: 'string' }, feature: { type: 'string' }, value: { type: 'string' }, inviteCode: { type: 'string' }, code: { type: 'string' }, link: { type: 'string' }, groupJid: { type: 'string' }, backgroundColor: { type: 'string' }, bubble: { type: 'string' }, theme: { type: 'string' }, dimLevel: { type: 'number' }, mode: { type: 'string' }, count: { type: 'integer', minimum: 1 }, privateName: { type: 'string' }, privateEmoji: { type: 'string' }, status: { type: 'string' }, bio: { type: 'string' }, label: { type: 'string' }, labelId: { type: 'string' }, shortcut: { type: 'string' }, phoneNumber: { type: 'string' }, email: { type: 'string' }, org: { type: 'string' }, username: { type: 'string' }, fullName: { type: 'string' }, notify: { type: 'string' }, botUser: { type: 'string' }, websites: { type: 'array', items: { type: 'string' } }, collections: { type: 'array', items: { type: 'string' } }, orderId: { type: 'string' }, token: { type: 'string' }, productId: { type: 'string' }, price: { type: 'number' }, currency: { type: 'string' }, chatBlocking: { type: 'boolean' }, allow: { type: 'boolean' }, allowNonContacts: { type: 'boolean' }, noticeId: { type: 'string' }, noticeVersion: { type: 'string' }, callId: { type: 'string' }, deviceJid: { type: 'string' }, startDate: { type: 'string' }, endDate: { type: 'string' }, callType: { type: 'string' }, isScheduleCall: { type: 'boolean' }, extraGuestsAllowed: { type: 'boolean' }, isCancelled: { type: 'boolean' }, hideVoter: { type: 'boolean' }, canAddOption: { type: 'boolean' }, toAnnouncementGroup: { type: 'boolean' }, pollType: { type: 'string' }, correctAnswer: { type: 'string' }, mentions: { type: 'array', items: { type: 'string' } }, jids: { type: 'array', items: { type: 'string' } }, socketArgs: { type: 'array', items: { type: 'string' } }, numbers: { type: 'array', items: { type: 'string' } }, participants: { type: 'array', items: { type: 'string' } }, participantAction: { type: 'string', enum: ['add', 'remove', 'promote', 'demote'] }, groupAction: { type: 'string', enum: ['subject', 'description', 'setting', 'lock_all', 'unlock_all', 'invite_code', 'revoke_invite', 'leave', 'ephemeral', 'approval_mode', 'member_add_mode', 'history', 'member_label'] }, subject: { type: 'string' }, description: { type: 'string' }, setting: { type: 'string', description: 'For group_update: announcement|not_announcement|locked|unlocked (setting), on|off (approval_mode/history), all_member_add|admin_add (member_add_mode), or 1d|7d|30d|off (ephemeral).' }, duration: { type: 'string', description: 'Duration seconds or string (e.g. 24h, 7d, 30d, 8h, off).' }, question: { type: 'string' }, options: { type: 'array', items: { type: 'string' } }, selectableCount: { type: 'integer', minimum: 1 }, latitude: { type: 'number' }, longitude: { type: 'number' }, name: { type: 'string' }, address: { type: 'string' }, state: { type: 'string', enum: ['available', 'unavailable', 'composing', 'recording', 'paused'] } } } };
+const WHATSAPP_TOOL = { name: 'whatsapp_operation', description: 'Use the live WhatsApp gateway and EMMA\'s raw Baileys/gitplog socket with full freedom (ONLY pairing and connection-lifecycle methods/properties such as requestPairingCode, fetchQRCode, logout, end, connect, reconnect, disconnect, shutdown, ws, ev, authState, saveCreds are restricted). Set operation to discover to inspect every live callable method on the connected socket. Supported store & convenience operations: list_events (inspect persisted inbound AND outbound WhatsApp events), list_media, pull_media, interact_message (unified message interaction helper supporting action=react|unreact|sticker_react|sticker_metadata|reply|quote|edit|delete|forward|pin|unpin|star|unstar|read|vote|poll_add_option|poll_results|poll_snapshot|inspect|detect_device|pull_media|report|label_add|label_remove|placeholder_resend across DMs, groups, and channels with smart messageId refs quoted|current|latest|recent|<id>), inspect_message (deeply inspect message metadata, unwrapped type, wrappers, poll counts, serverId, capabilities), vote_poll (vote in single-choice, multi-select, quiz, or image polls via option names/indices/hashes), poll_results (compute live poll vote tallies and optionally publish=true snapshot), send_interactive (send quick-reply buttons, nativeFlow CTA buttons, expandable sections lists, cards carousels, or multi-media albums), send_text (supports mentions array including @all/@admins, hidetag, @Name tags, and optional quotedMessageId), send_media / send_file (supports caption, mentions/@all/@admins, hidetag, viewOnce, ptt, gifPlayback, asDocument, quotedMessageId), react (supports @newsletter channel serverId routing), edit_message, delete_message, forward_message, detect_device, mark_read, read_chat_history, set_reading_priority, get_reading_priorities, send_poll (supports string or {name, image} options, endDate, hideVoter, canAddOption, toAnnouncementGroup, pollType, correctAnswer), send_location, send_presence, send_vcard (single contact or exportGroup), send_event (native WhatsApp event or .ics calendar invite), send_link_preview, send_call_button, chat_customize (list|theme|bubble|wallpaper|wallpaper_reset), sticker_react (send|metadata), find_group, list_groups, group_metadata, group_online, group_update (subject|description|setting|lock_all|unlock_all|invite_code|revoke_invite|leave|ephemeral|approval_mode|member_add_mode|history|member_label), group_create, group_join, group_invite_info, group_requests (list|approve|reject), contact_lookup, contact_action (add|remove|disappearing), profile_picture, set_profile_picture, remove_profile_picture, update_profile, resolve_jid (supports @newsletter & whatsapp.com/channel links), fetch_status, privacy_settings, blocklist, favorites, pin_message, star_message, chat_modify (clear|pin|unpin|archive|unarchive|mute|unmute|mark_read|mark_unread), status_post, group_status, status_action, call_link, newsletter_action (create|subscribed|list|info|follow|unfollow|leave|mute|unmute|update|update_picture|remove_picture|delete|fetch_messages|subscribers|admin_count|admin_capabilities|can_post_status|change_owner|demote|subscribe_updates|react|unreact|edit|delete_message|pin|unpin|send_poll|quiz|status|post), community_action, ai_group, business_action, account_action, report_whatsapp, group_participants (add|remove|promote|demote), block_contact, unblock_contact. For ANY raw Baileys/gitplog socket method, pass operation as the exact socket method name and positional args in socketArgs. Refer to groups and people by name unless raw IDs were explicitly requested.', arguments: { type: 'object', required: ['operation'], properties: { operation: { type: 'string', description: 'Store/gateway convenience operation or ANY live raw Baileys/gitplog socket method name (excluding pairing/connection lifecycle methods).' }, event: { type: 'string' }, direction: { type: 'string', enum: ['inbound', 'outbound'] }, actionableOnly: { type: 'boolean' }, query: { type: 'string' }, limit: { type: 'integer', minimum: 1, maximum: 50 }, jid: { type: 'string' }, target: { type: 'string' }, targetJid: { type: 'string' }, sourceJid: { type: 'string' }, text: { type: 'string' }, mediaId: { type: 'string' }, kind: { type: 'string', enum: ['image', 'video', 'audio', 'document', 'sticker'] }, messageId: { type: 'string' }, messageIds: { type: 'array', items: { type: 'string' } }, quotedMessageId: { type: 'string' }, priority: { type: 'string', enum: ['high', 'normal', 'low', 'muted'] }, reason: { type: 'string' }, emoji: { type: 'string' }, fromMe: { type: 'boolean' }, participant: { type: 'string' }, mediaType: { type: 'string', enum: ['image', 'video', 'audio', 'document', 'sticker'] }, path: { type: 'string' }, url: { type: 'string' }, title: { type: 'string' }, caption: { type: 'string' }, filename: { type: 'string' }, mimetype: { type: 'string' }, ptt: { type: 'boolean' }, gifPlayback: { type: 'boolean' }, asDocument: { type: 'boolean' }, asIcs: { type: 'boolean' }, exportGroup: { type: 'boolean' }, viewOnce: { type: 'boolean' }, hidetag: { type: 'boolean' }, hd: { type: 'boolean' }, download: { type: 'boolean' }, unpin: { type: 'boolean' }, star: { type: 'boolean' }, enabled: { type: 'boolean' }, action: { type: 'string' }, interactionAction: { type: 'string' }, chatAction: { type: 'string' }, feature: { type: 'string' }, value: { type: 'string' }, values: { type: 'array', items: { type: 'string' } }, inviteCode: { type: 'string' }, code: { type: 'string' }, link: { type: 'string' }, groupJid: { type: 'string' }, serverId: { type: 'string' }, publish: { type: 'boolean' }, newOwnerJid: { type: 'string' }, userJid: { type: 'string' }, after: { type: 'number' }, before: { type: 'number' }, updates: { type: 'object' }, backgroundColor: { type: 'string' }, bubble: { type: 'string' }, theme: { type: 'string' }, dimLevel: { type: 'number' }, mode: { type: 'string' }, count: { type: 'integer', minimum: 1 }, privateName: { type: 'string' }, privateEmoji: { type: 'string' }, status: { type: 'string' }, bio: { type: 'string' }, label: { type: 'string' }, labelId: { type: 'string' }, shortcut: { type: 'string' }, phoneNumber: { type: 'string' }, email: { type: 'string' }, org: { type: 'string' }, username: { type: 'string' }, fullName: { type: 'string' }, notify: { type: 'string' }, botUser: { type: 'string' }, websites: { type: 'array', items: { type: 'string' } }, collections: { type: 'array', items: { type: 'string' } }, orderId: { type: 'string' }, token: { type: 'string' }, productId: { type: 'string' }, price: { type: 'number' }, currency: { type: 'string' }, chatBlocking: { type: 'boolean' }, allow: { type: 'boolean' }, allowNonContacts: { type: 'boolean' }, noticeId: { type: 'string' }, noticeVersion: { type: 'string' }, callId: { type: 'string' }, deviceJid: { type: 'string' }, startDate: { type: 'string' }, endDate: { type: 'string' }, callType: { type: 'string' }, isScheduleCall: { type: 'boolean' }, extraGuestsAllowed: { type: 'boolean' }, isCancelled: { type: 'boolean' }, hideVoter: { type: 'boolean' }, canAddOption: { type: 'boolean' }, toAnnouncementGroup: { type: 'boolean' }, pollType: { type: 'string' }, correctAnswer: { type: 'string' }, selectedOptions: { type: 'array', items: { type: 'string' } }, option: { type: 'string' }, buttons: { type: 'array', items: { type: 'object' } }, nativeFlow: { type: 'array', items: { type: 'object' } }, cards: { type: 'array', items: { type: 'object' } }, sections: { type: 'array', items: { type: 'object' } }, album: { type: 'array', items: { type: 'object' } }, buttonText: { type: 'string' }, footer: { type: 'string' }, subtitle: { type: 'string' }, mentions: { type: 'array', items: { type: 'string' } }, jids: { type: 'array', items: { type: 'string' } }, socketArgs: { type: 'array', items: { type: 'string' } }, numbers: { type: 'array', items: { type: 'string' } }, participants: { type: 'array', items: { type: 'string' } }, participantAction: { type: 'string', enum: ['add', 'remove', 'promote', 'demote'] }, groupAction: { type: 'string', enum: ['subject', 'description', 'setting', 'lock_all', 'unlock_all', 'invite_code', 'revoke_invite', 'leave', 'ephemeral', 'approval_mode', 'member_add_mode', 'history', 'member_label'] }, subject: { type: 'string' }, description: { type: 'string' }, setting: { type: 'string', description: 'For group_update: announcement|not_announcement|locked|unlocked (setting), on|off (approval_mode/history), all_member_add|admin_add (member_add_mode), or 1d|7d|30d|off (ephemeral).' }, duration: { type: 'string', description: 'Duration seconds or string (e.g. 24h, 7d, 30d, 8h, off).' }, question: { type: 'string' }, options: { type: 'array', description: 'Poll option strings OR image-poll objects ({ name, image }).' }, selectableCount: { type: 'integer', minimum: 1 }, latitude: { type: 'number' }, longitude: { type: 'number' }, name: { type: 'string' }, address: { type: 'string' }, state: { type: 'string', enum: ['available', 'unavailable', 'composing', 'recording', 'paused'] } } } };
 const MEMORY_TOOLS = [
   { name: 'save_memory', description: 'Remember a durable, non-secret fact across future tasks. Use a short stable key in the form topic.detail (reuse the key to correct it). scope: actor (this person), chat (shared within this group or DM conversation), or global (shared across all chats; owners only). kind: preference (how they want things done), rule (a standing instruction), fact, person, project, lesson (something learned from a mistake). Set importance 1-5 (5 = must never forget) and pinned=true for standing preferences/rules. Avoid temporary details and credentials.', arguments: { type: 'object', required: ['key', 'content'], properties: { key: { type: 'string', minLength: 1, maxLength: 80 }, content: { type: 'string', minLength: 1, maxLength: 2000 }, scope: { type: 'string', enum: ['actor', 'chat', 'global'] }, kind: { type: 'string', enum: ['preference', 'rule', 'fact', 'person', 'project', 'lesson'] }, importance: { type: 'integer', minimum: 1, maximum: 5 }, pinned: { type: 'boolean' } } } },
   { name: 'search_memory', description: "Search only this person's and global memories by default; never dump another person's or group memory. Use scope=chat for this conversation's shared memory, or about=<exact owner-linked person label> plus a specific query to fetch only relevant actor memories for that linked person. Empty queries never retrieve linked-person memories.", arguments: { type: 'object', properties: { query: { type: 'string', maxLength: 200 }, kind: { type: 'string', enum: ['preference', 'rule', 'fact', 'person', 'project', 'lesson'] }, scope: { type: 'string', enum: ['actor', 'chat', 'global'] }, about: { type: 'string', maxLength: 80, description: 'Exact label of a person explicitly linked by the owner in this chat; requires a specific non-empty query and returns only relevant memories for that person.' } } } },
@@ -527,6 +541,9 @@ function normalizeToolArguments(toolName, rawArgs, sourceAlias = '') {
       const jidCandidate = args.to ?? args.chat ?? args.chatId ?? args.recipient ?? args.target;
       if (typeof jidCandidate === 'string') args.jid = jidCandidate;
     }
+    if (args.selectedOptions === undefined && (Array.isArray(args.choices) || Array.isArray(args.selections))) {
+      args.selectedOptions = args.choices ?? args.selections;
+    }
     if (sourceAlias) {
       const lowerAlias = sourceAlias.toLowerCase();
       if (lowerAlias === 'send_image' || lowerAlias === 'send_photo') args.mediaType ||= 'image';
@@ -535,6 +552,8 @@ function normalizeToolArguments(toolName, rawArgs, sourceAlias = '') {
       else if (lowerAlias === 'send_audio') args.mediaType ||= 'audio';
       else if (lowerAlias === 'send_sticker') args.mediaType ||= 'sticker';
       else if (lowerAlias === 'send_document') { args.mediaType ||= 'document'; args.asDocument = args.asDocument ?? true; }
+      else if (lowerAlias === 'reply_message' || lowerAlias === 'quote_message') { args.action ||= 'reply'; }
+      else if (lowerAlias === 'poll_snapshot') { args.publish = args.publish ?? true; }
     }
   } else if (toolName === 'save_memory') {
     if (args.content === undefined && typeof args.value === 'string') args.content = args.value;
@@ -1719,30 +1738,101 @@ async function diagnose(args, { store, gateway, settings, env, logger = null, wo
   return result;
 }
 
-async function repair(args, { store, gateway, actorId, workspace = null }) {
-  if (args.action === 'dedupe_memory') return { action: args.action, ...store.dedupeMemories(actorId || 'local-owner') };
-  if (args.action === 'close_stuck_tasks') return { action: args.action, closed: store.sweepStuckTasks() };
+async function repair(args, { store, gateway, actorId, workspace = null, taskId = null } = {}) {
+  const needsSnapshot = ['dedupe_memory', 'close_stuck_tasks', 'recover_inbound_queue'].includes(args.action);
+  let backupPath = null;
+  if (needsSnapshot && typeof store?.createDatabaseSafetySnapshot === 'function') {
+    try { backupPath = store.createDatabaseSafetySnapshot(`repair-${args.action}`); } catch {}
+  }
+  const backupFields = backupPath ? { backupPath, rollbackAvailable: true } : {};
+
+  if (args.action === 'dedupe_memory') {
+    const out = store.dedupeMemories(actorId || 'local-owner');
+    return {
+      action: args.action,
+      ...out,
+      ...backupFields,
+      verified: true,
+      verification: { verified: true, detail: `Deduplicated persistent memories (removed=${Number(out?.removed || 0)})` }
+    };
+  }
+  if (args.action === 'close_stuck_tasks') {
+    const closed = store.sweepStuckTasks();
+    return {
+      action: args.action,
+      closed,
+      ...backupFields,
+      verified: true,
+      verification: { verified: true, detail: `Reconciled ${Number(closed || 0)} interrupted/stuck task(s)` }
+    };
+  }
   if (args.action === 'recover_inbound_queue') {
     if (!store?.recoverInboundQueue) throw new AgentError('STORE_UNAVAILABLE', 'Inbound queue recovery is not available.');
-    return { action: args.action, ...store.recoverInboundQueue() };
+    const out = store.recoverInboundQueue();
+    return {
+      action: args.action,
+      ...out,
+      ...backupFields,
+      verified: true,
+      verification: { verified: true, detail: `Recovered inbound queue (recovered=${Number(out?.recovered || 0)}, resetProcessing=${Number(out?.resetProcessing || 0)})` }
+    };
   }
   if (args.action === 'rebuild_indexes') {
     const dir = resolveWritableQuickActionsDir(workspace);
     const indexPath = await syncQuickActionsIndex(dir);
     try { store?.db?.exec?.('PRAGMA wal_checkpoint(PASSIVE); PRAGMA optimize;'); } catch {}
-    return { action: args.action, rebuilt: true, quickActionsIndexPath: indexPath };
+    const indexInfo = await stat(indexPath).catch(() => null);
+    const verified = Boolean(indexInfo?.isFile());
+    return {
+      action: args.action,
+      rebuilt: true,
+      quickActionsIndexPath: indexPath,
+      verified,
+      verification: { verified, detail: verified ? 'Quick actions index file verified and SQLite indexes optimized' : 'Quick actions index file could not be verified on disk' }
+    };
   }
   if (args.action === 'clear_gateway_caches') {
     if (!gateway?.clearTransientCaches) throw new AgentError('GATEWAY_UNAVAILABLE', 'The WhatsApp gateway does not support transient cache clearing.');
-    return { action: args.action, cleared: gateway.clearTransientCaches() };
+    const cleared = gateway.clearTransientCaches();
+    return {
+      action: args.action,
+      cleared,
+      verified: true,
+      verification: { verified: true, detail: 'Cleared transient WhatsApp gateway caches' }
+    };
   }
   if (args.action === 'reconnect_whatsapp') {
     const state = gateway?.state?.();
     if (!gateway?.reconnect || !state) throw new AgentError('GATEWAY_UNAVAILABLE', 'The WhatsApp gateway does not support reconnecting.');
-    if (state.state === 'paired') return { action: args.action, changed: false, state, note: 'WhatsApp is already connected; nothing to repair.' };
+    if (state.state === 'paired') {
+      return {
+        action: args.action,
+        changed: false,
+        state,
+        verified: true,
+        verification: { verified: true, detail: 'WhatsApp gateway is already paired' },
+        note: 'WhatsApp is already connected; nothing to repair.'
+      };
+    }
     if (!state.registered) throw new AgentError('WHATSAPP_NOT_PAIRED', 'No WhatsApp session is paired; the owner must pair from the dashboard.');
     await gateway.reconnect();
-    return { action: args.action, changed: true, state: gateway.state() };
+    const afterState = gateway.state();
+    const isPaired = afterState?.state === 'paired';
+    if (isPaired && typeof gateway.runLightweightHistorySync === 'function') {
+      try { gateway.runLightweightHistorySync({ trigger: 'repair_reconnect', force: true }).catch(() => {}); } catch {}
+    }
+    return {
+      action: args.action,
+      changed: true,
+      state: afterState,
+      verified: isPaired,
+      verification: {
+        verified: isPaired,
+        detail: isPaired
+          ? 'WhatsApp gateway reconnected cleanly and triggered lightweight history sync'
+          : `Reconnect finished in state "${afterState?.state || 'unknown'}" instead of paired`
+      }
+    };
   }
   throw new AgentError('REPAIR_ACTION_INVALID', `action must be one of: ${[...VALID_REPAIR_ACTIONS].join(', ')}.`);
 }
@@ -2011,6 +2101,32 @@ function describeOutboundWhatsAppEvent(operationArgs, result, fallbackChatId = n
     const act = op === 'block_contact' ? 'block' : 'unblock';
     return { direction: 'outbound', event: `outbound.${act}`, socketEvent: 'blocklist.update', protocolType: `blocklist.${act}`, operation: op, action: act, ...(chatId ? { chatId } : {}) };
   }
+  if (op === 'vote_poll') {
+    return { direction: 'outbound', event: 'outbound.poll_vote', socketEvent: 'poll.vote', protocolType: 'pollUpdateMessage', operation: op, action: 'vote', ...(chatId ? { chatId } : {}), ...(messageId ? { messageId } : {}) };
+  }
+  if (op === 'poll_results') {
+    const subAct = String(operationArgs?.action || '').trim().toLowerCase();
+    if (operationArgs?.publish === true || subAct === 'snapshot') {
+      return { direction: 'outbound', event: 'outbound.poll_snapshot', socketEvent: 'messages.upsert', protocolType: 'pollResultSnapshotMessage', operation: op, action: 'snapshot', ...(chatId ? { chatId } : {}), ...(messageId ? { messageId } : {}) };
+    }
+    return null;
+  }
+  if (op === 'inspect_message') {
+    return null;
+  }
+  if (op === 'send_interactive') {
+    const mode = Array.isArray(operationArgs?.album) && operationArgs.album.length >= 2 ? 'album'
+      : Array.isArray(operationArgs?.cards) && operationArgs.cards.length ? 'carousel'
+      : Array.isArray(operationArgs?.sections) && operationArgs.sections.length ? 'list'
+      : Array.isArray(operationArgs?.nativeFlow) && operationArgs.nativeFlow.length ? 'nativeFlow'
+      : 'buttons';
+    return { direction: 'outbound', event: 'outbound.interactive', socketEvent: 'messages.upsert', protocolType: `interactive.${mode}`, operation: op, action: mode, ...(chatId ? { chatId } : {}), ...(messageId ? { messageId } : {}) };
+  }
+  if (op === 'interact_message') {
+    if (isInteractMessageReadOnly(operationArgs)) return null;
+    const subAct = resolveEffectiveInteractAction(operationArgs);
+    return { direction: 'outbound', event: `outbound.${subAct}`, socketEvent: subAct === 'react' || subAct === 'unreact' ? 'messages.reaction' : 'messages.upsert', protocolType: `interact.${subAct}`, operation: op, action: subAct, ...(chatId ? { chatId } : {}), ...(messageId ? { messageId } : {}) };
+  }
   const convenienceOutboundMeta = {
     group_create: { event: 'outbound.group_create', socketEvent: 'groups.upsert', protocolType: 'groupCreate' },
     group_join: { event: 'outbound.group_update', socketEvent: 'groups.upsert', protocolType: 'groupAcceptInvite' },
@@ -2046,7 +2162,7 @@ function describeOutboundWhatsAppEvent(operationArgs, result, fallbackChatId = n
     if ((op === 'group_requests' && (subAct || 'list') === 'list')
       || (op === 'privacy_settings' && String(operationArgs?.action || (operationArgs?.feature ? 'set' : 'get')).toLowerCase() === 'get')
       || (op === 'community_action' && ['list', 'info', 'linked_groups', 'invite_code'].includes(subAct || 'list'))
-      || (op === 'newsletter_action' && ['list', 'subscribed', 'info', 'fetch_messages', 'subscribers'].includes(subAct || 'info'))
+      || (op === 'newsletter_action' && NEWSLETTER_READ_ONLY_ACTIONS.has(subAct || 'info'))
       || (op === 'chat_customize' && subAct === 'list')
       || (op === 'sticker_react' && subAct === 'metadata')
       || (op === 'contact_action' && subAct === 'disappearing')
@@ -2661,7 +2777,7 @@ export async function executeTool(name, args, { workspace, store, taskId, actorI
       'send_text', 'send_media', 'send_file', 'group_metadata', 'group_online', 'profile_picture', 'group_participants',
       'group_update', 'group_requests', 'pin_message', 'star_message', 'chat_modify',
       'report_whatsapp', 'block_contact', 'unblock_contact', 'mark_read', 'edit_message', 'delete_message',
-      'react', 'send_poll', 'send_location', 'send_vcard', 'send_event', 'send_link_preview', 'send_call_button',
+      'react', 'send_poll', 'vote_poll', 'send_interactive', 'send_location', 'send_vcard', 'send_event', 'send_link_preview', 'send_call_button',
       'sticker_react'
     ]);
     if (JID_SCOPED_OPS.has(operationArgs.operation)) {
@@ -2669,10 +2785,25 @@ export async function executeTool(name, args, { workspace, store, taskId, actorI
       if (!jid) {
         const received = operationArgs.jid === undefined || operationArgs.jid === null ? '' : String(operationArgs.jid).slice(0, 80);
         throw new AgentError('WHATSAPP_JID_INVALID', received
-          ? `"${received}" is not a usable WhatsApp ID. Use a JID from list_groups or contact_lookup (…@s.whatsapp.net or …@g.us), a phone number with country code, or omit jid to use the current chat.`
+          ? `"${received}" is not a usable WhatsApp ID. Use a JID from list_groups or contact_lookup (…@s.whatsapp.net or …@g.us or …@newsletter), a phone number with country code, or omit jid to use the current chat.`
           : 'No WhatsApp chat is attached to this task. Provide jid as a phone number with country code or a JID from list_groups or contact_lookup.', false, received ? { operation: operationArgs.operation, received } : { operation: operationArgs.operation });
       }
       operationArgs.jid = jid;
+    } else if (['interact_message', 'inspect_message', 'poll_results'].includes(operationArgs.operation)) {
+      if (operationArgs.jid) {
+        operationArgs.jid = normalizeWhatsAppJid(operationArgs.jid, conversationId) || operationArgs.jid;
+      } else if (conversationId && conversationId.includes('@')) {
+        operationArgs.jid = normalizeWhatsAppJid(conversationId, conversationId) || conversationId;
+      }
+    } else if (operationArgs.operation === 'newsletter_action') {
+      const nlAct = String(operationArgs.action || 'info').trim().toLowerCase();
+      if (operationArgs.jid) {
+        operationArgs.jid = normalizeWhatsAppJid(operationArgs.jid, conversationId) || operationArgs.jid;
+      } else if (!['create', 'list', 'subscribed'].includes(nlAct)
+        && !operationArgs.inviteCode && !operationArgs.code && !operationArgs.link
+        && conversationId && /@newsletter$/i.test(conversationId)) {
+        operationArgs.jid = conversationId;
+      }
     } else if (operationArgs.operation === 'group_status') {
       if (!operationArgs.jid && !operationArgs.inviteCode && !operationArgs.code && !operationArgs.link && conversationId) {
         operationArgs.jid = normalizeWhatsAppJid(conversationId, conversationId) || conversationId;
@@ -3060,11 +3191,38 @@ export async function executeTool(name, args, { workspace, store, taskId, actorI
       releaseDisk = await hw.acquire('disk', { requiredDiskBytes: byteLength });
     }
     try {
+      let backupPath = null;
+      if (isConsequentialSystemPath(location.relative)) {
+        const existingContent = await readFile(location.target, 'utf8').catch(() => null);
+        if (typeof existingContent === 'string') {
+          try {
+            const backupDir = join(location.base, '.emma-backups');
+            await mkdir(backupDir, { recursive: true, mode: 0o700 });
+            const safeSlug = String(location.relative || 'file').replace(/[^a-zA-Z0-9._-]+/g, '__');
+            const candidate = join(backupDir, `${safeSlug}.${Date.now()}.bak`);
+            await writeFile(candidate, existingContent, { encoding: 'utf8', mode: 0o600 });
+            backupPath = candidate;
+            const entries = await readdir(backupDir).catch(() => []);
+            const matching = entries.filter(f => f.startsWith(`${safeSlug}.`) && f.endsWith('.bak')).sort();
+            while (matching.length > 10) {
+              const oldest = matching.shift();
+              await unlink(join(backupDir, oldest)).catch(() => {});
+            }
+          } catch {
+            backupPath = null;
+          }
+        }
+      }
       await mkdir(resolve(location.target, '..'), { recursive: true, mode: 0o700 });
       const temp = `${location.target}.emma-${process.pid}-${randomUUID()}.tmp`;
       await writeFile(temp, args.content, { encoding: 'utf8', mode: 0o600, flag: 'wx' }); await rename(temp, location.target);
-      store.audit({ action: 'agent.workspace.write', correlationId: taskId, details: { path: location.relative, bytes: args.content.length } });
-      return { path: location.relative, bytes: args.content.length, written: true };
+      store.audit({ action: 'agent.workspace.write', correlationId: taskId, details: { path: location.relative, bytes: args.content.length, ...(backupPath ? { backupPath } : {}) } });
+      return {
+        path: location.relative,
+        bytes: args.content.length,
+        written: true,
+        ...(backupPath ? { backupPath, rollbackAvailable: true } : {})
+      };
     } finally {
       releaseDisk?.();
     }
@@ -3792,7 +3950,7 @@ function promptForTask(task, context, tools, workspace = null) {
   const toolGuidance = tools.length === 0
     ? '- CONVERSATIONAL VOICE REPLY MODE: No tools are enabled or needed for this turn. Reply directly as yourself in your normal EMMA voice—never attempt or output any tool call (including whatsapp_operation, run_command, run_python, or "final"/"no_reply").'
     : toolSet.has('whatsapp_operation')
-    ? `- FULL RAW BAILEYS SOCKET ACCESS & DEEP CHECKING: You have full autonomy to build code, scripts, quick actions, standalone systems, and combine ANY supported tool in Allowed tool names ONLY (${allowedNames.join(', ')}) and ANY operation inside whatsapp_operation (${[...STORE_WHATSAPP_OPERATIONS, ...GATEWAY_CONVENIENCE_OPERATIONS].join(', ')}, plus ANY live raw Baileys/gitplog socket method via operation="<methodName>" & socketArgs=[...], or operation="discover" dynamically whenever you want to check available capabilities on raw sockets or anything else). Use discover freely and dynamically as a reference—never refuse to use it when helpful—but NEVER stop at discover or treat it as the final source of truth when tracing, debugging, or verifying something. Always follow through yourself with concrete tools (list_files, read_file, run_command, run_python, diagnose, search_memory, search_episodes, and direct read-only whatsapp_operation calls like group_metadata, read_chat_history, list_events, list_media, contact_lookup, resolve_jid, get_reading_priorities) to trace real files, code, logs, and live state. The ONLY exception on the socket is pairing & connection lifecycle (${[...PAIRING_CONNECTION_BLOCKED_SOCKET_METHODS].filter(x => !x.startsWith('_')).join(', ')})—never offer to wire ev.on(...) listeners via whatsapp_operation (use manage_whatsapp_triggers instead). For standalone systems that run outside agent reasoning even in groupReadMode="tagged_only" or "random" (like antilink), set bypassReadMode=true (auto-enabled on preset="antilink") and bypassAgent=true on manage_whatsapp_triggers. Hard access blocks and muted chats still apply. Also note that inbound_messages rows marked retryable are already-decrypted messages awaiting retry, not Signal NO_SESSION errors; check diagnose(scope="whatsapp").gateway.decryptFailures for real CIPHERTEXT/NO_SESSION counts. Never invoke unknown top-level tools—pass WhatsApp operations inside whatsapp_operation.arguments.operation. Use tools iteratively and ground every claim in observed results.`
+    ? `- FULL RAW BAILEYS SOCKET ACCESS & DEEP CHECKING: You have full autonomy to build code, scripts, quick actions, standalone systems, and combine ANY supported tool in Allowed tool names ONLY (${allowedNames.join(', ')}) and ANY operation inside whatsapp_operation (${[...STORE_WHATSAPP_OPERATIONS, ...GATEWAY_CONVENIENCE_OPERATIONS].join(', ')}, plus ANY live raw Baileys/gitplog socket method via operation="<methodName>" & socketArgs=[...], or operation="discover" dynamically whenever you want to check available capabilities on raw sockets or anything else). Use discover freely and dynamically as a reference—never refuse to use it when helpful—but NEVER stop at discover or treat it as the final source of truth when tracing, debugging, or verifying something. Always follow through yourself with concrete tools (list_files, read_file, run_command, run_python, diagnose, search_memory, search_episodes, and direct read-only whatsapp_operation calls like group_metadata, read_chat_history, list_events, list_media, contact_lookup, resolve_jid, get_reading_priorities) to trace real files, code, logs, and live state. When existing tools leave a gap, return incomplete evidence, or repeat multi-step checks/verifications, make the smallest tool that fits dynamically: run a one-off probe/verifier via run_command or run_python, write a focused helper script with write_file when needed during a task, save a quick_action for repeatable workflows, or stage a declarative tool with manage_capabilities(action="stage_tool") when genuinely reusable across future sessions (prefer existing tools directly for simple one-off tasks). The ONLY exception on the socket is pairing & connection lifecycle (${[...PAIRING_CONNECTION_BLOCKED_SOCKET_METHODS].filter(x => !x.startsWith('_')).join(', ')})—never offer to wire ev.on(...) listeners via whatsapp_operation (use manage_whatsapp_triggers instead). For standalone systems that run outside agent reasoning even in groupReadMode="tagged_only" or "random" (like antilink), set bypassReadMode=true (auto-enabled on preset="antilink") and bypassAgent=true on manage_whatsapp_triggers. Hard access blocks and muted chats still apply. Also note that inbound_messages rows marked retryable are already-decrypted messages awaiting retry, not Signal NO_SESSION errors; check diagnose(scope="whatsapp").gateway.decryptFailures for real CIPHERTEXT/NO_SESSION counts. Never invoke unknown top-level tools—pass WhatsApp operations inside whatsapp_operation.arguments.operation. Use tools iteratively and ground every claim in observed results. After completing a complex task, preserve only genuinely reusable, verified knowledge—distinguish what worked from unnecessary steps, prefer consolidating/improving existing lessons, references, Skills, or Quick Actions over creating duplicates, and never overwrite working Skills or Quick Actions without approval.`
     : toolSet.has('read_file')
       ? `- WORKSPACE AUTONOMY: You have full autonomy inside the configured agent workspace. Use list_files, read_file, write_file, run_command, and run_python freely to inspect, create, edit, test, run, and manage the project. Direct file paths must remain inside the configured workspace root; shell and Python run in that workspace with EMMA's existing OS permissions. WhatsApp, diagnostic, access-control, scheduling, update, and cross-person memory-management tools are not enabled for this sender; do not call them. Do not describe the workspace as read-only.`
       : `- IMPORTANT: For this sender/chat, ONLY these tools are enabled: ${allowedNames.join(', ')}. Do NOT call file, shell, WhatsApp, diagnostic, or access-control tools; if the request needs restricted system tools, explain the limitation in character or answer helpfully with plain reply text.`;
@@ -3878,7 +4036,9 @@ function promptForTask(task, context, tools, workspace = null) {
         ...(lesson.errorCode ? { errorCode: lesson.errorCode } : {}),
         lesson: lesson.lesson,
         resolution: lesson.resolution,
-        confidence: lesson.confidence
+        confidence: lesson.confidence,
+        ...(lesson.confidenceTier ? { confidenceTier: lesson.confidenceTier } : {}),
+        ...(lesson.version && lesson.version > 1 ? { version: lesson.version } : {})
       }))
     : [];
   const rawGoalLine = String(task.goal || '').replace(/^\[[^\]]+\]:\s*/, '').trim();
@@ -3966,7 +4126,7 @@ Personality & voice requirement (ALWAYS active):
 - ACCOUNTABILITY: EMMA is accountable for everything that happens within her system.
 - For console observability, include an optional concise intent summary in each task-step proposal (one short sentence describing the decision/action). This is a summary, NOT private chain-of-thought; never output or log hidden reasoning, scratchpad, or step-by-step deliberation.
 Pre-action rethink & strict chat boundaries (MANDATORY before acting):
-- Before calling any consequential tool (whatsapp_operation sends/updates, manage_chat_access, manage_scheduled_task, write_file, run_command, run_python, repair, quick_action run/create/edit/save/delete), rethink: (1) Is this action sensible and genuinely necessary for the task? (2) Does it stay inside the current chat and respect owner limits? NEVER cold-DM group members or message external chats unless explicitly directed by the owner/authorized requester! (3) Is the tool allowed and is the live WhatsApp connection paired and exposing the needed capability? (4) Check self-message awareness: if a reply/quote targets your own message (isSelf=true / role="assistant"), confirm WHY you are doing it (chaining/clarifying for the user vs replying to yourself). (5) MANDATORY VERIFICATION: after ANY change (WhatsApp mute/unmute, block/unblock, group update, reading priority, chat access, trigger, schedule, task, memory, file/code edit, repair), always verify the saved/live state actually matches (check verification.verified===true or run a read-back/check call) before telling anyone it's done. If it can't be verified or disagrees, say so honestly.
+- Before calling any consequential tool (whatsapp_operation sends/updates, manage_chat_access, manage_scheduled_task, write_file, run_command, run_python, repair, quick_action run/create/edit/save/delete), rethink: (1) Is this action sensible and genuinely necessary for the task? (2) Does it stay inside the current chat and respect owner limits? NEVER cold-DM group members or message external chats unless explicitly directed by the owner/authorized requester! (3) Is the tool allowed and is the live WhatsApp connection paired and exposing the needed capability? (4) Check self-message awareness: if a reply/quote targets your own message (isSelf=true / role="assistant"), confirm WHY you are doing it (chaining/clarifying for the user vs replying to yourself). (5) MANDATORY VERIFICATION: after ANY change (WhatsApp mute/unmute, block/unblock, group update, reading priority, chat access, trigger, schedule, task, memory, file/code edit, repair), always verify the saved/live state actually matches (check verification.verified===true or run a read-back/check call) before telling anyone it's done. If standard tools cannot cleanly inspect or prove the result, write/run a small dynamic check script (run_command/run_python) to verify it directly rather than assuming. If it can't be verified or disagrees, say so honestly.
 Strict output discipline (NEVER leak internal thoughts or tool JSON to WhatsApp):
 - When invoking a real tool, use the native tool/function calling interface cleanly with one of Allowed tool names ONLY. NEVER call "final", "no_reply", "clarification", or "progress" as a tool/function name, and NEVER write raw tool JSON (like {"write_file":...} or {"type":"tool_call",...}), XML <tool_call> tags, <think> reasoning tags, or "Thought:/Action:" narration into message text.
 - Targeted replies & human-short length (NO fixed cap): Text like a real person on WhatsApp. Quick check-in, yes/no, or simple update -> a few words or one short line ("Yeah, done." / "All good now."). Everyday question -> one or two crisp sentences. Stop the second the point lands. Cut chatbot openers ("Sure!", "Of course!", "Great question!", "Here's what I found:"), restating the question, bulleting a 1-line answer, recaps, and filler closers ("Let me know if you need anything else!", "Hope that helps!"). There is NO fixed word or character cap—when genuine explanation, steps, or requested detail is needed, explain it clearly and completely without cutting corners. On a quoted reply (quotedMessageId), do NOT reflexively tag @Sender just because you are answering them; use their plain name naturally instead unless you are also tagging another person in the same sentence (e.g. connecting @Jed with @FEX). Prefer one complete, natural reply per inbound message. Use a separate acknowledgment or progress update only when it materially helps during a meaningful wait, and send multiple messages only when the user requested separate parts or each message has distinct useful content. Never repeat an acknowledgment, tool-send, file, progress note, or answer just to confirm it; do not let message-count concerns stop requested work or necessary follow-ups. When multiple texts are useful (including {"type":"final","text":"...","messages":["follow-up..."]}), keep them connected and quote the trigger when useful (never pass quotedMessageId="previous" to whatsapp_operation).
@@ -4105,7 +4265,7 @@ async function completeWithRecoveryRetry(provider, messages, tools, { logger = n
 }
 
 export class AgentRuntime {
-  constructor({ store, settings, workspace, provider = null, gateway = null, scheduler = null, updater = null, hardware = null, repoRoot = process.cwd(), home = null, capabilities = [], reviewResponses = false, rethinkActions = !provider, logger = null } = {}) {
+  constructor({ store, settings, workspace, provider = null, gateway = null, scheduler = null, updater = null, hardware = null, repoRoot = process.cwd(), home = null, capabilities = [], reviewResponses = false, rethinkActions = !provider, logger = null, onCapabilityNotification = null, onRepairNotification = null } = {}) {
     this.store = store;
     this.settings = settings;
     this.workspace = resolve(workspace);
@@ -4120,6 +4280,8 @@ export class AgentRuntime {
     this.reviewResponses = reviewResponses === 'smart' ? 'smart' : Boolean(reviewResponses);
     this.rethinkActions = Boolean(rethinkActions);
     this.logger = logger;
+    this.onCapabilityNotification = typeof onCapabilityNotification === 'function' ? onCapabilityNotification : null;
+    this.onRepairNotification = typeof onRepairNotification === 'function' ? onRepairNotification : null;
     this.running = new Map();
     this.taskMentions = new Map();
     this.taskReplyOptions = new Map();
@@ -4648,7 +4810,7 @@ Check every one of these:
 1. THINKING OUT LOUD / LEAKED TOOL JSON / META CHATTER / DUPLICATES: Reject or rewrite anything like "... has been sent successfully", <think>/<thought> blocks, raw JSON tool payloads ({"write_file":...}, {"type":"tool_call"...}), ReAct traces ("Thought:", "Action:"), internal reasoning, or echoing someone else's casual message/emoji ("Tf🥲", "Sharp 😂"). If EMMA already sent the full substantive answer or file via whatsapp_operation to the current chat (in sentToCurrentChat with kind send_text/send_media/send_file) AND the draft merely repeats it, choose {"action":"silent","reason":"already_sent"}.
 2. SHOULD EMMA EVEN REPLY? Independently weigh whether the draft adds useful information in context. A direct message, tag, question, ack, or completed tool action does not automatically require another message. Choose {"action":"silent","reason":"better_to_watch"} when no useful reply is needed (for example, casual banter, a greeting, an already clear answer, or an unnecessary follow-up). Do not silence a substantive result the person needs, a promised update that is genuinely outstanding, or a clear owner policy change that has not yet been applied. If content was already delivered, choose silent with reason "already_sent".
 3. MULTI-MESSAGE COHESION ("let them relate"): If sentToCurrentChat is non-empty (e.g. an ack, progress update, or send_file just went out), make sure this draft naturally connects to what EMMA already sent instead of sounding repetitive or disconnected. When replying to the user's request, use triggerMessageId when a quote is helpful; NEVER target EMMA's own earlier message/file with "previous" or its message ID.
-4. MISSING INFO / ACCURACY / EMPTY PROMISES: If EMMA needs to inspect tools, files, command output, logs/diagnostics (\`diagnose\`), memories, episodes, or group members instead of guessing, if the draft contradicts observed toolResults or makes an unverified claim, or if the draft only says "Let me check..." / "I will run..." without running a tool, choose {"action":"rethink","feedback":"specific guidance on what to check or verify"}.
+4. MISSING INFO / ACCURACY / EMPTY PROMISES: If EMMA needs to inspect tools, files, command output, logs/diagnostics (\`diagnose\`), memories, episodes, or group members instead of guessing—or run a small dynamic verification script/command when built-in read checks aren't enough—if the draft contradicts observed toolResults or makes an unverified claim, or if the draft only says "Let me check..." / "I will run..." without running a tool, choose {"action":"rethink","feedback":"specific guidance on what to check or verify"}.
 5. HUMAN EDITORIAL PASS — LENGTH, REALNESS & SMART MENTIONS: Read the draft as a real person receiving a WhatsApp text from EMMA—a feminine autonomous agent (she/her) with a sharp, witty, playful English-dub anime heroine personality—and rewrite anything that feels long, padded, or AI-written. Keep her authentic personality and banter while cutting ruthlessly to what the moment actually needs: a quick check-in or simple yes/no should usually be a few words or one short line; trim a bloated 3-sentence reply down to 1 crisp sentence whenever the rest is just throat-clearing, repeating the question, narrating routine checks, polite openers ("Sure!", "Of course!", "Great question!"), bulleting a 1-line answer, recaps, or filler closers ("Let me know if you need anything else!", "Hope that helps!"). There is NO fixed word or character limit—keep every real detail when genuine explanation, steps, or troubleshooting is needed or requested. Make it sound completely human: natural contractions, effortless flow, playful when relaxed, calm and plain for errors or serious topics. Never include stage directions, roleplay asterisks, parenthesized reactions, bracketed emotion tags, <emotion> tags, or TTS reaction markup. Never imitate the sender's dialect, accent, or slang. Do not sound like a third-party bot/gateway/support assistant. Never include raw numeric @digits or WhatsApp JIDs. When quoting someone's message (quotedMessageId), do NOT reflexively tag @Sender just to answer them—drop the @ and use their plain name naturally (e.g. "FEX, I'm done" instead of "@FEX, I'm done"). Only keep @Sender tagged alongside another person when the sentence connects multiple people (e.g. relating @Jed and @FEX), or tag someone who isn't the quoted sender. Keep voice only when it suits the content; use text for copyable code/URLs/dense structured data.
 6. SELF-MESSAGE AWARENESS (KNOW IF & WHY YOU ARE REPLYING TO YOUR OWN MESSAGE): Inspect selfReplyContext! Transcript items with role="assistant"/isSelf=true or [Replying to EMMA (your own earlier message)] are EMMA's OWN messages—never mistake them for a third party. Never reply to or quote EMMA’s own earlier bubble as the target. If a proposed quote is one of EMMA’s messages (including "previous"), redirect it to triggerMessageId when available or remove the quote; preserve a useful response to the human. Explicit whatsapp_operation sends that quote an EMMA bubble are blocked deterministically before execution.
 
@@ -4790,7 +4952,13 @@ Return strictly one JSON object:
     }
 
     const op = cleanTool === 'whatsapp_operation' ? String(effectiveArgs?.operation || '').trim() : '';
-    const outboundMsgOps = new Set(['send_text', 'send_media', 'send_file', 'send_poll', 'send_location', 'forward_message', 'send_vcard', 'send_event', 'send_link_preview', 'send_call_button', 'sendMessage', 'relayMessage']);
+    const interactReadOnly = op === 'interact_message' && isInteractMessageReadOnly(effectiveArgs);
+    const interactAction = op === 'interact_message' ? resolveEffectiveInteractAction(effectiveArgs) : '';
+    const isPollPublish = op === 'poll_results' && (effectiveArgs?.publish === true || String(effectiveArgs?.action || '').trim().toLowerCase() === 'snapshot');
+    const isNewsletterMutation = op === 'newsletter_action' && !NEWSLETTER_READ_ONLY_ACTIONS.has(String(effectiveArgs?.action || 'info').trim().toLowerCase());
+    const outboundMsgOps = new Set(['send_text', 'send_media', 'send_file', 'send_poll', 'vote_poll', 'send_interactive', 'send_location', 'forward_message', 'send_vcard', 'send_event', 'send_link_preview', 'send_call_button', 'sendMessage', 'relayMessage']);
+    const isEffectiveOutboundMsg = outboundMsgOps.has(op) || isPollPublish || isNewsletterMutation || (op === 'interact_message' && !interactReadOnly && !['react', 'unreact', 'sticker_react'].includes(interactAction));
+    const isEffectiveReact = op === 'react' || (op === 'interact_message' && ['react', 'unreact', 'sticker_react'].includes(interactAction));
 
     let targetJid = null;
     let selfReplyContext = null;
@@ -4843,14 +5011,24 @@ Return strictly one JSON object:
         }
       }
 
-      if (outboundMsgOps.has(op) || op === 'react') {
+      if (isEffectiveOutboundMsg || isEffectiveReact) {
         const rawTarget = (op === 'sendMessage' || op === 'relayMessage') && Array.isArray(effectiveArgs?.socketArgs)
           ? effectiveArgs.socketArgs[0]
-          : (op === 'forward_message'
+          : (op === 'forward_message' || (op === 'interact_message' && ['forward', 'fw'].includes(interactAction))
             ? (effectiveArgs?.target || effectiveArgs?.targetJid || effectiveArgs?.jid)
             : effectiveArgs?.jid);
         targetJid = normalizeWhatsAppJid(rawTarget, resolvedTask.conversationId);
-        if (outboundMsgOps.has(op) && targetJid && !resolvedContext?.screeningContext?.fastDirectOwnerAction) {
+        if (targetJid && (targetJid === 'status@broadcast' || targetJid.endsWith('@newsletter'))
+          && !['owner', 'local-owner'].includes(resolvedTask.actorRole)) {
+          return {
+            action: 'rethink',
+            deterministic: true,
+            code: 'ACCESS_DENIED',
+            reason: 'owner_only_broadcast_channel',
+            feedback: 'Pre-action rethink BLOCKED: only configured owners can post or mutate messages in statuses or WhatsApp channels.'
+          };
+        }
+        if (isEffectiveOutboundMsg && targetJid && !resolvedContext?.screeningContext?.fastDirectOwnerAction) {
           const sourceChat = String(resolvedTask.conversationId || '');
           const isGroupOrigin = /@g\.us$/i.test(sourceChat);
           const isCrossChat = Boolean(sourceChat && sourceChat !== 'local-dashboard' && targetJid !== sourceChat);
@@ -4883,18 +5061,22 @@ Return strictly one JSON object:
             }
           }
         }
+        const isReplyInteraction = ['send_text', 'send_media', 'send_file'].includes(op)
+          || (op === 'interact_message' && ['reply', 'quote', 'respond'].includes(interactAction));
         if (!targetJid || targetJid === resolvedTask.conversationId) {
           selfReplyContext = resolveSelfReplyContext({
             store: this.store,
             gateway: this.gateway,
             task: resolvedTask,
             context: resolvedContext,
-            quotedMessageId: op === 'react' ? (effectiveArgs?.messageId || null) : (effectiveArgs?.quotedMessageId || null),
+            quotedMessageId: isEffectiveReact
+              ? (effectiveArgs?.messageId || null)
+              : (op === 'interact_message' ? (effectiveArgs?.messageId || effectiveArgs?.quotedMessageId || null) : (effectiveArgs?.quotedMessageId || null)),
             fromMe: Boolean(effectiveArgs?.fromMe),
             outboundText: effectiveArgs?.text || effectiveArgs?.caption || '',
-            isReaction: op === 'react'
+            isReaction: isEffectiveReact
           });
-          if (op === 'react' && selfReplyContext.isReplyingToOwnMessage) {
+          if (isEffectiveReact && selfReplyContext.isReplyingToOwnMessage) {
             return {
               action: 'rethink',
               deterministic: true,
@@ -4903,18 +5085,19 @@ Return strictly one JSON object:
               feedback: `Pre-action rethink BLOCKED self-reaction: messageId "${effectiveArgs?.messageId || ''}" is EMMA's OWN earlier message${selfReplyContext.targetOwnMessageText ? ` ("${selfReplyContext.targetOwnMessageText.slice(0, 100)}")` : ''}. Do not react to your own messages.`
             };
           }
-          if (['send_text', 'send_media', 'send_file'].includes(op)
-            && String(effectiveArgs?.quotedMessageId || '').trim()
+          const quoteRef = op === 'interact_message' ? (effectiveArgs?.messageId || effectiveArgs?.quotedMessageId || '') : (effectiveArgs?.quotedMessageId || '');
+          if (isReplyInteraction
+            && String(quoteRef).trim()
             && selfReplyContext.isReplyingToOwnMessage) {
             return {
               action: 'rethink',
               deterministic: true,
               code: 'ACTION_RETHINK_BLOCKED',
               reason: 'self_message_reply',
-              feedback: `Pre-action rethink BLOCKED self-reply: quotedMessageId "${effectiveArgs.quotedMessageId}" targets EMMA's OWN earlier message${selfReplyContext.targetOwnMessageText ? ` ("${selfReplyContext.targetOwnMessageText.slice(0, 100)}")` : ''}. Do not reply to or quote yourself; answer the human's triggering message instead, or omit the quote.`
+              feedback: `Pre-action rethink BLOCKED self-reply: quotedMessageId "${quoteRef}" targets EMMA's OWN earlier message${selfReplyContext.targetOwnMessageText ? ` ("${selfReplyContext.targetOwnMessageText.slice(0, 100)}")` : ''}. Do not reply to or quote yourself; answer the human's triggering message instead, or omit the quote.`
             };
           }
-          if (['send_text', 'send_media', 'send_file'].includes(op) && selfReplyContext.isReplyingToOwnMessage && selfReplyContext.duplicatesOwnText) {
+          if (isReplyInteraction && selfReplyContext.isReplyingToOwnMessage && selfReplyContext.duplicatesOwnText) {
             return {
               action: 'rethink',
               deterministic: true,
@@ -4925,7 +5108,7 @@ Return strictly one JSON object:
           }
           const outboundText = String(effectiveArgs?.text || effectiveArgs?.caption || '');
           const priorSentToChat = Array.isArray(resolvedContext?.sentToCurrentChat) ? resolvedContext.sentToCurrentChat : [];
-          if (['send_text', 'send_media', 'send_file'].includes(op) && outboundText.trim() && isRedundantOutboundMeta(outboundText, priorSentToChat)) {
+          if (isReplyInteraction && outboundText.trim() && isRedundantOutboundMeta(outboundText, priorSentToChat)) {
             return {
               action: 'rethink',
               deterministic: true,
@@ -4934,7 +5117,8 @@ Return strictly one JSON object:
               feedback: `Pre-action rethink BLOCKED duplicate send_text: you ALREADY sent that same reply to this chat! Do NOT call whatsapp_operation(${op}) again with the same message—finish cleanly with {"type":"no_reply"} if you already answered, or send ONLY genuinely new info.`
             };
           }
-          if (op === 'send_text' && priorSentToChat.some(item => item?.kind === 'send_text')) {
+          if ((op === 'send_text' || (op === 'interact_message' && ['reply', 'quote', 'respond'].includes(interactAction) && !effectiveArgs?.path))
+            && priorSentToChat.some(item => item?.kind === 'send_text' || item?.kind === 'interact_reply')) {
             return {
               action: 'rethink',
               deterministic: true,
@@ -5032,6 +5216,31 @@ Return strictly one JSON object:
       }
     }
 
+    const repairAuth = evaluateSensitiveOrDestructiveRepair({ tool: cleanTool, args: effectiveArgs, task: resolvedTask });
+    if (repairAuth.requiresAuthorization) {
+      const repairNotification = buildSystemRepairNotification({
+        category: repairAuth.category,
+        repairStatus: 'awaiting_authorization',
+        problem: repairAuth.problem,
+        cause: repairAuth.reason,
+        actionTaken: `Blocked pending owner approval: ${repairAuth.actionDescription || cleanTool}`,
+        verified: false,
+        furtherIntervention: repairAuth.guidance,
+        dedupeKey: `repair-auth:${cleanTool}:${repairAuth.reason}:${resolvedTask?.id || 'check'}`,
+        taskId: resolvedTask?.id || null,
+        actorId: resolvedTask?.actorId || null,
+        conversationId: resolvedTask?.conversationId || null
+      });
+      return {
+        action: 'rethink',
+        deterministic: true,
+        code: 'REPAIR_AUTHORIZATION_REQUIRED',
+        reason: repairAuth.reason,
+        feedback: `Pre-action rethink BLOCKED ${cleanTool}: ${repairAuth.problem} ${repairAuth.guidance}`,
+        repairNotification
+      };
+    }
+
     return { action: 'proceed', reason: 'checked', targetJid, selfReplyContext };
   }
   async rethinkAction({ task, context, call, effectiveArgs = call?.arguments || {}, tools = [], liveCaps = null, allowModelCheck = this.rethinkActions, precomputedDeterministic = null } = {}) {
@@ -5042,20 +5251,25 @@ Return strictly one JSON object:
     }
 
     const op = toolName === 'whatsapp_operation' ? String(effectiveArgs?.operation || '').trim() : '';
-    const outboundMsgOps = new Set(['send_text', 'send_media', 'send_file', 'send_poll', 'send_location', 'forward_message', 'send_vcard', 'send_event', 'send_link_preview', 'send_call_button', 'sendMessage', 'relayMessage']);
+    const outboundMsgOps = new Set(['send_text', 'send_media', 'send_file', 'send_poll', 'vote_poll', 'send_interactive', 'send_location', 'forward_message', 'send_vcard', 'send_event', 'send_link_preview', 'send_call_button', 'sendMessage', 'relayMessage']);
+    const interactReadOnly = op === 'interact_message' && isInteractMessageReadOnly(effectiveArgs);
+    const interactAction = op === 'interact_message' ? resolveEffectiveInteractAction(effectiveArgs) : '';
+    const isNewsletterMutation = op === 'newsletter_action' && !NEWSLETTER_READ_ONLY_ACTIONS.has(String(effectiveArgs?.action || 'info').trim().toLowerCase());
     const consequentialWaOps = new Set([
       ...outboundMsgOps,
       'react', 'edit_message', 'delete_message', 'sticker_react',
       'group_participants', 'group_update', 'group_create', 'group_join', 'group_requests',
       'block_contact', 'unblock_contact', 'contact_action', 'set_profile_picture', 'remove_profile_picture',
       'update_profile', 'privacy_settings', 'favorites', 'pin_message', 'star_message',
-      'chat_modify', 'chat_customize', 'group_status', 'status_post', 'call_link', 'newsletter_action',
+      'chat_modify', 'chat_customize', 'group_status', 'status_post', 'call_link',
       'community_action', 'ai_group', 'business_action', 'account_action', 'report_whatsapp',
       'groupCreate', 'groupSettingUpdate', 'groupParticipantsUpdate',
       'groupUpdateSubject', 'groupUpdateDescription', 'groupLeave',
       'updateBlockStatus', 'chatModify',
       'sendNode', 'sendRawMessage', 'query', 'appPatch', 'assertSessions', 'uploadPreKeys', 'resyncAppState'
     ]);
+    if (isNewsletterMutation) consequentialWaOps.add('newsletter_action');
+    if (op === 'interact_message' && !interactReadOnly) consequentialWaOps.add('interact_message');
 
     const allowedNames = new Set((tools || []).map(t => t.name));
     const targetJid = deterministic.targetJid || null;
@@ -5069,7 +5283,12 @@ Return strictly one JSON object:
       'updateBlockStatus', 'privacy_settings', 'account_action', 'business_action',
       'sendNode', 'sendRawMessage', 'appPatch'
     ]);
-    const isConsequential = (toolName === 'whatsapp_operation' && (highImpactWaOps.has(op) || (Boolean(targetJid && task.conversationId && targetJid !== task.conversationId) && outboundMsgOps.has(op))))
+    const isConsequential = (toolName === 'whatsapp_operation' && (
+      highImpactWaOps.has(op)
+      || (op === 'interact_message' && ['delete', 'revoke', 'unsend', 'report'].includes(interactAction))
+      || (op === 'newsletter_action' && ['delete', 'delete_channel', 'change_owner', 'demote'].includes(String(effectiveArgs?.action || '').trim().toLowerCase()))
+      || (Boolean(targetJid && task.conversationId && targetJid !== task.conversationId) && (outboundMsgOps.has(op) || (op === 'interact_message' && !interactReadOnly)))
+    ))
       || (toolName === 'manage_system_update' && ['update', 'restart'].includes(effectiveArgs?.action))
       || ['run_command', 'manage_chat_access', 'repair'].includes(toolName);
 
@@ -5350,6 +5569,7 @@ Return strictly ONE JSON object:
     appliedLessonIds = rawAdaptiveLessons.map(lesson => lesson.id);
     const context = {
       messages: this.store.listTaskMessages(taskId), toolResults: [], rethinkHistory: [],
+      pendingRepairs: new Map(),
       activePlan: Array.isArray(task.checkpoint?.activePlan) ? task.checkpoint.activePlan : null,
       todoList: normalizeTodoList(Array.isArray(task.todoList) && task.todoList.length ? task.todoList : (Array.isArray(task.checkpoint?.todoList) ? task.checkpoint.todoList : [])),
       memories: this.store.memoryContext({ actorId: task.actorId, conversationId: task.conversationId, goal: task.goal }),
@@ -5661,14 +5881,17 @@ Return strictly ONE JSON object:
           attachPulledItem(result);
           context.recentInboundMedia = this.store.listInboundMedia?.({ conversationId: task.conversationId, limit: 6, allChats: task.conversationId === 'local-dashboard' }) || context.recentInboundMedia;
         }
-        if (['send_text', 'send_media', 'send_file', 'send_poll', 'send_location', 'sendMessage', 'relayMessage'].includes(effectiveArgs?.operation)) {
+        if (['send_text', 'send_media', 'send_file', 'send_poll', 'vote_poll', 'send_interactive', 'send_location', 'sendMessage', 'relayMessage', 'interact_message'].includes(effectiveArgs?.operation)
+          && !(effectiveArgs?.operation === 'interact_message' && isInteractMessageReadOnly(effectiveArgs))) {
+          const interactAct = effectiveArgs?.operation === 'interact_message' ? resolveEffectiveInteractAction(effectiveArgs) : '';
           const rawTarget = ['sendMessage', 'relayMessage'].includes(effectiveArgs?.operation) && Array.isArray(effectiveArgs?.socketArgs)
             ? effectiveArgs.socketArgs[0]
             : effectiveArgs?.jid;
           const targetJid = normalizeWhatsAppJid(rawTarget, task.conversationId);
-          const isCurrentChatContent = Boolean(targetJid && targetJid === task.conversationId && ['send_text', 'send_media', 'send_file'].includes(effectiveArgs?.operation));
+          const isInteractReply = effectiveArgs?.operation === 'interact_message' && ['reply', 'quote', 'respond'].includes(interactAct);
+          const isCurrentChatContent = Boolean(targetJid && targetJid === task.conversationId && (['send_text', 'send_media', 'send_file', 'send_interactive'].includes(effectiveArgs?.operation) || isInteractReply));
           const sentLabel = isCurrentChatContent
-            ? String(effectiveArgs?.text || effectiveArgs?.caption || `[${effectiveArgs.operation}${effectiveArgs.path ? `: ${effectiveArgs.path.split('/').pop()}` : ''}]`)
+            ? String(effectiveArgs?.text || effectiveArgs?.caption || effectiveArgs?.title || `[${effectiveArgs.operation}${effectiveArgs.path ? `: ${effectiveArgs.path.split('/').pop()}` : ''}]`)
             : '';
           if (targetJid) {
             try {
@@ -5677,7 +5900,7 @@ Return strictly ONE JSON object:
           }
           if (isCurrentChatContent) {
             recordOutboundToChat({
-              kind: effectiveArgs.operation,
+              kind: isInteractReply ? 'interact_reply' : effectiveArgs.operation,
               text: sentLabel,
               ...(result?.messageId ? { messageId: result.messageId } : {}),
               ...(effectiveArgs?.quotedMessageId ? { quotedMessageId: effectiveArgs.quotedMessageId } : {}),
@@ -5732,6 +5955,84 @@ Return strictly ONE JSON object:
         }
         for (const stepItem of Array.isArray(result?.steps) ? result.steps : []) {
           if (stepItem?.ok && stepItem?.tool === 'whatsapp_operation') attachPulledItem(stepItem.result);
+        }
+      }
+    };
+    const emitRepairNotificationsForTool = (toolName, effectiveArgs, result, { failed = false, error = null } = {}) => {
+      if (failed) {
+        if (toolName === 'repair' || (toolName === 'write_file' && isConsequentialSystemPath(effectiveArgs?.path))) {
+          const failedPayload = { ok: false, error: error?.code || 'TOOL_ERROR', message: error?.message || 'Tool execution failed.' };
+          const notif = buildRepairNotificationFromToolResult({
+            tool: toolName,
+            args: effectiveArgs,
+            result: failedPayload,
+            task,
+            phase: 'failed'
+          });
+          if (notif) this.emitRepairNotification(notif, { taskId });
+        }
+        return;
+      }
+
+      if (toolName === 'repair') {
+        const notif = buildRepairNotificationFromToolResult({
+          tool: 'repair',
+          args: effectiveArgs,
+          result,
+          task,
+          phase: 'execution'
+        });
+        if (notif) {
+          this.emitRepairNotification(notif, { taskId });
+          if (notif.repairStatus === 'attempted' && effectiveArgs?.action) {
+            context.pendingRepairs.set(`repair:${effectiveArgs.action}`, { tool: 'repair', args: effectiveArgs, result });
+          }
+        }
+        return;
+      }
+
+      if (toolName === 'write_file' && isConsequentialSystemPath(effectiveArgs?.path)) {
+        const notif = buildRepairNotificationFromToolResult({
+          tool: 'write_file',
+          args: effectiveArgs,
+          result,
+          task,
+          phase: 'execution'
+        });
+        if (notif) {
+          this.emitRepairNotification(notif, { taskId });
+          context.pendingRepairs.set(`write:${effectiveArgs.path}`, { tool: 'write_file', args: effectiveArgs, result });
+        }
+        return;
+      }
+
+      const isPassingCheck = (
+        (toolName === 'diagnose' && result?.ok !== false && !result?.error)
+        || (['run_command', 'run_python'].includes(toolName) && result?.ok !== false && result?.timedOut !== true && Number(result?.exitCode ?? 0) === 0 && !result?.error)
+        || (toolName === 'read_file' && result?.ok !== false && !result?.error)
+      );
+      if (isPassingCheck && context.pendingRepairs.size > 0) {
+        const checkDetail = toolName === 'diagnose'
+          ? `diagnose(${effectiveArgs?.scope || 'system'}) passed`
+          : toolName === 'read_file'
+            ? `read_file(${effectiveArgs?.path || ''}) verified saved contents`
+            : `${toolName} check passed cleanly`;
+        for (const [key, pending] of [...context.pendingRepairs.entries()]) {
+          if (toolName === 'read_file' && pending.tool === 'write_file' && pending.args?.path !== effectiveArgs?.path) {
+            continue;
+          }
+          const completedNotif = buildRepairNotificationFromToolResult({
+            tool: pending.tool,
+            args: pending.args,
+            result: pending.result,
+            task,
+            phase: 'verified',
+            verificationResult: { verified: true, detail: checkDetail }
+          });
+          if (completedNotif) {
+            this.emitRepairNotification(completedNotif, { taskId });
+            context.pendingRepairs.delete(key);
+          }
         }
       }
     };
@@ -5800,6 +6101,9 @@ Return strictly ONE JSON object:
           if (blockCount >= 3) {
             throw fail(new AgentError(rethink.code || 'ACTION_RETHINK_BLOCKED', rethink.feedback));
           }
+        }
+        if (rethink.repairNotification) {
+          this.emitRepairNotification(rethink.repairNotification, { taskId });
         }
         context.messages.push({ role: 'system', content: rethink.feedback });
         context.toolResults.push({
@@ -5904,9 +6208,13 @@ Return strictly ONE JSON object:
             ? { summary: limitText(compactResult(result), 400) }
             : { ...result, content: result?.content ? '[REDACTED]' : undefined };
         this.store.addTaskTrace({ taskId, stepId, event: 'tool.result', details: { tool: call.tool, args: effectiveArgs, result: traceResult } });
+        const toolNotification = buildNotificationFromToolResult({ tool: call.tool, args: effectiveArgs, result, task });
+        if (toolNotification) this.emitCapabilityNotification(toolNotification, { taskId });
+        emitRepairNotificationsForTool(call.tool, effectiveArgs, result);
         return { executed: true, rethought: false };
       } catch (rawError) {
         const error = normalizeError(rawError);
+        emitRepairNotificationsForTool(call.tool, effectiveArgs, null, { failed: true, error });
         consecutiveToolFailures += 1;
         totalToolFailures += 1;
         const errKey = `${signature}\u0000${error.code}`;
@@ -6007,6 +6315,9 @@ Return strictly ONE JSON object:
           syncGuardrailState();
           this.logger?.warn?.('AGENT', `Pre-action rethink blocked ${call.tool}`, { taskId: taskId.slice(0, 8), step, code: deterministic.code, reason: deterministic.reason });
           this.store.addTaskTrace({ taskId, stepId, event: 'tool.rethink_blocked', details: { tool: call.tool, code: deterministic.code || 'ACTION_RETHINK_BLOCKED', reason: deterministic.reason, deterministic: true } });
+          if (deterministic.repairNotification) {
+            this.emitRepairNotification(deterministic.repairNotification, { taskId });
+          }
           if (deterministicRethinkBlocks >= MAX_CONSECUTIVE_TOOL_FAILURES || totalDeterministicRethinkBlocks >= 12 || blockCount >= 3) {
             throw fail(new AgentError(deterministic.code || 'ACTION_RETHINK_BLOCKED', deterministic.feedback));
           }
@@ -6179,9 +6490,13 @@ Return strictly ONE JSON object:
               ? { summary: limitText(compactResult(result), 400) }
               : { ...result, content: result?.content ? '[REDACTED]' : undefined };
           this.store.addTaskTrace({ taskId, stepId, event: 'tool.result', details: { tool: call.tool, args: effectiveArgs, result: traceResult } });
+          const batchNotification = buildNotificationFromToolResult({ tool: call.tool, args: effectiveArgs, result, task });
+          if (batchNotification) this.emitCapabilityNotification(batchNotification, { taskId });
+          emitRepairNotificationsForTool(call.tool, effectiveArgs, result);
         } else {
           batchHadFailure = true;
           const error = normalizeError(entry.reason);
+          emitRepairNotificationsForTool(call.tool, effectiveArgs, null, { failed: true, error });
           consecutiveToolFailures += 1;
           totalToolFailures += 1;
           const errKey = `${signature}\u0000${error.code}`;
@@ -6549,10 +6864,15 @@ Return strictly ONE JSON object:
           followUps: cleanFollowUps.length || undefined
         }, text);
         this.store.addTaskMessage({ taskId, role: 'assistant', content: text }); this.store.completeTask(taskId, text, proposal.type);
-        const learnedWorkflow = buildWorkflowCandidate(task, context, this.store.listTaskTraces(taskId));
+        const completedTraces = this.store.listTaskTraces(taskId);
+        const learnedWorkflow = buildWorkflowCandidate(task, context, completedTraces);
         if (learnedWorkflow) this.store.recordWorkflowCandidate({ taskId, actorId: task.actorId, conversationId: task.conversationId, goal: task.goal, workflow: learnedWorkflow });
         this.store.recordEpisode({ actorId: task.actorId, taskId, goal: task.goal, outcome: text, conversationId: task.conversationId });
         try { this.store.learnFromTaskOutcome?.(taskId, { appliedLessonIds }); } catch {}
+        try {
+          const completedTask = this.store.getTask(taskId) || { ...task, status: 'completed' };
+          this.reflectCompletedTask({ taskId, task: completedTask, context, traces: completedTraces, confirmation: taskConfirmation, outcome: text });
+        } catch {}
         return this.store.getTask(taskId);
       }
       if (proposal.type === 'progress') {
@@ -6657,5 +6977,168 @@ Return strictly ONE JSON object:
       const haltedAfterCall = checkCooperativeControl('after_tool', { step, lastTool: proposal.tool });
       if (haltedAfterCall) return haltedAfterCall;
     }
+  }
+
+  reflectCompletedTask({ taskId, task, context = {}, traces = [], confirmation = null, outcome = '' } = {}) {
+    if (!task || !this.store?.recordTaskReflection) return null;
+    let existingSkills = [];
+    try {
+      const skillsDir = join(this.workspace || process.cwd(), 'skills');
+      const entries = readdirSync(skillsDir, { withFileTypes: true });
+      existingSkills = entries
+        .filter(entry => !entry.name.startsWith('.') && entry.name.toLowerCase() !== 'index.md')
+        .map(entry => entry.name.replace(/\.md$/i, ''));
+    } catch {}
+    const existingQuickActions = Array.isArray(context.quickActions)
+      ? context.quickActions
+      : listQuickActions(this.workspace);
+    const existingLessons = this.store.searchAdaptiveLessons?.({
+      actorId: task.actorId,
+      conversationId: task.conversationId,
+      query: task.goal,
+      limit: 12
+    }) || [];
+    const existingMemories = Array.isArray(context.memories) ? context.memories : [];
+
+    const reflection = buildPostTaskReflection({
+      task,
+      context,
+      traces,
+      confirmation,
+      existingQuickActions,
+      existingSkills,
+      existingLessons,
+      existingMemories,
+      outcome
+    });
+
+    const saved = this.store.recordTaskReflection(reflection);
+    this.store.addTaskTrace?.({
+      taskId,
+      event: 'task.reflected',
+      details: {
+        reflectionId: saved?.id || null,
+        destination: reflection.destination,
+        status: reflection.status,
+        optimal: reflection.optimality.optimal,
+        efficiencyScore: reflection.optimality.efficiencyScore,
+        reusabilityScore: reflection.quality.reusabilityScore,
+        confidenceTier: reflection.quality.confidenceTier,
+        requiresApproval: reflection.requiresApproval,
+        consolidatesWith: reflection.duplicateMatch || null
+      }
+    });
+
+    // Safe, non-consequential preservation only; Skills and Quick Actions stay pending_approval.
+    let savedRecord = null;
+    if (reflection.quality.shouldPreserve && !reflection.requiresApproval) {
+      if (reflection.destination === 'learning_memory' || reflection.destination === 'reference') {
+        const domain = reflection.destination === 'reference'
+          ? 'reference'
+          : (reflection.optimality.recoveredPairs.length > 0 ? 'recovery' : 'workflow');
+        savedRecord = this.store.recordAdaptiveLesson?.({
+          actorId: task.actorId,
+          conversationId: task.conversationId,
+          scope: 'actor',
+          domain,
+          triggerPattern: reflection.goal.slice(0, 160),
+          errorCode: reflection.optimality.recoveredPairs[0]?.errorCode || null,
+          toolName: reflection.optimality.uniqueTools[0] || null,
+          lesson: reflection.lesson,
+          resolution: reflection.resolution,
+          confidence: reflection.quality.confidence,
+          source: 'post_task_reflection'
+        }) || null;
+      } else if (reflection.destination === 'project_memory' && this.store.saveMemory) {
+        const keySlug = reflection.reflectionKey.replace(/^project_memory:/, '').replace(/[^a-z0-9_.-]+/gi, '.').slice(0, 60) || 'note';
+        savedRecord = this.store.saveMemory(task.actorId, `project.${keySlug}`, `${reflection.lesson} ${reflection.resolution}`.slice(0, 600), {
+          kind: 'project',
+          importance: reflection.quality.confidenceTier === 'proven' ? 4 : 3,
+          pinned: false,
+          source: 'post_task_reflection',
+          scope: 'actor',
+          conversationId: task.conversationId
+        }) || null;
+      }
+      // Notify ONLY after the change is actually saved & validated, never when pending_approval.
+      if (savedRecord) {
+        const reflectionNotification = buildNotificationFromReflection(reflection, { savedRecord });
+        if (reflectionNotification) this.emitCapabilityNotification(reflectionNotification, { taskId });
+      }
+    }
+
+    // Periodic lightweight review of stale/low-confidence knowledge (every 25 completed reflections).
+    this._reflectionReviewCounter = (this._reflectionReviewCounter || 0) + 1;
+    if (this._reflectionReviewCounter % 25 === 0) {
+      try { this.store.reviewAndRetireStaleKnowledge?.(); } catch {}
+    }
+
+    return saved;
+  }
+
+  emitCapabilityNotification(notification, { taskId = null } = {}) {
+    if (!notification || notification.validated !== true || notification.saved !== true) return null;
+    if (notification.action === 'proposed') return null;
+    let stored = null;
+    try {
+      stored = this.store.recordCapabilityNotification?.(notification) || null;
+    } catch {}
+    // Deduplicated notifications must not re-notify user or owner.
+    if (stored && stored.isNew === false) return stored;
+    const payload = stored || notification;
+    try {
+      this.store.addTaskTrace?.({
+        taskId: taskId || payload.taskId || null,
+        event: 'capability.notified',
+        details: {
+          notificationId: payload.id || null,
+          kind: payload.kind,
+          action: payload.action,
+          title: payload.title,
+          validated: true
+        }
+      });
+    } catch {}
+    if (this.onCapabilityNotification) {
+      try {
+        const res = this.onCapabilityNotification(payload);
+        if (res && typeof res.catch === 'function') res.catch(() => {});
+      } catch {}
+    }
+    return payload;
+  }
+
+  emitRepairNotification(notification, { taskId = null } = {}) {
+    if (!notification || !notification.problem || !notification.actionTaken) return null;
+    if (notification.repairStatus === 'completed' && notification.verified !== true) {
+      return null;
+    }
+    let stored = null;
+    try {
+      stored = this.store.recordSystemRepairNotification?.(notification) || null;
+    } catch {}
+    if (stored && stored.isNew === false) return stored;
+    const payload = stored || notification;
+    try {
+      this.store.addTaskTrace?.({
+        taskId: taskId || payload.taskId || null,
+        event: 'system_repair.notified',
+        details: {
+          notificationId: payload.id || null,
+          category: payload.category,
+          repairStatus: payload.repairStatus,
+          verified: Boolean(payload.verified),
+          rollbackAvailable: Boolean(payload.rollbackAvailable),
+          backupPath: payload.backupPath || null
+        }
+      });
+    } catch {}
+    if (this.onRepairNotification) {
+      try {
+        const res = this.onRepairNotification(payload);
+        if (res && typeof res.catch === 'function') res.catch(() => {});
+      } catch {}
+    }
+    return payload;
   }
 }

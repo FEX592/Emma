@@ -703,8 +703,8 @@ function sanitizeSocketResult(value, seen = new WeakSet()) {
 }
 
 export class BaileysAdapter {
-  constructor({ home, onMessage = null, onEvent = null, onState = null, logger = undefined, appLogger = null, socketFactory = makeWASocket, authStateLoader = useMultiFileAuthState, mediaDownloader = undefined, versionFetcher = fetchLatestWaWebVersion, antiBan = undefined, browser = undefined, browserProfile = undefined } = {}) {
-    this.kind = 'baileys'; this.liveIntegration = true; this.home = resolve(home); this.authDir = resolve(this.home, 'auth', 'baileys'); this.mediaDir = resolve(this.home, 'media', 'inbound'); this.onMessage = onMessage; this.onEvent = onEvent; this.onState = onState; this.appLogger = appLogger; this.logger = createSafeLogger(logger || appLogger?.asBaileysLogger?.()); this.socketFactory = socketFactory; this.versionFetcher = versionFetcher; this.waVersion = null; this.versionRefreshPromise = null; this.lastVersionCheckAt = 0; this.browserOverridden = browser !== undefined; this.browserProfile = browserProfile || (String(process.env.EMMA_WA_BROWSER || 'android').trim().toLowerCase() === 'ubuntu' ? 'desktop' : 'android'); this.browser = browser || browserForProfile(this.browserProfile); this.authStateLoader = authStateLoader; this.customMediaDownloader = typeof mediaDownloader === 'function' ? mediaDownloader : null; this.mediaDownloader = this.customMediaDownloader || downloadMediaMessage; this.sock = null; this.authState = null; this.saveCreds = null; this.pendingCredSaves = new Set(); this.status = 'unpaired'; this.lastErrorCode = null; this.pendingPairing = null; this.connecting = null; this.reconnectTimer = null; this.reconnectAttempt = 0; this.pairingRetries = 0; this.preferIPv4 = process.env.EMMA_WA_FORCE_IPV4 === '1' || process.env.EMMA_WA_FORCE_IPV4 === 'true'; this.lidToPhone = new Map(); this.phoneToLid = new Map(); this.jidNames = new Map(); this.groupParticipants = new Map(); this.groupMetadataCache = new Map(); this.recentMessages = new Map(); this.sentMessageIds = new Set(); this.readMessageIds = new Set(); this.recentEventKeys = new Map(); this.connectionWaiters = new Set(); this.stopped = false;
+  constructor({ home, onMessage = null, onEvent = null, onState = null, onHistorySync = null, getHistorySyncAnchors = null, historySync = undefined, logger = undefined, appLogger = null, socketFactory = makeWASocket, authStateLoader = useMultiFileAuthState, mediaDownloader = undefined, versionFetcher = fetchLatestWaWebVersion, antiBan = undefined, browser = undefined, browserProfile = undefined } = {}) {
+    this.kind = 'baileys'; this.liveIntegration = true; this.home = resolve(home); this.authDir = resolve(this.home, 'auth', 'baileys'); this.mediaDir = resolve(this.home, 'media', 'inbound'); this.onMessage = onMessage; this.onEvent = onEvent; this.onState = onState; this.onHistorySync = onHistorySync; this.getHistorySyncAnchors = getHistorySyncAnchors; this.appLogger = appLogger; this.logger = createSafeLogger(logger || appLogger?.asBaileysLogger?.()); this.socketFactory = socketFactory; this.versionFetcher = versionFetcher; this.waVersion = null; this.versionRefreshPromise = null; this.lastVersionCheckAt = 0; this.browserOverridden = browser !== undefined; this.browserProfile = browserProfile || (String(process.env.EMMA_WA_BROWSER || 'android').trim().toLowerCase() === 'ubuntu' ? 'desktop' : 'android'); this.browser = browser || browserForProfile(this.browserProfile); this.authStateLoader = authStateLoader; this.customMediaDownloader = typeof mediaDownloader === 'function' ? mediaDownloader : null; this.mediaDownloader = this.customMediaDownloader || downloadMediaMessage; this.sock = null; this.authState = null; this.saveCreds = null; this.pendingCredSaves = new Set(); this.status = 'unpaired'; this.lastErrorCode = null; this.pendingPairing = null; this.connecting = null; this.reconnectTimer = null; this.reconnectAttempt = 0; this.pairingRetries = 0; this.hasConnectedOnce = false; this.preferIPv4 = process.env.EMMA_WA_FORCE_IPV4 === '1' || process.env.EMMA_WA_FORCE_IPV4 === 'true'; this.lidToPhone = new Map(); this.phoneToLid = new Map(); this.jidNames = new Map(); this.groupParticipants = new Map(); this.groupMetadataCache = new Map(); this.recentMessages = new Map(); this.sentMessageIds = new Set(); this.readMessageIds = new Set(); this.recentEventKeys = new Map(); this.connectionWaiters = new Set(); this.stopped = false;
     this.antiBan = antiBan instanceof WhatsAppAntiBanRegulator
       ? antiBan
       : new WhatsAppAntiBanRegulator({ logger: appLogger, ...(antiBan && typeof antiBan === 'object' ? antiBan : {}) });
@@ -712,6 +712,30 @@ export class BaileysAdapter {
     this.presences = new Map();
     this.msgRetryCounterCache = createTtlCache({ stdTTL: DEFAULT_CACHE_TTLS?.MSG_RETRY || 3600, maxEntries: 5000 });
     this.decryptFailures = { count: 0, noSessionCount: 0, lastAt: null, lastChatId: null, lastMessageId: null, lastReason: null };
+    this.historySyncConfig = {
+      enabled: historySync?.enabled !== false,
+      conversationCount: Math.max(5, Math.min(100, Number(historySync?.conversationCount) || 25)),
+      messagesPerConversation: Math.max(5, Math.min(50, Number(historySync?.messagesPerConversation) || 20)),
+      anchorChatsLimit: Math.max(1, Math.min(30, Number(historySync?.anchorChatsLimit) || 10)),
+      perChatMessagesCount: Math.max(5, Math.min(50, Number(historySync?.perChatMessagesCount) || 20)),
+      cooldownMs: Math.max(0, Number(historySync?.cooldownMs ?? 15_000))
+    };
+    this.historySyncInFlight = null;
+    this.historySyncState = {
+      enabled: this.historySyncConfig.enabled,
+      lightweight: true,
+      inProgress: false,
+      lastSyncAt: null,
+      lastSyncMs: 0,
+      lastTrigger: null,
+      lastMode: null,
+      totalSyncRuns: 0,
+      totalBatches: 0,
+      totalMessagesSynced: 0,
+      totalChatsTouched: 0,
+      skippedMediaDownloads: 0,
+      lastError: null
+    };
   }
 
   recordSentMessageId(messageId) {
@@ -930,6 +954,7 @@ export class BaileysAdapter {
       waVersion: Array.isArray(this.waVersion) ? this.waVersion : null,
       preferIPv4: Boolean(this.preferIPv4),
       decryptFailures: { ...this.decryptFailures },
+      historySync: { ...this.historySyncState },
       caches: {
         lidToPhone: this.lidToPhone?.size || 0,
         phoneToLid: this.phoneToLid?.size || 0,
@@ -1518,6 +1543,7 @@ export class BaileysAdapter {
         ...(this.waVersion ? { version: this.waVersion } : {}),
         markOnlineOnConnect: false,
         syncFullHistory: false,
+        shouldSyncHistoryMessage: ({ syncType } = {}) => syncType !== 2 && syncType !== 1,
         printQRInTerminal: false,
         browser: this.browser,
         connectTimeoutMs: 30_000,
@@ -1567,7 +1593,7 @@ export class BaileysAdapter {
           if (item?.lid && item?.pn) this.rememberLidPhoneMapping(item.lid, item.pn);
         }
       });
-      sock.ev.on('messaging-history.set', history => { if (sock === this.sock) return this.trackContactHydration(history?.contacts || []); });
+      sock.ev.on('messaging-history.set', history => { if (sock === this.sock) return this.handleHistorySyncPayload(history, { trigger: 'socket_history_set' }); });
       sock.ev.on('groups.upsert', groups => { if (sock === this.sock && Array.isArray(groups)) groups.forEach(group => this.rememberGroupMetadata(group)); });
       sock.ev.on('groups.update', groups => { if (sock === this.sock && Array.isArray(groups)) groups.forEach(group => this.rememberGroupMetadata(group)); });
       sock.ev.on('group-participants.update', event => { if (sock === this.sock) this.applyGroupParticipantsUpdate(event); });
@@ -2472,13 +2498,19 @@ export class BaileysAdapter {
       }
     }
     if (connection === 'open') {
+      const wasReconnect = Boolean(!this.pendingPairing && (this.authState?.creds?.registered || this.status === 'reconnecting' || this.hasConnectedOnce));
+      const reconnectTrigger = this.hasConnectedOnce ? 'reconnect' : 'session_reconnect';
+      this.hasConnectedOnce = true;
       this.status = 'paired';
       this.lastErrorCode = null;
       this.reconnectAttempt = 0;
       this.pairingRetries = 0;
       if (this.pendingPairing) this.pendingPairing = null;
-      this.appLogger?.gateway?.('WhatsApp gateway connected', { adapter: this.kind, state: 'paired' });
+      this.appLogger?.gateway?.('WhatsApp gateway connected', { adapter: this.kind, state: 'paired', reconnect: wasReconnect });
       this.settleConnectionWaiters(null, this.state());
+      if (wasReconnect && this.historySyncConfig.enabled) {
+        this.runLightweightHistorySync({ trigger: reconnectTrigger }).catch(() => {});
+      }
     }
     if (connection === 'close') {
       if (this.stopped) { this.status = this.authState?.creds?.registered ? 'reconnecting' : 'unpaired'; this.emitState(); return; }
@@ -2662,7 +2694,226 @@ export class BaileysAdapter {
     }
   }
 
+  extractLightweightHistoryRecord(message, { syncType = 'RECENT' } = {}) {
+    if (!message || typeof message !== 'object') return null;
+    const key = message?.key || {};
+    const rawChat = key.remoteJid || null;
+    if (!rawChat || rawChat === 'status@broadcast' || String(rawChat).endsWith('@newsletter')) return null;
+    if (typeof message?.messageStubType === 'number') return null;
+    const chatId = rawChat.endsWith('@lid')
+      ? (canonicalPhoneJid(key.remoteJidAlt) || canonicalPhoneJid(this.lidToPhone.get(rawChat) || '') || rawChat)
+      : rawChat;
+    if (rawChat.endsWith('@lid') && key.remoteJidAlt) this.rememberLidPhoneMapping(rawChat, key.remoteJidAlt);
+    if (key.id) this.rememberMessageKey(key, message, chatId);
+
+    const shape = inspectWhatsAppMessageShape(message);
+    if (NON_CONVERSATIONAL_MESSAGE_TYPES.has(shape.waMessageType)) return null;
+    let text = messageText(message);
+    const mediaKind = shape.mediaKind;
+    // Lightweight sync strictly skips downloading media blobs and substitutes a compact placeholder when captionless.
+    if (mediaKind) this.historySyncState.skippedMediaDownloads += 1;
+    if (!text && mediaKind) {
+      const fileName = shape.unwrapped?.documentMessage?.fileName || '';
+      text = shape.isVoiceNote
+        ? '[Voice note]'
+        : (fileName ? `[${mediaKind}: ${fileName}]` : `[${mediaKind} attachment]`);
+    }
+    if (!text) return null;
+
+    const rawSender = key.participantPn || key.participantAlt || key.participant || key.senderPn || key.remoteJidAlt || chatId;
+    const senderJid = rawSender?.endsWith('@lid')
+      ? (canonicalPhoneJid(this.lidToPhone.get(rawSender) || '') || rawSender)
+      : (canonicalPhoneJid(rawSender) || rawSender);
+    const pushName = typeof message?.pushName === 'string' ? message.pushName.trim() : '';
+    if (pushName && senderJid) this.recordContactName(senderJid, pushName);
+    const fromSelf = this.isSelfMessage({ ...message, senderJid });
+    const rawTs = Number(message?.messageTimestamp?.low ?? message?.messageTimestamp ?? 0);
+    const timestampSec = Number.isFinite(rawTs) && rawTs > 0 ? rawTs : Math.floor(Date.now() / 1000);
+    return {
+      messageId: key.id || null,
+      chatId,
+      senderJid: senderJid || chatId,
+      senderId: senderJid || chatId,
+      senderName: fromSelf ? 'EMMA' : (pushName || this.lookupName(senderJid) || ''),
+      fromSelf,
+      mediaKind: mediaKind || null,
+      syncType: String(syncType || 'RECENT'),
+      timestampSec,
+      timestampIso: new Date(timestampSec * 1000).toISOString(),
+      text: String(text).slice(0, 1200)
+    };
+  }
+
+  async handleHistorySyncPayload(history = {}, { trigger = 'socket_history_set' } = {}) {
+    if (!history || typeof history !== 'object') return { ingested: 0, chatsCount: 0, contactsCount: 0 };
+    for (const mapping of Array.isArray(history.lidPnMappings) ? history.lidPnMappings : []) {
+      if (mapping?.lid && mapping?.pn) this.rememberLidPhoneMapping(mapping.lid, mapping.pn);
+    }
+    for (const chat of Array.isArray(history.chats) ? history.chats : []) {
+      if (chat?.id?.endsWith('@g.us') && (chat.subject || chat.name)) {
+        this.rememberGroupMetadata({ id: chat.id, subject: chat.subject || chat.name, ...(Array.isArray(chat.participants) ? { participants: chat.participants } : {}) });
+      }
+      const chatDisplay = chat?.name || chat?.displayName || '';
+      if (chat?.id && chatDisplay && !chat.id.endsWith('@g.us')) {
+        this.recordContactName(chat.id, chatDisplay);
+      }
+    }
+    const contacts = Array.isArray(history.contacts) ? history.contacts : [];
+    if (contacts.length > 0) {
+      await this.trackContactHydration(contacts).catch(() => {});
+    }
+
+    const rawMessages = Array.isArray(history.messages) ? history.messages : [];
+    const syncType = history.syncType ?? trigger;
+    const normalizedMessages = [];
+    for (const item of rawMessages) {
+      const msg = (item?.message && item.message.key) ? item.message : item;
+      const record = this.extractLightweightHistoryRecord(msg, { syncType });
+      if (record) normalizedMessages.push(record);
+    }
+
+    let persisted = { inserted: 0, skippedDuplicate: 0, chatsTouched: 0 };
+    if (normalizedMessages.length > 0 && typeof this.onHistorySync === 'function') {
+      try {
+        const res = await this.onHistorySync({
+          trigger,
+          syncType: String(syncType),
+          isLatest: Boolean(history.isLatest),
+          chatsCount: Array.isArray(history.chats) ? history.chats.length : 0,
+          contactsCount: contacts.length,
+          messages: normalizedMessages
+        });
+        if (res && typeof res === 'object') persisted = { ...persisted, ...res };
+      } catch (error) {
+        this.historySyncState.lastError = error?.message || 'HISTORY_SYNC_PERSIST_FAILED';
+        this.logger?.warn?.({ errorCode: error?.code || 'HISTORY_SYNC_PERSIST_FAILED' }, 'Failed to persist lightweight WhatsApp history batch');
+      }
+    }
+
+    this.historySyncState.totalBatches += 1;
+    this.historySyncState.totalMessagesSynced += persisted.inserted || normalizedMessages.length;
+    this.historySyncState.totalChatsTouched += persisted.chatsTouched || new Set(normalizedMessages.map(m => m.chatId)).size;
+    return {
+      ingested: normalizedMessages.length,
+      inserted: persisted.inserted,
+      skippedDuplicate: persisted.skippedDuplicate,
+      chatsTouched: persisted.chatsTouched,
+      chatsCount: Array.isArray(history.chats) ? history.chats.length : 0,
+      contactsCount: contacts.length
+    };
+  }
+
+  async runLightweightHistorySync({ trigger = 'reconnect', force = false } = {}) {
+    if (!this.historySyncConfig.enabled) return { skipped: true, reason: 'disabled' };
+    if (this.stopped || !this.sock || this.status !== 'paired') return { skipped: true, reason: 'not_paired' };
+    if (this.historySyncInFlight) return this.historySyncInFlight;
+    const now = Date.now();
+    if (!force && this.historySyncState.lastSyncMs > 0 && (now - this.historySyncState.lastSyncMs) < this.historySyncConfig.cooldownMs) {
+      return { skipped: true, reason: 'cooldown' };
+    }
+
+    const work = (async () => {
+      this.historySyncState.inProgress = true;
+      this.historySyncState.lastError = null;
+      const startedAt = Date.now();
+      let mode = 'passive_ready';
+      let onDemandRequested = false;
+      let anchorFetchesRequested = 0;
+
+      try {
+        if (typeof this.sock?.requestRecentConversationsOnDemand === 'function') {
+          try {
+            await withOperationTimeout(
+              () => this.sock.requestRecentConversationsOnDemand({
+                conversationCount: this.historySyncConfig.conversationCount,
+                messagesPerConversation: this.historySyncConfig.messagesPerConversation
+              }),
+              15_000
+            );
+            onDemandRequested = true;
+            mode = 'on_demand_recent';
+          } catch (error) {
+            this.historySyncState.lastError = error?.message || 'ON_DEMAND_SYNC_FAILED';
+          }
+        }
+
+        if ((!onDemandRequested || force) && typeof this.sock?.fetchMessageHistory === 'function') {
+          let anchors = [];
+          try {
+            const loaded = await this.getHistorySyncAnchors?.({ limit: this.historySyncConfig.anchorChatsLimit });
+            if (Array.isArray(loaded)) anchors = loaded;
+          } catch {}
+          if (anchors.length === 0 && this.recentMessages.size > 0) {
+            const byChat = new Map();
+            for (const stored of this.recentMessages.values()) {
+              const k = stored?.key;
+              if (!k?.id || !k?.remoteJid || k.remoteJid === 'status@broadcast') continue;
+              const tsSec = Number(stored?.message?.messageTimestamp?.low ?? stored?.message?.messageTimestamp ?? 0);
+              const tsMs = tsSec > 0 ? tsSec * 1000 : Date.now();
+              byChat.set(k.remoteJid, { chatId: k.remoteJid, messageId: k.id, fromMe: Boolean(k.fromMe), timestampMs: tsMs });
+            }
+            anchors = [...byChat.values()].slice(0, this.historySyncConfig.anchorChatsLimit);
+          }
+
+          for (const anchor of anchors.slice(0, this.historySyncConfig.anchorChatsLimit)) {
+            if (this.stopped || this.status !== 'paired' || !this.sock) break;
+            try {
+              await withOperationTimeout(
+                () => this.sock.fetchMessageHistory(
+                  this.historySyncConfig.perChatMessagesCount,
+                  { remoteJid: anchor.chatId, id: anchor.messageId, fromMe: Boolean(anchor.fromMe) },
+                  anchor.timestampMs || Date.now()
+                ),
+                10_000
+              );
+              anchorFetchesRequested += 1;
+            } catch (error) {
+              this.historySyncState.lastError = error?.message || 'ANCHOR_HISTORY_FETCH_FAILED';
+              break;
+            }
+          }
+          if (anchorFetchesRequested > 0) {
+            mode = onDemandRequested ? 'on_demand_and_anchors' : 'anchor_fetch';
+          }
+        }
+
+        const completedAtMs = Date.now();
+        this.historySyncState.lastSyncMs = completedAtMs;
+        this.historySyncState.lastSyncAt = new Date(completedAtMs).toISOString();
+        this.historySyncState.lastTrigger = trigger;
+        this.historySyncState.lastMode = mode;
+        this.historySyncState.totalSyncRuns += 1;
+        this.appLogger?.gateway?.('Lightweight WhatsApp message history sync ran', {
+          trigger,
+          mode,
+          onDemandRequested,
+          anchorFetchesRequested,
+          durationMs: completedAtMs - startedAt
+        });
+        return {
+          ok: true,
+          lightweight: true,
+          trigger,
+          mode,
+          onDemandRequested,
+          anchorFetchesRequested,
+          durationMs: completedAtMs - startedAt
+        };
+      } finally {
+        this.historySyncState.inProgress = false;
+        if (this.historySyncInFlight === work) this.historySyncInFlight = null;
+      }
+    })();
+
+    this.historySyncInFlight = work;
+    return work;
+  }
+
   async handleMessages({ messages, type }) {
+    if (type === 'append') {
+      await this.handleHistorySyncPayload({ messages, syncType: 'APPEND' }, { trigger: 'socket_append' });
+      return;
+    }
     if (type !== 'notify') return;
     if (this.pendingContactHydrations.size) await Promise.allSettled([...this.pendingContactHydrations]);
     const botUser = jidUser(this.sock?.user?.id || this.authState?.creds?.me?.id || '');

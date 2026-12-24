@@ -1,6 +1,7 @@
 import os from 'node:os';
 import { mkdir, chmod } from 'node:fs/promises';
-import { dirname } from 'node:path';
+import { mkdirSync, chmodSync, readdirSync, rmSync, copyFileSync, existsSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { redact } from './security.mjs';
 import {
@@ -467,8 +468,86 @@ export class Store {
       CREATE INDEX IF NOT EXISTS inbound_media_msg_id ON inbound_media(message_id);
       CREATE INDEX IF NOT EXISTS whatsapp_events_created ON whatsapp_events(created_at DESC);
       CREATE INDEX IF NOT EXISTS whatsapp_events_conv_created ON whatsapp_events(conversation_id, created_at DESC);
+      CREATE TABLE IF NOT EXISTS task_reflections (
+        id TEXT PRIMARY KEY,
+        reflection_key TEXT NOT NULL,
+        task_id TEXT,
+        actor_id TEXT NOT NULL,
+        conversation_id TEXT,
+        goal TEXT NOT NULL,
+        destination TEXT NOT NULL DEFAULT 'none',
+        target_kind TEXT,
+        target_id TEXT,
+        requires_approval INTEGER NOT NULL DEFAULT 0,
+        status TEXT NOT NULL DEFAULT 'saved',
+        version INTEGER NOT NULL DEFAULT 1,
+        previous_summary TEXT,
+        summary TEXT NOT NULL,
+        lesson TEXT,
+        resolution TEXT,
+        reusability_score REAL NOT NULL DEFAULT 0,
+        efficiency_score REAL NOT NULL DEFAULT 1,
+        optimal INTEGER NOT NULL DEFAULT 1,
+        confidence REAL NOT NULL DEFAULT 0.5,
+        confidence_tier TEXT NOT NULL DEFAULT 'hypothesis',
+        payload_json TEXT NOT NULL DEFAULT '{}',
+        reviewed_at TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE UNIQUE INDEX IF NOT EXISTS task_reflections_actor_key ON task_reflections(actor_id, reflection_key);
+      CREATE INDEX IF NOT EXISTS task_reflections_status_updated ON task_reflections(status, updated_at DESC);
+      CREATE INDEX IF NOT EXISTS task_reflections_dest_updated ON task_reflections(destination, updated_at DESC);
+      CREATE TABLE IF NOT EXISTS capability_notifications (
+        id TEXT PRIMARY KEY,
+        dedupe_key TEXT NOT NULL UNIQUE,
+        task_id TEXT,
+        actor_id TEXT,
+        conversation_id TEXT,
+        kind TEXT NOT NULL,
+        action TEXT NOT NULL,
+        title TEXT NOT NULL,
+        why_useful TEXT NOT NULL,
+        future_capability TEXT NOT NULL,
+        message TEXT NOT NULL,
+        confidence_tier TEXT,
+        version INTEGER NOT NULL DEFAULT 1,
+        validated INTEGER NOT NULL DEFAULT 1,
+        delivered_to_user INTEGER NOT NULL DEFAULT 0,
+        delivered_to_owner INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS capability_notifications_created ON capability_notifications(created_at DESC);
+      CREATE TABLE IF NOT EXISTS system_repair_notifications (
+        id TEXT PRIMARY KEY,
+        dedupe_key TEXT NOT NULL UNIQUE,
+        task_id TEXT,
+        actor_id TEXT,
+        conversation_id TEXT,
+        category TEXT NOT NULL,
+        repair_status TEXT NOT NULL,
+        problem TEXT NOT NULL,
+        cause TEXT,
+        action_taken TEXT NOT NULL,
+        verified INTEGER NOT NULL DEFAULT 0,
+        verification_summary TEXT,
+        further_intervention TEXT,
+        backup_path TEXT,
+        message TEXT NOT NULL,
+        delivered_to_user INTEGER NOT NULL DEFAULT 0,
+        delivered_to_owner INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS system_repair_notifications_created ON system_repair_notifications(created_at DESC);
+      CREATE INDEX IF NOT EXISTS system_repair_notifications_status ON system_repair_notifications(repair_status, category, created_at DESC);
       CREATE INDEX IF NOT EXISTS whatsapp_events_type_created ON whatsapp_events(event_type, created_at DESC);
     `);
+    this.ensureColumns('agent_lessons', {
+      confidence_tier: "TEXT NOT NULL DEFAULT 'likely'",
+      version: 'INTEGER NOT NULL DEFAULT 1',
+      previous_resolution: 'TEXT',
+      review_status: "TEXT NOT NULL DEFAULT 'active'"
+    });
     this.ensureColumns('quick_action_runs', {
       failure_step: 'TEXT',
       repair_suggestion: 'TEXT'
@@ -489,6 +568,7 @@ export class Store {
       bypass_read_mode: 'INTEGER NOT NULL DEFAULT 0'
     });
     this.db.exec('CREATE INDEX IF NOT EXISTS whatsapp_events_dir_created ON whatsapp_events(direction, created_at DESC);');
+    this.db.exec('CREATE INDEX IF NOT EXISTS conversation_messages_conv_msgid ON conversation_messages(conversation_id, message_id);');
   }
 
   getSetting(key) {
@@ -1395,13 +1475,15 @@ export class Store {
     const cleanResolution = redact(String(resolution).trim()).slice(0, 500);
     if (!cleanLesson || !cleanResolution) return null;
     const safeConfidence = Math.max(0.1, Math.min(0.99, Number(confidence) || 0.65));
+    const computeTier = (conf, successes) => (conf >= 0.78 && successes >= 2) ? 'proven' : (conf >= 0.55 ? 'likely' : 'hypothesis');
     const now = new Date().toISOString();
 
     const existingRows = this.db.prepare(`
       SELECT id, lesson, resolution, trigger_pattern AS triggerPattern, error_code AS errorCode,
-             tool_name AS toolName, confidence, success_count AS successCount, failure_count AS failureCount
+             tool_name AS toolName, confidence, success_count AS successCount, failure_count AS failureCount,
+             version, review_status AS reviewStatus
       FROM agent_lessons
-      WHERE actor_id=? AND scope=?
+      WHERE actor_id=? AND scope=? AND review_status<>'retired'
       ORDER BY updated_at DESC LIMIT 80
     `).all(targetActor, safeScope);
 
@@ -1413,40 +1495,59 @@ export class Store {
       || (normLesson && normalizeText(row.lesson) === normLesson)
     );
 
+    const selectLessonCols = 'id,actor_id AS actorId,scope,domain,trigger_pattern AS triggerPattern,error_code AS errorCode,tool_name AS toolName,lesson,resolution,confidence,confidence_tier AS confidenceTier,version,previous_resolution AS previousResolution,review_status AS reviewStatus,success_count AS successCount,failure_count AS failureCount,source,updated_at AS updatedAt';
+
     if (duplicate) {
       const boosted = Math.max(duplicate.confidence || 0.5, Math.min(0.99, Number(duplicate.confidence || 0.5) + 0.08));
+      const nextSuccessCount = Number(duplicate.successCount || 1) + 1;
+      const resolutionChanged = cleanResolution !== String(duplicate.resolution || '');
       const nextResolution = cleanResolution.length >= String(duplicate.resolution || '').length ? cleanResolution : duplicate.resolution;
+      const nextVersion = resolutionChanged && nextResolution !== duplicate.resolution
+        ? Number(duplicate.version || 1) + 1
+        : Number(duplicate.version || 1);
+      const prevRes = (resolutionChanged && nextResolution !== duplicate.resolution)
+        ? String(duplicate.resolution || '').slice(0, 500)
+        : null;
+      const tier = computeTier(boosted, nextSuccessCount);
       this.db.prepare(`
         UPDATE agent_lessons
-        SET resolution=?, confidence=?, success_count=success_count+1, updated_at=?, conversation_id=COALESCE(?,conversation_id)
+        SET resolution=?, confidence=?, confidence_tier=?, version=?, previous_resolution=COALESCE(?, previous_resolution),
+            review_status='active', success_count=success_count+1, updated_at=?, conversation_id=COALESCE(?,conversation_id)
         WHERE id=?
-      `).run(nextResolution, Number(boosted.toFixed(3)), now, cleanConv, duplicate.id);
-      return this.db.prepare('SELECT id,actor_id AS actorId,scope,domain,trigger_pattern AS triggerPattern,error_code AS errorCode,tool_name AS toolName,lesson,resolution,confidence,success_count AS successCount,failure_count AS failureCount,source,updated_at AS updatedAt FROM agent_lessons WHERE id=?').get(duplicate.id);
+      `).run(nextResolution, Number(boosted.toFixed(3)), tier, nextVersion, prevRes, now, cleanConv, duplicate.id);
+      return this.db.prepare(`SELECT ${selectLessonCols} FROM agent_lessons WHERE id=?`).get(duplicate.id);
     }
 
     const id = crypto.randomUUID();
+    const initialTier = computeTier(safeConfidence, 1);
     this.db.prepare(`
-      INSERT INTO agent_lessons(id,actor_id,conversation_id,scope,domain,trigger_pattern,error_code,tool_name,lesson,resolution,confidence,success_count,failure_count,source,created_at,updated_at)
-      VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-    `).run(id, targetActor, cleanConv, safeScope, cleanDomain, cleanTrigger, cleanCode, cleanTool, cleanLesson, cleanResolution, Number(safeConfidence.toFixed(3)), 1, 0, String(source || 'auto_recovery').slice(0, 40), now, now);
+      INSERT INTO agent_lessons(id,actor_id,conversation_id,scope,domain,trigger_pattern,error_code,tool_name,lesson,resolution,confidence,confidence_tier,version,review_status,success_count,failure_count,source,created_at,updated_at)
+      VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+    `).run(id, targetActor, cleanConv, safeScope, cleanDomain, cleanTrigger, cleanCode, cleanTool, cleanLesson, cleanResolution, Number(safeConfidence.toFixed(3)), initialTier, 1, 'active', 1, 0, String(source || 'auto_recovery').slice(0, 40), now, now);
     this.pruneAdaptiveLessons(targetActor);
-    return this.db.prepare('SELECT id,actor_id AS actorId,scope,domain,trigger_pattern AS triggerPattern,error_code AS errorCode,tool_name AS toolName,lesson,resolution,confidence,success_count AS successCount,failure_count AS failureCount,source,updated_at AS updatedAt FROM agent_lessons WHERE id=?').get(id);
+    return this.db.prepare(`SELECT ${selectLessonCols} FROM agent_lessons WHERE id=?`).get(id);
   }
 
   reinforceAdaptiveLesson(id, { worked = true } = {}) {
     if (!this.db || !id) return null;
-    const row = this.db.prepare('SELECT id,confidence,success_count AS successCount,failure_count AS failureCount FROM agent_lessons WHERE id=?').get(String(id));
+    const row = this.db.prepare('SELECT id,confidence,success_count AS successCount,failure_count AS failureCount,review_status AS reviewStatus FROM agent_lessons WHERE id=?').get(String(id));
     if (!row) return null;
     const now = new Date().toISOString();
     const nextConfidence = worked
       ? Math.min(0.99, Number(row.confidence || 0.6) + 0.07)
       : Math.max(0.08, Number(row.confidence || 0.6) - 0.14);
+    const nextSuccess = Number(row.successCount || 0) + (worked ? 1 : 0);
+    const nextFailure = Number(row.failureCount || 0) + (worked ? 0 : 1);
+    const nextTier = (nextConfidence >= 0.78 && nextSuccess >= 2) ? 'proven' : (nextConfidence >= 0.55 ? 'likely' : 'hypothesis');
+    const nextReviewStatus = (!worked && nextFailure >= 3 && nextConfidence < 0.35)
+      ? 'stale'
+      : (worked ? 'active' : (row.reviewStatus || 'active'));
     this.db.prepare(`
       UPDATE agent_lessons
-      SET confidence=?, success_count=success_count+?, failure_count=failure_count+?, last_applied_at=?, updated_at=?
+      SET confidence=?, confidence_tier=?, review_status=?, success_count=?, failure_count=?, last_applied_at=?, updated_at=?
       WHERE id=?
-    `).run(Number(nextConfidence.toFixed(3)), worked ? 1 : 0, worked ? 0 : 1, now, now, row.id);
-    return this.db.prepare('SELECT id,actor_id AS actorId,scope,domain,trigger_pattern AS triggerPattern,error_code AS errorCode,tool_name AS toolName,lesson,resolution,confidence,success_count AS successCount,failure_count AS failureCount,source,updated_at AS updatedAt FROM agent_lessons WHERE id=?').get(row.id);
+    `).run(Number(nextConfidence.toFixed(3)), nextTier, nextReviewStatus, nextSuccess, nextFailure, now, now, row.id);
+    return this.db.prepare('SELECT id,actor_id AS actorId,scope,domain,trigger_pattern AS triggerPattern,error_code AS errorCode,tool_name AS toolName,lesson,resolution,confidence,confidence_tier AS confidenceTier,version,previous_resolution AS previousResolution,review_status AS reviewStatus,success_count AS successCount,failure_count AS failureCount,source,updated_at AS updatedAt FROM agent_lessons WHERE id=?').get(row.id);
   }
 
   pruneAdaptiveLessons(targetActor, { maxPerActor = 120 } = {}) {
@@ -1454,7 +1555,7 @@ export class Store {
     const rows = this.db.prepare(`
       SELECT id FROM agent_lessons
       WHERE actor_id=?
-      ORDER BY confidence DESC, (success_count - failure_count) DESC, updated_at DESC
+      ORDER BY CASE WHEN review_status='retired' THEN 1 ELSE 0 END ASC, confidence DESC, (success_count - failure_count) DESC, updated_at DESC
     `).all(String(targetActor));
     if (rows.length <= maxPerActor) return 0;
     const remove = rows.slice(maxPerActor);
@@ -1466,30 +1567,28 @@ export class Store {
   searchAdaptiveLessons({ actorId = 'local-owner', conversationId = null, query = '', toolName = null, errorCode = null, scope = 'actor', limit = 6, touch = false } = {}) {
     if (!this.db) return [];
     const actor = String(actorId || 'local-owner').slice(0, 160);
+    const cols = `id,actor_id AS actorId,conversation_id AS conversationId,scope,domain,trigger_pattern AS triggerPattern,
+               error_code AS errorCode,tool_name AS toolName,lesson,resolution,confidence,confidence_tier AS confidenceTier,
+               version,review_status AS reviewStatus,success_count AS successCount,
+               failure_count AS failureCount,source,last_applied_at AS lastAppliedAt,updated_at AS updatedAt`;
     let rows;
     if (scope === 'chat' && conversationId) {
       rows = this.db.prepare(`
-        SELECT id,actor_id AS actorId,conversation_id AS conversationId,scope,domain,trigger_pattern AS triggerPattern,
-               error_code AS errorCode,tool_name AS toolName,lesson,resolution,confidence,success_count AS successCount,
-               failure_count AS failureCount,source,last_applied_at AS lastAppliedAt,updated_at AS updatedAt
+        SELECT ${cols}
         FROM agent_lessons
-        WHERE conversation_id=? AND scope='chat'
+        WHERE conversation_id=? AND scope='chat' AND review_status<>'retired'
       `).all(String(conversationId).slice(0, 200));
     } else if (scope === 'global') {
       rows = this.db.prepare(`
-        SELECT id,actor_id AS actorId,conversation_id AS conversationId,scope,domain,trigger_pattern AS triggerPattern,
-               error_code AS errorCode,tool_name AS toolName,lesson,resolution,confidence,success_count AS successCount,
-               failure_count AS failureCount,source,last_applied_at AS lastAppliedAt,updated_at AS updatedAt
+        SELECT ${cols}
         FROM agent_lessons
-        WHERE actor_id=? AND scope='global'
+        WHERE actor_id=? AND scope='global' AND review_status<>'retired'
       `).all(GLOBAL_ACTOR);
     } else {
       rows = this.db.prepare(`
-        SELECT id,actor_id AS actorId,conversation_id AS conversationId,scope,domain,trigger_pattern AS triggerPattern,
-               error_code AS errorCode,tool_name AS toolName,lesson,resolution,confidence,success_count AS successCount,
-               failure_count AS failureCount,source,last_applied_at AS lastAppliedAt,updated_at AS updatedAt
+        SELECT ${cols}
         FROM agent_lessons
-        WHERE (actor_id=? AND scope='actor') OR (actor_id=? AND scope='global')
+        WHERE ((actor_id=? AND scope='actor') OR (actor_id=? AND scope='global')) AND review_status<>'retired'
       `).all(actor, GLOBAL_ACTOR);
     }
     const terms = searchTerms(query);
@@ -1503,7 +1602,8 @@ export class Store {
         const toolBoost = cleanTool && row.toolName === cleanTool ? 2.5 : 0;
         const codeBoost = cleanCode && row.errorCode === cleanCode ? 4.0 : 0;
         const netBonus = Math.min(2, Math.max(-1, (row.successCount - row.failureCount) * 0.25));
-        const score = (row.confidence * 3) + (terms.length ? match * 1.5 : 0) + toolBoost + codeBoost + netBonus + recencyBonus(row.updatedAt);
+        const stalePenalty = row.reviewStatus === 'stale' ? -1.0 : 0;
+        const score = (row.confidence * 3) + (terms.length ? match * 1.5 : 0) + toolBoost + codeBoost + netBonus + stalePenalty + recencyBonus(row.updatedAt);
         return { row, match, score };
       })
       .filter(item => {
@@ -1628,6 +1728,388 @@ export class Store {
     return recorded;
   }
 
+  recordTaskReflection(reflection = {}) {
+    if (!this.db || !reflection?.reflectionKey || !reflection?.goal) return null;
+    const actor = String(reflection.actorId || 'local-owner').slice(0, 160);
+    const key = String(reflection.reflectionKey).trim().slice(0, 140);
+    const conv = reflection.conversationId ? String(reflection.conversationId).slice(0, 200) : null;
+    const taskId = reflection.taskId ? String(reflection.taskId).slice(0, 120) : null;
+    const goal = redact(String(reflection.goal)).slice(0, 240);
+    const destination = String(reflection.destination || 'none').slice(0, 40);
+    const targetKind = reflection.targetKind ? String(reflection.targetKind).slice(0, 40) : null;
+    const targetId = reflection.targetId ? String(reflection.targetId).slice(0, 140) : null;
+    const requiresApproval = reflection.requiresApproval ? 1 : 0;
+    const status = String(reflection.status || 'saved').slice(0, 32);
+    const summary = redact(String(reflection.summary || '')).slice(0, 500);
+    const lesson = reflection.lesson ? redact(String(reflection.lesson)).slice(0, 400) : null;
+    const resolution = reflection.resolution ? redact(String(reflection.resolution)).slice(0, 500) : null;
+    const quality = reflection.quality && typeof reflection.quality === 'object' ? reflection.quality : {};
+    const optimality = reflection.optimality && typeof reflection.optimality === 'object' ? reflection.optimality : {};
+    const reusabilityScore = Number.isFinite(quality.reusabilityScore) ? Number(quality.reusabilityScore.toFixed(3)) : 0;
+    const efficiencyScore = Number.isFinite(optimality.efficiencyScore) ? Number(optimality.efficiencyScore.toFixed(3)) : 1;
+    const optimal = optimality.optimal ? 1 : 0;
+    const confidence = Number.isFinite(quality.confidence) ? Number(quality.confidence.toFixed(3)) : 0.5;
+    const confidenceTier = ['proven', 'likely', 'hypothesis'].includes(quality.confidenceTier) ? quality.confidenceTier : 'hypothesis';
+    const payload = JSON.stringify(redactMetadata({
+      routingReason: reflection.routingReason || '',
+      quality,
+      optimality: {
+        optimal: Boolean(optimality.optimal),
+        efficiencyScore,
+        whatWorked: optimality.whatWorked || [],
+        whatWasNecessary: optimality.whatWasNecessary || [],
+        whatCouldBeImproved: optimality.whatCouldBeImproved || [],
+        unnecessarySteps: optimality.unnecessarySteps || [],
+        redundantCalls: optimality.redundantCalls || []
+      },
+      similarPriorCount: Number(reflection.similarPriorCount || 0),
+      duplicateMatch: reflection.duplicateMatch || null
+    })).slice(0, 12_000);
+    const now = new Date().toISOString();
+
+    const existing = this.db.prepare('SELECT id,version,summary,status FROM task_reflections WHERE actor_id=? AND reflection_key=?').get(actor, key);
+    if (existing) {
+      const nextVersion = Number(existing.version || 1) + 1;
+      const nextStatus = existing.status === 'approved' && status === 'pending_approval' ? 'pending_approval' : status;
+      this.db.prepare(`
+        UPDATE task_reflections
+        SET task_id=?, conversation_id=COALESCE(?,conversation_id), goal=?, destination=?, target_kind=?, target_id=?,
+            requires_approval=?, status=?, version=?, previous_summary=?, summary=?, lesson=?, resolution=?,
+            reusability_score=?, efficiency_score=?, optimal=?, confidence=?, confidence_tier=?, payload_json=?, updated_at=?
+        WHERE id=?
+      `).run(taskId, conv, goal, destination, targetKind, targetId, requiresApproval, nextStatus, nextVersion, String(existing.summary || '').slice(0, 500), summary, lesson, resolution, reusabilityScore, efficiencyScore, optimal, confidence, confidenceTier, payload, now, existing.id);
+      return this.#mapReflectionRow(this.db.prepare('SELECT * FROM task_reflections WHERE id=?').get(existing.id));
+    }
+
+    const id = crypto.randomUUID();
+    this.db.prepare(`
+      INSERT INTO task_reflections(
+        id,reflection_key,task_id,actor_id,conversation_id,goal,destination,target_kind,target_id,
+        requires_approval,status,version,previous_summary,summary,lesson,resolution,
+        reusability_score,efficiency_score,optimal,confidence,confidence_tier,payload_json,created_at,updated_at
+      ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+    `).run(id, key, taskId, actor, conv, goal, destination, targetKind, targetId, requiresApproval, status, 1, null, summary, lesson, resolution, reusabilityScore, efficiencyScore, optimal, confidence, confidenceTier, payload, now, now);
+
+    // Keep skipped/retired reflection history bounded so storage stays lean.
+    const extras = this.db.prepare(`
+      SELECT id FROM task_reflections WHERE actor_id=? AND status IN ('skipped','retired','dismissed')
+      ORDER BY updated_at DESC
+    `).all(actor);
+    if (extras.length > 80) {
+      const del = this.db.prepare('DELETE FROM task_reflections WHERE id=?');
+      for (const item of extras.slice(80)) del.run(item.id);
+    }
+    return this.#mapReflectionRow(this.db.prepare('SELECT * FROM task_reflections WHERE id=?').get(id));
+  }
+
+  #mapReflectionRow(row) {
+    if (!row) return null;
+    let payload = {};
+    try { payload = JSON.parse(row.payload_json || '{}'); } catch {}
+    return {
+      id: row.id,
+      reflectionKey: row.reflection_key,
+      taskId: row.task_id,
+      actorId: row.actor_id,
+      conversationId: row.conversation_id,
+      goal: row.goal,
+      destination: row.destination,
+      targetKind: row.target_kind,
+      targetId: row.target_id,
+      requiresApproval: Boolean(row.requires_approval),
+      status: row.status,
+      version: Number(row.version || 1),
+      previousSummary: row.previous_summary || null,
+      summary: row.summary,
+      lesson: row.lesson || null,
+      resolution: row.resolution || null,
+      reusabilityScore: Number(row.reusability_score || 0),
+      efficiencyScore: Number(row.efficiency_score || 1),
+      optimal: Boolean(row.optimal),
+      confidence: Number(row.confidence || 0.5),
+      confidenceTier: row.confidence_tier || 'hypothesis',
+      payload,
+      reviewedAt: row.reviewed_at || null,
+      createdAt: row.created_at,
+      updatedAt: row.updated_at
+    };
+  }
+
+  listTaskReflections({ actorId = null, conversationId = null, destination = null, status = null, limit = 20 } = {}) {
+    if (!this.db) return [];
+    const clauses = [];
+    const params = [];
+    if (actorId) { clauses.push('actor_id=?'); params.push(String(actorId).slice(0, 160)); }
+    if (conversationId) { clauses.push('conversation_id=?'); params.push(String(conversationId).slice(0, 200)); }
+    if (destination) { clauses.push('destination=?'); params.push(String(destination).slice(0, 40)); }
+    if (status) { clauses.push('status=?'); params.push(String(status).slice(0, 32)); }
+    const where = clauses.length ? `WHERE ${clauses.join(' AND ')}` : '';
+    const cap = Math.max(1, Math.min(100, Number(limit) || 20));
+    const rows = this.db.prepare(`SELECT * FROM task_reflections ${where} ORDER BY updated_at DESC LIMIT ?`).all(...params, cap);
+    return rows.map(row => this.#mapReflectionRow(row));
+  }
+
+  reviewTaskReflection(id, { status = 'approved' } = {}) {
+    if (!this.db || !id) return null;
+    const allowed = new Set(['approved', 'dismissed', 'retired', 'pending_approval', 'saved', 'consolidated']);
+    const safeStatus = allowed.has(status) ? status : 'approved';
+    const now = new Date().toISOString();
+    const res = this.db.prepare('UPDATE task_reflections SET status=?, reviewed_at=?, updated_at=? WHERE id=?')
+      .run(safeStatus, now, now, String(id));
+    if (!res.changes) return null;
+    return this.#mapReflectionRow(this.db.prepare('SELECT * FROM task_reflections WHERE id=?').get(String(id)));
+  }
+
+  /**
+   * Periodic review safeguard: demotes or retires outdated, low-confidence,
+   * or repeatedly failing lessons and stale unapproved reflection proposals.
+   */
+  reviewAndRetireStaleKnowledge({ staleDays = 60, minConfidence = 0.28, maxFailures = 3, nowMs = Date.now() } = {}) {
+    if (!this.db) return { retiredLessons: 0, staledLessons: 0, retiredReflections: 0 };
+    const cutoffIso = new Date(nowMs - (Math.max(1, Number(staleDays) || 60) * 86_400_000)).toISOString();
+    const nowIso = new Date(nowMs).toISOString();
+    const minConf = Math.max(0.05, Math.min(0.8, Number(minConfidence) || 0.28));
+    const failCap = Math.max(1, Number(maxFailures) || 3);
+
+    const retiredLessons = this.db.prepare(`
+      UPDATE agent_lessons
+      SET review_status='retired', updated_at=?
+      WHERE review_status<>'retired'
+        AND ((failure_count >= ? AND confidence < ?) OR (updated_at < ? AND COALESCE(last_applied_at, updated_at) < ? AND confidence < 0.55))
+    `).run(nowIso, failCap, Math.max(0.45, minConf + 0.15), cutoffIso, cutoffIso).changes;
+
+    const staledLessons = this.db.prepare(`
+      UPDATE agent_lessons
+      SET review_status='stale', updated_at=?
+      WHERE review_status='active'
+        AND updated_at < ?
+        AND COALESCE(last_applied_at, updated_at) < ?
+        AND confidence >= 0.55
+        AND success_count < 3
+    `).run(nowIso, cutoffIso, cutoffIso).changes;
+
+    const retiredReflections = this.db.prepare(`
+      UPDATE task_reflections
+      SET status='retired', reviewed_at=?, updated_at=?
+      WHERE status IN ('pending_approval','saved')
+        AND updated_at < ?
+        AND confidence_tier='hypothesis'
+    `).run(nowIso, nowIso, cutoffIso).changes;
+
+    return { retiredLessons, staledLessons, retiredReflections };
+  }
+
+  recordCapabilityNotification(notification) {
+    if (!this.db || !notification || notification.validated !== true || notification.saved !== true) return null;
+    if (notification.action === 'proposed') return null;
+    const dedupeKey = String(notification.dedupeKey || '').trim().slice(0, 180);
+    if (!dedupeKey) return null;
+    const existing = this.db.prepare('SELECT * FROM capability_notifications WHERE dedupe_key=?').get(dedupeKey);
+    if (existing) return { ...this.#mapNotificationRow(existing), isNew: false };
+
+    const id = crypto.randomUUID();
+    const now = new Date().toISOString();
+    this.db.prepare(`
+      INSERT INTO capability_notifications(
+        id,dedupe_key,task_id,actor_id,conversation_id,kind,action,title,why_useful,
+        future_capability,message,confidence_tier,version,validated,delivered_to_user,delivered_to_owner,created_at
+      ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,1,0,0,?)
+    `).run(
+      id,
+      dedupeKey,
+      notification.taskId ? String(notification.taskId).slice(0, 120) : null,
+      notification.actorId ? String(notification.actorId).slice(0, 160) : null,
+      notification.conversationId ? String(notification.conversationId).slice(0, 200) : null,
+      String(notification.kind || 'learning_memory').slice(0, 40),
+      notification.action === 'updated' ? 'updated' : 'created',
+      redact(String(notification.title || '')).slice(0, 140),
+      redact(String(notification.whyUseful || '')).slice(0, 260),
+      redact(String(notification.futureCapability || '')).slice(0, 260),
+      redact(String(notification.message || '')).slice(0, 900),
+      notification.confidenceTier ? String(notification.confidenceTier).slice(0, 24) : null,
+      Math.max(1, Number(notification.version) || 1),
+      now
+    );
+
+    const extras = this.db.prepare('SELECT id FROM capability_notifications ORDER BY created_at DESC').all();
+    if (extras.length > 200) {
+      const del = this.db.prepare('DELETE FROM capability_notifications WHERE id=?');
+      for (const item of extras.slice(200)) del.run(item.id);
+    }
+    return { ...this.#mapNotificationRow(this.db.prepare('SELECT * FROM capability_notifications WHERE id=?').get(id)), isNew: true };
+  }
+
+  markCapabilityNotificationDelivered(id, { user = false, owner = false } = {}) {
+    if (!this.db || !id) return null;
+    if (user) this.db.prepare('UPDATE capability_notifications SET delivered_to_user=1 WHERE id=?').run(String(id));
+    if (owner) this.db.prepare('UPDATE capability_notifications SET delivered_to_owner=1 WHERE id=?').run(String(id));
+    return this.#mapNotificationRow(this.db.prepare('SELECT * FROM capability_notifications WHERE id=?').get(String(id)));
+  }
+
+  listCapabilityNotifications({ actorId = null, conversationId = null, limit = 30 } = {}) {
+    if (!this.db) return [];
+    const clauses = [];
+    const params = [];
+    if (actorId) { clauses.push('actor_id=?'); params.push(String(actorId).slice(0, 160)); }
+    if (conversationId) { clauses.push('conversation_id=?'); params.push(String(conversationId).slice(0, 200)); }
+    const where = clauses.length ? `WHERE ${clauses.join(' AND ')}` : '';
+    const cap = Math.max(1, Math.min(100, Number(limit) || 30));
+    return this.db.prepare(`SELECT * FROM capability_notifications ${where} ORDER BY created_at DESC LIMIT ?`).all(...params, cap)
+      .map(row => this.#mapNotificationRow(row));
+  }
+
+  #mapNotificationRow(row) {
+    if (!row) return null;
+    return {
+      id: row.id,
+      dedupeKey: row.dedupe_key,
+      taskId: row.task_id,
+      actorId: row.actor_id,
+      conversationId: row.conversation_id,
+      kind: row.kind,
+      action: row.action,
+      title: row.title,
+      whyUseful: row.why_useful,
+      futureCapability: row.future_capability,
+      message: row.message,
+      confidenceTier: row.confidence_tier || null,
+      version: Number(row.version || 1),
+      validated: Boolean(row.validated),
+      saved: true,
+      deliveredToUser: Boolean(row.delivered_to_user),
+      deliveredToOwner: Boolean(row.delivered_to_owner),
+      createdAt: row.created_at
+    };
+  }
+
+  createDatabaseSafetySnapshot(label = 'pre-repair') {
+    if (!this.db || !this.dbPath || this.dbPath === ':memory:') return null;
+    try {
+      const backupsDir = join(dirname(this.dbPath), 'backups');
+      mkdirSync(backupsDir, { recursive: true, mode: 0o700 });
+      const safeLabel = String(label || 'pre-repair').toLowerCase().replace(/[^a-z0-9_-]+/g, '-').slice(0, 40) || 'pre-repair';
+      const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+      const snapshotPath = join(backupsDir, `${stamp}-${safeLabel}-${crypto.randomUUID().slice(0, 6)}.sqlite`);
+      const escapedPath = snapshotPath.replace(/'/g, "''");
+      try {
+        this.db.exec(`VACUUM INTO '${escapedPath}'`);
+      } catch {
+        if (existsSync(this.dbPath)) {
+          copyFileSync(this.dbPath, snapshotPath);
+        }
+      }
+      if (!existsSync(snapshotPath)) return null;
+      try { chmodSync(snapshotPath, 0o600); } catch {}
+      try {
+        const files = readdirSync(backupsDir)
+          .filter(name => name.endsWith('.sqlite'))
+          .sort()
+          .reverse();
+        for (const stale of files.slice(6)) {
+          rmSync(join(backupsDir, stale), { force: true });
+        }
+      } catch {}
+      return snapshotPath;
+    } catch {
+      return null;
+    }
+  }
+
+  recordSystemRepairNotification(notification) {
+    if (!this.db || !notification || !notification.problem || !notification.actionTaken) return null;
+    const dedupeKey = String(notification.dedupeKey || '').trim().slice(0, 180);
+    if (!dedupeKey) return null;
+    const existing = this.db.prepare('SELECT * FROM system_repair_notifications WHERE dedupe_key=?').get(dedupeKey);
+    if (existing) return { ...this.#mapRepairNotificationRow(existing), isNew: false };
+
+    const safeStatuses = new Set(['attempted', 'completed', 'failed', 'awaiting_authorization']);
+    const requestedStatus = safeStatuses.has(notification.repairStatus) ? notification.repairStatus : 'attempted';
+    const isVerified = notification.verified === true;
+    const effectiveStatus = requestedStatus === 'completed' && !isVerified ? 'attempted' : requestedStatus;
+
+    const id = crypto.randomUUID();
+    const now = new Date().toISOString();
+    this.db.prepare(`
+      INSERT INTO system_repair_notifications(
+        id,dedupe_key,task_id,actor_id,conversation_id,category,repair_status,
+        problem,cause,action_taken,verified,verification_summary,further_intervention,
+        backup_path,message,delivered_to_user,delivered_to_owner,created_at
+      ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,0,0,?)
+    `).run(
+      id,
+      dedupeKey,
+      notification.taskId ? String(notification.taskId).slice(0, 120) : null,
+      notification.actorId ? String(notification.actorId).slice(0, 160) : null,
+      notification.conversationId ? String(notification.conversationId).slice(0, 200) : null,
+      String(notification.category || 'self_repair').slice(0, 48),
+      effectiveStatus,
+      redact(String(notification.problem || '')).slice(0, 260),
+      notification.cause ? redact(String(notification.cause)).slice(0, 240) : null,
+      redact(String(notification.actionTaken || '')).slice(0, 260),
+      effectiveStatus === 'completed' && isVerified ? 1 : 0,
+      notification.verificationSummary ? redact(String(notification.verificationSummary)).slice(0, 200) : null,
+      notification.furtherIntervention ? redact(String(notification.furtherIntervention)).slice(0, 240) : null,
+      notification.backupPath ? String(notification.backupPath).slice(0, 260) : null,
+      redact(String(notification.message || '')).slice(0, 1200),
+      now
+    );
+
+    const extras = this.db.prepare('SELECT id FROM system_repair_notifications ORDER BY created_at DESC').all();
+    if (extras.length > 200) {
+      const del = this.db.prepare('DELETE FROM system_repair_notifications WHERE id=?');
+      for (const item of extras.slice(200)) del.run(item.id);
+    }
+    return { ...this.#mapRepairNotificationRow(this.db.prepare('SELECT * FROM system_repair_notifications WHERE id=?').get(id)), isNew: true };
+  }
+
+  markSystemRepairNotificationDelivered(id, { user = false, owner = false } = {}) {
+    if (!this.db || !id) return null;
+    if (user) this.db.prepare('UPDATE system_repair_notifications SET delivered_to_user=1 WHERE id=?').run(String(id));
+    if (owner) this.db.prepare('UPDATE system_repair_notifications SET delivered_to_owner=1 WHERE id=?').run(String(id));
+    return this.#mapRepairNotificationRow(this.db.prepare('SELECT * FROM system_repair_notifications WHERE id=?').get(String(id)));
+  }
+
+  listSystemRepairNotifications({ category = null, status = null, repairStatus = null, actorId = null, conversationId = null, limit = 30 } = {}) {
+    if (!this.db) return [];
+    const clauses = [];
+    const params = [];
+    const effectiveStatus = repairStatus || status;
+    if (category) { clauses.push('category=?'); params.push(String(category).slice(0, 48)); }
+    if (effectiveStatus) { clauses.push('repair_status=?'); params.push(String(effectiveStatus).slice(0, 32)); }
+    if (actorId) { clauses.push('actor_id=?'); params.push(String(actorId).slice(0, 160)); }
+    if (conversationId) { clauses.push('conversation_id=?'); params.push(String(conversationId).slice(0, 200)); }
+    const where = clauses.length ? `WHERE ${clauses.join(' AND ')}` : '';
+    const cap = Math.max(1, Math.min(100, Number(limit) || 30));
+    return this.db.prepare(`SELECT * FROM system_repair_notifications ${where} ORDER BY created_at DESC LIMIT ?`).all(...params, cap)
+      .map(row => this.#mapRepairNotificationRow(row));
+  }
+
+  #mapRepairNotificationRow(row) {
+    if (!row) return null;
+    return {
+      id: row.id,
+      dedupeKey: row.dedupe_key,
+      taskId: row.task_id,
+      actorId: row.actor_id,
+      conversationId: row.conversation_id,
+      category: row.category,
+      repairStatus: row.repair_status,
+      problem: row.problem,
+      cause: row.cause || null,
+      actionTaken: row.action_taken,
+      verified: Boolean(row.verified),
+      verificationSummary: row.verification_summary || null,
+      furtherIntervention: row.further_intervention || null,
+      backupPath: row.backup_path || null,
+      rollbackAvailable: Boolean(row.backup_path),
+      saved: true,
+      message: row.message,
+      deliveredToUser: Boolean(row.delivered_to_user),
+      deliveredToOwner: Boolean(row.delivered_to_owner),
+      createdAt: row.created_at
+    };
+  }
+
   addConversationMessage({ conversationId, senderId, senderName = null, senderRole = 'user', role = 'user', content, messageType = 'text', metadata = null, attachments = [], messageId = null }) {
     if (!conversationId || typeof content !== 'string' || !content.trim()) return null;
     const id = crypto.randomUUID();
@@ -1737,6 +2219,112 @@ export class Store {
   isAssistantMessage(conversationId, messageId) {
     const row = this.getConversationMessageById(conversationId, messageId);
     return Boolean(row && (row.role === 'assistant' || row.senderId === 'emma'));
+  }
+
+  upsertHistoryMessages(messages = []) {
+    if (!this.db || !Array.isArray(messages) || messages.length === 0) {
+      return { inserted: 0, skippedDuplicate: 0, chatsTouched: 0 };
+    }
+    const sorted = [...messages]
+      .filter(m => m && typeof m.chatId === 'string' && m.chatId.trim() && typeof m.text === 'string' && m.text.trim())
+      .sort((a, b) => (Date.parse(a.timestampIso || '') || 0) - (Date.parse(b.timestampIso || '') || 0));
+    if (sorted.length === 0) return { inserted: 0, skippedDuplicate: 0, chatsTouched: 0 };
+
+    const checkStmt = this.stmt('SELECT 1 FROM conversation_messages WHERE conversation_id=? AND message_id=? LIMIT 1');
+    const insertStmt = this.stmt('INSERT INTO conversation_messages(id,conversation_id,sender_id,sender_name,sender_role,role,content,message_type,metadata_json,message_id,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)');
+    const touchedChats = new Map();
+    let inserted = 0;
+    let skippedDuplicate = 0;
+
+    this.transaction(() => {
+      for (const item of sorted) {
+        const conv = String(item.chatId).slice(0, 200);
+        const msgId = item.messageId ? String(item.messageId).slice(0, 120) : null;
+        if (msgId && checkStmt.get(conv, msgId)) {
+          skippedDuplicate += 1;
+          continue;
+        }
+        const fromSelf = Boolean(item.fromSelf);
+        const role = fromSelf ? 'assistant' : 'user';
+        const senderId = fromSelf ? 'emma' : String(item.senderId || item.senderJid || conv).slice(0, 160);
+        const senderName = fromSelf ? 'EMMA' : (item.senderName ? redact(String(item.senderName).slice(0, 80)) : null);
+        const senderRole = fromSelf ? 'assistant' : String(item.senderRole || 'participant').slice(0, 40);
+        const tsMs = Date.parse(item.timestampIso || '') || (Number(item.timestampSec || 0) > 0 ? Number(item.timestampSec) * 1000 : Date.now());
+        const createdAt = new Date(tsMs).toISOString();
+        const safeMeta = JSON.stringify(redactMetadata({
+          historySync: true,
+          syncType: item.syncType || 'RECENT',
+          mediaKind: item.mediaKind || null,
+          fromSelf,
+          timestampSec: item.timestampSec || Math.floor(tsMs / 1000)
+        }));
+        insertStmt.run(
+          crypto.randomUUID(),
+          conv,
+          senderId,
+          senderName,
+          senderRole,
+          role,
+          redact(item.text).slice(0, 1200),
+          'history',
+          safeMeta,
+          msgId,
+          createdAt
+        );
+        inserted += 1;
+        const prevMax = touchedChats.get(conv) || '';
+        if (!prevMax || createdAt > prevMax) touchedChats.set(conv, createdAt);
+      }
+      for (const [conv, lastAt] of touchedChats.entries()) {
+        const existing = this.getChatPriority(conv);
+        const nextLast = !existing.lastMessageAt || lastAt > existing.lastMessageAt ? lastAt : existing.lastMessageAt;
+        this.setChatPriority(conv, { lastMessageAt: nextLast });
+      }
+    });
+
+    if (inserted > 0) {
+      this.#emitChange('message', { historySync: true, inserted, chatsTouched: touchedChats.size });
+    }
+    return { inserted, skippedDuplicate, chatsTouched: touchedChats.size };
+  }
+
+  listHistorySyncAnchors({ limit = 15 } = {}) {
+    if (!this.db) return [];
+    const cap = Math.max(1, Math.min(50, Number(limit) || 15));
+    const rows = this.db.prepare(`
+      SELECT
+        cm.conversation_id AS chatId,
+        cm.message_id AS messageId,
+        cm.role AS role,
+        cm.created_at AS createdAt
+      FROM conversation_messages cm
+      INNER JOIN (
+        SELECT conversation_id, MIN(created_at) AS anchor_created
+        FROM conversation_messages
+        WHERE message_id IS NOT NULL
+          AND (conversation_id LIKE '%@s.whatsapp.net' OR conversation_id LIKE '%@g.us')
+        GROUP BY conversation_id
+      ) oldest ON cm.conversation_id = oldest.conversation_id AND cm.created_at = oldest.anchor_created
+      LEFT JOIN chat_reading_priorities cp ON cp.chat_id = cm.conversation_id
+      WHERE cm.message_id IS NOT NULL
+      ORDER BY CASE cp.priority WHEN 'high' THEN 0 WHEN 'normal' THEN 1 WHEN 'low' THEN 2 ELSE 3 END, cm.created_at DESC
+      LIMIT ?
+    `).all(cap);
+
+    const seen = new Set();
+    const anchors = [];
+    for (const row of rows) {
+      if (!row?.chatId || !row?.messageId || seen.has(row.chatId)) continue;
+      seen.add(row.chatId);
+      const tsMs = Date.parse(row.createdAt || '') || Date.now();
+      anchors.push({
+        chatId: row.chatId,
+        messageId: row.messageId,
+        fromMe: row.role === 'assistant',
+        timestampMs: tsMs
+      });
+    }
+    return anchors;
   }
 
   getChatPriority(chatId) {

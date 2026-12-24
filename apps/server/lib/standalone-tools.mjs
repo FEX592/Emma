@@ -6,6 +6,10 @@ import {
   guardOutboundText,
   STORE_WHATSAPP_OPERATIONS,
   GATEWAY_CONVENIENCE_OPERATIONS,
+  INTERACT_MESSAGE_READ_ONLY_ACTIONS,
+  NEWSLETTER_READ_ONLY_ACTIONS,
+  resolveEffectiveInteractAction,
+  isInteractMessageReadOnly,
   isPairingConnectionSocketMethodBlocked,
   isValidSocketMethodPath
 } from '../../agent/outbound-guard.mjs';
@@ -177,6 +181,8 @@ const OUTBOUND_POLICY_OPERATIONS = new Set([
   'send_media',
   'send_file',
   'send_poll',
+  'vote_poll',
+  'send_interactive',
   'send_location',
   'forward_message',
   'send_vcard',
@@ -474,12 +480,38 @@ export function describeStandaloneOutboundEvent(operationArgs, result, fallbackC
     business_action: { event: 'outbound.business', socketEvent: 'contacts.update', protocolType: 'businessAction' },
     account_action: { event: 'outbound.account', socketEvent: 'settings.update', protocolType: 'accountAction' }
   };
+  if (op === 'vote_poll') {
+    return { direction: 'outbound', event: 'outbound.poll_vote', socketEvent: 'poll.vote', protocolType: 'pollUpdateMessage', operation: op, action: 'vote', ...(chatId ? { chatId } : {}), ...(messageId ? { messageId } : {}) };
+  }
+  if (op === 'poll_results') {
+    const subAct = String(operationArgs?.action || '').trim().toLowerCase();
+    if (operationArgs?.publish === true || subAct === 'snapshot') {
+      return { direction: 'outbound', event: 'outbound.poll_snapshot', socketEvent: 'messages.upsert', protocolType: 'pollResultSnapshotMessage', operation: op, action: 'snapshot', ...(chatId ? { chatId } : {}), ...(messageId ? { messageId } : {}) };
+    }
+    return null;
+  }
+  if (op === 'inspect_message') {
+    return null;
+  }
+  if (op === 'send_interactive') {
+    const mode = Array.isArray(operationArgs?.album) && operationArgs.album.length >= 2 ? 'album'
+      : Array.isArray(operationArgs?.cards) && operationArgs.cards.length ? 'carousel'
+      : Array.isArray(operationArgs?.sections) && operationArgs.sections.length ? 'list'
+      : Array.isArray(operationArgs?.nativeFlow) && operationArgs.nativeFlow.length ? 'nativeFlow'
+      : 'buttons';
+    return { direction: 'outbound', event: 'outbound.interactive', socketEvent: 'messages.upsert', protocolType: `interactive.${mode}`, operation: op, action: mode, ...(chatId ? { chatId } : {}), ...(messageId ? { messageId } : {}) };
+  }
+  if (op === 'interact_message') {
+    if (isInteractMessageReadOnly(operationArgs)) return null;
+    const subAct = resolveEffectiveInteractAction(operationArgs);
+    return { direction: 'outbound', event: `outbound.${subAct}`, socketEvent: subAct === 'react' || subAct === 'unreact' ? 'messages.reaction' : 'messages.upsert', protocolType: `interact.${subAct}`, operation: op, action: subAct, ...(chatId ? { chatId } : {}), ...(messageId ? { messageId } : {}) };
+  }
   if (convenienceOutboundMeta[op]) {
     const subAct = String(operationArgs?.action || '').toLowerCase();
     if ((op === 'group_requests' && (subAct || 'list') === 'list')
       || (op === 'privacy_settings' && String(operationArgs?.action || (operationArgs?.feature ? 'set' : 'get')).toLowerCase() === 'get')
       || (op === 'community_action' && ['list', 'info', 'linked_groups', 'invite_code'].includes(subAct || 'list'))
-      || (op === 'newsletter_action' && ['list', 'subscribed', 'info', 'fetch_messages', 'subscribers'].includes(subAct || 'info'))
+      || (op === 'newsletter_action' && NEWSLETTER_READ_ONLY_ACTIONS.has(subAct || 'info'))
       || (op === 'chat_customize' && subAct === 'list')
       || (op === 'sticker_react' && subAct === 'metadata')
       || (op === 'contact_action' && subAct === 'disappearing')
@@ -568,12 +600,25 @@ export function deterministicStandaloneToolCheck(toolName, toolArgs = {}, {
         }
       }
     }
-    if (OUTBOUND_POLICY_OPERATIONS.has(op) && store) {
+    const isPollPublish = op === 'poll_results' && (toolArgs?.publish === true || String(toolArgs?.action || '').trim().toLowerCase() === 'snapshot');
+    const isMutatingInteract = op === 'interact_message' && !isInteractMessageReadOnly(toolArgs);
+    const isMutatingNewsletter = op === 'newsletter_action' && !NEWSLETTER_READ_ONLY_ACTIONS.has(String(toolArgs?.action || 'info').trim().toLowerCase());
+    if ((OUTBOUND_POLICY_OPERATIONS.has(op) || isPollPublish || isMutatingInteract || isMutatingNewsletter) && store) {
+      const interactAct = op === 'interact_message' ? resolveEffectiveInteractAction(toolArgs) : '';
       const rawTarget = (op === 'sendMessage' || op === 'relayMessage') && Array.isArray(toolArgs?.socketArgs)
         ? toolArgs.socketArgs[0]
-        : (op === 'forward_message'
+        : (op === 'forward_message' || (op === 'interact_message' && ['forward', 'fw'].includes(interactAct))
           ? (toolArgs?.target || toolArgs?.targetJid || toolArgs?.jid)
           : (toolArgs?.jid ?? toolArgs?.to ?? toolArgs?.chat ?? toolArgs?.chatId ?? toolArgs?.recipient ?? toolArgs?.target));
+      if (isMutatingNewsletter && !['owner', 'local-owner'].includes(actorRole)) {
+        return {
+          action: 'rethink',
+          deterministic: true,
+          code: 'ACCESS_DENIED',
+          reason: 'owner_only_broadcast_channel',
+          feedback: 'Only configured owners can post to statuses or channels.'
+        };
+      }
       const destCheck = checkStandaloneDestinationPolicy({
         store,
         targetJid: rawTarget ?? conversationId,
@@ -592,19 +637,56 @@ export function deterministicStandaloneToolCheck(toolName, toolArgs = {}, {
         };
       }
     }
-    if (['send_text', 'send_media', 'send_file'].includes(op)) {
-      const outboundText = String(toolArgs?.text ?? toolArgs?.caption ?? '');
-      if (outboundText) {
-        const guarded = guardOutboundText(outboundText);
-        if (!guarded.ok) {
-          return {
-            action: 'rethink',
-            deterministic: true,
-            code: 'OUTBOUND_LEAK_BLOCKED',
-            reason: guarded.reason || 'outbound_guard',
-            feedback: `Outbound message blocked (${guarded.reason || 'unsafe content'}).`
-          };
+    const outboundStrings = [];
+    if (['send_text', 'send_media', 'send_file', 'send_interactive', 'send_poll', 'edit_message', 'interact_message', 'newsletter_action'].includes(op)) {
+      for (const field of [toolArgs?.text, toolArgs?.caption, toolArgs?.title, toolArgs?.subtitle, toolArgs?.footer, toolArgs?.question, toolArgs?.name, toolArgs?.option]) {
+        if (typeof field === 'string' && field.trim()) outboundStrings.push(field);
+      }
+      for (const arr of [toolArgs?.options, toolArgs?.values]) {
+        if (Array.isArray(arr)) {
+          for (const item of arr) {
+            if (typeof item === 'string' && item.trim()) outboundStrings.push(item);
+            else if (item && typeof item === 'object' && typeof item.name === 'string' && item.name.trim()) outboundStrings.push(item.name);
+          }
         }
+      }
+      for (const list of [toolArgs?.buttons, toolArgs?.nativeFlow]) {
+        if (Array.isArray(list)) {
+          for (const btn of list) {
+            if (typeof btn === 'string' && btn.trim()) outboundStrings.push(btn);
+            else if (btn && typeof btn === 'object') {
+              for (const k of ['text', 'title', 'label', 'copyText', 'url']) {
+                if (typeof btn[k] === 'string' && btn[k].trim()) outboundStrings.push(btn[k]);
+              }
+            }
+          }
+        }
+      }
+      if (Array.isArray(toolArgs?.cards)) {
+        for (const card of toolArgs.cards) {
+          if (card && typeof card === 'object') {
+            for (const k of ['title', 'body', 'text', 'caption', 'footer']) {
+              if (typeof card[k] === 'string' && card[k].trim()) outboundStrings.push(card[k]);
+            }
+          }
+        }
+      }
+      if (Array.isArray(toolArgs?.album)) {
+        for (const item of toolArgs.album) {
+          if (item && typeof item === 'object' && typeof item.caption === 'string' && item.caption.trim()) outboundStrings.push(item.caption);
+        }
+      }
+    }
+    for (const outboundText of outboundStrings) {
+      const guarded = guardOutboundText(outboundText);
+      if (!guarded.ok) {
+        return {
+          action: 'rethink',
+          deterministic: true,
+          code: 'OUTBOUND_LEAK_BLOCKED',
+          reason: guarded.reason || 'outbound_guard',
+          feedback: `Outbound message blocked (${guarded.reason || 'unsafe content'}).`
+        };
       }
     }
   }

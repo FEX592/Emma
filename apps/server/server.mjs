@@ -1658,11 +1658,39 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
   };
   if (process.env.EMMA_WHATSAPP_MODE && process.env.EMMA_WHATSAPP_MODE !== 'live') throw new Error('Unsupported EMMA_WHATSAPP_MODE; remove it and use the live WhatsApp adapter.');
   const savedPairingSettings = pairingSettingsForStore(store);
-  selectedAdapter = adapter || new BaileysAdapter({ home: actualHome, onMessage: message => handleInbound(message), onEvent: event => handleInboundEvent(event), onState: onGatewayState, appLogger, browserProfile: savedPairingSettings.deviceProfile });
+  const handleHistorySyncBatch = async batch => {
+    const messages = Array.isArray(batch?.messages) ? batch.messages : [];
+    const res = store.upsertHistoryMessages ? store.upsertHistoryMessages(messages) : { inserted: 0, skippedDuplicate: 0, chatsTouched: 0 };
+    if (res.inserted > 0) {
+      broadcastSse?.('activity', { topic: 'history_sync', inserted: res.inserted, chatsTouched: res.chatsTouched });
+    }
+    appLogger.gateway('WhatsApp history sync batch stored', {
+      trigger: batch?.trigger || 'unknown',
+      syncType: batch?.syncType ?? null,
+      ingested: messages.length,
+      inserted: res.inserted,
+      skippedDuplicate: res.skippedDuplicate,
+      chatsTouched: res.chatsTouched
+    });
+    return res;
+  };
+  const getHistorySyncAnchors = ({ limit } = {}) => store.listHistorySyncAnchors ? store.listHistorySyncAnchors({ limit }) : [];
+  selectedAdapter = adapter || new BaileysAdapter({
+    home: actualHome,
+    onMessage: message => handleInbound(message),
+    onEvent: event => handleInboundEvent(event),
+    onState: onGatewayState,
+    onHistorySync: handleHistorySyncBatch,
+    getHistorySyncAnchors,
+    appLogger,
+    browserProfile: savedPairingSettings.deviceProfile
+  });
   if (!selectedAdapter.liveIntegration) throw new Error('A live WhatsApp adapter is required.');
   if (selectedAdapter.liveIntegration && selectedAdapter.onMessage !== undefined) selectedAdapter.onMessage = message => handleInbound(message);
   if (selectedAdapter.liveIntegration && selectedAdapter.onEvent !== undefined) selectedAdapter.onEvent = event => handleInboundEvent(event);
   if (selectedAdapter.liveIntegration && selectedAdapter.onState !== undefined) selectedAdapter.onState = onGatewayState;
+  if (selectedAdapter.liveIntegration && selectedAdapter.onHistorySync !== undefined) selectedAdapter.onHistorySync = handleHistorySyncBatch;
+  if (selectedAdapter.liveIntegration && selectedAdapter.getHistorySyncAnchors !== undefined) selectedAdapter.getHistorySyncAnchors = getHistorySyncAnchors;
   const pairing = new PairingCoordinator({ store, adapter: selectedAdapter });
   if (selectedAdapter.initialize) await selectedAdapter.initialize();
   if (selectedAdapter.state?.().state === 'paired' && store.getPairing().state !== 'paired') store.setPairing({ state: 'paired', mode: selectedAdapter.kind, sessionHint: 'Saved WhatsApp session loaded.' });
@@ -1718,7 +1746,105 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
       pendingWhatsAppRestartNotice = pendingRestart;
     }
   }
-  agent = new AgentRuntime({ store, settings, workspace: actualAgentRoot, provider: agentProvider, gateway: selectedAdapter, updater, hardware, repoRoot, home: actualHome, capabilities: capabilityActivation.tools, reviewResponses, logger: appLogger });
+  const deliverCapabilityNotification = async (notification) => {
+    if (!notification || notification.validated !== true || notification.saved !== true) return;
+    if (notification.action === 'proposed') return;
+    const text = String(notification.message || '').trim();
+    if (!text) return;
+    const notifId = notification.id || null;
+    const userChat = notification.conversationId && notification.conversationId !== 'local-dashboard'
+      ? String(notification.conversationId)
+      : null;
+    const allowedNumbers = store.getSetting('whatsapp.allowedNumbers') || [];
+    const ownerDigits = allowedNumbers.length ? String(allowedNumbers[0] || '').replace(/\D/g, '') : '';
+    const ownerChat = ownerDigits ? `${ownerDigits}@s.whatsapp.net` : null;
+    const userIsOwnerChat = Boolean(userChat && ownerChat && userChat.toLowerCase() === ownerChat.toLowerCase());
+
+    let deliveredUser = false;
+    let deliveredOwner = false;
+    if (selectedAdapter?.sendText) {
+      if (userChat) {
+        try {
+          const sent = await sendSafeReply(userChat, text, notification.taskId || notifId || 'capability', {
+            dedupeKey: `${userChat}:capnotif:${notification.dedupeKey}`,
+            taskId: notification.taskId || null,
+            kind: 'capability_notification',
+            allowOwnerPolicyChange: userIsOwnerChat,
+            allowAcceptedInbound: true
+          });
+          if (sent?.ok) {
+            deliveredUser = true;
+            if (userIsOwnerChat) deliveredOwner = true;
+          }
+        } catch {}
+      }
+      if (ownerChat && !userIsOwnerChat && !deliveredOwner) {
+        try {
+          const sentOwner = await sendSafeReply(ownerChat, text, notification.taskId || notifId || 'capability', {
+            dedupeKey: `${ownerChat}:capnotif:${notification.dedupeKey}`,
+            taskId: notification.taskId || null,
+            kind: 'capability_notification',
+            allowOwnerPolicyChange: true,
+            allowAcceptedInbound: true
+          });
+          if (sentOwner?.ok) deliveredOwner = true;
+        } catch {}
+      }
+    }
+    if (notifId && (deliveredUser || deliveredOwner)) {
+      try { store.markCapabilityNotificationDelivered?.(notifId, { user: deliveredUser, owner: deliveredOwner }); } catch {}
+    }
+  };
+  const deliverRepairNotification = async (notification) => {
+    if (!notification || !notification.problem || !notification.actionTaken) return;
+    if (notification.repairStatus === 'completed' && notification.verified !== true) return;
+    const text = String(notification.message || '').trim();
+    if (!text) return;
+    const notifId = notification.id || null;
+    const userChat = notification.conversationId && notification.conversationId !== 'local-dashboard'
+      ? String(notification.conversationId)
+      : null;
+    const allowedNumbers = store.getSetting('whatsapp.allowedNumbers') || [];
+    const ownerDigits = allowedNumbers.length ? String(allowedNumbers[0] || '').replace(/\D/g, '') : '';
+    const ownerChat = ownerDigits ? `${ownerDigits}@s.whatsapp.net` : null;
+    const userIsOwnerChat = Boolean(userChat && ownerChat && userChat.toLowerCase() === ownerChat.toLowerCase());
+
+    let deliveredUser = false;
+    let deliveredOwner = false;
+    if (selectedAdapter?.sendText) {
+      if (userChat) {
+        try {
+          const sent = await sendSafeReply(userChat, text, notification.taskId || notifId || 'repair', {
+            dedupeKey: `${userChat}:repairnotif:${notification.dedupeKey}`,
+            taskId: notification.taskId || null,
+            kind: 'repair_notification',
+            allowOwnerPolicyChange: userIsOwnerChat,
+            allowAcceptedInbound: true
+          });
+          if (sent?.ok) {
+            deliveredUser = true;
+            if (userIsOwnerChat) deliveredOwner = true;
+          }
+        } catch {}
+      }
+      if (ownerChat && !userIsOwnerChat && !deliveredOwner) {
+        try {
+          const sentOwner = await sendSafeReply(ownerChat, text, notification.taskId || notifId || 'repair', {
+            dedupeKey: `${ownerChat}:repairnotif:${notification.dedupeKey}`,
+            taskId: notification.taskId || null,
+            kind: 'repair_notification',
+            allowOwnerPolicyChange: true,
+            allowAcceptedInbound: true
+          });
+          if (sentOwner?.ok) deliveredOwner = true;
+        } catch {}
+      }
+    }
+    if (notifId && (deliveredUser || deliveredOwner)) {
+      try { store.markSystemRepairNotificationDelivered?.(notifId, { user: deliveredUser, owner: deliveredOwner }); } catch {}
+    }
+  };
+  agent = new AgentRuntime({ store, settings, workspace: actualAgentRoot, provider: agentProvider, gateway: selectedAdapter, updater, hardware, repoRoot, home: actualHome, capabilities: capabilityActivation.tools, reviewResponses, logger: appLogger, onCapabilityNotification: deliverCapabilityNotification, onRepairNotification: deliverRepairNotification });
   agent.recordGatewayConnectionState?.(selectedAdapter.state?.().state);
   scheduler = new ScheduledTaskService({
     store,
@@ -1895,6 +2021,22 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
         store.setSetting('whatsapp.chatAccess', nextPolicy);
         store.audit({ action: 'whatsapp.chatAccess.update', correlationId, details: { dmPolicy: nextPolicy.dmPolicy, groupPolicy: nextPolicy.groupPolicy, groupReadMode: nextPolicy.groupReadMode, groupTaggerMode: nextPolicy.groupTagging.mode, groupTaggerNumberCount: nextPolicy.groupTagging.numbers.length, nonOwnerTools: nextPolicy.nonOwnerTools } });
         return send(res, 200, { ...nextPolicy, saved: true });
+      }
+      if (isApi && req.method === 'GET' && url.pathname === '/api/capability-notifications') {
+        const limit = Number(url.searchParams.get('limit') || 30);
+        return send(res, 200, { notifications: store.listCapabilityNotifications({ limit }) });
+      }
+      if (isApi && req.method === 'GET' && url.pathname === '/api/repair-notifications') {
+        const category = url.searchParams.get('category') || null;
+        const status = url.searchParams.get('status') || null;
+        const limit = Number(url.searchParams.get('limit') || 30);
+        return send(res, 200, { notifications: store.listSystemRepairNotifications({ category, status, limit }) });
+      }
+      if (isApi && req.method === 'GET' && url.pathname === '/api/reflections') {
+        const status = url.searchParams.get('status') || null;
+        const destination = url.searchParams.get('destination') || null;
+        const limit = Number(url.searchParams.get('limit') || 30);
+        return send(res, 200, { reflections: store.listTaskReflections({ status, destination, limit }) });
       }
       if (isApi && req.method === 'GET' && url.pathname === '/api/whatsapp/events') {
         const eventFilter = url.searchParams.get('event') || null;
