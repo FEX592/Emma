@@ -1,5 +1,7 @@
 import { createHash } from 'node:crypto';
+import { basename } from 'node:path';
 import { normalizeTodoStatus, todoTitleFingerprint } from './todo.mjs';
+import { buildProgressContextFromTaskMemory } from './task-memory.mjs';
 
 export const VALID_STEP_STATUSES = ['pending', 'in_progress', 'completed', 'failed', 'blocked', 'skipped'];
 const STEP_STATUS_SET = new Set(VALID_STEP_STATUSES);
@@ -833,22 +835,161 @@ export function shouldEmitMidTaskUpdate({
   return { shouldSend: false, reason: 'unknown_reason' };
 }
 
-export function buildMidTaskProgressMessage({ planSummary = null, outboundSummary = null, reason = 'elapsed_work', blockerNote = '' } = {}) {
-  const cleanBlocker = sanitizeText(blockerNote, 120);
-  if (reason === 'retry_or_blocker' && cleanBlocker) {
-    return `Quick update — hit a snag (${cleanBlocker}), trying another angle now.`;
+const GENERIC_PROGRESS_PATTERNS = [
+  /^still working(?:\s+through|\s+on)?\s+(?:this|it)\b/i,
+  /^still on it\b/i,
+  /^working on it\b/i,
+  /^checking things\b/i,
+  /^just a (?:sec|second|moment)\b/i,
+  /^hang tight\b/i,
+  /^almost done\b/i,
+  /^will drop the full result\b/i,
+  /^i'?ll update you (?:shortly|soon|once it'?s done)\b/i
+];
+
+export function isGenericProgressFiller(text) {
+  const clean = String(text || '').replace(/\s+/g, ' ').trim();
+  if (!clean) return true;
+  const wordCount = clean.split(/\s+/).filter(Boolean).length;
+  if (GENERIC_PROGRESS_PATTERNS.some(re => re.test(clean)) && wordCount <= 16) {
+    return true;
   }
+  return false;
+}
+
+function summarizeRecentActionForUpdate(ctx = {}) {
+  const actions = Array.isArray(ctx.recentActions) ? ctx.recentActions : [];
+  if (actions.length === 0) return '';
+  const latest = actions[actions.length - 1];
+  if (!latest) return '';
+  const shortTarget = latest.target
+    ? (latest.target.includes('/') ? basename(latest.target.split(':')[0]) : latest.target.slice(0, 48))
+    : '';
+  if (latest.status === 'error' || latest.status === 'nonzero') {
+    const errText = sanitizeText(latest.summary || 'failed', 90);
+    return `hit an error on ${shortTarget || latest.tool} (${errText})`;
+  }
+  if (latest.tool === 'write_file' && shortTarget) {
+    return `updated ${shortTarget}`;
+  }
+  if (latest.tool === 'read_file' && shortTarget) {
+    return `read ${shortTarget}`;
+  }
+  if (latest.tool === 'run_command' || latest.tool === 'run_python') {
+    const cmdLabel = shortTarget ? `"${shortTarget.slice(0, 40)}"` : 'a command';
+    return `ran ${cmdLabel}${latest.summary ? ` (${sanitizeText(latest.summary, 64)})` : ''}`;
+  }
+  if (latest.summary) {
+    return sanitizeText(latest.summary, 95);
+  }
+  return '';
+}
+
+export function buildMidTaskProgressMessage({
+  planSummary = null,
+  outboundSummary = null,
+  reason = 'elapsed_work',
+  blockerNote = '',
+  taskMemory = null,
+  executionPlan = null,
+  currentCall = null,
+  progressContext = null
+} = {}) {
+  const ctx = progressContext || buildProgressContextFromTaskMemory({
+    taskMemory,
+    executionPlan,
+    planSummary,
+    outboundSummary,
+    currentCall,
+    reason,
+    blockerNote
+  });
+
+  const cleanBlocker = sanitizeText(blockerNote || ctx.blockerNote || '', 120);
+  const firstUnresolvedErr = Array.isArray(ctx.unresolvedErrors) && ctx.unresolvedErrors.length > 0
+    ? ctx.unresolvedErrors[0]
+    : null;
+  const errDetail = cleanBlocker || (firstUnresolvedErr
+    ? sanitizeText(`${firstUnresolvedErr.target ? `${basename(firstUnresolvedErr.target.split(':')[0])}: ` : ''}${firstUnresolvedErr.message}`, 110)
+    : '');
+
+  let outboundPart = '';
+  if (outboundSummary && (outboundSummary.sent > 0 || outboundSummary.failed > 0)) {
+    const parts = [];
+    if (outboundSummary.sent > 0) parts.push(`${outboundSummary.sent} sent`);
+    if (outboundSummary.failed > 0) {
+      const failItem = Array.isArray(outboundSummary.failedItems) ? outboundSummary.failedItems[0] : null;
+      const failDetail = failItem?.error || failItem?.errorCode;
+      parts.push(`${outboundSummary.failed} failed${failDetail ? ` (${sanitizeText(failDetail, 60)})` : ''}`);
+    }
+    outboundPart = parts.join(', ');
+  }
+
+  let donePart = '';
+  if (ctx.lastCompletedStep?.title) {
+    const ev = ctx.lastCompletedStep.evidence ? ` (${sanitizeText(ctx.lastCompletedStep.evidence, 80)})` : '';
+    donePart = `Finished "${sanitizeText(ctx.lastCompletedStep.title, 70)}"${ev}`;
+  } else if (Array.isArray(ctx.filesModified) && ctx.filesModified.length > 0) {
+    donePart = `Updated ${ctx.filesModified.slice(-2).map(p => basename(p)).join(', ')}`;
+  } else {
+    const recentSummary = summarizeRecentActionForUpdate(ctx);
+    if (recentSummary) {
+      donePart = recentSummary.charAt(0).toUpperCase() + recentSummary.slice(1);
+    } else if (Array.isArray(ctx.filesRead) && ctx.filesRead.length > 0) {
+      donePart = `Checked ${ctx.filesRead.slice(-2).map(f => `${basename(f.path)}${f.range ? ` ${f.range}` : ''}`).join(', ')}`;
+    }
+  }
+
+  const nextAction = sanitizeText(ctx.currentAction || '', 90);
+  const latestNote = sanitizeText(ctx.latestNote || '', 100);
+
+  if (reason === 'retry_or_blocker' && errDetail) {
+    const stepTag = planSummary && planSummary.total >= 2
+      ? ` on step ${Math.min(Number(planSummary.closed || 0) + 1, Number(planSummary.total || 0))}/${planSummary.total}`
+      : (planSummary?.activeStep?.title ? ` on "${sanitizeText(planSummary.activeStep.title, 60)}"` : '');
+    const nextClause = nextAction ? ` — ${nextAction} next` : ' — adjusting approach now';
+    return `Hit an issue${stepTag}: ${errDetail}${outboundPart ? ` (${outboundPart})` : ''}${nextClause}.`;
+  }
+
   if (planSummary && planSummary.total >= 2) {
     const done = Number(planSummary.closed || 0);
     const total = Number(planSummary.total || 0);
-    const active = planSummary.activeStep?.title ? ` — next: ${String(planSummary.activeStep.title).slice(0, 80)}` : '';
-    const sentNote = outboundSummary && outboundSummary.sent > 0
-      ? ` (${outboundSummary.sent} sent so far)`
-      : '';
-    return `Progress update: step ${Math.min(done + 1, total)}/${total}${sentNote}${active}.`;
+    const stepIdx = Math.min(done + 1, total);
+    const activeTitle = planSummary.activeStep?.title ? ` (${sanitizeText(planSummary.activeStep.title, 80)})` : '';
+    const lead = donePart ? `${donePart} — moving to ` : 'Moving to ';
+    const tailParts = [];
+    if (outboundPart) tailParts.push(outboundPart);
+    if (!activeTitle && nextAction) tailParts.push(`now ${nextAction}`);
+    if (errDetail && reason !== 'step_milestone') tailParts.push(`issue: ${errDetail}`);
+    const tail = tailParts.length ? `; ${tailParts.join('; ')}` : '';
+    return `${lead}step ${stepIdx}/${total}${activeTitle}${tail}.`;
   }
-  if (outboundSummary && outboundSummary.sent > 0) {
-    return `Still on it — ${outboundSummary.sent} sent so far${outboundSummary.failed > 0 ? `, ${outboundSummary.failed} failed` : ''}, wrapping up the rest.`;
+
+  if (errDetail && !donePart?.toLowerCase().includes('error')) {
+    const lead = donePart ? `${donePart}, then hit: ${errDetail}` : `Hit an issue: ${errDetail}`;
+    return `${lead}${outboundPart ? ` (${outboundPart})` : ''}${nextAction ? ` — ${nextAction} next` : ''}.`;
   }
-  return 'Still working through this—will drop the full result once it checks out.';
+
+  if (donePart) {
+    const extras = [];
+    if (outboundPart) extras.push(outboundPart);
+    if (latestNote && !donePart.includes(latestNote)) extras.push(latestNote);
+    const tail = nextAction ? `; now ${nextAction}` : '';
+    return `${donePart}${extras.length ? ` (${extras.join('; ')})` : ''}${tail}.`;
+  }
+
+  if (outboundPart) {
+    return `${outboundPart.charAt(0).toUpperCase() + outboundPart.slice(1)}${nextAction ? `; now ${nextAction}` : ''}.`;
+  }
+
+  if (nextAction) {
+    return `${nextAction.charAt(0).toUpperCase() + nextAction.slice(1)}${latestNote ? ` (${latestNote})` : ''}.`;
+  }
+
+  if (latestNote) {
+    return `${latestNote}.`;
+  }
+
+  // Never emit generic "still working" filler when no concrete progress details exist.
+  return '';
 }

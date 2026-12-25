@@ -24,6 +24,13 @@ import {
   getActiveExecutionStep,
   assertValidTaskTransition
 } from '../../agent/task-plan.mjs';
+import {
+  createEmptyTaskMemory,
+  normalizeTaskMemory,
+  addTaskMemoryNote,
+  recordTaskMemoryProcess,
+  queryTaskMemory
+} from '../../agent/task-memory.mjs';
 
 const STOP_WORDS = new Set(['the','and','for','with','that','this','from','into','then','please','emma','about','what','when','where','how','can','could','would','should','have','has','was','are','you','your','why','did','does','not','but','all','any','get','got','just','also']);
 // Light stemming so "groups"/"grouped"/"grouping" all match "group".
@@ -378,7 +385,8 @@ export class Store {
       execution_plan_json: "TEXT NOT NULL DEFAULT '[]'",
       outbound_log_json: "TEXT NOT NULL DEFAULT '[]'",
       retry_count: 'INTEGER NOT NULL DEFAULT 0',
-      pause_reason: 'TEXT'
+      pause_reason: 'TEXT',
+      task_memory_json: 'TEXT'
     });
     this.ensureColumns('agent_episodes', { status: "TEXT NOT NULL DEFAULT 'completed'", error_code: 'TEXT', conversation_id: 'TEXT' });
     this.ensureColumns('api_rate_profiles', { cooldown_source: "TEXT NOT NULL DEFAULT 'unknown'" });
@@ -753,6 +761,10 @@ export class Store {
         if (!row.outboundLogJson) return [];
         try { return normalizeOutboundLedger(JSON.parse(row.outboundLogJson)); } catch { return []; }
       })(),
+      taskMemory: (() => {
+        if (!row.taskMemoryJson) return createEmptyTaskMemory();
+        try { return normalizeTaskMemory(JSON.parse(row.taskMemoryJson)); } catch { return createEmptyTaskMemory(); }
+      })(),
       retryCount: Number.isFinite(Number(row.retryCount)) ? Math.max(0, Number(row.retryCount)) : 0,
       pauseReason: row.pauseReason || null,
       controlSignal: row.controlSignal || 'none',
@@ -813,6 +825,7 @@ export class Store {
              title,priority,parent_task_id AS parentTaskId,progress_pct AS progressPct,progress_note AS progressNote,
              tags_json AS tagsJson,notes_json AS notesJson,todo_json AS todoJson,
              execution_plan_json AS executionPlanJson,outbound_log_json AS outboundLogJson,
+             task_memory_json AS taskMemoryJson,
              retry_count AS retryCount,pause_reason AS pauseReason,
              control_signal AS controlSignal,due_at AS dueAt,
              started_at AS startedAt,completed_at AS completedAt,checkpoint_json AS checkpointJson,
@@ -885,6 +898,7 @@ export class Store {
              title,priority,parent_task_id AS parentTaskId,progress_pct AS progressPct,progress_note AS progressNote,
              tags_json AS tagsJson,notes_json AS notesJson,todo_json AS todoJson,
              execution_plan_json AS executionPlanJson,outbound_log_json AS outboundLogJson,
+             task_memory_json AS taskMemoryJson,
              retry_count AS retryCount,pause_reason AS pauseReason,
              control_signal AS controlSignal,due_at AS dueAt,
              started_at AS startedAt,completed_at AS completedAt,checkpoint_json AS checkpointJson,
@@ -996,6 +1010,7 @@ export class Store {
       todoList: 'todo_json',
       executionPlan: 'execution_plan_json',
       outboundLog: 'outbound_log_json',
+      taskMemory: 'task_memory_json',
       retryCount: 'retry_count',
       pauseReason: 'pause_reason',
       controlSignal: 'control_signal',
@@ -1030,10 +1045,11 @@ export class Store {
     if (Object.hasOwn(nextPatch, 'todoList')) nextPatch.todoList = normalizeTodoList(nextPatch.todoList, { now, redactFn: redact });
     if (Object.hasOwn(nextPatch, 'executionPlan')) nextPatch.executionPlan = normalizeExecutionPlan(nextPatch.executionPlan, { now, redactFn: redact });
     if (Object.hasOwn(nextPatch, 'outboundLog')) nextPatch.outboundLog = normalizeOutboundLedger(nextPatch.outboundLog, { redactFn: redact });
+    if (Object.hasOwn(nextPatch, 'taskMemory')) nextPatch.taskMemory = normalizeTaskMemory(nextPatch.taskMemory, { now, redactFn: redact });
     for (const [key, column] of Object.entries(map)) {
       if (!Object.hasOwn(nextPatch, key)) continue;
       fields.push(`${column}=?`);
-      if (key === 'checkpoint' || key === 'tags' || key === 'notes' || key === 'todoList' || key === 'executionPlan' || key === 'outboundLog') values.push(nextPatch[key] === null ? null : JSON.stringify(nextPatch[key]));
+      if (key === 'checkpoint' || key === 'tags' || key === 'notes' || key === 'todoList' || key === 'executionPlan' || key === 'outboundLog' || key === 'taskMemory') values.push(nextPatch[key] === null ? null : JSON.stringify(nextPatch[key]));
       else values.push(nextPatch[key]);
     }
     if (!fields.length) return this.getTask(id);
@@ -1041,6 +1057,40 @@ export class Store {
     this.stmt(`UPDATE tasks SET ${fields.join(',')} WHERE id=?`).run(...values);
     this.#emitChange('task', { id, status: nextPatch.status });
     return this.getTask(id);
+  }
+
+  getTaskMemory(idOrRef, filterOpts = {}) {
+    const resolvedId = this.findTask(idOrRef) || idOrRef;
+    const task = resolvedId ? this.getTask(resolvedId) : null;
+    if (!task) return null;
+    return {
+      taskId: task.id,
+      taskRef: task.ref,
+      memory: queryTaskMemory(task.taskMemory, filterOpts)
+    };
+  }
+
+  updateTaskMemory(idOrRef, updaterOrMemory, { trace = false } = {}) {
+    const resolvedId = this.findTask(idOrRef) || idOrRef;
+    const task = resolvedId ? this.getTask(resolvedId) : null;
+    if (!task) return null;
+    const now = new Date().toISOString();
+    const current = normalizeTaskMemory(task.taskMemory, { now, redactFn: redact });
+    const next = typeof updaterOrMemory === 'function'
+      ? updaterOrMemory(current)
+      : updaterOrMemory;
+    const normalized = normalizeTaskMemory(next, { now, redactFn: redact });
+    const updated = this.updateTask(task.id, { taskMemory: normalized });
+    if (trace) {
+      try {
+        this.addTaskTrace({
+          taskId: task.id,
+          event: 'task.memory_updated',
+          details: normalized.stats
+        });
+      } catch {}
+    }
+    return updated;
   }
 
   checkpointTask(id, checkpointPatch = {}, { progressPct = undefined, note = undefined, trace = false } = {}) {
@@ -1062,7 +1112,7 @@ export class Store {
     return updated;
   }
 
-  controlTask(idOrRef, { action, actorId = null, isOwner = false, title, goal, priority, progressPct, note, dueAt, tags, checkpoint, force = false, isLive = null, cascade = true } = {}) {
+  controlTask(idOrRef, { action, actorId = null, isOwner = false, title, goal, priority, progressPct, note, key, category, dueAt, tags, checkpoint, force = false, isLive = null, cascade = true } = {}) {
     const resolvedId = this.findTask(idOrRef) || idOrRef;
     const task = resolvedId ? this.getTask(resolvedId) : null;
     if (!task) throw Object.assign(new Error(`Task "${idOrRef}" was not found.`), { code: 'TASK_NOT_FOUND' });
@@ -1265,8 +1315,17 @@ export class Store {
     if (act === 'add_note') {
       if (!note || !String(note).trim()) throw Object.assign(new Error('Provide non-empty note text.'), { code: 'TASK_INVALID' });
       const existingNotes = Array.isArray(task.notes) ? task.notes : [];
-      const nextNotes = [...existingNotes, { at: now, by: actorId || 'agent', text: redact(String(note).trim()).slice(0, 500) }].slice(-30);
-      const updated = this.updateTask(task.id, { notes: nextNotes, progressNote: String(note).trim() });
+      const cleanNote = redact(String(note).trim()).slice(0, 500);
+      const nextNotes = [...existingNotes, { at: now, by: actorId || 'agent', text: cleanNote, ...(key ? { key: String(key).trim().slice(0, 80) } : {}), ...(category ? { category: String(category).trim().slice(0, 32) } : {}) }].slice(-30);
+      const nextMem = addTaskMemoryNote(normalizeTaskMemory(task.taskMemory, { now, redactFn: redact }), {
+        key: key || null,
+        text: cleanNote,
+        category: category || 'note',
+        by: actorId || 'agent',
+        now,
+        redactFn: redact
+      });
+      const updated = this.updateTask(task.id, { notes: nextNotes, progressNote: cleanNote, taskMemory: nextMem });
       return { changed: true, task: updated };
     }
     if (act === 'checkpoint') {
@@ -1440,6 +1499,30 @@ export class Store {
       const est = estimateExecutionProgressPct(res.executionPlan);
       if (est !== null) patch.progressPct = Math.min(95, est);
     }
+    let nextMem = normalizeTaskMemory(task.taskMemory, { now, redactFn: redact });
+    if (res.completedStep && (evidence || findings || res.completedStep.evidence)) {
+      nextMem = addTaskMemoryNote(nextMem, {
+        key: `step:${res.completedStep.id}`,
+        text: `${res.completedStep.title}: ${evidence ?? findings ?? res.completedStep.evidence}`,
+        category: 'step_evidence',
+        stepId: res.completedStep.id,
+        by: actorId || 'agent',
+        now,
+        redactFn: redact
+      });
+      patch.taskMemory = nextMem;
+    }
+    if (String(action).toLowerCase() === 'plan_step_fail' && (error || reason)) {
+      nextMem = recordTaskMemoryProcess(nextMem, {
+        tool: 'plan_step',
+        stepId: res.updated?.id || stepId || null,
+        args: { stepId: res.updated?.id || stepId, title: res.updated?.title || title },
+        error: { code: 'STEP_FAILED', message: String(error || reason) },
+        now,
+        redactFn: redact
+      });
+      patch.taskMemory = nextMem;
+    }
     const updatedTask = this.updateTask(task.id, patch);
     if (trace) {
       try {
@@ -1569,6 +1652,7 @@ export class Store {
              title,priority,parent_task_id AS parentTaskId,progress_pct AS progressPct,progress_note AS progressNote,
              tags_json AS tagsJson,notes_json AS notesJson,todo_json AS todoJson,
              execution_plan_json AS executionPlanJson,outbound_log_json AS outboundLogJson,
+             task_memory_json AS taskMemoryJson,
              retry_count AS retryCount,pause_reason AS pauseReason,
              control_signal AS controlSignal,due_at AS dueAt,
              started_at AS startedAt,completed_at AS completedAt,checkpoint_json AS checkpointJson,

@@ -179,6 +179,7 @@ export const GATEWAY_CONVENIENCE_OPERATIONS = new Set([
   'raw_relay',
   'raw_query',
   'raw_node',
+  'baileys_exec',
   'socket_info'
 ]);
 
@@ -648,7 +649,12 @@ export const WHATSAPP_OPERATION_ALIASES = new Map([
   ['iq_query', 'raw_query'],
   ['raw_node', 'raw_node'],
   ['raw_stanza', 'raw_node'],
-  ['send_node', 'raw_node']
+  ['send_node', 'raw_node'],
+  ['baileys_exec', 'baileys_exec'],
+  ['custom_baileys', 'baileys_exec'],
+  ['raw_baileys', 'baileys_exec'],
+  ['baileys_script', 'baileys_exec'],
+  ['baileys_setup', 'baileys_exec']
 ]);
 
 export function resolveSupportedWhatsAppOperation(rawOp, liveCapabilities = null) {
