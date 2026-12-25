@@ -1366,6 +1366,8 @@ const PROPOSAL_WRAPPER_TYPE_MAP = {
   progress: 'progress',
   status: 'progress',
   update: 'progress',
+  pause: 'pause',
+  pause_and_inform: 'pause',
   plan_review: 'plan_review',
   plan: 'plan_review',
   no_reply: 'no_reply',
@@ -1894,6 +1896,13 @@ function validateStrictToolArguments(toolName, rawArgs, { liveWhatsappCapabiliti
   return args;
 }
 
+function extractOptionalUserUpdate(value) {
+  if (!value || typeof value !== 'object') return '';
+  const raw = value.userUpdate ?? value.statusUpdate ?? value.progressNote ?? (typeof value.update === 'string' ? value.update : '');
+  if (typeof raw !== 'string') return '';
+  return raw.replace(/[\r\n]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 240);
+}
+
 export function validateProposal(rawValue, taskId, stepId, availableTools = TOOL_DEFINITIONS, options = {}) {
   const depth = Number(options?._depth || 0);
   if (depth > 6) throw new AgentError('MODEL_PROPOSAL_INVALID', 'Model proposal nesting exceeded maximum depth.');
@@ -1903,12 +1912,17 @@ export function validateProposal(rawValue, taskId, stepId, availableTools = TOOL
   const rawBatch = value.type === 'tool_calls' && Array.isArray(value.calls)
     ? value.calls
     : (Array.isArray(value.tool_calls) && value.tool_calls.length > 0 ? value.tool_calls : null);
+  const topUserUpdate = extractOptionalUserUpdate(value);
   if (rawBatch) {
     if (rawBatch.length === 0) throw new AgentError('MODEL_PROPOSAL_INVALID', 'Model tool_calls list cannot be empty.');
     if (rawBatch.length > 256) throw new AgentError('MODEL_PROPOSAL_INVALID', 'Model tool_calls list exceeds the maximum of 256 calls.');
     if (rawBatch.length === 1) {
       const normalized = parseToolCallObject(rawBatch[0]) || rawBatch[0];
-      return validateProposal(normalized, taskId, stepId, availableTools, nextOptions);
+      const single = validateProposal(normalized, taskId, stepId, availableTools, nextOptions);
+      if (topUserUpdate && !single.userUpdate && ['tool_call', 'tool_calls', 'plan_review'].includes(single.type)) {
+        single.userUpdate = topUserUpdate;
+      }
+      return single;
     }
     const calls = [];
     for (const item of rawBatch.slice(0, 256)) {
@@ -1920,6 +1934,7 @@ export function validateProposal(rawValue, taskId, stepId, availableTools = TOOL
       stepId,
       type: 'tool_calls',
       intent: typeof value.intent === 'string' ? value.intent.slice(0, 500) : '',
+      ...(topUserUpdate ? { userUpdate: topUserUpdate } : {}),
       calls
     };
   }
@@ -1931,6 +1946,7 @@ export function validateProposal(rawValue, taskId, stepId, availableTools = TOOL
     reply: 'final', message: 'final', assistant: 'final', text: 'final', output: 'final', done: 'final',
     question: 'clarification', clarify: 'clarification', ask: 'clarification',
     status: 'progress', update: 'progress',
+    pause_and_inform: 'pause',
     plan: 'plan_review',
     no_reply: 'no_reply', noreply: 'no_reply', 'no-reply': 'no_reply', silent: 'no_reply', quiet: 'no_reply', ignore: 'no_reply', watch: 'no_reply', pass: 'no_reply', skip: 'no_reply',
     function_call: 'tool_call', tool: 'tool_call', call: 'tool_call', action: 'tool_call'
@@ -1938,7 +1954,7 @@ export function validateProposal(rawValue, taskId, stepId, availableTools = TOOL
   const { toolName, rawArgs, inferredType } = normalizeToolCallFields(value);
   const rawType = typeof value.type === 'string' ? value.type.trim().toLowerCase() : inferredType;
   const type = typeAliases[rawType] || rawType || (Array.isArray(value.steps) ? 'plan_review' : toolName ? 'tool_call' : proposalText(value) ? 'final' : '');
-  if (!['final', 'clarification', 'progress', 'tool_call', 'plan_review', 'no_reply'].includes(type)) throw new AgentError('MODEL_PROPOSAL_INVALID', 'Model proposal type is not supported.');
+  if (!['final', 'clarification', 'progress', 'pause', 'tool_call', 'plan_review', 'no_reply'].includes(type)) throw new AgentError('MODEL_PROPOSAL_INVALID', 'Model proposal type is not supported.');
   const proposal = { taskId, stepId, type, intent: typeof value.intent === 'string' ? value.intent.slice(0, 500) : '' };
   if (type === 'no_reply') {
     if (!proposal.intent && typeof value.reason === 'string') proposal.intent = value.reason.slice(0, 500);
@@ -2002,6 +2018,12 @@ export function validateProposal(rawValue, taskId, stepId, availableTools = TOOL
     const text = proposalText(value).replace(/[\r\n]+/g, ' ').trim();
     if (!text) throw new AgentError('MODEL_PROPOSAL_INVALID', 'Progress update text is required.');
     proposal.text = text.slice(0, 320);
+    if (value.pause === true || value.pauseTask === true) proposal.pause = true;
+  }
+  if (type === 'pause') {
+    const text = (proposalText(value) || (typeof value.reason === 'string' ? value.reason : '')).replace(/[\r\n]+/g, ' ').trim();
+    if (!text) throw new AgentError('MODEL_PROPOSAL_INVALID', 'Pause update text is required.');
+    proposal.text = text.slice(0, 500);
   }
   if (type === 'tool_call') {
     const unwrappedProposal = unwrapProposalToolCall(toolName, rawArgs, proposal.intent);
@@ -2025,6 +2047,7 @@ export function validateProposal(rawValue, taskId, stepId, availableTools = TOOL
       liveWhatsappCapabilities: options?.liveWhatsappCapabilities || null,
       fromExecute: false
     });
+    if (topUserUpdate) proposal.userUpdate = topUserUpdate;
   }
   if (type === 'plan_review') {
     if (!Array.isArray(value.steps) || value.steps.length < 1) throw new AgentError('MODEL_PROPOSAL_INVALID', 'A plan must contain at least one step.');
@@ -2050,8 +2073,8 @@ export function validateProposal(rawValue, taskId, stepId, availableTools = TOOL
       if (isObj && (step.evidence !== undefined || step.findings !== undefined)) out.evidence = String(step.evidence ?? step.findings).slice(0, 500);
       return out;
     });
-    if (typeof value.userUpdate === 'string' && value.userUpdate.trim()) {
-      proposal.userUpdate = value.userUpdate.trim().slice(0, 240);
+    if (topUserUpdate) {
+      proposal.userUpdate = topUserUpdate;
     }
     proposal.planHash = hashPlan(proposal.steps);
   }
@@ -6811,7 +6834,7 @@ function promptForTask(task, context, tools, workspace = null) {
   if (todoListForPrompt.length) {
     lines.push(`Persistent TODO list (${todoSummaryForPrompt.completed}/${todoSummaryForPrompt.total} done, ${todoSummaryForPrompt.open} open; adapt/revise the plan as evidence arrives): ${JSON.stringify(todoListForPrompt)}${todoLeashDirective}`);
   }
-  lines.push(`Reminders: Pre-action rethink & strict chat boundaries apply before consequential tools (never cold-DM group members; verify state changes before claiming done; never repeat identical/failed/blocked tool calls or duplicate sibling tasks). For multi-step or multi-outbound work, define ordered steps upfront with manage_tasks(action="plan_set") or plan_review instead of drifting on ad-hoc TODOs, advance step-by-step with evidence, and send brief progress updates on meaningful milestones. ${toolGuidance}`);
+  lines.push(`Reminders: Pre-action rethink & strict chat boundaries apply before consequential tools (never cold-DM group members; verify state changes before claiming done; never repeat identical/failed/blocked tool calls or duplicate sibling tasks). For multi-step or multi-outbound work, define ordered steps upfront with manage_tasks(action="plan_set") or plan_review instead of drifting on ad-hoc TODOs, and advance step-by-step with evidence. After running any tool, check where you stand and decide naturally: (1) continue silently (default — no userUpdate), (2) inform and continue by adding a brief natural "userUpdate" on tool_call/tool_calls/plan_review ONLY when genuinely worthwhile (real milestone, snag/pivot, or unexpected wait — never every step, never generic filler), or (3) pause and inform with {"type":"pause","text":"..."} when pausing is the reasonable move. ${toolGuidance}`);
   return lines.join('\n');
 }
 
@@ -6841,7 +6864,7 @@ function runtimeSystemPrompt(root, tools = null, hardware = null, sandbox = null
   let staticPrefix = RUNTIME_SYS_PROMPT_CACHE.get(cacheKey);
   if (!staticPrefix) {
     const activeToolsSection = Array.isArray(tools)
-      ? `\n\n## Active callable tools (${tools.length})\nCall ONLY: ${tools.map(t => t.name).join(', ') || '(none)'}. Call load_skill(name) to read full skill, socket, or quick-action docs on demand. NEVER call "final", "no_reply", "clarification", or "progress" as tool names, and never leak raw JSON tool calls or private reasoning into replies.`
+      ? `\n\n## Active callable tools (${tools.length})\nCall ONLY: ${tools.map(t => t.name).join(', ') || '(none)'}. Call load_skill(name) to read full skill, socket, or quick-action docs on demand. NEVER call "final", "no_reply", "clarification", "progress", or "pause" as tool names, and never leak raw JSON tool calls or private reasoning into replies.`
       : '';
     staticPrefix = `${compactMarkdownWhitespace(sysPrompt)}${activeToolsSection}\n\n## Reference indexes (use load_skill on demand)${skillIndex}${socketIndex}${quickActionIndex}`;
     if (RUNTIME_SYS_PROMPT_CACHE.size >= 32) {
@@ -7764,8 +7787,8 @@ Return STRICTLY ONE JSON object in this triage shape:
       const cleanAck = typeof obj.ack === 'string' && obj.ack.trim() ? guardOutboundText(obj.ack.trim()) : null;
       const cleanReply = guardOutboundText(typeof obj.reply === 'string' ? obj.reply : (typeof obj.text === 'string' && !['no_reply', 'final'].includes(obj.type) ? obj.text : ''));
 
-      // If the model jumped straight into a tool_call / plan_review / progress during screening, it clearly wants to act!
-      if (['tool_call', 'tool_calls', 'plan_review', 'progress'].includes(obj.type) || obj.tool || obj.calls) {
+      // If the model jumped straight into a tool_call / plan_review / progress / pause during screening, it clearly wants to act!
+      if (['tool_call', 'tool_calls', 'plan_review', 'progress', 'pause'].includes(obj.type) || obj.tool || obj.calls) {
         return {
           shouldReply: true,
           decision: 'engage',
@@ -9491,18 +9514,16 @@ Return EXACTLY ONE JSON object:
     let progressCount = 0;
     const recentProgressTexts = [];
     const maxMidTaskUpdates = 4;
-    const progressUpdatesEnabled = typeof autoTaskProgress === 'boolean'
-      ? autoTaskProgress
-      : (typeof onProgress === 'function');
+    const progressUpdatesEnabled = autoTaskProgress === true;
     let ackSent = sentToCurrentChat.some(item => item.kind === 'ack');
     let lastProgressEmitAt = 0;
     let progressSeq = 0;
     let progressInFlight = false;
     let pendingAutoProgress = null;
-    const emitMidTaskProgress = async (text, { reason = 'explicit_progress', step = 0, toolName = '' } = {}) => {
+    const emitMidTaskProgress = async (text, { reason = 'explicit_progress', step = 0, toolName = '', bypassLimit = false } = {}) => {
       const clean = publicText(String(text || '').trim());
       if (!clean || typeof onProgress !== 'function' || progressInFlight) return null;
-      if (progressCount >= maxMidTaskUpdates) return null;
+      if (!bypassLimit && progressCount >= maxMidTaskUpdates) return null;
       progressInFlight = true;
       const attemptSeq = ++progressSeq;
       this.store.addTaskMessage({ taskId, role: 'progress', content: clean });
@@ -9678,6 +9699,111 @@ Return EXACTLY ONE JSON object:
       });
       if (!dupCheck.shouldSend) return;
       await emitMidTaskProgress(msg, { reason, step, toolName });
+    };
+    const emitModelUserUpdate = async (rawText, { step = 0, reason = 'model_update' } = {}) => {
+      if (typeof rawText !== 'string' || !rawText.trim()) return { sent: false, reason: 'empty' };
+      const guarded = guardOutboundText(rawText);
+      if (!guarded.ok) return { sent: false, reason: guarded.reason || 'blocked_guard' };
+      const clean = publicText(guarded.text).replace(/[\r\n]+/g, ' ').replace(/\s+/g, ' ').trim();
+      if (!clean) return { sent: false, reason: 'empty_after_guard' };
+      if (isGenericProgressFiller(clean)) {
+        this.logger?.task?.(`Suppressed generic filler update (${taskId.slice(0, 8)})`, { step, reason });
+        return { sent: false, reason: 'generic_filler' };
+      }
+      const seenTexts = [
+        ...recentProgressTexts,
+        ...sentToCurrentChat.map(item => String(item?.text || '').trim()).filter(Boolean)
+      ];
+      const gate = shouldEmitMidTaskUpdate({
+        reason: 'explicit_progress',
+        enabled: true,
+        quietAction: Boolean(context.screeningContext?.quietAction),
+        pureVoiceRequest,
+        now: Date.now(),
+        taskStartedAtMs: taskStartMs,
+        lastUpdateAtMs: lastProgressEmitAt,
+        updatesSent: progressCount,
+        maxUpdates: maxMidTaskUpdates,
+        minCooldownMs: 12_000,
+        blockerCooldownMs: 12_000,
+        elapsedTriggerMs: 0,
+        step,
+        toolResultsCount: context.toolResults.length,
+        planSummary: summarizeExecutionPlan(context.executionPlan),
+        candidateText: clean,
+        recentProgressTexts: seenTexts
+      });
+      if (!gate.shouldSend) {
+        this.logger?.task?.(`Suppressed model update (${taskId.slice(0, 8)})`, { step, reason, gateReason: gate.reason });
+        return { sent: false, reason: gate.reason };
+      }
+      ackSent = true;
+      context.ackSent = true;
+      const res = await emitMidTaskProgress(clean, { reason, step });
+      const delivered = res !== null && res?.ok !== false;
+      if (delivered) {
+        context.messages.push({ role: 'progress', content: clean });
+      }
+      return { sent: delivered, reason: delivered ? 'sent' : 'delivery_skipped', text: clean };
+    };
+    const pauseTaskByModel = async (rawText, { step = 0, stepId = randomUUID() } = {}) => {
+      enforceCurrentGroupPolicy();
+      const guarded = guardOutboundText(rawText);
+      if (!guarded.ok) {
+        suppressedProgressCount += 1;
+        this.store.addTaskTrace({ taskId, stepId, event: 'progress.suppressed_leak', details: { reason: guarded.reason || 'leak', phase: 'pause' } });
+        if (suppressedProgressCount >= 3) {
+          failStuck('AGENT_LOOP_STUCK', 'Model repeatedly emitted unusable pause updates without executing a tool or finishing the task.');
+        }
+        context.messages.push({ role: 'system', content: 'Your pause message was blocked because it contained internal/leaked content. Send a clean plain message to the user or call a real tool.' });
+        return null;
+      }
+      const text = publicText(guarded.text).trim();
+      if (!text) return null;
+      this.taskMentions.delete(taskId);
+      this.taskReplyOptions.delete(taskId);
+      this.taskFollowUps.delete(taskId);
+      const pauseFocus = getActiveTodoFocus(context.todoList);
+      const pausePlanSummary = summarizeExecutionPlan(context.executionPlan);
+      const pauseActiveStep = getActiveExecutionStep(context.executionPlan);
+      const pauseOutboundSummary = summarizeOutboundLedger(context.outboundLog);
+      this.store.checkpointTask?.(taskId, {
+        pausedAtPhase: 'model_decision',
+        activePlan: context.activePlan,
+        ...(pausePlanSummary.total > 0 ? { planSummary: pausePlanSummary, ...(pauseActiveStep ? { activeStep: pauseActiveStep } : {}) } : {}),
+        ...(pauseOutboundSummary.total > 0 ? { outboundSummary: pauseOutboundSummary } : {}),
+        todoSummary: summarizeTodoList(context.todoList),
+        ...(pauseFocus ? { activeTodoFocus: pauseFocus } : {}),
+        toolResultsCount: context.toolResults.length,
+        tokensUsed: taskTokensUsed,
+        step,
+        ...serializeToolCallHistoryForCheckpoint(context)
+      }, {
+        note: `Paused by model decision: ${text.slice(0, 180)}`,
+        trace: true
+      });
+      this.store.addTaskTrace({
+        taskId,
+        stepId,
+        event: 'task.paused',
+        details: { phase: 'model_decision', reason: text }
+      });
+      this.store.updateTask(taskId, {
+        status: 'paused',
+        controlSignal: 'none',
+        result: text,
+        progressNote: text.slice(0, 220),
+        taskMemory: context.taskMemory
+      });
+      context.messages.push({ role: 'progress', content: text });
+      if (!context.screeningContext?.quietAction && !pureVoiceRequest && typeof onProgress === 'function') {
+        const alreadySentNorm = text.toLowerCase().replace(/\s+/g, ' ');
+        const isDuplicate = sentToCurrentChat.some(item => String(item?.text || '').trim().toLowerCase().replace(/\s+/g, ' ') === alreadySentNorm);
+        if (!isDuplicate) {
+          await emitMidTaskProgress(text, { reason: 'model_pause', step, bypassLimit: true });
+        }
+      }
+      return this.store.getTask(taskId);
     };
     let consecutiveToolFailures = 0;
     let deterministicRethinkBlocks = 0;
@@ -10380,7 +10506,6 @@ Return EXACTLY ONE JSON object:
         deterministicRethinkBlocks = 0;
       }
       await emitTaskAckIfNeeded();
-      await maybeEmitAutoProgress(step, call);
       this.logger?.tool?.(`Calling ${call.tool}`, { taskId: taskId.slice(0, 8), step, args: compactArgs(effectiveArgs) });
       const baseExecOpts = {
         workspace: this.workspace,
@@ -10983,7 +11108,6 @@ Return EXACTLY ONE JSON object:
       }
 
       await emitTaskAckIfNeeded();
-      await maybeEmitAutoProgress(step, prepared[0].call);
 
       const baseExecOpts = {
         workspace: this.workspace,
@@ -11835,7 +11959,17 @@ Return EXACTLY ONE JSON object:
         } catch {}
         return this.store.getTask(taskId);
       }
+      if (proposal.type === 'pause') {
+        const pausedTask = await pauseTaskByModel(proposal.text, { step, stepId });
+        if (pausedTask) return pausedTask;
+        continue;
+      }
       if (proposal.type === 'progress') {
+        if (proposal.pause === true) {
+          const pausedTask = await pauseTaskByModel(proposal.text, { step, stepId });
+          if (pausedTask) return pausedTask;
+          continue;
+        }
         enforceCurrentGroupPolicy();
         consecutiveProgressTurns += 1;
         totalProgressTurns += 1;
@@ -11850,20 +11984,15 @@ Return EXACTLY ONE JSON object:
           context.messages.push({ role: 'system', content: 'Your progress update was blocked because it contained internal/leaked content. Call a real tool directly or finish with a plain final answer.' });
           continue;
         }
-        const text = publicText(progressGuard.text);
-        if (progressCount < maxMidTaskUpdates) {
-          ackSent = true;
-          context.ackSent = true;
-          await emitMidTaskProgress(text, { reason: 'explicit_progress', step });
-        }
+        const updateOutcome = await emitModelUserUpdate(progressGuard.text, { reason: 'explicit_progress', step });
         if (consecutiveProgressTurns >= 3 || totalProgressTurns >= 6) {
           failStuck('AGENT_LOOP_STUCK', 'Model emitted repeated progress updates without taking action or completing the task.');
         }
         checkLeashAfterStep({ isTodoOnly: false, isMetaOnly: true, hadSubstantiveProgress: false, step });
         if (progressCount >= maxMidTaskUpdates || consecutiveProgressTurns >= 2) {
-          context.messages.push({ role: 'system', content: 'Do not emit another progress update. Execute the next needed tool call directly or return a final answer now.' });
-        } else {
-          context.messages.push({ role: 'progress', content: text });
+          context.messages.push({ role: 'system', content: 'Do not emit another progress update. Execute the next needed tool call directly, pause with {"type":"pause","text":"..."}, or return a final answer now.' });
+        } else if (!updateOutcome.sent) {
+          context.messages.push({ role: 'system', content: `Progress update skipped (${updateOutcome.reason}). Continue silently with your next tool call unless a meaningful update or pause is actually needed.` });
         }
         continue;
       }
@@ -11934,11 +12063,8 @@ Return EXACTLY ONE JSON object:
           event: isRevision ? 'agent.plan_revised' : 'agent.plan_set',
           details: { planHash: proposal.planHash, steps: context.executionPlan, planSummary, todoSummary: mergedTodoSummary }
         });
-        if (proposal.userUpdate && !context.screeningContext?.quietAction) {
-          const guardedUpdate = guardOutboundText(proposal.userUpdate);
-          if (guardedUpdate.ok) {
-            await emitMidTaskProgress(guardedUpdate.text, { reason: 'step_milestone', step });
-          }
+        if (proposal.userUpdate) {
+          await emitModelUserUpdate(proposal.userUpdate, { reason: 'step_milestone', step });
         }
         checkLeashAfterStep({ isTodoOnly: false, isMetaOnly: true, hadSubstantiveProgress: false, step });
         const nextFocus = planSummary.activeStep || getActiveTodoFocus(mergedTodos);
@@ -11951,10 +12077,16 @@ Return EXACTLY ONE JSON object:
         continue;
       }
       if (proposal.type === 'tool_calls') {
+        if (proposal.userUpdate) {
+          await emitModelUserUpdate(proposal.userUpdate, { reason: 'model_update', step });
+        }
         const haltedAfterBatch = await executeToolCallsBatch(proposal.calls, step, stepId, { dedupeDuplicateEntries: true });
         if (haltedAfterBatch) return haltedAfterBatch;
         continue;
       }
+        if (proposal.userUpdate) {
+          await emitModelUserUpdate(proposal.userUpdate, { reason: 'model_update', step });
+        }
         await executeToolCall(proposal, step, stepId);
         const haltedAfterCall = checkCooperativeControl('after_tool', { step, lastTool: proposal.tool });
         if (haltedAfterCall) return haltedAfterCall;

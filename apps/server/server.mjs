@@ -1287,9 +1287,14 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
             return;
           }
           if (current?.status === 'cancelled' || current?.status === 'paused') {
-            if (current.status === 'paused' && current.checkpoint?.pausedAtPhase === 'loop_guard') {
+            const pausedPhase = current.checkpoint?.pausedAtPhase;
+            if (current.status === 'paused' && (pausedPhase === 'loop_guard' || pausedPhase === 'model_decision')) {
               const warningNote = String(current.result || '').trim();
-              if (warningNote) {
+              const warningNorm = warningNote.toLowerCase().replace(/\s+/g, ' ');
+              const alreadySentNorms = sentTextsForInbound
+                .map(text => String(text || '').trim().toLowerCase().replace(/\s+/g, ' '))
+                .filter(Boolean);
+              if (warningNote && !alreadySentNorms.includes(warningNorm)) {
                 const pausedRes = await sendSafeReply(message.chatId, warningNote, task.id, {
                   quotedMessageId: message.messageId || null,
                   dedupeKey: `${message.chatId}:${message.messageId}:paused`,
@@ -1302,7 +1307,10 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
                 if (pausedRes?.ok) recordSentMessage(warningNote, pausedRes.messageId || null, pausedRes.outboundEvent || null);
               }
               selector.noteProcessedMessage(message.messageId);
-              updateInbound('needs_attention', task.id, `Task paused by loop guard (${current.checkpoint?.loopWarning?.code || 'AGENT_LOOP_STUCK'}).`);
+              const detail = pausedPhase === 'loop_guard'
+                ? `Task paused by loop guard (${current.checkpoint?.loopWarning?.code || 'AGENT_LOOP_STUCK'}).`
+                : 'Task paused by model decision to inform the user.';
+              updateInbound('needs_attention', task.id, detail);
               return;
             }
             selector.noteProcessedMessage(message.messageId);

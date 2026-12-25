@@ -714,6 +714,7 @@ export const PROPOSAL_TYPE_SET = new Set([
   'final', 'final_answer', 'answer', 'response', 'complete', 'completed', 'reply', 'message', 'assistant', 'text', 'output', 'done',
   'clarification', 'question', 'clarify', 'ask',
   'progress', 'status', 'update',
+  'pause', 'pause_and_inform',
   'plan_review', 'plan',
   'no_reply', 'noreply', 'no-reply', 'silent', 'quiet', 'ignore', 'watch', 'pass', 'skip',
   'tool_call', 'tool_calls', 'function_call', 'tool', 'call', 'action'
