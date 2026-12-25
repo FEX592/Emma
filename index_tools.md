@@ -41,12 +41,12 @@ Voice delivery is native to EMMA's final reply (`delivery: "voice"`), never a to
 - **`save_memory`** — Persist a durable, non-secret fact, preference, rule, person, project, or lesson across restarts.
   - Arguments: `{ key: string (required), content: string (required), scope?: "actor"|"chat"|"global", kind?: "preference"|"rule"|"fact"|"person"|"project"|"lesson", importance?: integer (1–5), pinned?: boolean }`
   - Notes: `scope: "global"` is owner-only. Never store secrets or credentials.
-- **`search_memory`** — Retrieve only current-actor/global memories by default; use `scope="chat"` for explicitly queried shared-chat context or `about` with an exact owner-linked person label and a specific query for narrow person-memory lookup.
-  - Arguments: `{ query?: string, kind?: "preference"|"rule"|"fact"|"person"|"project"|"lesson", scope?: "actor"|"chat"|"global", about?: exact linked-person label }`
+- **`search_memory`** — Fast keyword recall across memories, and with `scope="all"` (or `scope="chats"`) across **memories, messages, prior episodes, and triggers**—all chats for owners, and all chats/memories related to that specific user for non-owners. Default searches actor, global, and current-chat memories.
+  - Arguments: `{ query?: string, keywords?: string[], kind?: "preference"|"rule"|"fact"|"person"|"project"|"lesson", scope?: "actor"|"chat"|"global"|"all"|"chats", includeMessages?: boolean, includeEpisodes?: boolean, includeTriggers?: boolean, limit?: integer (1–50), about?: exact linked-person label }`
 - **`delete_memory`** — Forget a saved memory by exact key and scope (`actor` default; `global` owner-only).
   - Arguments: `{ key: string (required), scope?: "actor"|"chat"|"global" }`
-- **`search_episodes`** — Search durable episodic records of prior completed and failed tasks.
-  - Arguments: `{ query?: string }`
+- **`search_episodes`** — Search durable episodic records of prior completed and failed tasks (`scope="all"` searches across all authorized chats—all for owners, user-related for non-owners).
+  - Arguments: `{ query?: string, keywords?: string[], scope?: "actor"|"chat"|"all"|"chats", limit?: integer (1–25) }`
 
 ### 2b. Persistent Task Manager & Online Adaptation
 - **`manage_tasks`** — Full SQLite-backed task lifecycle, step-first execution plan, multi-outbound ledger & organization tool available to all actor roles (non-owners are automatically scoped to their own tasks and blocked from `scope: "all"`).

@@ -36,6 +36,29 @@ function stem(term) {
 function searchTerms(query) {
   return [...new Set((String(query || '').toLowerCase().match(/[\p{L}\p{N}]{2,}/gu) || []).filter(term => !STOP_WORDS.has(term)).map(stem))];
 }
+function combineSearchTerms(query = '', keywords = []) {
+  const parts = [];
+  if (typeof query === 'string' && query.trim()) parts.push(query);
+  if (Array.isArray(keywords)) {
+    for (const kw of keywords) {
+      if (typeof kw === 'string' && kw.trim()) parts.push(kw.trim());
+    }
+  } else if (typeof keywords === 'string' && keywords.trim()) {
+    parts.push(keywords.trim());
+  }
+  return [...new Set(parts.flatMap(p => searchTerms(p)))].slice(0, 16);
+}
+function actorPhoneDigits(actorId) {
+  const raw = String(actorId || '').trim();
+  if (!raw) return '';
+  const stripped = raw.startsWith('whatsapp:') ? raw.slice(9) : raw;
+  const userPart = stripped.split('@')[0];
+  const digits = userPart.replace(/\D/g, '');
+  return digits.length >= 6 ? digits : '';
+}
+function escapeLike(str) {
+  return String(str || '').replace(/[\\%_]/g, ch => `\\${ch}`);
+}
 function relevance(text, terms) {
   if (!terms.length) return 0;
   const value = text.toLowerCase();
@@ -630,6 +653,8 @@ export class Store {
     });
     this.db.exec('CREATE INDEX IF NOT EXISTS whatsapp_events_dir_created ON whatsapp_events(direction, created_at DESC);');
     this.db.exec('CREATE INDEX IF NOT EXISTS conversation_messages_conv_msgid ON conversation_messages(conversation_id, message_id);');
+    this.db.exec('CREATE INDEX IF NOT EXISTS conversation_messages_created ON conversation_messages(created_at DESC);');
+    this.db.exec('CREATE INDEX IF NOT EXISTS conversation_messages_sender ON conversation_messages(sender_id);');
   }
 
   getSetting(key) {
@@ -1803,9 +1828,40 @@ export class Store {
     return toRemove.length;
   }
 
-  memoryRows(actorId, conversationId = null, { scope = null } = {}) {
+  getActorConversationIds(actorId, currentConversationId = null) {
+    const convs = new Set();
+    if (currentConversationId) convs.add(String(currentConversationId).slice(0, 200));
+    if (!this.db) return convs;
+    const actor = String(actorId || '').trim().slice(0, 160);
+    const digits = actorPhoneDigits(actor);
+    if (digits) {
+      convs.add(`${digits}@s.whatsapp.net`);
+      convs.add(`${digits}@c.us`);
+    }
+    const senderCandidates = [...new Set([actor, digits, digits ? `${digits}@s.whatsapp.net` : '', digits ? `${digits}@lid` : ''].filter(Boolean))];
+    if (senderCandidates.length) {
+      const ph = senderCandidates.map(() => '?').join(',');
+      const msgRows = this.db.prepare(`SELECT DISTINCT conversation_id AS conversationId FROM conversation_messages WHERE sender_id IN (${ph})`).all(...senderCandidates);
+      for (const r of msgRows) if (r.conversationId) convs.add(r.conversationId);
+    }
+    if (actor) {
+      const taskRows = this.db.prepare('SELECT DISTINCT conversation_id AS conversationId FROM tasks WHERE actor_id=?').all(actor);
+      for (const r of taskRows) if (r.conversationId) convs.add(r.conversationId);
+    }
+    return convs;
+  }
+
+  memoryRows(actorId, conversationId = null, { scope = null, isOwner = false, terms = [] } = {}) {
     const actor = String(actorId || 'local-owner').slice(0, 160);
     const chatActor = conversationId ? `chat:${String(conversationId).slice(0, 150)}` : null;
+    const likeTerms = Array.isArray(terms) ? terms.filter(t => t && t.length >= 2).slice(0, 10) : [];
+    const likeClause = likeTerms.length
+      ? `(${likeTerms.map(() => "(LOWER(memory_key) LIKE ? ESCAPE '\\' OR LOWER(content) LIKE ? ESCAPE '\\')").join(' OR ')})`
+      : '';
+    const likeParams = likeTerms.flatMap(t => {
+      const p = `%${escapeLike(t)}%`;
+      return [p, p];
+    });
     let rows;
     const baseColQuery = 'SELECT actor_id AS actorId,memory_key AS key,content,kind,importance,pinned,source,updated_at AS updatedAt,last_used_at AS lastUsedAt,use_count AS useCount FROM agent_memory';
     if (scope === 'chat') {
@@ -1815,17 +1871,29 @@ export class Store {
     } else if (scope === 'global') {
       rows = this.db.prepare(`${baseColQuery} WHERE actor_id=?`).all(GLOBAL_ACTOR);
     } else if (scope === 'all' || scope === 'chats') {
-      rows = this.db.prepare(baseColQuery).all();
+      if (isOwner) {
+        rows = likeClause
+          ? this.db.prepare(`${baseColQuery} WHERE ${likeClause}`).all(...likeParams)
+          : this.db.prepare(baseColQuery).all();
+      } else {
+        const userConvs = [...this.getActorConversationIds(actor, conversationId)].map(c => `chat:${String(c).slice(0, 150)}`);
+        const allowedActors = [...new Set([actor, GLOBAL_ACTOR, ...userConvs])];
+        const placeholders = allowedActors.map(() => '?').join(',');
+        rows = likeClause
+          ? this.db.prepare(`${baseColQuery} WHERE actor_id IN (${placeholders}) AND ${likeClause}`).all(...allowedActors, ...likeParams)
+          : this.db.prepare(`${baseColQuery} WHERE actor_id IN (${placeholders})`).all(...allowedActors);
+      }
     } else {
       const actors = [actor, GLOBAL_ACTOR];
       if (chatActor && !actors.includes(chatActor)) actors.push(chatActor);
       const placeholders = actors.map(() => '?').join(',');
-      rows = this.db.prepare(`${baseColQuery} WHERE actor_id IN (${placeholders}) OR actor_id LIKE 'chat:%'`).all(...actors);
+      rows = this.db.prepare(`${baseColQuery} WHERE actor_id IN (${placeholders})`).all(...actors);
     }
     return rows.map(row => ({
       ...row,
       pinned: Boolean(row.pinned),
-      scope: row.actorId === GLOBAL_ACTOR ? 'global' : row.actorId.startsWith('chat:') ? 'chat' : 'actor'
+      scope: row.actorId === GLOBAL_ACTOR ? 'global' : row.actorId.startsWith('chat:') ? 'chat' : 'actor',
+      conversationId: row.actorId.startsWith('chat:') ? row.actorId.slice(5) : null
     }));
   }
 
@@ -1844,20 +1912,21 @@ export class Store {
       .slice(0, limit);
   }
 
-  searchMemory(actorId, query = '', { limit = 20, kind = null, touch = false, conversationId = null, scope = null, about = null, linkOwnerActorId = null } = {}) {
+  searchMemory(actorId, query = '', { limit = 20, kind = null, touch = false, conversationId = null, scope = null, about = null, linkOwnerActorId = null, keywords = [], isOwner = false } = {}) {
     if (about) {
       const label = normalizeText(about);
       if (!label || !String(query || '').trim()) return [];
       const link = this.listMemoryPersonLinks(linkOwnerActorId || actorId, conversationId).find(item => normalizeText(item.label) === label);
       if (!link) return [];
-      return this.searchMemory(link.personActorId, query, { limit: Math.min(8, limit), kind, touch, scope: 'actor' });
+      return this.searchMemory(link.personActorId, query, { limit: Math.min(8, limit), kind, touch, scope: 'actor', keywords });
     }
-    const terms = searchTerms(query);
-    const ranked = this.memoryRows(actorId, conversationId, { scope })
+    const terms = combineSearchTerms(query, keywords);
+    const effectiveIsOwner = isOwner || (scope === 'all' && !String(actorId || '').startsWith('whatsapp:'));
+    const ranked = this.memoryRows(actorId, conversationId, { scope, isOwner: effectiveIsOwner, terms: (scope === 'all' || scope === 'chats') ? terms : [] })
       .filter(row => (!kind || row.kind === kind))
       .map(row => {
         const match = relevance(`${row.key} ${row.content} ${row.kind}`, terms);
-        const scopeBoost = row.scope === 'chat' ? 0.5 : row.scope === 'global' ? 0.25 : 0;
+        const scopeBoost = row.scope === 'chat' && row.conversationId === conversationId ? 0.6 : row.scope === 'global' ? 0.25 : 0;
         const weight = row.importance * 0.4 + (row.pinned ? 3 : 0) + recencyBonus(row.updatedAt) + Math.min(1, row.useCount / 10) + scopeBoost;
         return { row, match, score: (terms.length ? match * 2 : 0) + weight };
       })
@@ -1943,26 +2012,60 @@ export class Store {
 
   searchEpisodes(actorIdOrOpts, query = '', limit = 8, conversationId = null, scope = null) {
     let actorId = actorIdOrOpts;
+    let keywords = [];
+    let isOwner = false;
     if (actorIdOrOpts && typeof actorIdOrOpts === 'object') {
       actorId = actorIdOrOpts.actorId;
       query = actorIdOrOpts.query ?? '';
       limit = actorIdOrOpts.limit ?? 8;
       conversationId = actorIdOrOpts.conversationId ?? null;
       scope = actorIdOrOpts.scope ?? 'actor';
+      keywords = actorIdOrOpts.keywords ?? [];
+      isOwner = Boolean(actorIdOrOpts.isOwner);
     }
     const actor = String(actorId || '').slice(0, 160);
+    const terms = combineSearchTerms(query, keywords);
+    const allScope = scope === 'all' || scope === 'chats';
     // A chat scope must be requested explicitly in object form; retain the
     // legacy positional fourth argument as an explicit shared-chat request.
     const shared = Boolean(conversationId && (scope === 'chat' || (scope === null && arguments.length >= 4)));
-    const rows = shared
-      ? this.db.prepare('SELECT task_id AS taskId,actor_id AS actorId,conversation_id AS conversationId,goal,outcome,completed_at AS completedAt,status,error_code AS errorCode FROM agent_episodes WHERE conversation_id=?')
-          .all(String(conversationId).slice(0, 200))
-      : this.db.prepare('SELECT task_id AS taskId,actor_id AS actorId,conversation_id AS conversationId,goal,outcome,completed_at AS completedAt,status,error_code AS errorCode FROM agent_episodes WHERE actor_id=?')
-          .all(actor);
-    const terms = searchTerms(query);
-    return rows.map(row => ({ row, score: relevance(`${row.goal} ${row.outcome}`, terms) + (shared && row.conversationId === conversationId ? 0.5 : 0), time: Date.parse(row.completedAt) || 0 }))
+    const likeTerms = terms.filter(t => t && t.length >= 2).slice(0, 10);
+    const likeClause = likeTerms.length
+      ? `(${likeTerms.map(() => "(LOWER(goal) LIKE ? ESCAPE '\\' OR LOWER(outcome) LIKE ? ESCAPE '\\')").join(' OR ')})`
+      : '';
+    const likeParams = likeTerms.flatMap(t => {
+      const p = `%${escapeLike(t)}%`;
+      return [p, p];
+    });
+    const baseSelect = 'SELECT task_id AS taskId,actor_id AS actorId,conversation_id AS conversationId,goal,outcome,completed_at AS completedAt,status,error_code AS errorCode FROM agent_episodes';
+    let rows;
+    if (allScope) {
+      if (isOwner) {
+        rows = likeClause
+          ? this.db.prepare(`${baseSelect} WHERE ${likeClause} ORDER BY completed_at DESC LIMIT 200`).all(...likeParams)
+          : this.db.prepare(`${baseSelect} ORDER BY completed_at DESC LIMIT 200`).all();
+      } else {
+        const userConvs = [...this.getActorConversationIds(actor, conversationId)];
+        if (userConvs.length) {
+          const ph = userConvs.map(() => '?').join(',');
+          const userClause = `(actor_id=? OR conversation_id IN (${ph}))`;
+          rows = likeClause
+            ? this.db.prepare(`${baseSelect} WHERE ${userClause} AND ${likeClause} ORDER BY completed_at DESC LIMIT 200`).all(actor, ...userConvs, ...likeParams)
+            : this.db.prepare(`${baseSelect} WHERE ${userClause} ORDER BY completed_at DESC LIMIT 200`).all(actor, ...userConvs);
+        } else {
+          rows = likeClause
+            ? this.db.prepare(`${baseSelect} WHERE actor_id=? AND ${likeClause} ORDER BY completed_at DESC LIMIT 200`).all(actor, ...likeParams)
+            : this.db.prepare(`${baseSelect} WHERE actor_id=? ORDER BY completed_at DESC LIMIT 200`).all(actor);
+        }
+      }
+    } else if (shared) {
+      rows = this.db.prepare(`${baseSelect} WHERE conversation_id=?`).all(String(conversationId).slice(0, 200));
+    } else {
+      rows = this.db.prepare(`${baseSelect} WHERE actor_id=?`).all(actor);
+    }
+    return rows.map(row => ({ row, score: relevance(`${row.goal} ${row.outcome}`, terms) + (conversationId && row.conversationId === conversationId ? 0.5 : 0), time: Date.parse(row.completedAt) || 0 }))
       .filter(item => !terms.length || item.score > 0).sort((a, b) => b.score - a.score || b.time - a.time)
-      .slice(0, Math.max(1, Math.min(20, limit))).map(({ row }) => {
+      .slice(0, Math.max(1, Math.min(25, limit))).map(({ row }) => {
         const traces = this.listTaskTraces(row.taskId);
         const successfulTools = [...new Set(traces.filter(trace => trace.event === 'tool.result' && trace.details?.tool).map(trace => String(trace.details.tool).slice(0, 80)))].slice(0, 12);
         const failedTools = [...new Map(traces.filter(trace => trace.event === 'tool.error' && trace.details?.tool).map(trace => [String(trace.details.tool).slice(0, 80), String(trace.details.code || 'TOOL_ERROR').slice(0, 80)])).entries()]
@@ -1970,6 +2073,165 @@ export class Store {
         const plannedTools = [...new Set(traces.filter(trace => trace.event === 'agent.plan_set').flatMap(trace => Array.isArray(trace.details?.steps) ? trace.details.steps : []).map(step => String(step?.tool || '').slice(0, 80)).filter(Boolean))].slice(0, 12);
         return { ...row, learning: { successfulTools, failedTools, plannedTools } };
       });
+  }
+
+  searchConversationMessages({ actorId = null, query = '', keywords = [], conversationId = null, scope = 'all', isOwner = false, limit = 15, excludeCurrentChat = false } = {}) {
+    if (!this.db) return [];
+    const terms = combineSearchTerms(query, keywords);
+    const maxRows = Math.max(1, Math.min(50, Number(limit) || 15));
+    const allScope = scope === 'all' || scope === 'chats';
+    const likeTerms = terms.filter(t => t && t.length >= 2).slice(0, 10);
+    const likeClause = likeTerms.length
+      ? `(${likeTerms.map(() => "LOWER(content) LIKE ? ESCAPE '\\'").join(' OR ')})`
+      : '';
+    const likeParams = likeTerms.flatMap(t => [`%${escapeLike(t)}%`]);
+    const baseSelect = `SELECT conversation_id AS conversationId,sender_id AS senderId,sender_name AS senderName,sender_role AS senderRole,role,content,message_type AS messageType,message_id AS messageId,created_at AS createdAt
+      FROM conversation_messages`;
+    const conditions = [];
+    const params = [];
+    if (allScope) {
+      if (!isOwner) {
+        const userConvs = [...this.getActorConversationIds(actorId, conversationId)];
+        const digits = actorPhoneDigits(actorId);
+        const senderCandidates = [...new Set([String(actorId || ''), digits, digits ? `${digits}@s.whatsapp.net` : '', digits ? `${digits}@lid` : ''].filter(Boolean))];
+        const subParts = [];
+        if (userConvs.length) {
+          subParts.push(`conversation_id IN (${userConvs.map(() => '?').join(',')})`);
+          params.push(...userConvs);
+        }
+        if (senderCandidates.length) {
+          subParts.push(`sender_id IN (${senderCandidates.map(() => '?').join(',')})`);
+          params.push(...senderCandidates);
+        }
+        if (!subParts.length) return [];
+        conditions.push(`(${subParts.join(' OR ')})`);
+      }
+      if (excludeCurrentChat && conversationId) {
+        conditions.push('conversation_id <> ?');
+        params.push(String(conversationId).slice(0, 200));
+      }
+    } else if (conversationId) {
+      conditions.push('conversation_id = ?');
+      params.push(String(conversationId).slice(0, 200));
+    } else {
+      return [];
+    }
+    if (likeClause) {
+      conditions.push(likeClause);
+      params.push(...likeParams);
+    }
+    const whereSql = conditions.length ? `WHERE ${conditions.join(' AND ')}` : '';
+    const rows = this.db.prepare(`${baseSelect} ${whereSql} ORDER BY created_at DESC LIMIT 250`).all(...params);
+    return rows
+      .map(row => {
+        const score = terms.length ? relevance(row.content, terms) : 1;
+        const time = Date.parse(row.createdAt) || 0;
+        const chatType = row.conversationId.endsWith('@g.us')
+          ? 'group'
+          : row.conversationId.endsWith('@newsletter')
+            ? 'channel'
+            : row.conversationId.includes('@')
+              ? 'dm'
+              : 'dashboard';
+        return {
+          row: {
+            chatId: row.conversationId,
+            chatType,
+            inCurrentChat: Boolean(conversationId && row.conversationId === conversationId),
+            senderName: row.senderName || row.senderId || 'unknown',
+            senderRole: row.senderRole,
+            role: row.role,
+            isSelf: row.role === 'assistant' || row.senderId === 'emma',
+            content: redact(String(row.content || '').slice(0, 400)),
+            messageId: row.messageId || null,
+            createdAt: row.createdAt
+          },
+          score: score + recencyBonus(row.createdAt) * 0.35,
+          match: score,
+          time
+        };
+      })
+      .filter(item => !terms.length || item.match > 0)
+      .sort((a, b) => b.score - a.score || b.time - a.time)
+      .slice(0, maxRows)
+      .map(item => item.row);
+  }
+
+  crossChatRecall({ actorId = 'local-owner', conversationId = null, query = '', keywords = [], isOwner = false, limit = 8 } = {}) {
+    const terms = combineSearchTerms(query, keywords);
+    if (!terms.length) {
+      return { terms: [], scope: isOwner ? 'all' : 'user_chats', memories: [], episodes: [], messages: [], triggers: [] };
+    }
+    const memories = this.searchMemory(actorId, query, {
+      keywords,
+      scope: 'all',
+      conversationId,
+      isOwner,
+      limit,
+      touch: true
+    }).map(({ key, content, kind, importance, pinned, scope, conversationId: memConv, updatedAt }) => ({
+      key,
+      content,
+      kind,
+      importance,
+      pinned,
+      scope,
+      ...(memConv ? { chatId: memConv } : {}),
+      updatedAt
+    }));
+    const episodes = this.searchEpisodes({
+      actorId,
+      query,
+      keywords,
+      conversationId,
+      scope: 'all',
+      isOwner,
+      limit: Math.min(8, limit)
+    }).map(({ taskId, conversationId: epConv, goal, outcome, completedAt, status }) => ({
+      taskId: String(taskId || '').slice(0, 8),
+      ...(epConv ? { chatId: epConv } : {}),
+      goal: redact(String(goal || '').slice(0, 200)),
+      outcome: redact(String(outcome || '').slice(0, 320)),
+      status,
+      completedAt
+    }));
+    const messages = this.searchConversationMessages({
+      actorId,
+      query,
+      keywords,
+      conversationId,
+      scope: 'all',
+      isOwner,
+      limit
+    });
+    const allowedConvs = isOwner ? null : this.getActorConversationIds(actorId, conversationId);
+    const triggers = (typeof this.listWhatsAppTriggers === 'function' ? this.listWhatsAppTriggers({ scope: 'all', includeDisabled: true }) : [])
+      .filter(t => isOwner || t.conversationId === '*' || t.ownerActorId === actorId || allowedConvs?.has(t.conversationId))
+      .map(t => {
+        const hay = `${t.name || ''} ${t.description || ''} ${t.eventType || ''} ${JSON.stringify(t.conditions || [])} ${JSON.stringify(t.actions || [])}`;
+        const score = relevance(hay, terms);
+        return { t, score };
+      })
+      .filter(item => item.score > 0)
+      .sort((a, b) => b.score - a.score)
+      .slice(0, 6)
+      .map(({ t }) => ({
+        id: t.id,
+        name: t.name,
+        scope: t.scope,
+        chatId: t.conversationId,
+        enabled: Boolean(t.enabled),
+        eventType: t.eventType,
+        description: t.description || ''
+      }));
+    return {
+      terms,
+      scope: isOwner ? 'all' : 'user_chats',
+      memories,
+      episodes,
+      messages,
+      triggers
+    };
   }
 
   recordAdaptiveLesson({

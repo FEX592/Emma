@@ -362,9 +362,9 @@ const FILE_TOOL_DEFINITIONS = [
 const WHATSAPP_TOOL = { name: 'whatsapp_operation', description: 'Full live WhatsApp gateway + raw Baileys/gitplog socket access (only pairing/auth/connection lifecycle methods like requestPairingCode, fetchQRCode, logout, end, connect, reconnect, disconnect, shutdown, ws, ev, authState, authDir, creds, keys, saveCreds, useMultiFileAuthState, makeWASocket are blocked). Pass operation="discover" for capability names, "socket_info" for structured live socket state + readOnly/mutating methods + gitplog package docs/types paths, or pass any raw method name with socketArgs=[...]. Common ops: raw_send, raw_relay, raw_query, raw_node, list_events, list_media, pull_media, interact_message, inspect_message, vote_poll, poll_results, send_interactive, send_text, send_media/send_file, react, edit_message, delete_message, forward_message, detect_device, mark_read, read_chat_history, set_reading_priority, get_reading_priorities, send_poll, send_location, send_presence, send_vcard, send_event, send_link_preview, send_call_button, chat_customize, sticker_react, find_group, list_groups, group_metadata, group_online, group_update, group_create, group_join, group_invite_info, group_requests, contact_lookup, contact_action, profile_picture, set_profile_picture, remove_profile_picture, update_profile, resolve_jid, fetch_status, privacy_settings, blocklist, favorites, pin_message, star_message, chat_modify, status_post, group_status, status_action, call_link, newsletter_action, community_action, ai_group, business_action, account_action, report_whatsapp, group_participants, block_contact, unblock_contact, mention_capabilities. Use load_skill("index_tools.md") or sockets/ docs for details. Refer to people/groups by name unless raw IDs requested.', arguments: { type: 'object', required: ['operation'], properties: { operation: { type: 'string', description: 'Store/gateway op or raw Baileys/gitplog method name.' }, event: { type: 'string' }, direction: { type: 'string', enum: ['inbound', 'outbound'] }, actionableOnly: { type: 'boolean' }, query: { type: 'string' }, limit: { type: 'integer', minimum: 1, maximum: 50 }, jid: { type: 'string' }, target: { type: 'string' }, targetJid: { type: 'string' }, sourceJid: { type: 'string' }, text: { type: 'string' }, mediaId: { type: 'string' }, kind: { type: 'string', enum: ['image', 'video', 'audio', 'document', 'sticker'] }, messageId: { type: 'string' }, messageIds: { type: 'array', items: { type: 'string' } }, quotedMessageId: { type: 'string' }, priority: { type: 'string', enum: ['high', 'normal', 'low', 'muted'] }, reason: { type: 'string' }, emoji: { type: 'string' }, fromMe: { type: 'boolean' }, participant: { type: 'string' }, mediaType: { type: 'string', enum: ['image', 'video', 'audio', 'document', 'sticker'] }, path: { type: 'string' }, url: { type: 'string' }, title: { type: 'string' }, caption: { type: 'string' }, filename: { type: 'string' }, mimetype: { type: 'string' }, ptt: { type: 'boolean' }, gifPlayback: { type: 'boolean' }, asDocument: { type: 'boolean' }, asIcs: { type: 'boolean' }, exportGroup: { type: 'boolean' }, viewOnce: { type: 'boolean' }, hidetag: { type: 'boolean' }, mentionAll: { type: 'boolean' }, allowNoMention: { type: 'boolean' }, allowMassIndividualFallback: { type: 'boolean' }, hd: { type: 'boolean' }, download: { type: 'boolean' }, unpin: { type: 'boolean' }, star: { type: 'boolean' }, enabled: { type: 'boolean' }, action: { type: 'string' }, interactionAction: { type: 'string' }, chatAction: { type: 'string' }, feature: { type: 'string' }, value: { type: 'string' }, values: { type: 'array', items: { type: 'string' } }, inviteCode: { type: 'string' }, code: { type: 'string' }, link: { type: 'string' }, groupJid: { type: 'string' }, serverId: { type: 'string' }, publish: { type: 'boolean' }, newOwnerJid: { type: 'string' }, userJid: { type: 'string' }, after: { type: 'number' }, before: { type: 'number' }, updates: { type: 'object' }, content: { type: 'object' }, payload: { type: 'object' }, message: { type: 'object' }, options: { type: 'object' }, node: { type: 'object' }, stanza: { type: 'object' }, timeoutMs: { type: 'number' }, bypassAntiBan: { type: 'boolean' }, bypassGuard: { type: 'boolean' }, typing: { type: 'boolean' }, backgroundColor: { type: 'string' }, bubble: { type: 'string' }, theme: { type: 'string' }, dimLevel: { type: 'number' }, mode: { type: 'string' }, count: { type: 'integer', minimum: 1 }, privateName: { type: 'string' }, privateEmoji: { type: 'string' }, status: { type: 'string' }, bio: { type: 'string' }, label: { type: 'string' }, labelId: { type: 'string' }, shortcut: { type: 'string' }, phoneNumber: { type: 'string' }, email: { type: 'string' }, org: { type: 'string' }, username: { type: 'string' }, fullName: { type: 'string' }, notify: { type: 'string' }, botUser: { type: 'string' }, websites: { type: 'array', items: { type: 'string' } }, collections: { type: 'array', items: { type: 'string' } }, orderId: { type: 'string' }, token: { type: 'string' }, productId: { type: 'string' }, price: { type: 'number' }, currency: { type: 'string' }, chatBlocking: { type: 'boolean' }, allow: { type: 'boolean' }, allowNonContacts: { type: 'boolean' }, noticeId: { type: 'string' }, noticeVersion: { type: 'string' }, callId: { type: 'string' }, deviceJid: { type: 'string' }, startDate: { type: 'string' }, endDate: { type: 'string' }, callType: { type: 'string' }, isScheduleCall: { type: 'boolean' }, extraGuestsAllowed: { type: 'boolean' }, isCancelled: { type: 'boolean' }, hideVoter: { type: 'boolean' }, canAddOption: { type: 'boolean' }, toAnnouncementGroup: { type: 'boolean' }, pollType: { type: 'string' }, correctAnswer: { type: 'string' }, selectedOptions: { type: 'array', items: { type: 'string' } }, option: { type: 'string' }, buttons: { type: 'array', items: { type: 'object' } }, nativeFlow: { type: 'array', items: { type: 'object' } }, cards: { type: 'array', items: { type: 'object' } }, sections: { type: 'array', items: { type: 'object' } }, album: { type: 'array', items: { type: 'object' } }, buttonText: { type: 'string' }, footer: { type: 'string' }, subtitle: { type: 'string' }, mentions: { type: 'array', items: { type: 'string' } }, jids: { type: 'array', items: { type: 'string' } }, socketArgs: { type: 'array' }, numbers: { type: 'array', items: { type: 'string' } }, participants: { type: 'array', items: { type: 'string' } }, participantAction: { type: 'string', enum: ['add', 'remove', 'promote', 'demote'] }, groupAction: { type: 'string', enum: ['subject', 'description', 'setting', 'lock_all', 'unlock_all', 'invite_code', 'revoke_invite', 'leave', 'ephemeral', 'approval_mode', 'member_add_mode', 'history', 'member_label'] }, subject: { type: 'string' }, description: { type: 'string' }, setting: { type: 'string' }, duration: { type: 'string' }, question: { type: 'string' }, options: { type: 'array' }, selectableCount: { type: 'integer', minimum: 1 }, latitude: { type: 'number' }, longitude: { type: 'number' }, name: { type: 'string' }, address: { type: 'string' }, state: { type: 'string', enum: ['available', 'unavailable', 'composing', 'recording', 'paused'] } } } };
 const MEMORY_TOOLS = [
   { name: 'save_memory', description: 'Remember a durable, non-secret fact across future tasks. Use a short stable key in the form topic.detail (reuse the key to correct it). scope: actor (this person), chat (shared within this group or DM conversation), or global (shared across all chats; owners only). kind: preference (how they want things done), rule (a standing instruction), fact, person, project, lesson (something learned from a mistake). Set importance 1-5 (5 = must never forget) and pinned=true for standing preferences/rules. Avoid temporary details and credentials.', arguments: { type: 'object', required: ['key', 'content'], properties: { key: { type: 'string', minLength: 1, maxLength: 80 }, content: { type: 'string', minLength: 1, maxLength: 2000 }, scope: { type: 'string', enum: ['actor', 'chat', 'global', 'all', 'chats'] }, kind: { type: 'string', enum: ['preference', 'rule', 'fact', 'person', 'project', 'lesson'] }, importance: { type: 'integer', minimum: 1, maximum: 5 }, pinned: { type: 'boolean' } } } },
-  { name: 'search_memory', description: "Search only this person's and global memories by default; never dump another person's or group memory. Use scope=chat or scope=all for shared memory across chats/groups, or about=<exact owner-linked person label> plus a specific query to fetch only relevant actor memories for that linked person. Empty queries never retrieve linked-person memories.", arguments: { type: 'object', properties: { query: { type: 'string', maxLength: 200 }, kind: { type: 'string', enum: ['preference', 'rule', 'fact', 'person', 'project', 'lesson'] }, scope: { type: 'string', enum: ['actor', 'chat', 'global', 'all', 'chats'] }, about: { type: 'string', maxLength: 80, description: 'Exact label of a person explicitly linked by the owner in this chat; requires a specific non-empty query and returns only relevant memories for that person.' } } } },
+  { name: 'search_memory', description: "Search memories and optionally cross-chat messages, episodes, and triggers using fast keyword queries. By default searches this user's actor, global, and current-chat memories. Use scope=all (or scope=chats) with query and/or keywords=[...] to recall across ALL chats related to this user (all chats for owners; only chats/memories related to that specific user for non-owners), including matching chat messages, episodes, and triggers. Use about=<exact owner-linked person label> plus a specific non-empty query for linked-person memories.", arguments: { type: 'object', properties: { query: { type: 'string', maxLength: 200 }, keywords: { type: 'array', items: { type: 'string' }, maxItems: 12, description: 'Optional fast keyword list (e.g. ["antilink", "trigger", "group"]).' }, kind: { type: 'string', enum: ['preference', 'rule', 'fact', 'person', 'project', 'lesson'] }, scope: { type: 'string', enum: ['actor', 'chat', 'global', 'all', 'chats'] }, includeMessages: { type: 'boolean', description: 'Include matching messages across authorized chats (defaults true when scope=all with query/keywords).' }, includeEpisodes: { type: 'boolean', description: 'Include matching prior task episodes across authorized chats (defaults true when scope=all with query/keywords).' }, includeTriggers: { type: 'boolean', description: 'Include matching WhatsApp triggers (defaults true when scope=all with query/keywords).' }, limit: { type: 'integer', minimum: 1, maximum: 50 }, about: { type: 'string', maxLength: 80, description: 'Exact label of a person explicitly linked by the owner in this chat; requires a specific non-empty query and returns only relevant memories for that person.' } } } },
   { name: 'delete_memory', description: 'Forget a saved memory by its exact key and scope (defaults to actor).', arguments: { type: 'object', required: ['key'], properties: { key: { type: 'string', minLength: 1, maxLength: 80 }, scope: { type: 'string', enum: ['actor', 'chat', 'global', 'all', 'chats'] } } } },
-  { name: 'search_episodes', description: 'Search this actor’s own prior task records. Shared-chat episodes are never included automatically; use scope=chat and a specific query only when shared context is needed.', arguments: { type: 'object', properties: { query: { type: 'string', maxLength: 200 }, scope: { type: 'string', enum: ['actor', 'chat'] } } } }
+  { name: 'search_episodes', description: 'Search prior task episodes. Defaults to this actor’s own episodes; use scope=chat for current chat, or scope=all with query/keywords to recall across all authorized chats (all chats for owners; user-related chats for non-owners).', arguments: { type: 'object', properties: { query: { type: 'string', maxLength: 200 }, keywords: { type: 'array', items: { type: 'string' }, maxItems: 12 }, scope: { type: 'string', enum: ['actor', 'chat', 'all', 'chats'] }, limit: { type: 'integer', minimum: 1, maximum: 25 } } } }
 ];
 const DIAGNOSTIC_TOOLS = [
   {
@@ -962,7 +962,17 @@ function normalizeToolArguments(toolName, rawArgs, sourceAlias = '') {
       else if (lowerAlias === 'poll_snapshot') { args.publish = args.publish ?? true; }
     }
   } else if (toolName === 'save_memory' || toolName === 'search_memory' || toolName === 'delete_memory' || toolName === 'search_episodes') {
-    deleteNullOrEmptyKeys(args, ['scope', 'kind', 'about', 'query', 'importance', 'pinned']);
+    deleteNullOrEmptyKeys(args, ['scope', 'kind', 'about', 'query', 'importance', 'pinned', 'keywords', 'includeMessages', 'includeEpisodes', 'includeTriggers', 'limit']);
+    if (toolName === 'search_memory' || toolName === 'search_episodes') {
+      if (typeof args.keywords === 'string' && args.keywords.trim()) {
+        args.keywords = args.keywords.split(/[,;\n]+/).map(k => k.trim()).filter(Boolean).slice(0, 12);
+      }
+      if (args.limit !== undefined) {
+        const lim = coerceOptionalLineInt(args.limit);
+        if (lim !== undefined) args.limit = lim;
+      }
+      if (typeof args.scope === 'string') args.scope = args.scope.trim().toLowerCase();
+    }
     if (toolName === 'save_memory') {
       if ((args.content === undefined || args.content === null) && typeof args.value === 'string') args.content = args.value;
       if ((args.content === undefined || args.content === null) && typeof args.text === 'string') args.content = args.text;
@@ -1792,7 +1802,7 @@ function validateStrictToolArguments(toolName, rawArgs, { liveWhatsappCapabiliti
     return args;
   }
   if (toolName === 'save_memory' || toolName === 'search_memory' || toolName === 'delete_memory' || toolName === 'search_episodes') {
-    const validScopes = toolName === 'search_episodes' ? new Set(['actor', 'chat']) : VALID_MEMORY_SCOPES;
+    const validScopes = toolName === 'search_episodes' ? new Set(['actor', 'chat', 'all', 'chats']) : VALID_MEMORY_SCOPES;
     if (args.scope !== undefined && !validScopes.has(args.scope)) {
       throw new AgentError('MODEL_PROPOSAL_INVALID', `Unsupported memory scope "${args.scope}". Valid scopes: ${[...validScopes].join(', ')}.`);
     }
@@ -3861,10 +3871,93 @@ export async function executeTool(name, args, options = {}) {
     const saved = store.saveMemory(actorId || 'local-owner', validatedArgs.key, validatedArgs.content, { kind: validatedArgs.kind, importance: validatedArgs.importance, pinned: Boolean(validatedArgs.pinned), source: 'agent', scope, conversationId });
     return { saved: true, ...saved };
   }
-  if (name === 'search_memory') return { memories: store.searchMemory(actorId || 'local-owner', validatedArgs.query || '', { kind: validatedArgs.kind || null, scope: validatedArgs.scope || null, conversationId, about: validatedArgs.about || null, linkOwnerActorId: memoryLinkOwnerActorId || actorId, touch: true }).map(({ key, content, kind, importance, pinned, scope, updatedAt }) => ({ key, content, kind, importance, pinned, scope, updatedAt })) };
+  if (name === 'search_memory') {
+    const isOwnerRole = ['owner', 'local-owner'].includes(actorRole);
+    const reqScope = validatedArgs.scope || null;
+    const isCrossChat = reqScope === 'all' || reqScope === 'chats';
+    const hasQuery = Boolean(String(validatedArgs.query || '').trim() || (Array.isArray(validatedArgs.keywords) && validatedArgs.keywords.length > 0));
+    const searchLimit = Number.isInteger(validatedArgs.limit) ? Math.max(1, Math.min(50, validatedArgs.limit)) : (isCrossChat ? 15 : 20);
+    const memories = store.searchMemory(actorId || 'local-owner', validatedArgs.query || '', {
+      keywords: validatedArgs.keywords || [],
+      kind: validatedArgs.kind || null,
+      scope: reqScope,
+      conversationId,
+      about: validatedArgs.about || null,
+      linkOwnerActorId: memoryLinkOwnerActorId || actorId,
+      isOwner: isOwnerRole,
+      limit: searchLimit,
+      touch: true
+    }).map(({ key, content, kind, importance, pinned, scope, conversationId: memConv, updatedAt }) => ({
+      key,
+      content,
+      kind,
+      importance,
+      pinned,
+      scope,
+      ...(memConv ? { chatId: memConv } : {}),
+      updatedAt
+    }));
+    const includeMessages = validatedArgs.includeMessages ?? (isCrossChat && hasQuery && !validatedArgs.about);
+    const includeEpisodes = validatedArgs.includeEpisodes ?? (isCrossChat && hasQuery && !validatedArgs.about);
+    const includeTriggers = validatedArgs.includeTriggers ?? (isCrossChat && hasQuery && !validatedArgs.about);
+    const out = {
+      scope: reqScope || 'default',
+      accessScope: isOwnerRole ? 'all_chats' : 'user_related_chats',
+      memories
+    };
+    if (includeMessages && typeof store.searchConversationMessages === 'function') {
+      out.messages = store.searchConversationMessages({
+        actorId: actorId || 'local-owner',
+        query: validatedArgs.query || '',
+        keywords: validatedArgs.keywords || [],
+        conversationId,
+        scope: isCrossChat ? 'all' : (reqScope === 'chat' ? 'chat' : 'all'),
+        isOwner: isOwnerRole,
+        limit: Math.min(20, searchLimit)
+      });
+    }
+    if (includeEpisodes && typeof store.searchEpisodes === 'function') {
+      out.episodes = store.searchEpisodes({
+        actorId: actorId || 'local-owner',
+        query: validatedArgs.query || '',
+        keywords: validatedArgs.keywords || [],
+        conversationId,
+        scope: isCrossChat ? 'all' : (reqScope === 'chat' ? 'chat' : 'actor'),
+        isOwner: isOwnerRole,
+        limit: Math.min(10, searchLimit)
+      });
+    }
+    if (includeTriggers && typeof store.crossChatRecall === 'function') {
+      const recalled = store.crossChatRecall({
+        actorId: actorId || 'local-owner',
+        conversationId,
+        query: validatedArgs.query || '',
+        keywords: validatedArgs.keywords || [],
+        isOwner: isOwnerRole,
+        limit: Math.min(8, searchLimit)
+      });
+      if (recalled.triggers.length) out.triggers = recalled.triggers;
+    }
+    return out;
+  }
   if (name === 'diagnose') return diagnose(validatedArgs, { store, gateway, settings, env, logger, workspace, home, repoRoot, capabilities, hardware: hw, rateRegulator, sandbox, resources, contextIntelligence });
   if (name === 'repair') return repair(validatedArgs, { store, gateway, actorId, workspace, sandbox, resources });
-  if (name === 'search_episodes') return { episodes: store.searchEpisodes(actorId || 'local-owner', validatedArgs.query || '', 8, validatedArgs.scope === 'chat' ? conversationId : null) };
+  if (name === 'search_episodes') {
+    const isOwnerRole = ['owner', 'local-owner'].includes(actorRole);
+    const reqScope = validatedArgs.scope || 'actor';
+    const epLimit = Number.isInteger(validatedArgs.limit) ? Math.max(1, Math.min(25, validatedArgs.limit)) : 8;
+    return {
+      episodes: store.searchEpisodes({
+        actorId: actorId || 'local-owner',
+        query: validatedArgs.query || '',
+        keywords: validatedArgs.keywords || [],
+        limit: epLimit,
+        conversationId: reqScope === 'chat' || reqScope === 'all' || reqScope === 'chats' ? conversationId : null,
+        scope: reqScope,
+        isOwner: isOwnerRole
+      })
+    };
+  }
   if (name === 'manage_tasks') {
     if (!store) throw new AgentError('STORE_UNAVAILABLE', 'Task store is not available.');
     const isOwner = actorRole === undefined || ['owner', 'local-owner'].includes(actorRole);
@@ -4215,11 +4308,28 @@ export async function executeTool(name, args, options = {}) {
       return { chatId: jid || null, direction, count: events.length, events };
     }
     if (op === 'read_chat_history') {
+      const cap = Number.isInteger(operationArgs.limit) ? Math.max(1, Math.min(50, operationArgs.limit)) : 20;
+      const rawJid = String(operationArgs.jid || '').trim().toLowerCase();
+      const searchAll = rawJid === 'all' || rawJid === '*';
+      const hasQuery = Boolean(String(operationArgs.query || '').trim() || (Array.isArray(operationArgs.keywords) && operationArgs.keywords.length));
+      if ((searchAll || hasQuery) && typeof store.searchConversationMessages === 'function') {
+        const isOwnerRole = ['owner', 'local-owner'].includes(actorRole);
+        const targetJid = searchAll ? null : normalizeWhatsAppJid(operationArgs.jid, conversationId);
+        const messages = store.searchConversationMessages({
+          actorId: actorId || 'local-owner',
+          query: operationArgs.query || '',
+          keywords: operationArgs.keywords || [],
+          conversationId: searchAll ? conversationId : targetJid,
+          scope: searchAll ? 'all' : 'chat',
+          isOwner: isOwnerRole,
+          limit: cap
+        });
+        return { jid: searchAll ? 'all' : targetJid, query: operationArgs.query || null, count: messages.length, messages };
+      }
       const jid = normalizeWhatsAppJid(operationArgs.jid, conversationId);
       if (!jid) {
-        throw new AgentError('WHATSAPP_JID_INVALID', 'Provide a valid chat jid or omit it to read the current chat history.');
+        throw new AgentError('WHATSAPP_JID_INVALID', 'Provide a valid chat jid, jid="all" with query, or omit it to read the current chat history.');
       }
-      const cap = Number.isInteger(operationArgs.limit) ? Math.max(1, Math.min(50, operationArgs.limit)) : 20;
       const messages = store.listConversationMessages(jid, { limit: cap, maxChars: 12_000 });
       store.setChatPriority(jid, { markRead: true });
       return { jid, count: messages.length, messages };
@@ -6218,7 +6328,13 @@ function summarizeToolOutcomeHint(tool, args = {}, result = null, error = null) 
     return cleanLine(result.status || result.message || 'ok', 85);
   }
   if (name === 'search_memory' || name === 'search_episodes') {
-    const list = result.memories || result.episodes || result.results || result.items || [];
+    const parts = [];
+    if (Array.isArray(result.memories)) parts.push(`${result.memories.length} mem`);
+    if (Array.isArray(result.messages)) parts.push(`${result.messages.length} msg`);
+    if (Array.isArray(result.episodes)) parts.push(`${result.episodes.length} ep`);
+    if (Array.isArray(result.triggers) && result.triggers.length) parts.push(`${result.triggers.length} trig`);
+    if (parts.length) return parts.join(', ');
+    const list = result.results || result.items || [];
     return `${Array.isArray(list) ? list.length : 0} matches`;
   }
   return cleanLine(result.message || result.error || (result.ok === false ? 'failed' : ''), 85);
@@ -6615,7 +6731,15 @@ function promptForTask(task, context, tools, workspace = null) {
     lines.push(`Custom policies: ${JSON.stringify(context.chatAccess.customPolicies)}`);
   }
   if (memoryLinkLabels.length) lines.push(`Owner-linked people (search_memory about=<label>): ${JSON.stringify(memoryLinkLabels)}`);
-  if (Array.isArray(context.memories) && context.memories.length) lines.push(`Memories (actor+global): ${JSON.stringify(context.memories)}`);
+  if (Array.isArray(context.memories) && context.memories.length) lines.push(`Memories (actor+global+chat): ${JSON.stringify(context.memories)}`);
+  if (context.crossChatRecall && (
+    context.crossChatRecall.memories?.length
+    || context.crossChatRecall.messages?.length
+    || context.crossChatRecall.episodes?.length
+    || context.crossChatRecall.triggers?.length
+  )) {
+    lines.push(`Cross-chat recall hits (${context.crossChatRecall.scope}): ${JSON.stringify(context.crossChatRecall)}`);
+  }
   if (annotatedTranscript.length) lines.push(`Transcript (oldest first, isSelf=true is EMMA): ${JSON.stringify(annotatedTranscript)}`);
   if (Array.isArray(context.history) && context.history.length) lines.push(`Recent tasks in chat: ${JSON.stringify(context.history)}`);
   if (Array.isArray(context.episodes) && context.episodes.length) lines.push(`Relevant episodes: ${JSON.stringify(context.episodes)}`);
@@ -6715,6 +6839,36 @@ function stripVoiceEnvelopeNoise(text) {
   }
   out = out.replace(/\[(?:voice\s*note|audio|image|video|document|sticker|location|contact)\]/gi, ' ').replace(/\s+/g, ' ').trim();
   return out;
+}
+
+const CROSS_CHAT_RECALL_RE = /\b(?:remember|recall|forgot|forget|talked?\s+about|mentioned|discussed|brought\s+up|told\s+you|asked\s+you|what\s+did\s+(?:i|we)|did\s+(?:i|we)|not\s+(?:in\s+)?this\s+chat|not\s+here|other\s+chat|another\s+chat|different\s+chat|other\s+group|another\s+group|in\s+that\s+(?:chat|group|dm)|previous\s+(?:chat|group|message|convo|conversation)|earlier\s+(?:chat|group|setup|convo|conversation)|last\s+time|before\s+in)\b/i;
+const SHORT_POINTER_RECALL_RE = /^(?:no[,.]?\s*)?(?:not\s+(?:in\s+)?this\s+chat|not\s+here|in\s+(?:the\s+)?(?:other|another|different)\s+(?:chat|group|dm)|another\s+(?:chat|group)|check\s+(?:the\s+)?(?:other|all)\s+chats?)[.!?\s~]*$/i;
+
+export function looksLikeCrossChatRecall(text) {
+  const value = stripVoiceEnvelopeNoise(text);
+  if (!value) return false;
+  return CROSS_CHAT_RECALL_RE.test(value);
+}
+
+export function buildRecallQueryFromContext(text, transcript = []) {
+  const current = stripVoiceEnvelopeNoise(text);
+  const parts = [];
+  const isPointerOnly = SHORT_POINTER_RECALL_RE.test(current) || current.split(/\s+/).filter(Boolean).length <= 5;
+  if (current && !SHORT_POINTER_RECALL_RE.test(current)) parts.push(current);
+  if (isPointerOnly && Array.isArray(transcript) && transcript.length) {
+    const priorHuman = transcript
+      .filter(m => m && m.role !== 'assistant' && !m.isSelf && typeof m.content === 'string')
+      .slice(-3)
+      .reverse();
+    for (const m of priorHuman) {
+      const cleaned = stripVoiceEnvelopeNoise(m.content);
+      if (cleaned && cleaned !== current && !SHORT_POINTER_RECALL_RE.test(cleaned)) {
+        parts.push(cleaned);
+        if (parts.length >= 3) break;
+      }
+    }
+  }
+  return parts.join(' ').trim().slice(0, 260);
 }
 
 export function explicitlyRequestsVoiceReply(text) {
@@ -7420,11 +7574,30 @@ Current connection: ${current}. Treat this as operational context, not as a mess
     const lessons = (this.store?.searchAdaptiveLessons && (actorId || incomingBody))
       ? this.store.searchAdaptiveLessons({ actorId: actorId || 'local-owner', conversationId: chatId, query: incomingBody, limit: 3 })
       : [];
+    const recallIntent = looksLikeCrossChatRecall(incomingBody);
+    const recallQuery = recallIntent ? buildRecallQueryFromContext(incomingBody, transcript) : '';
+    const crossChatRecall = (recallIntent && recallQuery && typeof this.store?.crossChatRecall === 'function')
+      ? this.store.crossChatRecall({
+          actorId: actorId || 'local-owner',
+          conversationId: chatId,
+          query: recallQuery,
+          isOwner: Boolean(isOwner),
+          limit: 6
+        })
+      : null;
+    const hasCrossChatHits = Boolean(crossChatRecall && (
+      crossChatRecall.memories.length
+      || crossChatRecall.messages.length
+      || crossChatRecall.episodes.length
+      || crossChatRecall.triggers.length
+    ));
     const waIdentity = this.resolveWhatsAppIdentity();
     const resolvedSpeakerDigits = senderNumber
       || (typeof actorId === 'string' && actorId.startsWith('whatsapp:') ? phoneNumberFromJid(`${actorId.slice(9).split('@')[0]}@s.whatsapp.net`) : null);
     const userPayload = {
       incomingText: incomingBody,
+      ...(hasCrossChatHits ? { crossChatRecall } : {}),
+      ...(recallIntent ? { recallHint: 'User appears to be asking to recall past context (possibly from another chat). Never guess "I don\'t remember" — use crossChatRecall if complete, otherwise set isTask=true so the agent runs search_memory(scope="all", query="...", keywords=[...]).' } : {}),
       messageId: messageId || undefined,
       priority,
       isTagged: Boolean(isTagged),
@@ -7499,6 +7672,7 @@ Choose whichever natural action fits best:
    - Normally engage for a substantive request or question when a useful response/action is warranted, but weigh every message for relevance and value. A DM, tag, greeting, or conversational remark is not by itself a command to answer; choose watch/ignore if replying would be empty, repetitive, disruptive, or unnecessary. Do not suppress clear actionable requests or owner policy instructions that require a persisted change.
    - Set "isTask": true ONLY when genuine external tools/files/commands/policy checks/multi-step work are needed. Asking you to use your voice, speak, talk, sing, or reply in a voice note is NEVER a tool task—respond normally with "isTask": false and no "ack" (just as when you decide to speak on your own). Include a short "ack" only when an immediate separate message would genuinely help because the person will otherwise wait through substantial non-voice tool work; omit it when a useful final answer is likely to be timely or an acknowledgment would merely repeat the request. Progress is optional and only for a meaningful wait or milestone.
    - Owner instructions about who/where to chat or not chat, or owner commands to check/pull updates or restart EMMA ("pull updates", "update and restart", "/update-restart"), MUST be isTask=true and use the owner-only policy/priority/update tool; do not merely acknowledge them.
+   - MEMORY & CROSS-CHAT RECALL: Whenever anyone asks if you remember something, references a prior setup/topic/conversation, or says "not in this chat" / "in another chat" / "in that group" / "earlier", NEVER guess "I don't remember" or say "dropping it"! If \`crossChatRecall\` already contains the exact verified answer, you may reply with it directly; otherwise set \`"isTask": true\` so the agent loop runs \`search_memory(scope="all", query="...", keywords=[...])\` across memories, messages, episodes, and triggers related to that user (or all chats for owners).
    - ACTIVE TASK IN THIS CHAT: If openTasksSummary shows a running task, you are NOT blocked by it—still respond normally to casual chat or questions ("isTask": false) without waiting for it. If the user asks to stop, kill, cancel, abort, pause, resume, or check the status of a running task in this chat, set "isTask": true immediately so the tool loop calls manage_tasks right away.
    - PARALLEL SIBLING TASKS: Inspect \`parallelTasks\` when present (\`inFlight\` active tools, \`recent\` finished tasks, and \`recentChatSends\`). If an active or just-finished sibling task in this chat is ALREADY handling or just answered this exact request (e.g., owner nudged or repeated the same ask), return {"shouldReply":false,"decision":"watch","reason":"handled_by_active_task"} instead of spawning a duplicate task.
 2. "act" ({"shouldReply":false,"decision":"act","needsAction":true,"quietAction":true,"suggestedAction":"...","reason":"..."} OR {"shouldReply":true,"decision":"act","needsAction":true,"quietAction":false,"ack":"...","suggestedAction":"..."}): Escalate seamlessly to the agent loop when YOU decide an actual necessary action of your own is needed right now (e.g. updating memory/priorities, inspecting files/system diagnostics, repairing state, or executing a verified needed task), even if nobody issued a formal command. Set "quietAction": true if no public chat reply is needed unless the action yields something worth telling the chat.
@@ -8994,6 +9168,20 @@ Return EXACTLY ONE JSON object:
       chatAccess: scopedChatSettings,
       transcript: this.store.listConversationMessages(task.conversationId, { limit: 20, maxChars: 6000 }),
       episodes: this.store.searchEpisodes(task.actorId, task.goal, 8),
+      crossChatRecall: (() => {
+        if (!looksLikeCrossChatRecall(task.goal) || typeof this.store.crossChatRecall !== 'function') return null;
+        const recentTranscript = this.store.listConversationMessages(task.conversationId, { limit: 10, maxChars: 3000 });
+        const q = buildRecallQueryFromContext(task.goal, recentTranscript);
+        if (!q) return null;
+        const recalled = this.store.crossChatRecall({
+          actorId: task.actorId,
+          conversationId: task.conversationId,
+          query: q,
+          isOwner: isOwnerRole,
+          limit: 8
+        });
+        return (recalled.memories.length || recalled.messages.length || recalled.episodes.length || recalled.triggers.length) ? recalled : null;
+      })(),
       adaptiveLessons: rawAdaptiveLessons,
       taskSummary: loadTaskSummary(),
       history: this.store.recentConversation(task.conversationId, { excludeTaskId: taskId }),
@@ -9847,7 +10035,7 @@ Return EXACTLY ONE JSON object:
           pruned: result?.pruned || undefined
         });
       }
-      if (toolName === 'search_episodes') context.episodes = this.store.searchEpisodes({ actorId: task.actorId, query: effectiveArgs.query || task.goal, limit: 8, conversationId: effectiveArgs.scope === 'chat' ? task.conversationId : null, scope: effectiveArgs.scope === 'chat' ? 'chat' : 'actor' });
+      if (toolName === 'search_episodes') context.episodes = this.store.searchEpisodes({ actorId: task.actorId, query: effectiveArgs.query || task.goal, keywords: effectiveArgs.keywords || [], limit: effectiveArgs.limit || 8, conversationId: ['chat', 'all', 'chats'].includes(effectiveArgs.scope) ? task.conversationId : null, scope: effectiveArgs.scope || 'actor', isOwner: isOwnerRole });
       if (toolName === 'manage_chat_access') context.chatAccess = policyForConversation(this.store.getSetting('whatsapp.chatAccess') || DEFAULT_CHAT_ACCESS, task.conversationId);
       if (toolName === 'manage_tasks') {
         context.taskSummary = loadTaskSummary();
