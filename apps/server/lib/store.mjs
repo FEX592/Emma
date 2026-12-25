@@ -1356,18 +1356,35 @@ export class Store {
   memoryRows(actorId, conversationId = null, { scope = null } = {}) {
     const actor = String(actorId || 'local-owner').slice(0, 160);
     const chatActor = conversationId ? `chat:${String(conversationId).slice(0, 150)}` : null;
-    const columns = 'SELECT actor_id AS actorId,memory_key AS key,content,kind,importance,pinned,source,updated_at AS updatedAt,last_used_at AS lastUsedAt,use_count AS useCount FROM agent_memory WHERE actor_id=?';
     let rows;
-    if (scope === 'chat') rows = chatActor ? this.db.prepare(columns).all(chatActor) : [];
-    else if (scope === 'actor') rows = this.db.prepare(columns).all(actor);
-    else if (scope === 'global') rows = this.db.prepare(columns).all(GLOBAL_ACTOR);
-    else rows = this.db.prepare(`${columns.slice(0, columns.lastIndexOf(' WHERE'))} WHERE actor_id IN (?,?)`).all(actor, GLOBAL_ACTOR);
+    const baseColQuery = 'SELECT actor_id AS actorId,memory_key AS key,content,kind,importance,pinned,source,updated_at AS updatedAt,last_used_at AS lastUsedAt,use_count AS useCount FROM agent_memory';
+    if (scope === 'chat') {
+      rows = chatActor ? this.db.prepare(`${baseColQuery} WHERE actor_id=?`).all(chatActor) : [];
+    } else if (scope === 'actor') {
+      rows = this.db.prepare(`${baseColQuery} WHERE actor_id=?`).all(actor);
+    } else if (scope === 'global') {
+      rows = this.db.prepare(`${baseColQuery} WHERE actor_id=?`).all(GLOBAL_ACTOR);
+    } else if (scope === 'all' || scope === 'chats') {
+      rows = this.db.prepare(baseColQuery).all();
+    } else {
+      const actors = [actor, GLOBAL_ACTOR];
+      if (chatActor && !actors.includes(chatActor)) actors.push(chatActor);
+      const placeholders = actors.map(() => '?').join(',');
+      rows = this.db.prepare(`${baseColQuery} WHERE actor_id IN (${placeholders}) OR actor_id LIKE 'chat:%'`).all(...actors);
+    }
     return rows.map(row => ({
       ...row,
       pinned: Boolean(row.pinned),
       scope: row.actorId === GLOBAL_ACTOR ? 'global' : row.actorId.startsWith('chat:') ? 'chat' : 'actor'
     }));
   }
+
+  searchMemorySync(actorId, query = '', opts = {}) { return this.searchMemory(actorId, query, opts); }
+  saveMemorySync(actorId, key, content, opts = {}) { return this.saveMemory(actorId, key, content, opts); }
+  deleteMemorySync(actorId, key, opts = {}) { return this.deleteMemory(actorId, key, opts); }
+  memoryContextSync(actorIdOrOpts, maybeGoal = '') { return this.memoryContext(actorIdOrOpts, maybeGoal); }
+  memoryRowsSync(actorId, conversationId = null, opts = {}) { return this.memoryRows(actorId, conversationId, opts); }
+  coreMemoriesSync(actorId, limit = 16, conversationId = null) { return this.coreMemories(actorId, limit, conversationId); }
 
   // Standing preferences, rules, pinned items and important lessons: injected into every task whether or not the words overlap the request.
   coreMemories(actorId, limit = 16, conversationId = null) {

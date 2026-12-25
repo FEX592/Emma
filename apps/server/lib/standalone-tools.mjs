@@ -110,7 +110,7 @@ const VALID_REPAIR_ACTIONS = new Set([
   'reconnect_whatsapp'
 ]);
 
-const VALID_MEMORY_SCOPES = new Set(['actor', 'chat', 'global']);
+const VALID_MEMORY_SCOPES = new Set(['actor', 'chat', 'global', 'all', 'chats']);
 const VALID_MEMORY_KINDS = new Set(['preference', 'rule', 'fact', 'person', 'project', 'lesson']);
 const VALID_SYSTEM_UPDATE_ACTIONS = new Set(['status', 'check', 'update', 'restart']);
 const VALID_TRIGGER_ACTIONS = new Set(['list', 'get', 'create', 'update', 'enable', 'disable', 'delete']);
