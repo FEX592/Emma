@@ -1,6 +1,7 @@
 import { randomUUID, createHash } from 'node:crypto';
-import { readdir, readFile, stat, lstat, mkdir, writeFile, rename, realpath, unlink } from 'node:fs/promises';
+import { readdir, readFile, stat, lstat, mkdir, writeFile, rename, realpath, unlink, open } from 'node:fs/promises';
 import { readFileSync, readdirSync, statSync } from 'node:fs';
+import os from 'node:os';
 import { spawn } from 'node:child_process';
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { DEFAULT_CHAT_ACCESS, normalizeChannelJid, normalizeGroupJid, policyForConversation, validateChatAccess } from '../server/lib/settings.mjs';
@@ -296,7 +297,7 @@ async function hydratePulledMedia(filePath, meta = {}) {
 
 const FILE_TOOL_DEFINITIONS = [
   { name: 'list_files', description: 'List files under the configured agent workspace root. Set recursive=true to inspect subdirectories quickly in one call.', arguments: { type: 'object', properties: { path: { type: 'string' }, recursive: { type: 'boolean', description: 'Walk subdirectories recursively (skips .git and node_modules unless directly inspected).' }, maxEntries: { type: 'integer', minimum: 1, maximum: 500, description: 'Maximum entries to return when recursive is true (default 200).' } } } },
-  { name: 'read_file', description: 'Read a UTF-8 text file under the configured agent workspace root. For large files, pass optional 1-indexed startLine and endLine to read exact slices without truncation.', arguments: { type: 'object', required: ['path'], properties: { path: { type: 'string' }, startLine: { type: 'integer', minimum: 1 }, endLine: { type: 'integer', minimum: 1 } } } },
+  { name: 'read_file', description: 'Read a UTF-8 text file in the agent workspace (or repository / inbound media attachment paths for authorized roles). For large files, pass optional 1-indexed startLine and endLine (~80-120 lines per slice) to read exact sections without truncation.', arguments: { type: 'object', required: ['path'], properties: { path: { type: 'string' }, startLine: { type: 'integer', minimum: 1 }, endLine: { type: 'integer', minimum: 1 } } } },
   { name: 'write_file', description: 'Create or replace a UTF-8 text file inside the configured agent workspace root.', arguments: { type: 'object', required: ['path', 'content'], properties: { path: { type: 'string' }, content: { type: 'string' } } } },
   { name: 'run_command', description: 'Run any shell command directly as EMMA inside its existing dedicated Linux/proot environment. Use it to explore and operate that environment, manage packages/processes/services, run programs, and create or use scripts. No nested sandbox or command allowlist is applied. timeoutMs is optional (default 120000 ms, max 600000 ms).', arguments: { type: 'object', required: ['command'], properties: { command: { type: 'string', minLength: 1 }, timeoutMs: { type: 'integer', minimum: 1 } } } },
   { name: 'run_python', description: 'Execute Python 3 code directly with the same EMMA environment, working directory, timeout, and output handling as run_command. Use for calculations, data processing, APIs, files, and automation scripts. The code runs with EMMA process permissions.', arguments: { type: 'object', required: ['code'], properties: { code: { type: 'string', minLength: 1, maxLength: 100000 }, timeoutMs: { type: 'integer', minimum: 1 } } } }
@@ -675,14 +676,34 @@ const WHATSAPP_DIRECT_OPS = WHATSAPP_OPERATION_ALIASES;
 const REPAIR_DIRECT_ACTIONS = new Set(['reconnect_whatsapp', 'dedupe_memory', 'close_stuck_tasks']);
 const ACCESS_DIRECT_ACTIONS = new Set([
   'allow_contact', 'block_contact', 'unblock_contact', 'allow_group', 'mute_group', 'unmute_group',
+  'allow_channel', 'mute_channel', 'unmute_channel',
   'set_policy', 'set_chat_policy', 'clear_chat_policy', 'set_custom_policy', 'clear_custom_policy'
 ]);
+
+function stripOuterMatchingQuotes(text) {
+  if (typeof text !== 'string') return text;
+  const trimmed = text.trim();
+  if (trimmed.length >= 2 && ((trimmed.startsWith('"') && trimmed.endsWith('"')) || (trimmed.startsWith("'") && trimmed.endsWith("'")))) {
+    return trimmed.slice(1, -1).trim();
+  }
+  return trimmed;
+}
+
+function deleteNullOrEmptyKeys(obj, keys, { stripEmptyStrings = true } = {}) {
+  for (const key of keys) {
+    if (!(key in obj)) continue;
+    const val = obj[key];
+    if (val === undefined || val === null || (stripEmptyStrings && typeof val === 'string' && !val.trim())) {
+      delete obj[key];
+    }
+  }
+}
 
 function normalizeToolArguments(toolName, rawArgs, sourceAlias = '') {
   if (!rawArgs || typeof rawArgs !== 'object' || Array.isArray(rawArgs)) return rawArgs;
   const args = { ...rawArgs };
   if (toolName === 'run_command') {
-    if (args.command === undefined) {
+    if (args.command === undefined || args.command === null) {
       const candidate = args.cmd ?? args.script ?? args.code ?? args.input;
       if (typeof candidate === 'string') {
         args.command = candidate;
@@ -692,29 +713,95 @@ function normalizeToolArguments(toolName, rawArgs, sourceAlias = '') {
         delete args.input;
       }
     }
-    if (args.timeoutMs === undefined && Number.isSafeInteger(args.timeout)) {
-      args.timeoutMs = args.timeout;
+    if (args.timeoutMs === undefined || args.timeoutMs === null || args.timeoutMs === '') {
+      const coercedTimeout = coerceOptionalLineInt(args.timeout);
+      if (coercedTimeout !== undefined) args.timeoutMs = coercedTimeout;
+      else delete args.timeoutMs;
+    } else {
+      const coercedMs = coerceOptionalLineInt(args.timeoutMs);
+      if (coercedMs === undefined) delete args.timeoutMs;
+      else args.timeoutMs = coercedMs;
+    }
+  } else if (toolName === 'run_python') {
+    if (args.code === undefined || args.code === null) {
+      const candidate = args.script ?? args.python ?? args.source ?? args.input ?? args.command;
+      if (typeof candidate === 'string') {
+        args.code = candidate;
+        delete args.script;
+        delete args.python;
+        delete args.source;
+        delete args.input;
+        delete args.command;
+      }
+    }
+    if (args.timeoutMs === undefined || args.timeoutMs === null || args.timeoutMs === '') {
+      const coercedTimeout = coerceOptionalLineInt(args.timeout);
+      if (coercedTimeout !== undefined) args.timeoutMs = coercedTimeout;
+      else delete args.timeoutMs;
+    } else {
+      const coercedMs = coerceOptionalLineInt(args.timeoutMs);
+      if (coercedMs === undefined) delete args.timeoutMs;
+      else args.timeoutMs = coercedMs;
     }
   } else if (toolName === 'read_file' || toolName === 'write_file' || toolName === 'list_files') {
-    if (args.path === undefined) {
-      const pathCandidate = args.file_path ?? args.filePath ?? args.filepath ?? args.filename ?? args.target_file ?? args.file ?? args.dir ?? args.directory ?? args.folder ?? args.root;
+    if (args.path === undefined || args.path === null) {
+      const pathCandidate = args.file_path ?? args.filePath ?? args.filepath ?? args.filename ?? args.fileName ?? args.target_file ?? args.targetPath ?? args.file ?? args.dir ?? args.directory ?? args.folder ?? args.root ?? args.target;
       if (typeof pathCandidate === 'string') args.path = pathCandidate;
     }
-    if (toolName === 'write_file' && args.content === undefined) {
-      const contentCandidate = args.text ?? args.data ?? args.body ?? args.file_text ?? args.value;
-      if (typeof contentCandidate === 'string') args.content = contentCandidate;
+    if (typeof args.path === 'string') {
+      args.path = stripOuterMatchingQuotes(args.path);
     }
-    if (toolName === 'read_file') {
-      if (args.startLine === undefined && Number.isInteger(args.start_line)) args.startLine = args.start_line;
-      if (args.endLine === undefined && Number.isInteger(args.end_line)) args.endLine = args.end_line;
+    if (toolName === 'write_file') {
+      if (args.content === undefined || args.content === null) {
+        const contentCandidate = args.text ?? args.data ?? args.body ?? args.file_text ?? args.value;
+        if (typeof contentCandidate === 'string') args.content = contentCandidate;
+      }
+      if (args.path === null) delete args.path;
+    } else if (toolName === 'list_files') {
+      deleteNullOrEmptyKeys(args, ['path', 'recursive', 'maxEntries', 'max_entries', 'limit']);
+      if (args.recursive !== undefined) args.recursive = coerceBool(args.recursive, false);
+      const rawMax = args.maxEntries ?? args.max_entries ?? args.limit;
+      const coercedMax = coerceOptionalLineInt(rawMax);
+      if (coercedMax !== undefined) args.maxEntries = coercedMax;
+      else delete args.maxEntries;
+      delete args.max_entries;
+      delete args.limit;
+    } else if (toolName === 'read_file') {
+      return normalizeReadFileArgs(args);
     }
+  } else if (toolName === 'load_skill') {
+    if (args.name === undefined || args.name === null || (typeof args.name === 'string' && !args.name.trim())) {
+      const cand = args.path ?? args.file ?? args.skill ?? args.doc ?? args.target;
+      if (typeof cand === 'string') args.name = cand;
+    }
+    deleteNullOrEmptyKeys(args, ['name']);
+    if (typeof args.name === 'string') args.name = stripOuterMatchingQuotes(args.name);
   } else if (toolName === 'whatsapp_operation') {
-    if (args.jid === undefined) {
+    if (args.jid === undefined || args.jid === null) {
       const jidCandidate = args.to ?? args.chat ?? args.chatId ?? args.recipient ?? args.target;
       if (typeof jidCandidate === 'string') args.jid = jidCandidate;
     }
     if (args.selectedOptions === undefined && (Array.isArray(args.choices) || Array.isArray(args.selections))) {
       args.selectedOptions = args.choices ?? args.selections;
+    }
+    deleteNullOrEmptyKeys(args, [
+      'jid', 'target', 'targetJid', 'sourceJid', 'priority', 'mediaType', 'kind',
+      'participantAction', 'groupAction', 'setting', 'state', 'action',
+      'messageId', 'quotedMessageId', 'query', 'event', 'direction', 'reason', 'emoji'
+    ]);
+    if (args.socketArgs === null || args.socketArgs === '') delete args.socketArgs;
+    else if (typeof args.socketArgs === 'string' && args.socketArgs.trim().startsWith('[')) {
+      try {
+        const parsed = JSON.parse(args.socketArgs);
+        if (Array.isArray(parsed)) args.socketArgs = parsed;
+      } catch {}
+    }
+    for (const numKey of ['limit', 'count']) {
+      if (args[numKey] === null || args[numKey] === '') delete args[numKey];
+      else if (args[numKey] !== undefined) {
+        const coerced = coerceOptionalLineInt(args[numKey]);
+        if (coerced !== undefined) args[numKey] = coerced;
+      }
     }
     if (sourceAlias) {
       const lowerAlias = sourceAlias.toLowerCase();
@@ -727,19 +814,69 @@ function normalizeToolArguments(toolName, rawArgs, sourceAlias = '') {
       else if (lowerAlias === 'reply_message' || lowerAlias === 'quote_message') { args.action ||= 'reply'; }
       else if (lowerAlias === 'poll_snapshot') { args.publish = args.publish ?? true; }
     }
-  } else if (toolName === 'save_memory') {
-    if (args.content === undefined && typeof args.value === 'string') args.content = args.value;
-    if (args.content === undefined && typeof args.text === 'string') args.content = args.text;
+  } else if (toolName === 'save_memory' || toolName === 'search_memory' || toolName === 'delete_memory' || toolName === 'search_episodes') {
+    deleteNullOrEmptyKeys(args, ['scope', 'kind', 'about', 'query', 'importance', 'pinned']);
+    if (toolName === 'save_memory') {
+      if ((args.content === undefined || args.content === null) && typeof args.value === 'string') args.content = args.value;
+      if ((args.content === undefined || args.content === null) && typeof args.text === 'string') args.content = args.text;
+      if (args.importance !== undefined) {
+        const imp = coerceOptionalLineInt(args.importance);
+        if (imp !== undefined) args.importance = imp;
+      }
+      if (args.pinned !== undefined) args.pinned = coerceBool(args.pinned, false);
+    }
+  } else if (toolName === 'diagnose') {
+    if ((args.scope === undefined || args.scope === null || args.scope === '') && typeof (args.target ?? args.check) === 'string') {
+      args.scope = args.target ?? args.check;
+    }
+    deleteNullOrEmptyKeys(args, ['scope', 'ref', 'level', 'tag', 'query', 'probe', 'limit']);
+    if (typeof args.scope === 'string') args.scope = args.scope.trim().toLowerCase();
+    if (typeof args.level === 'string') args.level = args.level.trim().toLowerCase();
+    if (args.limit !== undefined) {
+      const lim = coerceOptionalLineInt(args.limit);
+      if (lim !== undefined) args.limit = lim;
+    }
+    if (args.probe !== undefined) args.probe = coerceBool(args.probe, false);
+  } else if (toolName === 'repair') {
+    deleteNullOrEmptyKeys(args, ['action']);
+    if (typeof args.action === 'string') args.action = args.action.trim().toLowerCase();
+  } else if (toolName === 'manage_chat_access') {
+    deleteNullOrEmptyKeys(args, [
+      'action', 'dmPolicy', 'groupPolicy', 'channelPolicy', 'groupReadMode', 'groupTaggerMode',
+      'groupTaggerNumbers', 'nonOwnerTools', 'scope', 'text', 'chatJid', 'target', 'phoneNumber', 'groupJid', 'channelJid'
+    ]);
+    if (typeof args.action === 'string') args.action = args.action.trim().toLowerCase();
+  } else if (toolName === 'manage_sticker_packs') {
+    if ((args.pack === undefined || args.pack === null || args.pack === '') && typeof (args.packName ?? args.slug) === 'string') {
+      args.pack = args.packName ?? args.slug;
+    }
+    if ((args.path === undefined || args.path === null || args.path === '') && typeof (args.file_path ?? args.filePath ?? args.filepath) === 'string') {
+      args.path = args.file_path ?? args.filePath ?? args.filepath;
+    }
+    deleteNullOrEmptyKeys(args, ['action', 'pack', 'title', 'description', 'command', 'path', 'kind', 'fileName', 'mimetype', 'sourceMessageId', 'caption']);
+    if (typeof args.action === 'string') args.action = args.action.trim().toLowerCase();
+    if (typeof args.path === 'string') args.path = stripOuterMatchingQuotes(args.path);
+  } else if (toolName === 'manage_capabilities') {
+    deleteNullOrEmptyKeys(args, ['action', 'manifest']);
+    if (typeof args.action === 'string') args.action = args.action.trim().toLowerCase();
+    if (typeof args.manifest === 'string') {
+      const parsed = tryParseJsonObject(args.manifest);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) args.manifest = parsed;
+    }
   } else if (toolName === 'quick_action') {
+    if (args.action === null || (typeof args.action === 'string' && !args.action.trim())) delete args.action;
     if (args.action === undefined) {
-      if (['run_quick_action', 'launch_quick_action'].includes(sourceAlias.toLowerCase()) || typeof args.command === 'string') {
+      if (['run_quick_action', 'launch_quick_action'].includes(sourceAlias.toLowerCase()) || (typeof args.command === 'string' && args.command.trim())) {
         args.action = 'run';
-      } else if (args.name || args.slug) {
+      } else if ((typeof args.name === 'string' && args.name.trim()) || (typeof args.slug === 'string' && args.slug.trim())) {
         args.action = 'run';
       } else {
         args.action = 'list';
       }
+    } else if (typeof args.action === 'string') {
+      args.action = args.action.trim().toLowerCase();
     }
+    deleteNullOrEmptyKeys(args, ['name', 'command', 'target', 'query', 'newSlug', 'params', 'definition', 'slug', 'title', 'description', 'parameters', 'steps', 'combines']);
     if (args.name === undefined && typeof args.slug === 'string') args.name = args.slug;
     if (typeof args.params === 'string') {
       const parsed = tryParseJsonObject(args.params);
@@ -751,15 +888,20 @@ function normalizeToolArguments(toolName, rawArgs, sourceAlias = '') {
     }
   } else if (toolName === 'manage_system_update') {
     const alias = sourceAlias.toLowerCase();
+    if (args.action === null || (typeof args.action === 'string' && !args.action.trim())) delete args.action;
     if (args.action === undefined) {
       if (alias === 'check_updates') args.action = 'check';
       else if (['restart_service', 'restart_emma', 'system_restart'].includes(alias)) args.action = 'restart';
       else if (['system_update', 'self_update', 'update_system', 'update_emma'].includes(alias)) args.action = 'update';
       else args.action = 'status';
+    } else if (typeof args.action === 'string') {
+      args.action = args.action.trim().toLowerCase();
     }
+    deleteNullOrEmptyKeys(args, ['remote', 'branch', 'allowDirty', 'restart']);
     if (args.allowDirty !== undefined) args.allowDirty = coerceBool(args.allowDirty, false);
     if (args.restart !== undefined) args.restart = coerceBool(args.restart, true);
   } else if (toolName === 'manage_tasks') {
+    if (args.action === null || (typeof args.action === 'string' && !args.action.trim())) delete args.action;
     if (args.action === undefined && ['tasks', 'task_manager'].includes(sourceAlias.toLowerCase())) {
       args.action = 'list';
     }
@@ -779,48 +921,76 @@ function normalizeToolArguments(toolName, rawArgs, sourceAlias = '') {
         args.action = 'todo_clear';
       } else if (loweredAct === 'list_todos' || loweredAct === 'get_todos') {
         args.action = 'todo_list';
+      } else {
+        args.action = loweredAct;
       }
     }
-    if (args.taskId === undefined) {
+    if (args.taskId === undefined || args.taskId === null || (typeof args.taskId === 'string' && !args.taskId.trim())) {
       const idCandidate = args.id ?? args.ref ?? args.task_id;
       if (typeof idCandidate === 'string' && idCandidate.trim()) args.taskId = idCandidate.trim();
+      else delete args.taskId;
     }
-    if (args.todoId === undefined) {
+    if (args.todoId === undefined || args.todoId === null || (typeof args.todoId === 'string' && !args.todoId.trim())) {
       const todoIdCandidate = args.todo_id ?? args.itemId ?? args.item_id ?? args.stepId ?? args.step_id;
       if (todoIdCandidate !== undefined && todoIdCandidate !== null && String(todoIdCandidate).trim()) args.todoId = String(todoIdCandidate).trim();
+      else delete args.todoId;
     }
-    if (args.todoStatus === undefined && args.todo_status !== undefined) args.todoStatus = args.todo_status;
+    if ((args.todoStatus === undefined || args.todoStatus === null) && args.todo_status !== undefined && args.todo_status !== null) args.todoStatus = args.todo_status;
     if (typeof args.action === 'string' && args.action.trim().toLowerCase() === 'update' && args.todoId !== undefined) {
       args.action = 'todo_update';
     }
-    if (args.evidence === undefined && args.findings !== undefined) args.evidence = args.findings;
-    if (args.notes === undefined && typeof args.note === 'string' && String(args.action || '').toLowerCase().startsWith('todo_')) {
+    if ((args.evidence === undefined || args.evidence === null) && args.findings !== undefined && args.findings !== null) args.evidence = args.findings;
+    if ((args.notes === undefined || args.notes === null) && typeof args.note === 'string' && String(args.action || '').toLowerCase().startsWith('todo_')) {
       args.notes = args.note;
     }
-    if (args.parentTaskId === undefined && typeof args.parent_task_id === 'string' && args.parent_task_id.trim()) {
+    if ((args.parentTaskId === undefined || args.parentTaskId === null) && typeof args.parent_task_id === 'string' && args.parent_task_id.trim()) {
       args.parentTaskId = args.parent_task_id.trim();
     }
-    if (args.progressPct === undefined && args.progress !== undefined) args.progressPct = args.progress;
-    if (args.progressPct === undefined && args.progress_pct !== undefined) args.progressPct = args.progress_pct;
-    if (args.dueAt === undefined && typeof args.due_at === 'string') args.dueAt = args.due_at;
-    if (args.runNow === undefined && args.run_now !== undefined) args.runNow = args.run_now;
+    if (args.progressPct === undefined || args.progressPct === null || args.progressPct === '') {
+      const progCand = args.progress ?? args.progress_pct;
+      const coercedProg = coerceOptionalLineInt(progCand);
+      if (coercedProg !== undefined) args.progressPct = coercedProg;
+      else delete args.progressPct;
+    } else {
+      const coercedProg = coerceOptionalLineInt(args.progressPct);
+      if (coercedProg !== undefined) args.progressPct = coercedProg;
+      else delete args.progressPct;
+    }
+    if ((args.dueAt === undefined || args.dueAt === null) && typeof args.due_at === 'string') args.dueAt = args.due_at;
+    if ((args.runNow === undefined || args.runNow === null) && args.run_now !== undefined && args.run_now !== null) args.runNow = args.run_now;
+    deleteNullOrEmptyKeys(args, [
+      'priority', 'status', 'todoStatus', 'scope', 'limit', 'parentTaskId',
+      'title', 'goal', 'dueAt', 'note', 'notes', 'evidence', 'query',
+      'checkpoint', 'item', 'items', 'tags', 'runNow', 'includeCompleted', 'replaceCompleted'
+    ]);
+    if (args.limit !== undefined) {
+      const lim = coerceOptionalLineInt(args.limit);
+      if (lim !== undefined) args.limit = lim;
+    }
     if (args.runNow !== undefined) args.runNow = coerceBool(args.runNow, false);
-    if (args.includeCompleted === undefined && args.include_completed !== undefined) args.includeCompleted = args.include_completed;
     if (args.includeCompleted !== undefined) args.includeCompleted = coerceBool(args.includeCompleted, false);
-    if (args.replaceCompleted === undefined && args.replace_completed !== undefined) args.replaceCompleted = args.replace_completed;
     if (args.replaceCompleted !== undefined) args.replaceCompleted = coerceBool(args.replaceCompleted, false);
   } else if (toolName === 'manage_scheduled_task') {
-    if (args.actionType === undefined && typeof args.action_type === 'string') args.actionType = args.action_type;
-    if (args.actionPayload === undefined && args.action_payload !== undefined) args.actionPayload = args.action_payload;
+    if ((args.id === undefined || args.id === null) && typeof args.taskId === 'string' && args.taskId.trim()) args.id = args.taskId.trim();
+    if ((args.actionType === undefined || args.actionType === null) && typeof args.action_type === 'string') args.actionType = args.action_type;
+    if ((args.actionPayload === undefined || args.actionPayload === null) && args.action_payload !== undefined && args.action_payload !== null) args.actionPayload = args.action_payload;
+    deleteNullOrEmptyKeys(args, ['action', 'id', 'goal', 'runAt', 'cronExpression', 'timezone', 'destination', 'actionType', 'actionPayload']);
+    if (typeof args.action === 'string') args.action = args.action.trim().toLowerCase();
     if (typeof args.actionPayload === 'string') {
       const parsed = tryParseJsonObject(args.actionPayload);
       if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) args.actionPayload = parsed;
     }
   } else if (toolName === 'manage_whatsapp_triggers') {
-    if (args.bypassAgent === undefined && args.bypass_agent !== undefined) args.bypassAgent = coerceBool(args.bypass_agent, false);
-    else if (args.bypassAgent !== undefined) args.bypassAgent = coerceBool(args.bypassAgent, false);
-    if (args.bypassReadMode === undefined && args.bypass_read_mode !== undefined) args.bypassReadMode = coerceBool(args.bypass_read_mode, false);
-    else if (args.bypassReadMode !== undefined) args.bypassReadMode = coerceBool(args.bypassReadMode, false);
+    if ((args.bypassAgent === undefined || args.bypassAgent === null) && args.bypass_agent !== undefined && args.bypass_agent !== null) args.bypassAgent = args.bypass_agent;
+    if ((args.bypassReadMode === undefined || args.bypassReadMode === null) && args.bypass_read_mode !== undefined && args.bypass_read_mode !== null) args.bypassReadMode = args.bypass_read_mode;
+    deleteNullOrEmptyKeys(args, ['action', 'id', 'name', 'scope', 'description', 'eventType', 'preset', 'conditions', 'actions', 'enabled', 'bypassAgent', 'bypassReadMode']);
+    if (typeof args.action === 'string') args.action = args.action.trim().toLowerCase();
+    if (args.bypassAgent !== undefined) args.bypassAgent = coerceBool(args.bypassAgent, false);
+    if (args.bypassReadMode !== undefined) args.bypassReadMode = coerceBool(args.bypassReadMode, false);
+    if (args.enabled !== undefined) args.enabled = coerceBool(args.enabled, true);
+  } else if (toolName === 'manage_memory_links') {
+    deleteNullOrEmptyKeys(args, ['action', 'label', 'personActorId']);
+    if (typeof args.action === 'string') args.action = args.action.trim().toLowerCase();
   }
   return args;
 }
@@ -916,14 +1086,14 @@ function resolveRequestedTool(rawName, rawArgs, availableTools = TOOL_DEFINITION
   if (allowedNames.has('repair') && REPAIR_DIRECT_ACTIONS.has(lowerStripped)) {
     return {
       toolName: 'repair',
-      resolvedArgs: { action: lowerStripped, ...(baseArgs || {}) }
+      resolvedArgs: normalizeToolArguments('repair', { action: lowerStripped, ...(baseArgs || {}) }, lowerStripped)
     };
   }
 
   if (allowedNames.has('manage_chat_access') && ACCESS_DIRECT_ACTIONS.has(lowerStripped)) {
     return {
       toolName: 'manage_chat_access',
-      resolvedArgs: { action: lowerStripped, ...(baseArgs || {}) }
+      resolvedArgs: normalizeToolArguments('manage_chat_access', { action: lowerStripped, ...(baseArgs || {}) }, lowerStripped)
     };
   }
 
@@ -1044,8 +1214,13 @@ const VALID_DIAGNOSE_SCOPES = new Set(['recent_failures', 'task', 'system', 'log
 const VALID_REPAIR_ACTIONS = new Set(['reconnect_whatsapp', 'dedupe_memory', 'close_stuck_tasks', 'recover_inbound_queue', 'rebuild_indexes', 'clear_gateway_caches']);
 const VALID_CHAT_ACCESS_ACTIONS = new Set([
   'get', 'set_policy', 'set_chat_policy', 'clear_chat_policy', 'set_custom_policy', 'clear_custom_policy',
-  'allow_contact', 'block_contact', 'unblock_contact', 'allow_group', 'mute_group', 'unmute_group'
+  'allow_contact', 'block_contact', 'unblock_contact',
+  'allow_group', 'mute_group', 'unmute_group',
+  'allow_channel', 'mute_channel', 'unmute_channel'
 ]);
+const VALID_STICKER_PACK_ACTIONS = new Set(['list', 'save', 'add', 'use', 'send', 'delete']);
+const VALID_CAPABILITY_ACTIONS = new Set(['status', 'stage_tool']);
+const VALID_GROUP_TAGGER_MODES = new Set(['anyone', 'owners_only', 'allowlist']);
 const VALID_QUICK_ACTION_ACTIONS = new Set(['list', 'find', 'inspect', 'run', 'create', 'edit', 'save', 'delete']);
 const VALID_SCHEDULE_ACTIONS = new Set(['create', 'list', 'pause', 'resume', 'cancel']);
 const VALID_TRIGGER_ACTIONS = new Set(['list', 'get', 'create', 'update', 'enable', 'disable', 'delete']);
@@ -1210,32 +1385,121 @@ function validateStrictToolArguments(toolName, rawArgs, { liveWhatsappCapabiliti
     return args;
   }
   if (toolName === 'manage_chat_access') {
-    const action = String(args.action || '').trim();
+    const action = String(args.action || '').trim().toLowerCase();
     if (!VALID_CHAT_ACCESS_ACTIONS.has(action)) {
       throw new AgentError('CAPABILITY_UNSUPPORTED', `Unsupported manage_chat_access action "${action || '(missing)'}". Valid actions are: ${[...VALID_CHAT_ACCESS_ACTIONS].join(', ')}.`, false, { tool: 'manage_chat_access' });
     }
+    args.action = action;
     if (args.dmPolicy !== undefined && !VALID_DM_POLICIES.has(args.dmPolicy)) {
       throw new AgentError('MODEL_PROPOSAL_INVALID', `Unsupported dmPolicy "${args.dmPolicy}".`);
     }
     if (args.groupPolicy !== undefined && !VALID_GROUP_POLICIES.has(args.groupPolicy)) {
       throw new AgentError('MODEL_PROPOSAL_INVALID', `Unsupported groupPolicy "${args.groupPolicy}".`);
     }
+    if (args.channelPolicy !== undefined && !VALID_GROUP_POLICIES.has(args.channelPolicy)) {
+      throw new AgentError('MODEL_PROPOSAL_INVALID', `Unsupported channelPolicy "${args.channelPolicy}".`);
+    }
     if (args.groupReadMode !== undefined && !VALID_GROUP_READ_MODES.has(args.groupReadMode)) {
       throw new AgentError('MODEL_PROPOSAL_INVALID', `Unsupported groupReadMode "${args.groupReadMode}".`);
+    }
+    if (args.groupTaggerMode !== undefined && !VALID_GROUP_TAGGER_MODES.has(args.groupTaggerMode)) {
+      throw new AgentError('MODEL_PROPOSAL_INVALID', `Unsupported groupTaggerMode "${args.groupTaggerMode}".`);
     }
     if (args.nonOwnerTools !== undefined && !VALID_NON_OWNER_TOOLS.has(args.nonOwnerTools)) {
       throw new AgentError('MODEL_PROPOSAL_INVALID', `Unsupported nonOwnerTools "${args.nonOwnerTools}".`);
     }
     return args;
   }
+  if (toolName === 'manage_sticker_packs') {
+    const action = String(args.action || '').trim().toLowerCase();
+    if (!VALID_STICKER_PACK_ACTIONS.has(action)) {
+      throw new AgentError('STICKER_PACK_ACTION_INVALID', 'Use list, save, add, use, send, or delete for sticker packs.');
+    }
+    args.action = action;
+    if (args.kind !== undefined && !['sticker', 'audio'].includes(String(args.kind).trim().toLowerCase())) {
+      throw new AgentError('STICKER_PACK_KIND_INVALID', 'Sticker-pack items must be kind sticker or audio.');
+    }
+    if (typeof args.kind === 'string') args.kind = args.kind.trim().toLowerCase();
+    if ((action === 'save' || action === 'add') && (typeof args.path !== 'string' || !args.path.trim())) {
+      throw new AgentError('STICKER_PACK_PATH_REQUIRED', 'Provide a verified local sticker or audio path, normally from pull_media.');
+    }
+    return args;
+  }
+  if (toolName === 'manage_capabilities') {
+    const action = String(args.action || '').trim().toLowerCase();
+    if (!VALID_CAPABILITY_ACTIONS.has(action)) {
+      throw new AgentError('CAPABILITY_INVALID', 'Use action=status or action=stage_tool.');
+    }
+    args.action = action;
+    if (action === 'stage_tool' && (!args.manifest || typeof args.manifest !== 'object' || Array.isArray(args.manifest))) {
+      throw new AgentError('CAPABILITY_INVALID', 'Provide a capability manifest object to stage.');
+    }
+    return args;
+  }
+  if (toolName === 'read_file') {
+    const normalized = normalizeReadFileArgs(args);
+    if (typeof normalized.path !== 'string' || !normalized.path.trim()) {
+      throw new AgentError('WORKSPACE_PATH_INVALID', 'read_file requires a non-empty file path.');
+    }
+    if (normalized.startLine !== undefined && (!Number.isSafeInteger(normalized.startLine) || normalized.startLine < 1)) {
+      throw new AgentError(fromExecute ? 'INPUT_INVALID' : 'MODEL_PROPOSAL_INVALID', 'read_file.startLine must be a positive integer (>= 1).');
+    }
+    if (normalized.endLine !== undefined && (!Number.isSafeInteger(normalized.endLine) || normalized.endLine < 1)) {
+      throw new AgentError(fromExecute ? 'INPUT_INVALID' : 'MODEL_PROPOSAL_INVALID', 'read_file.endLine must be a positive integer (>= 1).');
+    }
+    if (normalized.startLine !== undefined && normalized.endLine !== undefined && normalized.endLine < normalized.startLine) {
+      throw new AgentError(fromExecute ? 'INPUT_INVALID' : 'MODEL_PROPOSAL_INVALID', 'read_file.endLine must be greater than or equal to startLine.');
+    }
+    return normalized;
+  }
+  if (toolName === 'write_file') {
+    if (typeof args.path !== 'string' || !args.path.trim()) {
+      throw new AgentError('WORKSPACE_PATH_INVALID', 'A workspace path is required.');
+    }
+    if (typeof args.content !== 'string') {
+      throw new AgentError('INPUT_INVALID', 'File content must be text.');
+    }
+    return args;
+  }
+  if (toolName === 'list_files') {
+    if (args.path !== undefined && (typeof args.path !== 'string' || !args.path.trim())) {
+      throw new AgentError('WORKSPACE_PATH_INVALID', 'list_files.path must be a non-empty directory path.');
+    }
+    if (args.maxEntries !== undefined && (!Number.isSafeInteger(args.maxEntries) || args.maxEntries < 1)) {
+      throw new AgentError(fromExecute ? 'INPUT_INVALID' : 'MODEL_PROPOSAL_INVALID', 'list_files.maxEntries must be a positive integer (>= 1).');
+    }
+    return args;
+  }
+  if (toolName === 'load_skill') {
+    if (typeof args.name !== 'string' || !args.name.trim()) {
+      throw new AgentError('SKILL_PATH_INVALID', 'Provide a valid relative path inside skills/, sockets/, or quick-actions/.');
+    }
+    return args;
+  }
+  if (toolName === 'run_command') {
+    if (typeof args.command !== 'string' || !args.command.trim()) {
+      throw new AgentError('COMMAND_INVALID', 'Provide a non-empty shell command.');
+    }
+    if (args.timeoutMs !== undefined && (!Number.isSafeInteger(args.timeoutMs) || args.timeoutMs < 1 || args.timeoutMs > 600_000)) {
+      throw new AgentError('COMMAND_TIMEOUT_INVALID', 'Command timeout must be a positive safe integer no greater than 600000 ms.');
+    }
+    return args;
+  }
   if (toolName === 'run_python') {
     if (typeof args.code !== 'string' || !args.code.trim() || args.code.length > 100_000) throw new AgentError('COMMAND_INVALID', 'Provide Python 3 code up to 100,000 characters.');
+    if (args.timeoutMs !== undefined && (!Number.isSafeInteger(args.timeoutMs) || args.timeoutMs < 1 || args.timeoutMs > 600_000)) {
+      throw new AgentError('COMMAND_TIMEOUT_INVALID', 'Command timeout must be a positive safe integer no greater than 600000 ms.');
+    }
     return args;
   }
   if (toolName === 'manage_scheduled_task') {
-    const action = String(args.action || '').trim();
+    const action = String(args.action || '').trim().toLowerCase();
     if (!VALID_SCHEDULE_ACTIONS.has(action)) throw new AgentError('MODEL_PROPOSAL_INVALID', 'Use create, list, pause, resume, or cancel for manage_scheduled_task.');
+    args.action = action;
     if (action === 'create' && (typeof args.goal !== 'string' || !args.goal.trim() || args.goal.length > 4000)) throw new AgentError('MODEL_PROPOSAL_INVALID', 'A scheduled task description of 1–4,000 characters is required.');
+    if (['pause', 'resume', 'cancel'].includes(action) && (typeof args.id !== 'string' || !args.id.trim())) {
+      throw new AgentError('MODEL_PROPOSAL_INVALID', `manage_scheduled_task action="${action}" requires id.`);
+    }
     for (const key of ['id', 'goal', 'runAt', 'cronExpression', 'timezone', 'destination', 'actionType']) if (args[key] !== undefined && typeof args[key] !== 'string') throw new AgentError('MODEL_PROPOSAL_INVALID', `${key} must be text.`);
     if (args.actionType !== undefined) {
       const normalizedType = args.actionType.trim().toLowerCase();
@@ -1305,9 +1569,10 @@ function validateStrictToolArguments(toolName, rawArgs, { liveWhatsappCapabiliti
     args.restart = coerceBool(args.restart, true);
     return args;
   }
-  if (toolName === 'save_memory' || toolName === 'search_memory' || toolName === 'delete_memory') {
-    if (args.scope !== undefined && !VALID_MEMORY_SCOPES.has(args.scope)) {
-      throw new AgentError('MODEL_PROPOSAL_INVALID', `Unsupported memory scope "${args.scope}". Valid scopes: actor, chat, global.`);
+  if (toolName === 'save_memory' || toolName === 'search_memory' || toolName === 'delete_memory' || toolName === 'search_episodes') {
+    const validScopes = toolName === 'search_episodes' ? new Set(['actor', 'chat']) : VALID_MEMORY_SCOPES;
+    if (args.scope !== undefined && !validScopes.has(args.scope)) {
+      throw new AgentError('MODEL_PROPOSAL_INVALID', `Unsupported memory scope "${args.scope}". Valid scopes: ${[...validScopes].join(', ')}.`);
     }
     if (args.kind !== undefined && (toolName === 'save_memory' || toolName === 'search_memory') && !VALID_MEMORY_KINDS.has(args.kind)) {
       throw new AgentError('MODEL_PROPOSAL_INVALID', `Unsupported memory kind "${args.kind}". Valid kinds: preference, rule, fact, person, project, lesson.`);
@@ -1526,6 +1791,82 @@ export function validateProposal(rawValue, taskId, stepId, availableTools = TOOL
   return proposal;
 }
 
+function coerceOptionalLineInt(value) {
+  if (value === undefined || value === null || value === '') return undefined;
+  if (typeof value === 'number') return Number.isSafeInteger(value) ? value : value;
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (!trimmed) return undefined;
+    if (/^-?\d+$/.test(trimmed)) return Number(trimmed);
+  }
+  return value;
+}
+
+function normalizeReadFileArgs(rawArgs) {
+  if (!rawArgs || typeof rawArgs !== 'object' || Array.isArray(rawArgs)) return rawArgs;
+  const args = { ...rawArgs };
+  if (args.path === undefined) {
+    const pathCandidate = args.file_path ?? args.filePath ?? args.filepath ?? args.filename ?? args.fileName ?? args.target_file ?? args.targetPath ?? args.file ?? args.target;
+    if (typeof pathCandidate === 'string') args.path = pathCandidate;
+  }
+  if (typeof args.path === 'string') {
+    args.path = args.path.trim();
+    if ((args.path.startsWith('"') && args.path.endsWith('"')) || (args.path.startsWith("'") && args.path.endsWith("'"))) {
+      if (args.path.length >= 2) args.path = args.path.slice(1, -1).trim();
+    }
+  }
+  const rawStart = args.startLine !== undefined ? args.startLine
+    : (args.start_line ?? args.fromLine ?? args.from_line ?? args.lineStart ?? args.line_start ?? args.start ?? args.from);
+  const rawEnd = args.endLine !== undefined ? args.endLine
+    : (args.end_line ?? args.toLine ?? args.to_line ?? args.lineEnd ?? args.line_end ?? args.end ?? args.to);
+  const rawOffset = args.offset !== undefined ? coerceOptionalLineInt(args.offset) : undefined;
+  const rawLimit = coerceOptionalLineInt(args.limit ?? args.numLines ?? args.num_lines ?? args.lineCount ?? args.line_count ?? args.lines);
+  const rawFocusLine = coerceOptionalLineInt(args.line ?? args.lineNumber ?? args.line_number);
+
+  let startLine = coerceOptionalLineInt(rawStart);
+  let endLine = coerceOptionalLineInt(rawEnd);
+
+  if (startLine === undefined && rawOffset !== undefined) {
+    startLine = rawOffset === 0 ? 1 : rawOffset;
+  }
+  if (endLine === undefined && Number.isSafeInteger(rawLimit) && rawLimit >= 1) {
+    const baseStart = Number.isSafeInteger(startLine) && startLine >= 1 ? startLine : 1;
+    startLine = baseStart;
+    endLine = baseStart + rawLimit - 1;
+  }
+  if (startLine === undefined && endLine === undefined && Number.isSafeInteger(rawFocusLine) && rawFocusLine >= 1) {
+    startLine = Math.max(1, rawFocusLine - 25);
+    endLine = rawFocusLine + 75;
+  }
+
+  for (const aliasKey of [
+    'start_line', 'end_line', 'fromLine', 'from_line', 'toLine', 'to_line',
+    'lineStart', 'line_start', 'lineEnd', 'line_end', 'start', 'end', 'from', 'to',
+    'offset', 'limit', 'numLines', 'num_lines', 'lineCount', 'line_count', 'lines',
+    'line', 'lineNumber', 'line_number',
+    'file_path', 'filePath', 'filepath', 'filename', 'fileName', 'target_file', 'targetPath', 'file'
+  ]) {
+    delete args[aliasKey];
+  }
+  if (startLine === undefined) delete args.startLine;
+  else args.startLine = startLine;
+  if (endLine === undefined) delete args.endLine;
+  else args.endLine = endLine;
+  return args;
+}
+
+function expandUserHomePath(requested, env = process.env) {
+  if (typeof requested !== 'string') return requested;
+  const trimmed = requested.trim();
+  if (trimmed === '~' || trimmed.startsWith('~/')) {
+    const homeDir = env?.HOME || process.env.HOME || os.homedir();
+    if (homeDir) {
+      return trimmed === '~' ? homeDir : join(homeDir, trimmed.slice(2));
+    }
+  }
+  return trimmed;
+}
+
 function workspacePath(root, requested) {
   if (typeof requested !== 'string' || !requested.trim()) throw new AgentError('WORKSPACE_PATH_INVALID', 'A workspace path is required.');
   const base = resolve(root); const target = resolve(base, requested);
@@ -1546,19 +1887,115 @@ async function assertNoSymlink(target, base) {
   for (const part of parts) { current = join(current, part); const info = await lstat(current).catch(() => null); if (info?.isSymbolicLink?.()) throw new AgentError('WORKSPACE_SYMLINK_DENIED', 'Symlinked workspace paths are not allowed.'); }
 }
 
-async function runCommand(args, { workspace, store, taskId, activeChildren = null, env = process.env }) {
+async function resolveStickerMediaPath(requestedPath, { workspace = null, home = null, gateway = null, env = process.env } = {}) {
+  const expanded = expandUserHomePath(requestedPath, env);
+  const candidateRoots = [];
+  if (home) candidateRoots.push(join(resolve(home), 'media', 'inbound'));
+  if (gateway?.mediaDir) candidateRoots.push(resolve(gateway.mediaDir));
+  if (workspace) candidateRoots.push(resolve(workspace));
+  if (!candidateRoots.length) {
+    throw new AgentError('WORKSPACE_NOT_FOUND', 'No workspace or media root is configured for sticker packs.');
+  }
+  if (isAbsolute(expanded)) {
+    const resolvedTarget = resolve(expanded);
+    const matchedBase = candidateRoots.find(base => resolvedTarget === base || resolvedTarget.startsWith(base + sep));
+    if (!matchedBase) {
+      throw new AgentError('WORKSPACE_ACCESS_DENIED', 'Sticker or audio path must stay inside the workspace or inbound media directory.');
+    }
+    await assertNoSymlink(resolvedTarget, matchedBase);
+    return resolvedTarget;
+  }
+  const base = workspace ? resolve(workspace) : candidateRoots[0];
+  const loc = workspacePath(base, expanded);
+  await assertNoSymlink(loc.target, loc.base);
+  return loc.target;
+}
+
+const READ_FILE_FULL_MAX_BYTES = 2 * 1024 * 1024;
+const READ_FILE_SLICE_MAX_BYTES = 32 * 1024 * 1024;
+
+async function assertTextReadableFile(target, relPath, size) {
+  const sampleSize = Math.min(Number(size) || 0, 8192);
+  if (sampleSize <= 0) return;
+  const fh = await open(target, 'r');
+  try {
+    const buf = Buffer.allocUnsafe(sampleSize);
+    const { bytesRead } = await fh.read(buf, 0, sampleSize, 0);
+    if (bytesRead > 0 && buf.subarray(0, bytesRead).includes(0)) {
+      throw new AgentError('BINARY_FILE_UNSUPPORTED', `"${relPath}" is a binary file (${size} bytes) and cannot be read as UTF-8 text.`);
+    }
+  } finally {
+    await fh.close();
+  }
+}
+
+async function readUtf8SliceStream(filePath, startLine, requestedEndLine) {
+  const CHUNK_BYTES = 64 * 1024;
+  const fh = await open(filePath, 'r');
+  try {
+    let totalLines = 0;
+    let carry = '';
+    let remainder = Buffer.alloc(0);
+    const collected = [];
+    const buf = Buffer.allocUnsafe(CHUNK_BYTES);
+    let sawAnyBytes = false;
+    while (true) {
+      const { bytesRead } = await fh.read(buf, 0, CHUNK_BYTES, null);
+      if (bytesRead <= 0) break;
+      sawAnyBytes = true;
+      const chunkBuf = remainder.length > 0 ? Buffer.concat([remainder, buf.subarray(0, bytesRead)]) : buf.subarray(0, bytesRead);
+      let validEnd = chunkBuf.length;
+      if (validEnd > 0 && (chunkBuf[validEnd - 1] & 0x80) !== 0) {
+        let lead = validEnd - 1;
+        while (lead > 0 && lead >= chunkBuf.length - 4 && (chunkBuf[lead] & 0xc0) === 0x80) lead -= 1;
+        const leadByte = chunkBuf[lead];
+        if ((leadByte & 0xc0) === 0xc0) {
+          const expectedLen = (leadByte & 0xe0) === 0xc0 ? 2 : (leadByte & 0xf0) === 0xe0 ? 3 : (leadByte & 0xf8) === 0xf0 ? 4 : 1;
+          if (chunkBuf.length - lead < expectedLen) validEnd = lead;
+        }
+      }
+      remainder = validEnd < chunkBuf.length ? Buffer.from(chunkBuf.subarray(validEnd)) : Buffer.alloc(0);
+      const text = carry + chunkBuf.subarray(0, validEnd).toString('utf8');
+      const parts = text.split(/\r?\n/);
+      carry = parts.pop() ?? '';
+      for (const line of parts) {
+        totalLines += 1;
+        if (totalLines >= startLine && totalLines <= requestedEndLine) {
+          collected.push(line);
+        }
+      }
+    }
+    if (remainder.length > 0) carry += remainder.toString('utf8');
+    if (sawAnyBytes) {
+      totalLines += 1;
+      if (totalLines >= startLine && totalLines <= requestedEndLine) {
+        collected.push(carry);
+      }
+    }
+    return { totalLines, collected, sawAnyBytes };
+  } finally {
+    await fh.close();
+  }
+}
+
+async function runCommand(args, { workspace, store, taskId, activeChildren = null, env = process.env, stdinText = null }) {
   if (typeof args.command !== 'string' || !args.command.trim()) throw new AgentError('COMMAND_INVALID', 'Provide a non-empty shell command.');
-  const timeoutMs = args.timeoutMs === undefined ? 120_000 : args.timeoutMs;
+  const timeoutMs = (args.timeoutMs === undefined || args.timeoutMs === null || args.timeoutMs === '') ? 120_000 : args.timeoutMs;
   if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 600_000) throw new AgentError('COMMAND_TIMEOUT_INVALID', 'Command timeout must be a positive safe integer no greater than 600000 ms.');
   const maxCaptureBytes = 128 * 1024;
   const root = resolve(workspace);
   const rootInfo = await stat(root).catch(() => null);
   if (!rootInfo?.isDirectory()) throw new AgentError('WORKSPACE_NOT_FOUND', 'The configured agent root was not found.');
-  store.audit({ action: 'agent.command.start', correlationId: taskId, details: { timeoutMs, commandLength: args.command.length } });
+  store.audit({ action: 'agent.command.start', correlationId: taskId, details: { timeoutMs, commandLength: typeof stdinText === 'string' ? stdinText.length : args.command.length } });
   return await new Promise((resolvePromise, rejectPromise) => {
     let stdout = ''; let stderr = ''; let stdoutTruncated = false; let stderrTruncated = false; let timedOut = false; let killTimer = null;
     const safeEnv = sanitizeChildEnv(env || process.env);
-    const child = spawn(resolveShell(safeEnv), ['-c', args.command], { cwd: root, env: safeEnv, detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
+    const hasStdin = typeof stdinText === 'string';
+    const child = spawn(resolveShell(safeEnv), ['-c', args.command], { cwd: root, env: safeEnv, detached: true, stdio: [hasStdin ? 'pipe' : 'ignore', 'pipe', 'pipe'] });
+    if (hasStdin && child.stdin) {
+      child.stdin.on('error', () => {});
+      child.stdin.end(stdinText);
+    }
     const terminateChild = () => {
       try { process.kill(-child.pid, 'SIGTERM'); } catch {}
       if (!killTimer) {
@@ -1699,9 +2136,9 @@ function limitText(value, limit = PROMPT_RESULT_LIMIT) {
   const clipped = `${text.slice(0, head)}\n…[${text.length - limit} characters omitted]…\n${text.slice(-tail)}`;
   return typeof value === 'string' ? clipped : { truncated: true, preview: clipped };
 }
-function stripPromptHeavyFields(value, depth = 0) {
+function stripPromptHeavyFields(value, depth = 0, fieldLimit = PROMPT_RESULT_LIMIT) {
   if (depth > 5 || !value || typeof value !== 'object') return value;
-  if (Array.isArray(value)) return value.map(item => stripPromptHeavyFields(item, depth + 1));
+  if (Array.isArray(value)) return value.map(item => stripPromptHeavyFields(item, depth + 1, fieldLimit));
   const copy = {};
   for (const [k, v] of Object.entries(value)) {
     if (k === 'base64' && typeof v === 'string') {
@@ -1709,14 +2146,81 @@ function stripPromptHeavyFields(value, depth = 0) {
       continue;
     }
     copy[k] = ['stdout', 'stderr', 'content'].includes(k) && typeof v === 'string'
-      ? limitText(v, 3000)
-      : stripPromptHeavyFields(v, depth + 1);
+      ? limitText(v, fieldLimit)
+      : stripPromptHeavyFields(v, depth + 1, fieldLimit);
   }
   return copy;
 }
-function compactResult(result) {
-  if (!result || typeof result !== 'object' || Array.isArray(result)) return limitText(result);
-  return limitText(stripPromptHeavyFields(result));
+function compactReadFileResult(result, maxTotalChars = PROMPT_RESULT_LIMIT) {
+  const totalLines = Number.isInteger(result.totalLines)
+    ? result.totalLines
+    : (result.content === '' ? 0 : result.content.split(/\r?\n/).length);
+  const isSliced = Number.isInteger(result.startLine);
+  const effectiveBudget = isSliced && maxTotalChars >= PROMPT_RESULT_LIMIT
+    ? Math.max(maxTotalChars, 4500)
+    : maxTotalChars;
+  const base = {
+    path: result.path,
+    ...(result.startLine !== undefined ? { startLine: result.startLine } : {}),
+    ...(result.endLine !== undefined ? { endLine: result.endLine } : {}),
+    totalLines,
+    ...(result.eof ? { eof: true } : {}),
+    ...(result.message ? { message: String(result.message).slice(0, 180) } : {})
+  };
+  const hintMsg = isSliced
+    ? 'Slice clipped in prompt; pass a smaller startLine..endLine range (~80 lines) if omitted middle lines are needed.'
+    : `File clipped in prompt (${totalLines} total lines); pass startLine and endLine (~80-120 lines per slice) to read exact sections without truncation.`;
+  const overhead = safeJson({ ...base, truncated: true, hint: hintMsg, content: '' }).length + 48;
+  const contentBudget = Math.max(180, effectiveBudget - overhead);
+  if (safeJson({ ...base, content: result.content }).length <= effectiveBudget) {
+    return isSliced || result.eof || result.message
+      ? { ...base, content: result.content }
+      : { path: result.path, totalLines, content: result.content };
+  }
+  const clippedContent = limitText(result.content, contentBudget);
+  return {
+    ...base,
+    truncated: true,
+    hint: hintMsg,
+    content: clippedContent
+  };
+}
+function compactCommandResult(result, maxTotalChars = PROMPT_RESULT_LIMIT) {
+  const base = {
+    exitCode: result.exitCode ?? null,
+    signal: result.signal ?? null,
+    timedOut: Boolean(result.timedOut),
+    stdoutTruncated: Boolean(result.stdoutTruncated),
+    stderrTruncated: Boolean(result.stderrTruncated),
+    ...(result.warmPoolHit !== undefined ? { warmPoolHit: Boolean(result.warmPoolHit) } : {})
+  };
+  const stdoutText = typeof result.stdout === 'string' ? result.stdout : '';
+  const stderrText = typeof result.stderr === 'string' ? result.stderr : '';
+  if (safeJson({ ...base, stdout: stdoutText, stderr: stderrText }).length <= maxTotalChars) {
+    return { ...base, stdout: stdoutText, stderr: stderrText };
+  }
+  const overhead = safeJson({ ...base, stdout: '', stderr: '' }).length + 48;
+  const avail = Math.max(180, maxTotalChars - overhead);
+  const errShare = stderrText
+    ? Math.min(stderrText.length, Math.max(Math.floor(avail * 0.35), Math.min(avail, stderrText.length)))
+    : 0;
+  const outShare = Math.max(90, avail - errShare);
+  return {
+    ...base,
+    stdout: stdoutText.length > outShare ? limitText(stdoutText, outShare) : stdoutText,
+    stderr: stderrText.length > errShare ? limitText(stderrText, errShare) : stderrText
+  };
+}
+function compactResult(result, maxTotalChars = PROMPT_RESULT_LIMIT) {
+  if (!result || typeof result !== 'object' || Array.isArray(result)) return limitText(result, maxTotalChars);
+  if (typeof result.path === 'string' && typeof result.content === 'string') {
+    return compactReadFileResult(result, maxTotalChars);
+  }
+  if ('stdout' in result && 'stderr' in result && ('exitCode' in result || 'timedOut' in result)) {
+    return compactCommandResult(result, maxTotalChars);
+  }
+  const fieldBudget = Math.max(240, maxTotalChars - 160);
+  return limitText(stripPromptHeavyFields(result, 0, fieldBudget), maxTotalChars);
 }
 function compactArgs(args) {
   if (!args || typeof args !== 'object') return args;
@@ -2599,35 +3103,44 @@ function describeOutboundWhatsAppEvent(operationArgs, result, fallbackChatId = n
   return null;
 }
 
-export async function executeTool(name, args, { workspace, store, taskId, actorId, actorRole, conversationId, memoryLinkOwnerActorId = null, gateway, scheduler = null, updater = null, settings = null, logger = null, repoRoot = process.cwd(), home = null, env = process.env, activeChildren = null, triggerMessageId = null, quotedMessageId = null, quickActionStepRunner = null, launchTask = null, runtimeDepth = 0, capabilities = [], hardware = null, rateRegulator = null } = {}) {
+export async function executeTool(name, args, options = {}) {
+  const { workspace, store, taskId, actorId, actorRole, conversationId, memoryLinkOwnerActorId = null, gateway, scheduler = null, updater = null, settings = null, logger = null, repoRoot = process.cwd(), home = null, env = process.env, activeChildren = null, triggerMessageId = null, quotedMessageId = null, quickActionStepRunner = null, launchTask = null, runtimeDepth = 0, capabilities = [], hardware = null, rateRegulator = null } = options;
+  const hasExplicitRepoRoot = Boolean(options && Object.prototype.hasOwnProperty.call(options, 'repoRoot') && options.repoRoot);
   const hw = hardware || getDefaultHardwareCoordinator();
   const customCapability = Array.isArray(capabilities) ? capabilities.find(tool => tool.name === name) : null;
   const definition = customCapability || TOOL_DEFINITIONS.find(tool => tool.name === name);
   if (!definition) throw new AgentError('CAPABILITY_UNSUPPORTED', `Tool ${name} is not available.`);
-  if (name === 'manage_chat_access') return manageChatAccess(args, { store, taskId, actorRole, conversationId, gateway });
+  if (name === 'manage_chat_access') {
+    if (!['owner', 'local-owner'].includes(actorRole)) {
+      throw new AgentError('ACCESS_DENIED', 'Only configured owners can change WhatsApp chat access settings.');
+    }
+    const validatedChatAccessArgs = validateStrictToolArguments('manage_chat_access', normalizeToolArguments('manage_chat_access', args), { fromExecute: true });
+    return manageChatAccess(validatedChatAccessArgs, { store, taskId, actorRole, conversationId, gateway });
+  }
   if (name === 'manage_sticker_packs') {
     if (actorRole !== undefined && !toolsFor(actorRole, { nonOwnerTools: validateChatAccess(store?.getSetting?.('whatsapp.chatAccess') || DEFAULT_CHAT_ACCESS).nonOwnerTools, capabilities }).some(tool => tool.name === name)) {
       throw new AgentError('ACCESS_DENIED', `Tool "${name}" is not allowed for role ${actorRole}.`);
     }
+    const stickerArgs = validateStrictToolArguments('manage_sticker_packs', normalizeToolArguments('manage_sticker_packs', args), { fromExecute: true });
     const actor = String(actorId || 'local-owner').slice(0, 160);
-    const action = String(args?.action || '').trim().toLowerCase();
-    const slug = String(args?.pack || 'recent').trim().toLowerCase();
+    const action = stickerArgs.action;
+    const slug = String(stickerArgs.pack || 'recent').trim().toLowerCase();
     if (!store?.listStickerPacks || !store?.chooseStickerPackItem) throw new AgentError('STICKER_PACKS_UNAVAILABLE', 'Sticker-pack storage is not available.');
     if (action === 'list') return { packs: store.listStickerPacks(actor) };
     if (action === 'delete') return { deleted: store.removeStickerPack(actor, slug), pack: slug };
     if (action === 'save' || action === 'add') {
-      if (typeof args?.path !== 'string' || !args.path.trim()) throw new AgentError('STICKER_PACK_PATH_REQUIRED', 'Provide a verified local sticker or audio path, normally from pull_media.');
-      const info = await stat(args.path).catch(() => null);
+      const verifiedPath = await resolveStickerMediaPath(stickerArgs.path, { workspace, home, gateway, env });
+      const info = await stat(verifiedPath).catch(() => null);
       if (!info?.isFile()) throw new AgentError('STICKER_PACK_PATH_INVALID', 'The sticker or audio path does not exist on disk.');
-      const kind = args.kind || (String(args.mimetype || '').toLowerCase().startsWith('audio/') ? 'audio' : 'sticker');
+      const kind = stickerArgs.kind || (String(stickerArgs.mimetype || '').toLowerCase().startsWith('audio/') ? 'audio' : 'sticker');
       if (!['sticker', 'audio'].includes(kind)) throw new AgentError('STICKER_PACK_KIND_INVALID', 'Sticker-pack items must be kind sticker or audio.');
-      const suffix = extname(args.path).toLowerCase();
-      const mime = String(args.mimetype || '').toLowerCase();
+      const suffix = extname(verifiedPath).toLowerCase();
+      const mime = String(stickerArgs.mimetype || '').toLowerCase();
       if (kind === 'sticker' && suffix !== '.webp' && mime !== 'image/webp') throw new AgentError('STICKER_PACK_KIND_INVALID', 'Sticker items must be WebP media.');
       if (kind === 'audio' && !mime.startsWith('audio/') && !['.ogg', '.opus', '.mp3', '.m4a', '.wav'].includes(suffix)) throw new AgentError('STICKER_PACK_KIND_INVALID', 'Audio-sticker items must be audio media.');
-      return store.addStickerPackItem({ ownerActorId: actor, slug, title: args.title || slug, description: args.description, command: args.command, kind, path: args.path, fileName: args.fileName, mimetype: args.mimetype, sourceMessageId: args.sourceMessageId });
+      return store.addStickerPackItem({ ownerActorId: actor, slug, title: stickerArgs.title || slug, description: stickerArgs.description, command: stickerArgs.command, kind, path: verifiedPath, fileName: stickerArgs.fileName || basename(verifiedPath), mimetype: stickerArgs.mimetype, sourceMessageId: stickerArgs.sourceMessageId });
     }
-    const item = store.chooseStickerPackItem(actor, slug, args.kind || null);
+    const item = store.chooseStickerPackItem(actor, slug, stickerArgs.kind || null);
     if (!item) throw new AgentError('STICKER_PACK_EMPTY', `Sticker pack "${slug}" has no matching items.`);
     const info = await stat(item.path).catch(() => null);
     if (!info?.isFile()) throw new AgentError('STICKER_PACK_ITEM_MISSING', 'The selected sticker-pack item is no longer available on disk.');
@@ -2636,7 +3149,7 @@ export async function executeTool(name, args, { workspace, store, taskId, actorI
       const target = normalizeWhatsAppJid(conversationId, conversationId);
       if (!target) throw new AgentError('WHATSAPP_JID_INVALID', 'Sticker packs can only send into the current WhatsApp chat.');
       if (!gateway?.executeOperation) throw new AgentError('GATEWAY_UNAVAILABLE', 'The WhatsApp gateway is not available.');
-      const result = await gateway.executeOperation({ operation: 'send_media', jid: target, path: item.path, mediaType: item.kind === 'audio' ? 'audio' : 'sticker', caption: args.caption || '' });
+      const result = await gateway.executeOperation({ operation: 'send_media', jid: target, path: item.path, mediaType: item.kind === 'audio' ? 'audio' : 'sticker', caption: stickerArgs.caption || '' });
       return { ...result, pack: item.pack, item: { kind: item.kind, fileName: item.fileName } };
     }
     throw new AgentError('STICKER_PACK_ACTION_INVALID', 'Use list, save, add, use, send, or delete for sticker packs.');
@@ -2650,10 +3163,10 @@ export async function executeTool(name, args, { workspace, store, taskId, actorI
   }
   if (name === 'manage_capabilities') {
     if (!['owner', 'local-owner'].includes(actorRole)) throw new AgentError('ACCESS_DENIED', 'Only the owner can manage capability tools.');
-    if (args?.action === 'status') return capabilityStatus({ repoRoot, home: home || resolve(process.env.HOME || '.', '.emma') });
-    if (args?.action === 'stage_tool') {
-      if (!args.manifest || typeof args.manifest !== 'object') throw new AgentError('CAPABILITY_INVALID', 'Provide a capability manifest to stage.');
-      return stageCapabilityTool({ repoRoot, home: home || resolve(process.env.HOME || '.', '.emma'), manifest: args.manifest });
+    const capArgs = validateStrictToolArguments('manage_capabilities', normalizeToolArguments('manage_capabilities', args), { fromExecute: true });
+    if (capArgs.action === 'status') return capabilityStatus({ repoRoot, home: home || resolve(process.env.HOME || '.', '.emma') });
+    if (capArgs.action === 'stage_tool') {
+      return stageCapabilityTool({ repoRoot, home: home || resolve(process.env.HOME || '.', '.emma'), manifest: capArgs.manifest });
     }
     throw new AgentError('CAPABILITY_INVALID', 'Use action=status or action=stage_tool.');
   }
@@ -3370,10 +3883,21 @@ export async function executeTool(name, args, { workspace, store, taskId, actorI
         ]
         : store.listWhatsAppTriggers({ scope: 'all' });
     };
-    const find = () => listForLookup().find(item =>
-      (validatedArgs.id && item.id === validatedArgs.id)
-      || (validatedArgs.name && item.name.toLowerCase() === String(validatedArgs.name).toLowerCase())
-    );
+    const listVisibleTriggers = () => (isWhatsAppChat
+      ? [
+        ...store.listWhatsAppTriggers({ scope: 'chat', conversationId: chatId }),
+        ...store.listWhatsAppTriggers({ scope: 'global' })
+      ]
+      : store.listWhatsAppTriggers({ scope: 'all' }));
+    const find = () => {
+      const scoped = listForLookup();
+      const match = scoped.find(item =>
+        (validatedArgs.id && item.id === validatedArgs.id)
+        || (validatedArgs.name && item.name.toLowerCase() === String(validatedArgs.name).toLowerCase())
+      );
+      if (match || validatedArgs.action !== 'update' || !validatedArgs.id) return match;
+      return listVisibleTriggers().find(item => item.id === validatedArgs.id);
+    };
     if (validatedArgs.action === 'list') return { triggers: listForLookup() };
     if (validatedArgs.action === 'get') {
       const found = find();
@@ -3488,7 +4012,7 @@ export async function executeTool(name, args, { workspace, store, taskId, actorI
     }
   }
   if (name === 'load_skill') {
-    const rawName = String(validatedArgs?.name || args?.name || '').trim().replace(/^\/+/, '');
+    const rawName = String(validatedArgs?.name || '').trim().replace(/^\/+/, '');
     if (!rawName || rawName.includes('..') || rawName.includes('\0')) {
       throw new AgentError('SKILL_PATH_INVALID', 'Provide a valid relative path inside skills/, sockets/, or quick-actions/.');
     }
@@ -3508,9 +4032,18 @@ export async function executeTool(name, args, { workspace, store, taskId, actorI
       const allowedDir = resolve(base, firstSeg);
       const target = resolve(base, normalized);
       if (!target.startsWith(allowedDir + sep)) continue;
+      try {
+        await assertNoSymlink(target, base);
+      } catch (symErr) {
+        if (symErr?.code === 'WORKSPACE_SYMLINK_DENIED') throw symErr;
+        continue;
+      }
+      const info = await stat(target).catch(() => null);
+      if (!info?.isFile()) continue;
       const content = await readFile(target, 'utf8').catch(() => null);
       if (typeof content === 'string') {
-        return { name: normalized, bytes: content.length, content: content.slice(0, 24_000) };
+        const truncated = content.length > 24_000;
+        return { name: normalized, bytes: content.length, ...(truncated ? { truncated: true } : {}), content: content.slice(0, 24_000) };
       }
     }
     throw new AgentError('SKILL_NOT_FOUND', `Reference "${normalized}" was not found.`);
@@ -3544,27 +4077,29 @@ export async function executeTool(name, args, { workspace, store, taskId, actorI
         // Fallback to subprocess execution if the warm Python worker could not spawn or exited unexpectedly.
       }
     }
-    const quotedCode = `'${validatedArgs.code.replace(/'/g, "'\\''")}'`;
-    return runCommand({ command: `python3 -c ${quotedCode}`, timeoutMs }, { workspace, store, taskId, activeChildren, env: pyEnv });
+    return runCommand({ command: 'python3 -', timeoutMs }, { workspace, store, taskId, activeChildren, env: pyEnv, stdinText: validatedArgs.code });
   }
   if (name === 'delete_memory') {
-    if (typeof args.key !== 'string' || !args.key.trim()) throw new AgentError('MEMORY_INPUT_INVALID', 'Provide the exact memory key to forget.');
-    const scope = args.scope || 'actor';
+    if (typeof validatedArgs.key !== 'string' || !validatedArgs.key.trim()) throw new AgentError('MEMORY_INPUT_INVALID', 'Provide the exact memory key to forget.');
+    const scope = validatedArgs.scope || 'actor';
     if (scope === 'global' && !['owner', 'local-owner'].includes(actorRole)) throw new AgentError('ACCESS_DENIED', 'Only configured owners can delete global shared memories.');
-    return { deleted: store.deleteMemory(actorId || 'local-owner', args.key, { scope, conversationId }) };
+    return { deleted: store.deleteMemory(actorId || 'local-owner', validatedArgs.key, { scope, conversationId }) };
   }
   if (name === 'run_command') {
     const cmdEnv = sanitizeChildEnv(hw.buildEnv(env));
-    return runCommand(args, { workspace, store, taskId, activeChildren, env: cmdEnv });
+    return runCommand(validatedArgs, { workspace, store, taskId, activeChildren, env: cmdEnv });
   }
-  const location = workspacePath(workspace, args.path || '.');
   if (name === 'list_files') {
+    const location = workspacePath(workspace, validatedArgs.path || '.');
     await assertNoSymlink(location.target, location.base);
-    if (!args.recursive) {
+    const targetInfo = await stat(location.target).catch(() => null);
+    if (!targetInfo) throw new AgentError('WORKSPACE_NOT_FOUND', 'Workspace directory was not found.');
+    if (!targetInfo.isDirectory()) throw new AgentError('WORKSPACE_NOT_DIRECTORY', `"${location.relative}" is not a directory; use read_file for files.`);
+    if (!validatedArgs.recursive) {
       const entries = await readdir(location.target, { withFileTypes: true }).catch(() => { throw new AgentError('WORKSPACE_NOT_FOUND', 'Workspace directory was not found.'); });
       return { path: location.relative, entries: entries.map(entry => ({ name: entry.name, type: entry.isDirectory() ? 'directory' : entry.isFile() ? 'file' : 'other' })) };
     }
-    const maxEntries = Number.isInteger(args.maxEntries) ? Math.max(1, Math.min(500, args.maxEntries)) : 200;
+    const maxEntries = Number.isInteger(validatedArgs.maxEntries) ? Math.max(1, Math.min(500, validatedArgs.maxEntries)) : 200;
     const collected = [];
     let truncated = false;
     const walk = async (dir, prefix) => {
@@ -3586,24 +4121,173 @@ export async function executeTool(name, args, { workspace, store, taskId, actorI
     return { path: location.relative, recursive: true, truncated, entries: collected };
   }
   if (name === 'read_file') {
-    await assertNoSymlink(location.target, location.base);
-    const info = await stat(location.target).catch(() => null); if (!info?.isFile()) throw new AgentError('WORKSPACE_NOT_FOUND', 'Workspace file was not found.');
-    const rawContent = await readFile(location.target, 'utf8');
-    if (args.startLine === undefined && args.endLine === undefined) {
-      return { path: location.relative, content: rawContent };
+    const readArgs = normalizeReadFileArgs(args);
+    if (typeof readArgs?.path !== 'string' || !readArgs.path.trim()) {
+      throw new AgentError('WORKSPACE_PATH_INVALID', 'read_file requires a non-empty file path.');
     }
+    if (readArgs.startLine !== undefined && (!Number.isSafeInteger(readArgs.startLine) || readArgs.startLine < 1)) {
+      throw new AgentError('INPUT_INVALID', 'read_file.startLine must be a positive integer (>= 1).');
+    }
+    if (readArgs.endLine !== undefined && (!Number.isSafeInteger(readArgs.endLine) || readArgs.endLine < 1)) {
+      throw new AgentError('INPUT_INVALID', 'read_file.endLine must be a positive integer (>= 1).');
+    }
+    if (readArgs.startLine !== undefined && readArgs.endLine !== undefined && readArgs.endLine < readArgs.startLine) {
+      throw new AgentError('INPUT_INVALID', 'read_file.endLine must be greater than or equal to startLine.');
+    }
+
+    const resolveCandidate = async (candidatePath) => {
+      const expanded = expandUserHomePath(candidatePath, env);
+      const ownerEligible = ['owner', 'local-owner'].includes(actorRole);
+      const wsBase = resolve(workspace);
+      try {
+        const wsLoc = workspacePath(workspace, expanded);
+        await assertNoSymlink(wsLoc.target, wsLoc.base);
+        const wsInfo = await stat(wsLoc.target).catch(() => null);
+        if (wsInfo) return { location: wsLoc, info: wsInfo };
+        if (hasExplicitRepoRoot && ownerEligible && resolve(repoRoot) !== wsBase) {
+          const repoLoc = workspacePath(repoRoot, expanded);
+          await assertNoSymlink(repoLoc.target, repoLoc.base);
+          const repoInfo = await stat(repoLoc.target).catch(() => null);
+          if (repoInfo) return { location: repoLoc, info: repoInfo };
+        }
+        return { location: wsLoc, info: null };
+      } catch (wsErr) {
+        if (wsErr?.code !== 'WORKSPACE_ACCESS_DENIED') throw wsErr;
+        if (home) {
+          const mediaInboundRoot = join(resolve(home), 'media', 'inbound');
+          const resolvedExpanded = isAbsolute(expanded) ? resolve(expanded) : null;
+          if (resolvedExpanded && (resolvedExpanded === mediaInboundRoot || resolvedExpanded.startsWith(mediaInboundRoot + sep))) {
+            const mediaLoc = workspacePath(mediaInboundRoot, resolvedExpanded);
+            await assertNoSymlink(mediaLoc.target, mediaLoc.base);
+            const mediaInfo = await stat(mediaLoc.target).catch(() => null);
+            return { location: { ...mediaLoc, relative: relative(resolve(home), mediaLoc.target) || mediaLoc.relative }, info: mediaInfo };
+          }
+        }
+        if (hasExplicitRepoRoot && ownerEligible && isAbsolute(expanded)) {
+          const repoBase = resolve(repoRoot);
+          const resolvedExpanded = resolve(expanded);
+          if (resolvedExpanded === repoBase || resolvedExpanded.startsWith(repoBase + sep)) {
+            const repoLoc = workspacePath(repoBase, resolvedExpanded);
+            await assertNoSymlink(repoLoc.target, repoLoc.base);
+            const repoInfo = await stat(repoLoc.target).catch(() => null);
+            return { location: repoLoc, info: repoInfo };
+          }
+        }
+        throw wsErr;
+      }
+    };
+
+    let effectiveStartLine = readArgs.startLine;
+    let effectiveEndLine = readArgs.endLine;
+    let resolved = await resolveCandidate(readArgs.path);
+    if (!resolved.info && effectiveStartLine === undefined && effectiveEndLine === undefined) {
+      const lineSuffix = readArgs.path.match(/^(.+?)(?::(\d+)(?:-(\d+))?|#L(\d+)(?:-L?(\d+))?)$/i);
+      if (lineSuffix) {
+        const cleanSubPath = lineSuffix[1].trim();
+        const sNum = Number(lineSuffix[2] || lineSuffix[4]);
+        const eRaw = lineSuffix[3] || lineSuffix[5];
+        if (cleanSubPath && Number.isSafeInteger(sNum) && sNum >= 1) {
+          const alt = await resolveCandidate(cleanSubPath);
+          if (alt.info) {
+            resolved = alt;
+            if (eRaw) {
+              const eNum = Number(eRaw);
+              if (Number.isSafeInteger(eNum) && eNum >= sNum) {
+                effectiveStartLine = sNum;
+                effectiveEndLine = eNum;
+              }
+            } else {
+              effectiveStartLine = Math.max(1, sNum - 25);
+              effectiveEndLine = sNum + 75;
+            }
+          }
+        }
+      }
+    }
+
+    const { location: targetLoc, info } = resolved;
+    if (!info) throw new AgentError('WORKSPACE_NOT_FOUND', `Workspace file "${readArgs.path}" was not found.`);
+    if (info.isDirectory()) throw new AgentError('WORKSPACE_IS_DIRECTORY', `"${targetLoc.relative}" is a directory; use list_files instead.`);
+    if (!info.isFile()) throw new AgentError('WORKSPACE_NOT_FOUND', 'Workspace file was not found.');
+
+    await assertTextReadableFile(targetLoc.target, targetLoc.relative, info.size);
+    const hasSlice = effectiveStartLine !== undefined || effectiveEndLine !== undefined;
+    if (!hasSlice) {
+      if (info.size > READ_FILE_FULL_MAX_BYTES) {
+        throw new AgentError('FILE_TOO_LARGE', `"${targetLoc.relative}" is ${(info.size / (1024 * 1024)).toFixed(2)} MB; pass startLine and endLine to read specific line slices.`);
+      }
+      const rawContent = await readFile(targetLoc.target, 'utf8');
+      return { path: targetLoc.relative, content: rawContent };
+    }
+
+    if (info.size > READ_FILE_SLICE_MAX_BYTES) {
+      throw new AgentError('FILE_TOO_LARGE', `"${targetLoc.relative}" exceeds the 32 MB line-slice read limit.`);
+    }
+    const startLine = Number.isInteger(effectiveStartLine) && effectiveStartLine >= 1 ? effectiveStartLine : 1;
+    const requestedEnd = Number.isInteger(effectiveEndLine) && effectiveEndLine >= startLine ? effectiveEndLine : startLine + 199;
+
+    if (info.size === 0) {
+      return {
+        path: targetLoc.relative,
+        startLine: 1,
+        endLine: 0,
+        totalLines: 0,
+        content: '',
+        eof: true,
+        message: 'File is empty (0 bytes).'
+      };
+    }
+
+    if (info.size > READ_FILE_FULL_MAX_BYTES) {
+      const streamed = await readUtf8SliceStream(targetLoc.target, startLine, requestedEnd);
+      const totalLines = streamed.totalLines;
+      if (startLine > totalLines) {
+        return {
+          path: targetLoc.relative,
+          startLine,
+          endLine: totalLines,
+          totalLines,
+          content: '',
+          eof: true,
+          message: `Requested startLine ${startLine} is beyond EOF (${totalLines} total lines).`
+        };
+      }
+      return {
+        path: targetLoc.relative,
+        startLine,
+        endLine: Math.min(totalLines, requestedEnd),
+        totalLines,
+        content: streamed.collected.join('\n')
+      };
+    }
+
+    const rawContent = await readFile(targetLoc.target, 'utf8');
     const lines = rawContent.split(/\r?\n/);
     const totalLines = lines.length;
-    const startLine = Number.isInteger(args.startLine) && args.startLine >= 1 ? args.startLine : 1;
-    const requestedEnd = Number.isInteger(args.endLine) && args.endLine >= startLine ? args.endLine : Math.min(totalLines, startLine + 199);
+    if (startLine > totalLines) {
+      return {
+        path: targetLoc.relative,
+        startLine,
+        endLine: totalLines,
+        totalLines,
+        content: '',
+        eof: true,
+        message: `Requested startLine ${startLine} is beyond EOF (${totalLines} total lines).`
+      };
+    }
     const endLine = Math.min(totalLines, requestedEnd);
-    const slice = startLine > totalLines ? '' : lines.slice(startLine - 1, endLine).join('\n');
-    return { path: location.relative, startLine, endLine, totalLines, content: slice };
+    const slice = lines.slice(startLine - 1, endLine).join('\n');
+    return { path: targetLoc.relative, startLine, endLine, totalLines, content: slice };
   }
+  const location = workspacePath(workspace, validatedArgs.path || '.');
   if (name === 'write_file') {
     await assertNoSymlink(location.target, location.base);
-    if (typeof args.content !== 'string') throw new AgentError('INPUT_INVALID', 'File content must be text.');
-    const byteLength = Buffer.byteLength(args.content, 'utf8');
+    const existingTargetInfo = await lstat(location.target).catch(() => null);
+    if (existingTargetInfo?.isDirectory()) {
+      throw new AgentError('WORKSPACE_IS_DIRECTORY', `"${location.relative}" is a directory and cannot be overwritten with write_file.`);
+    }
+    if (typeof validatedArgs.content !== 'string') throw new AgentError('INPUT_INVALID', 'File content must be text.');
+    const byteLength = Buffer.byteLength(validatedArgs.content, 'utf8');
     let releaseDisk = null;
     if (byteLength >= 512 * 1024) {
       releaseDisk = await hw.acquire('disk', { requiredDiskBytes: byteLength });
@@ -3633,11 +4317,17 @@ export async function executeTool(name, args, { workspace, store, taskId, actorI
       }
       await mkdir(resolve(location.target, '..'), { recursive: true, mode: 0o700 });
       const temp = `${location.target}.emma-${process.pid}-${randomUUID()}.tmp`;
-      await writeFile(temp, args.content, { encoding: 'utf8', mode: 0o600, flag: 'wx' }); await rename(temp, location.target);
-      store.audit({ action: 'agent.workspace.write', correlationId: taskId, details: { path: location.relative, bytes: args.content.length, ...(backupPath ? { backupPath } : {}) } });
+      try {
+        await writeFile(temp, validatedArgs.content, { encoding: 'utf8', mode: 0o600, flag: 'wx' });
+        await rename(temp, location.target);
+      } catch (writeErr) {
+        await unlink(temp).catch(() => {});
+        throw writeErr;
+      }
+      store.audit({ action: 'agent.workspace.write', correlationId: taskId, details: { path: location.relative, bytes: validatedArgs.content.length, ...(backupPath ? { backupPath } : {}) } });
       return {
         path: location.relative,
-        bytes: args.content.length,
+        bytes: validatedArgs.content.length,
         written: true,
         ...(backupPath ? { backupPath, rollbackAvailable: true } : {})
       };
@@ -4510,12 +5200,26 @@ function compactToolCallArgHint(tool, args = {}) {
   const name = String(tool || '').trim();
   const obj = args && typeof args === 'object' ? args : {};
   let raw = '';
-  if (name === 'run_command') raw = obj.command || '';
+  if (name === 'run_command') raw = obj.command || obj.cmd || '';
   else if (name === 'run_python') raw = obj.code || obj.script || obj.command || '';
-  else if (['read_file', 'write_file', 'list_files', 'delete_file', 'edit_file'].includes(name)) raw = obj.path || obj.directory || obj.target || '';
+  else if (name === 'read_file') {
+    const filePart = obj.path || obj.file_path || obj.filePath || obj.target || '';
+    const hasLineBounds = obj.startLine !== undefined || obj.endLine !== undefined;
+    raw = hasLineBounds && filePart
+      ? `${filePart}:${obj.startLine ?? 1}${obj.endLine !== undefined ? `-${obj.endLine}` : ''}`
+      : filePart;
+  } else if (['write_file', 'list_files', 'delete_file', 'edit_file'].includes(name)) raw = obj.path || obj.file_path || obj.filePath || obj.directory || obj.target || (name === 'list_files' ? '.' : '');
+  else if (name === 'load_skill') raw = obj.name || obj.path || obj.skill || '';
   else if (name === 'whatsapp_operation') raw = [obj.operation, obj.jid || obj.chatId || obj.target].filter(Boolean).join(' ');
-  else if (name === 'manage_tasks') raw = [obj.action, obj.todoId ? `${obj.todoId}${obj.status ? `=${obj.status}` : ''}` : obj.status].filter(Boolean).join(' ');
-  else if (name === 'quick_action') raw = [obj.action, obj.command || obj.slug].filter(Boolean).join(' ');
+  else if (name === 'manage_tasks') raw = [obj.action, obj.todoId ? `${obj.todoId}${obj.status || obj.todoStatus ? `=${obj.status || obj.todoStatus}` : ''}` : (obj.taskId || obj.title || obj.status || obj.scope)].filter(Boolean).join(' ');
+  else if (name === 'manage_chat_access') raw = [obj.action, obj.target || obj.groupJid || obj.chatJid || obj.channelJid || obj.phoneNumber || obj.dmPolicy || obj.groupPolicy || obj.channelPolicy || obj.groupReadMode || obj.scope].filter(Boolean).join(' ');
+  else if (name === 'manage_scheduled_task') raw = [obj.action, obj.id || obj.goal || obj.cronExpression || obj.runAt].filter(Boolean).join(' ');
+  else if (name === 'manage_whatsapp_triggers') raw = [obj.action, obj.name || obj.id || obj.preset || obj.scope].filter(Boolean).join(' ');
+  else if (name === 'manage_sticker_packs') raw = [obj.action, obj.pack || obj.kind || obj.path].filter(Boolean).join(' ');
+  else if (name === 'manage_system_update') raw = [obj.action, obj.branch || obj.remote].filter(Boolean).join(' ');
+  else if (name === 'save_memory' || name === 'delete_memory') raw = [obj.scope, obj.key].filter(Boolean).join(':');
+  else if (name === 'search_memory' || name === 'search_episodes') raw = [obj.scope, obj.query].filter(Boolean).join(':');
+  else if (name === 'quick_action') raw = [obj.action, obj.command || obj.slug || obj.name || obj.target].filter(Boolean).join(' ');
   else if (name === 'diagnose') raw = obj.scope || '';
   else {
     for (const [k, v] of Object.entries(obj)) {
@@ -4551,10 +5255,15 @@ function summarizeToolOutcomeHint(tool, args = {}, result = null, error = null) 
   }
   const name = String(tool || '').trim();
   if (name === 'read_file') {
-    const lines = typeof result.totalLines === 'number'
-      ? `${result.totalLines}L`
-      : (typeof result.content === 'string' ? `${result.content.split(/\r?\n/).length}L` : '');
-    const snippet = typeof result.content === 'string' ? cleanLine(result.content, 60) : '';
+    if (result.eof) {
+      return cleanLine(`EOF (${result.totalLines ?? 0}L total)`, 85);
+    }
+    const lines = Number.isInteger(result.startLine) && Number.isInteger(result.endLine) && Number.isInteger(result.totalLines)
+      ? `L${result.startLine}-${result.endLine}/${result.totalLines}`
+      : (typeof result.totalLines === 'number'
+        ? `${result.totalLines}L`
+        : (typeof result.content === 'string' ? `${result.content.split(/\r?\n/).length}L` : ''));
+    const snippet = typeof result.content === 'string' ? cleanLine(result.content, 56) : '';
     return cleanLine([lines, snippet || result.message].filter(Boolean).join(': '), 85);
   }
   if (name === 'write_file') {
@@ -4564,6 +5273,9 @@ function summarizeToolOutcomeHint(tool, args = {}, result = null, error = null) 
     const entries = Array.isArray(result.entries) ? result.entries : (Array.isArray(result.files) ? result.files : []);
     const preview = entries.slice(0, 4).map(e => (typeof e === 'string' ? e : e?.name || e?.path)).filter(Boolean).join(', ');
     return entries.length ? cleanLine(`${entries.length} entries: ${preview}`, 85) : cleanLine(result.message || '0 entries', 85);
+  }
+  if (name === 'load_skill') {
+    return cleanLine(`${result.name || 'skill'} (${result.bytes ?? String(result.content || '').length}B)${result.truncated ? ' [truncated]' : ''}`, 85);
   }
   if (name === 'run_command' || name === 'run_python') {
     if (result.timedOut) return 'timed out';
@@ -4597,6 +5309,18 @@ function summarizeToolOutcomeHint(tool, args = {}, result = null, error = null) 
     if (Array.isArray(result.tasks)) return `${result.tasks.length} tasks`;
     if (result.task?.ref) return cleanLine(`${result.task.ref} -> ${result.task.status}`, 80);
     return cleanLine(result.message || 'ok', 85);
+  }
+  if (name === 'manage_sticker_packs') {
+    if (Array.isArray(result.packs)) return `${result.packs.length} packs`;
+    if (result.pack) return cleanLine(`pack=${result.pack}${result.item?.fileName ? ` (${result.item.fileName})` : ''}`, 85);
+  }
+  if (name === 'manage_scheduled_task') {
+    if (Array.isArray(result.tasks)) return `${result.tasks.length} scheduled`;
+    if (result.id && result.status) return cleanLine(`${result.id} -> ${result.status}`, 85);
+  }
+  if (name === 'manage_whatsapp_triggers') {
+    if (Array.isArray(result.triggers)) return `${result.triggers.length} triggers`;
+    if (result.name && result.id) return cleanLine(`${result.name} (${result.enabled === false ? 'disabled' : 'enabled'})`, 85);
   }
   if (name === 'diagnose') {
     if (result.summary) return cleanLine(result.summary, 85);
@@ -4744,7 +5468,7 @@ function promptForTask(task, context, tools, workspace = null) {
       step: entry.step,
       tool: entry.tool,
       args: compactArgs(entry.args),
-      result: idx < olderCutoff ? limitText(compactResult(entry.result), 550) : compactResult(entry.result)
+      result: compactResult(entry.result, idx < olderCutoff ? 550 : PROMPT_RESULT_LIMIT)
     }))
   };
   const waId = context.whatsAppIdentity || {};

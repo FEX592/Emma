@@ -1,7 +1,8 @@
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { lstat, mkdir, readFile, readdir, rename, stat, writeFile } from 'node:fs/promises';
-import { dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { lstat, mkdir, open, readFile, readdir, rename, stat, unlink, writeFile } from 'node:fs/promises';
+import os from 'node:os';
+import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import {
   guardOutboundText,
   STORE_WHATSAPP_OPERATIONS,
@@ -36,7 +37,7 @@ import { runDiagnostics } from './diagnostics.mjs';
 import { getDefaultHardwareCoordinator } from './hardware-parallel.mjs';
 import { DEFAULT_CHAT_ACCESS, normalizeGroupJid, policyForConversation, validateChatAccess } from './settings.mjs';
 import { sanitizeChildEnv, resolveShell } from './security.mjs';
-import { UpdateError } from './updater.mjs';
+import { UpdateError, coerceBool, isValidGitRef } from './updater.mjs';
 
 export const SAFE_STANDALONE_TRIGGER_TOOLS = new Set([
   ...SAFE_DIRECT_TRIGGER_TOOLS,
@@ -112,6 +113,8 @@ const VALID_REPAIR_ACTIONS = new Set([
 const VALID_MEMORY_SCOPES = new Set(['actor', 'chat', 'global']);
 const VALID_MEMORY_KINDS = new Set(['preference', 'rule', 'fact', 'person', 'project', 'lesson']);
 const VALID_SYSTEM_UPDATE_ACTIONS = new Set(['status', 'check', 'update', 'restart']);
+const VALID_TRIGGER_ACTIONS = new Set(['list', 'get', 'create', 'update', 'enable', 'disable', 'delete']);
+const VALID_STICKER_PACK_ACTIONS = new Set(['list', 'save', 'add', 'use', 'send', 'delete']);
 const SECRET_MEMORY_RE = /\b(password|api[_ -]?key|access[_ -]?token|refresh[_ -]?token|secret|private key)\b/i;
 
 const CURRENT_CHAT_ALIASES = new Set(['', 'current', 'current chat', 'this chat', 'this', 'here', 'chat', 'conversation', 'current conversation']);
@@ -541,7 +544,7 @@ export function describeStandaloneOutboundEvent(operationArgs, result, fallbackC
   return null;
 }
 
-export function deterministicStandaloneToolCheck(toolName, toolArgs = {}, {
+export function deterministicStandaloneToolCheck(toolName, rawToolArgs = {}, {
   store = null,
   actorId = null,
   actorRole = 'owner',
@@ -551,6 +554,7 @@ export function deterministicStandaloneToolCheck(toolName, toolArgs = {}, {
   nonOwnerTools = DEFAULT_CHAT_ACCESS.nonOwnerTools
 } = {}) {
   const cleanTool = String(toolName || '').trim();
+  const toolArgs = normalizeStandaloneToolArgs(cleanTool, rawToolArgs);
   if (triggerMode && !SAFE_STANDALONE_TRIGGER_TOOLS.has(cleanTool)) {
     return {
       action: 'rethink',
@@ -766,6 +770,297 @@ async function hydratePulledMedia(filePath, record = {}) {
   };
 }
 
+function stripStandaloneOuterQuotes(value) {
+  if (typeof value !== 'string') return value;
+  const trimmed = value.trim();
+  if ((trimmed.startsWith('"') && trimmed.endsWith('"')) || (trimmed.startsWith("'") && trimmed.endsWith("'"))) {
+    if (trimmed.length >= 2) return trimmed.slice(1, -1).trim();
+  }
+  return trimmed;
+}
+
+function deleteStandaloneNullKeys(obj, keys) {
+  for (const key of keys) {
+    if (obj[key] === null || obj[key] === undefined) delete obj[key];
+    else if (typeof obj[key] === 'string' && !obj[key].trim()) delete obj[key];
+  }
+}
+
+function coerceStandaloneLineInt(value) {
+  if (value === undefined || value === null || value === '') return undefined;
+  if (typeof value === 'number') return Number.isSafeInteger(value) ? value : value;
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (!trimmed) return undefined;
+    if (/^-?\d+$/.test(trimmed)) return Number(trimmed);
+  }
+  return value;
+}
+
+function tryParseStandaloneJsonObject(text) {
+  if (typeof text !== 'string') return null;
+  const trimmed = text.trim();
+  if (!trimmed.startsWith('{')) return null;
+  try {
+    const parsed = JSON.parse(trimmed);
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function normalizeStandaloneToolArgs(toolName, rawArgs) {
+  if (!rawArgs || typeof rawArgs !== 'object' || Array.isArray(rawArgs)) return {};
+  const args = { ...rawArgs };
+  if (toolName === 'run_command' || toolName === 'run_python') {
+    if (toolName === 'run_command') {
+      if (args.command === undefined || args.command === null) {
+        const cand = args.cmd ?? args.shell ?? args.script;
+        if (typeof cand === 'string') args.command = cand;
+      }
+      if (args.command === null) delete args.command;
+    } else {
+      if (args.code === undefined || args.code === null) {
+        const cand = args.script ?? args.python ?? args.source ?? args.input ?? args.command;
+        if (typeof cand === 'string') args.code = cand;
+      }
+      if (args.code === null) delete args.code;
+    }
+    if (args.timeoutMs === undefined || args.timeoutMs === null || args.timeoutMs === '') {
+      const coercedTimeout = coerceStandaloneLineInt(args.timeout);
+      if (coercedTimeout !== undefined) args.timeoutMs = coercedTimeout;
+      else delete args.timeoutMs;
+    } else {
+      const coercedMs = coerceStandaloneLineInt(args.timeoutMs);
+      if (coercedMs === undefined) delete args.timeoutMs;
+      else args.timeoutMs = coercedMs;
+    }
+  } else if (toolName === 'write_file' || toolName === 'list_files') {
+    if (args.path === undefined || args.path === null) {
+      const cand = args.file_path ?? args.filePath ?? args.filepath ?? args.filename ?? args.fileName ?? args.target_file ?? args.targetPath ?? args.file ?? args.dir ?? args.directory ?? args.folder ?? args.root ?? args.target;
+      if (typeof cand === 'string') args.path = cand;
+    }
+    if (typeof args.path === 'string') args.path = stripStandaloneOuterQuotes(args.path);
+    if (toolName === 'write_file') {
+      if (args.content === undefined || args.content === null) {
+        const cand = args.text ?? args.data ?? args.body ?? args.file_text ?? args.value;
+        if (typeof cand === 'string') args.content = cand;
+      }
+      if (args.path === null) delete args.path;
+    } else {
+      deleteStandaloneNullKeys(args, ['path', 'recursive', 'maxEntries', 'max_entries', 'limit']);
+      if (args.recursive !== undefined) args.recursive = coerceBool(args.recursive, false);
+      const coercedMax = coerceStandaloneLineInt(args.maxEntries ?? args.max_entries ?? args.limit);
+      if (coercedMax !== undefined) args.maxEntries = coercedMax;
+      else delete args.maxEntries;
+      delete args.max_entries;
+      delete args.limit;
+    }
+  } else if (toolName === 'read_file') {
+    return normalizeStandaloneReadFileArgs(args);
+  } else if (toolName === 'save_memory' || toolName === 'search_memory' || toolName === 'delete_memory') {
+    deleteStandaloneNullKeys(args, ['scope', 'kind', 'about', 'query', 'importance', 'pinned']);
+    if (toolName === 'save_memory') {
+      if ((args.content === undefined || args.content === null) && typeof args.value === 'string') args.content = args.value;
+      if ((args.content === undefined || args.content === null) && typeof args.text === 'string') args.content = args.text;
+      if (args.importance !== undefined) {
+        const imp = coerceStandaloneLineInt(args.importance);
+        if (imp !== undefined) args.importance = imp;
+      }
+      if (args.pinned !== undefined) args.pinned = coerceBool(args.pinned, false);
+    }
+  } else if (toolName === 'manage_sticker_packs') {
+    if ((args.pack === undefined || args.pack === null || args.pack === '') && typeof (args.packName ?? args.slug) === 'string') {
+      args.pack = args.packName ?? args.slug;
+    }
+    if ((args.path === undefined || args.path === null || args.path === '') && typeof (args.file_path ?? args.filePath ?? args.filepath) === 'string') {
+      args.path = args.file_path ?? args.filePath ?? args.filepath;
+    }
+    deleteStandaloneNullKeys(args, ['action', 'pack', 'title', 'description', 'command', 'path', 'kind', 'fileName', 'mimetype', 'sourceMessageId', 'caption']);
+    if (typeof args.action === 'string') args.action = args.action.trim().toLowerCase();
+    if (typeof args.kind === 'string') args.kind = args.kind.trim().toLowerCase();
+    if (typeof args.path === 'string') args.path = stripStandaloneOuterQuotes(args.path);
+  } else if (toolName === 'diagnose') {
+    if ((args.scope === undefined || args.scope === null || args.scope === '') && typeof (args.target ?? args.check) === 'string') {
+      args.scope = args.target ?? args.check;
+    }
+    deleteStandaloneNullKeys(args, ['scope', 'ref', 'level', 'tag', 'query', 'probe', 'limit']);
+    if (typeof args.scope === 'string') args.scope = args.scope.trim().toLowerCase();
+    if (typeof args.level === 'string') args.level = args.level.trim().toLowerCase();
+    if (args.limit !== undefined) {
+      const lim = coerceStandaloneLineInt(args.limit);
+      if (lim !== undefined) args.limit = lim;
+    }
+    if (args.probe !== undefined) args.probe = coerceBool(args.probe, false);
+  } else if (toolName === 'repair') {
+    deleteStandaloneNullKeys(args, ['action']);
+    if (typeof args.action === 'string') args.action = args.action.trim().toLowerCase();
+  } else if (toolName === 'manage_system_update') {
+    deleteStandaloneNullKeys(args, ['action', 'remote', 'branch', 'allowDirty', 'restart']);
+    if (typeof args.action === 'string') args.action = args.action.trim().toLowerCase();
+    if (args.allowDirty !== undefined) args.allowDirty = coerceBool(args.allowDirty, false);
+    if (args.restart !== undefined) args.restart = coerceBool(args.restart, true);
+  } else if (toolName === 'manage_whatsapp_triggers') {
+    if ((args.bypassAgent === undefined || args.bypassAgent === null) && args.bypass_agent !== undefined && args.bypass_agent !== null) args.bypassAgent = args.bypass_agent;
+    if ((args.bypassReadMode === undefined || args.bypassReadMode === null) && args.bypass_read_mode !== undefined && args.bypass_read_mode !== null) args.bypassReadMode = args.bypass_read_mode;
+    deleteStandaloneNullKeys(args, ['action', 'id', 'name', 'scope', 'description', 'eventType', 'preset', 'conditions', 'actions', 'enabled', 'bypassAgent', 'bypassReadMode']);
+    if (typeof args.action === 'string') args.action = args.action.trim().toLowerCase();
+    if (typeof args.scope === 'string') args.scope = args.scope.trim().toLowerCase();
+    if (args.bypassAgent !== undefined) args.bypassAgent = coerceBool(args.bypassAgent, false);
+    if (args.bypassReadMode !== undefined) args.bypassReadMode = coerceBool(args.bypassReadMode, false);
+    if (args.enabled !== undefined) args.enabled = coerceBool(args.enabled, true);
+  } else if (toolName === 'quick_action') {
+    if (args.action === null || (typeof args.action === 'string' && !args.action.trim())) delete args.action;
+    if (typeof args.action === 'string') args.action = args.action.trim().toLowerCase();
+    deleteStandaloneNullKeys(args, ['name', 'command', 'target', 'query', 'newSlug', 'params', 'definition', 'slug', 'title', 'description', 'parameters', 'steps', 'combines']);
+    if (typeof args.params === 'string') {
+      const parsed = tryParseStandaloneJsonObject(args.params);
+      if (parsed) args.params = parsed;
+    }
+    if (typeof args.definition === 'string') {
+      const parsed = tryParseStandaloneJsonObject(args.definition);
+      if (parsed) args.definition = parsed;
+    }
+  } else if (toolName === 'whatsapp_operation') {
+    if (args.jid === undefined || args.jid === null) {
+      const jidCand = args.to ?? args.chat ?? args.chatId ?? args.recipient ?? args.target;
+      if (typeof jidCand === 'string') args.jid = jidCand;
+    }
+    deleteStandaloneNullKeys(args, [
+      'jid', 'target', 'targetJid', 'sourceJid', 'priority', 'mediaType', 'kind',
+      'participantAction', 'groupAction', 'setting', 'state', 'action',
+      'messageId', 'quotedMessageId', 'query', 'event', 'direction', 'reason', 'emoji'
+    ]);
+    if (args.socketArgs === null || args.socketArgs === '') delete args.socketArgs;
+    else if (typeof args.socketArgs === 'string' && args.socketArgs.trim().startsWith('[')) {
+      try {
+        const parsed = JSON.parse(args.socketArgs);
+        if (Array.isArray(parsed)) args.socketArgs = parsed;
+      } catch {}
+    }
+    for (const numKey of ['limit', 'count']) {
+      if (args[numKey] === null || args[numKey] === '') delete args[numKey];
+      else if (args[numKey] !== undefined) {
+        const coerced = coerceStandaloneLineInt(args[numKey]);
+        if (coerced !== undefined) args[numKey] = coerced;
+      }
+    }
+  }
+  return args;
+}
+
+function normalizeStandaloneReadFileArgs(rawArgs) {
+  if (!rawArgs || typeof rawArgs !== 'object' || Array.isArray(rawArgs)) return rawArgs;
+  const args = { ...rawArgs };
+  if (args.path === undefined) {
+    const pathCandidate = args.file_path ?? args.filePath ?? args.filepath ?? args.filename ?? args.fileName ?? args.target_file ?? args.targetPath ?? args.file ?? args.target;
+    if (typeof pathCandidate === 'string') args.path = pathCandidate;
+  }
+  if (typeof args.path === 'string') {
+    args.path = args.path.trim();
+    if ((args.path.startsWith('"') && args.path.endsWith('"')) || (args.path.startsWith("'") && args.path.endsWith("'"))) {
+      if (args.path.length >= 2) args.path = args.path.slice(1, -1).trim();
+    }
+  }
+  const rawStart = args.startLine !== undefined ? args.startLine
+    : (args.start_line ?? args.fromLine ?? args.from_line ?? args.lineStart ?? args.line_start ?? args.start ?? args.from);
+  const rawEnd = args.endLine !== undefined ? args.endLine
+    : (args.end_line ?? args.toLine ?? args.to_line ?? args.lineEnd ?? args.line_end ?? args.end ?? args.to);
+  const rawOffset = args.offset !== undefined ? coerceStandaloneLineInt(args.offset) : undefined;
+  const rawLimit = coerceStandaloneLineInt(args.limit ?? args.numLines ?? args.num_lines ?? args.lineCount ?? args.line_count ?? args.lines);
+  const rawFocusLine = coerceStandaloneLineInt(args.line ?? args.lineNumber ?? args.line_number);
+
+  let startLine = coerceStandaloneLineInt(rawStart);
+  let endLine = coerceStandaloneLineInt(rawEnd);
+
+  if (startLine === undefined && rawOffset !== undefined) {
+    startLine = rawOffset === 0 ? 1 : rawOffset;
+  }
+  if (endLine === undefined && Number.isSafeInteger(rawLimit) && rawLimit >= 1) {
+    const baseStart = Number.isSafeInteger(startLine) && startLine >= 1 ? startLine : 1;
+    startLine = baseStart;
+    endLine = baseStart + rawLimit - 1;
+  }
+  if (startLine === undefined && endLine === undefined && Number.isSafeInteger(rawFocusLine) && rawFocusLine >= 1) {
+    startLine = Math.max(1, rawFocusLine - 25);
+    endLine = rawFocusLine + 75;
+  }
+  return { ...args, startLine, endLine };
+}
+
+function expandStandaloneHome(requested, env = process.env) {
+  if (typeof requested !== 'string') return requested;
+  const trimmed = requested.trim();
+  if (trimmed === '~' || trimmed.startsWith('~/')) {
+    const homeDir = env?.HOME || process.env.HOME || os.homedir();
+    if (homeDir) return trimmed === '~' ? homeDir : join(homeDir, trimmed.slice(2));
+  }
+  return trimmed;
+}
+
+const STANDALONE_READ_FULL_MAX_BYTES = 2 * 1024 * 1024;
+const STANDALONE_READ_SLICE_MAX_BYTES = 32 * 1024 * 1024;
+
+async function readStandaloneUtf8SliceStream(filePath, startLine, requestedEndLine) {
+  const CHUNK_BYTES = 64 * 1024;
+  const fh = await open(filePath, 'r');
+  try {
+    let totalLines = 0;
+    let carry = '';
+    let remainder = Buffer.alloc(0);
+    const collected = [];
+    const buf = Buffer.allocUnsafe(CHUNK_BYTES);
+    let sawAnyBytes = false;
+    while (true) {
+      const { bytesRead } = await fh.read(buf, 0, CHUNK_BYTES, null);
+      if (bytesRead <= 0) break;
+      sawAnyBytes = true;
+      const chunkBuf = remainder.length > 0 ? Buffer.concat([remainder, buf.subarray(0, bytesRead)]) : buf.subarray(0, bytesRead);
+      let validEnd = chunkBuf.length;
+      if (validEnd > 0 && (chunkBuf[validEnd - 1] & 0x80) !== 0) {
+        let lead = validEnd - 1;
+        while (lead > 0 && lead >= chunkBuf.length - 4 && (chunkBuf[lead] & 0xc0) === 0x80) lead -= 1;
+        const leadByte = chunkBuf[lead];
+        if ((leadByte & 0xc0) === 0xc0) {
+          const expectedLen = (leadByte & 0xe0) === 0xc0 ? 2 : (leadByte & 0xf0) === 0xe0 ? 3 : (leadByte & 0xf8) === 0xf0 ? 4 : 1;
+          if (chunkBuf.length - lead < expectedLen) validEnd = lead;
+        }
+      }
+      remainder = validEnd < chunkBuf.length ? Buffer.from(chunkBuf.subarray(validEnd)) : Buffer.alloc(0);
+      const text = carry + chunkBuf.subarray(0, validEnd).toString('utf8');
+      const parts = text.split(/\r?\n/);
+      carry = parts.pop() ?? '';
+      for (const line of parts) {
+        totalLines += 1;
+        if (totalLines >= startLine && totalLines <= requestedEndLine) collected.push(line);
+      }
+    }
+    if (remainder.length > 0) carry += remainder.toString('utf8');
+    if (sawAnyBytes) {
+      totalLines += 1;
+      if (totalLines >= startLine && totalLines <= requestedEndLine) collected.push(carry);
+    }
+    return { totalLines, collected };
+  } finally {
+    await fh.close();
+  }
+}
+
+async function assertStandaloneTextReadable(target, relPath, size) {
+  const sampleSize = Math.min(Number(size) || 0, 8192);
+  if (sampleSize <= 0) return;
+  const fh = await open(target, 'r');
+  try {
+    const buf = Buffer.allocUnsafe(sampleSize);
+    const { bytesRead } = await fh.read(buf, 0, sampleSize, 0);
+    if (bytesRead > 0 && buf.subarray(0, bytesRead).includes(0)) {
+      throw makeStandaloneError('BINARY_FILE_UNSUPPORTED', `"${relPath}" is a binary file (${size} bytes) and cannot be read as UTF-8 text.`);
+    }
+  } finally {
+    await fh.close();
+  }
+}
+
 function workspacePath(root, requested) {
   if (typeof requested !== 'string' || !requested.trim()) {
     throw makeStandaloneError('WORKSPACE_PATH_INVALID', 'A workspace path is required.');
@@ -802,11 +1097,35 @@ async function assertNoSymlink(target, base) {
   }
 }
 
-async function runStandaloneCommand(args, { workspace, store, correlationId = null, env = process.env }) {
+async function resolveStandaloneStickerPath(requestedPath, { workspace = null, home = null, gateway = null, env = process.env } = {}) {
+  const expanded = expandStandaloneHome(requestedPath, env);
+  const candidateRoots = [];
+  if (home) candidateRoots.push(join(resolve(home), 'media', 'inbound'));
+  if (gateway?.mediaDir) candidateRoots.push(resolve(gateway.mediaDir));
+  if (workspace) candidateRoots.push(resolve(workspace));
+  if (!candidateRoots.length) {
+    throw makeStandaloneError('WORKSPACE_NOT_FOUND', 'No workspace or media root is configured for sticker packs.');
+  }
+  if (isAbsolute(expanded)) {
+    const resolvedTarget = resolve(expanded);
+    const matchedBase = candidateRoots.find(base => resolvedTarget === base || resolvedTarget.startsWith(base + sep));
+    if (!matchedBase) {
+      throw makeStandaloneError('WORKSPACE_ACCESS_DENIED', 'Sticker or audio path must stay inside the workspace or inbound media directory.');
+    }
+    await assertNoSymlink(resolvedTarget, matchedBase);
+    return resolvedTarget;
+  }
+  const base = workspace ? resolve(workspace) : candidateRoots[0];
+  const loc = workspacePath(base, expanded);
+  await assertNoSymlink(loc.target, loc.base);
+  return loc.target;
+}
+
+async function runStandaloneCommand(args, { workspace, store, correlationId = null, env = process.env, stdinText = null }) {
   if (typeof args.command !== 'string' || !args.command.trim()) {
     throw makeStandaloneError('COMMAND_INVALID', 'Provide a non-empty shell command.');
   }
-  const timeoutMs = args.timeoutMs === undefined ? 120_000 : args.timeoutMs;
+  const timeoutMs = (args.timeoutMs === undefined || args.timeoutMs === null || args.timeoutMs === '') ? 120_000 : args.timeoutMs;
   if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 600_000) {
     throw makeStandaloneError('COMMAND_TIMEOUT_INVALID', 'Command timeout must be a positive safe integer no greater than 600000 ms.');
   }
@@ -816,7 +1135,8 @@ async function runStandaloneCommand(args, { workspace, store, correlationId = nu
   if (!rootInfo?.isDirectory()) {
     throw makeStandaloneError('WORKSPACE_NOT_FOUND', 'The configured agent root was not found.');
   }
-  store?.audit?.({ action: 'standalone.command.start', correlationId, details: { timeoutMs, commandLength: args.command.length } });
+  const hasStdin = typeof stdinText === 'string';
+  store?.audit?.({ action: 'standalone.command.start', correlationId, details: { timeoutMs, commandLength: hasStdin ? stdinText.length : args.command.length } });
   return await new Promise((resolvePromise, rejectPromise) => {
     let stdout = '';
     let stderr = '';
@@ -824,11 +1144,24 @@ async function runStandaloneCommand(args, { workspace, store, correlationId = nu
     let stderrTruncated = false;
     let timedOut = false;
     let killTimer = null;
+    let settled = false;
     const safeEnv = sanitizeChildEnv(env || process.env);
-    const child = spawn(resolveShell(safeEnv), ['-c', args.command], { cwd: root, env: safeEnv, detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
+    const child = spawn(resolveShell(safeEnv), ['-c', args.command], { cwd: root, env: safeEnv, detached: true, stdio: [hasStdin ? 'pipe' : 'ignore', 'pipe', 'pipe'] });
+    if (hasStdin && child.stdin) {
+      child.stdin.on('error', () => {});
+      child.stdin.end(stdinText);
+    }
     const cleanup = () => {
       if (timer) clearTimeout(timer);
       if (killTimer) clearTimeout(killTimer);
+    };
+    const finalize = (exitCode, signal) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      const result = { exitCode, signal, timedOut, stdout, stderr, stdoutTruncated, stderrTruncated };
+      store?.audit?.({ action: 'standalone.command.finish', correlationId, outcome: timedOut ? 'timeout' : exitCode === 0 ? 'success' : 'nonzero', details: { exitCode, timedOut, stdoutTruncated, stderrTruncated } });
+      resolvePromise(result);
     };
     const capture = (current, chunk, setValue, setTruncated) => {
       const incoming = chunk.toString('utf8');
@@ -847,19 +1180,26 @@ async function runStandaloneCommand(args, { workspace, store, correlationId = nu
     const timer = setTimeout(() => {
       timedOut = true;
       try { process.kill(-child.pid, 'SIGTERM'); } catch {}
-      killTimer = setTimeout(() => { try { process.kill(-child.pid, 'SIGKILL'); } catch {} }, 1500);
+      killTimer = setTimeout(() => {
+        try { process.kill(-child.pid, 'SIGKILL'); } catch {}
+        setTimeout(() => {
+          if (settled) return;
+          try { child.stdout?.destroy(); } catch {}
+          try { child.stderr?.destroy(); } catch {}
+          finalize(null, 'SIGKILL');
+        }, 500).unref?.();
+      }, 1500);
       killTimer.unref?.();
     }, timeoutMs);
     timer.unref?.();
     child.once('error', error => {
+      if (settled) return;
+      settled = true;
       cleanup();
       rejectPromise(makeStandaloneError('COMMAND_EXECUTION_FAILED', `The command could not start (${error.code || 'spawn error'}).`));
     });
     child.once('close', (exitCode, signal) => {
-      cleanup();
-      const result = { exitCode, signal, timedOut, stdout, stderr, stdoutTruncated, stderrTruncated };
-      store?.audit?.({ action: 'standalone.command.finish', correlationId, outcome: timedOut ? 'timeout' : exitCode === 0 ? 'success' : 'nonzero', details: { exitCode, timedOut, stdoutTruncated, stderrTruncated } });
-      resolvePromise(result);
+      finalize(exitCode, signal);
     });
   });
 }
@@ -888,9 +1228,10 @@ export async function executeStandaloneBotTool(name, rawArgs = {}, ctx = {}) {
     triggerMode = false
   } = ctx;
 
+  const hasExplicitRepoRoot = Boolean(ctx && Object.prototype.hasOwnProperty.call(ctx, 'repoRoot') && ctx.repoRoot);
   const hw = hardware || getDefaultHardwareCoordinator();
   const cleanName = String(name || '').trim();
-  const args = rawArgs && typeof rawArgs === 'object' && !Array.isArray(rawArgs) ? { ...rawArgs } : {};
+  const args = normalizeStandaloneToolArgs(cleanName, rawArgs);
   const chatAccess = validateChatAccess(store?.getSetting?.('whatsapp.chatAccess') || DEFAULT_CHAT_ACCESS);
   const nonOwnerTools = chatAccess.nonOwnerTools || DEFAULT_CHAT_ACCESS.nonOwnerTools;
 
@@ -963,6 +1304,9 @@ export async function executeStandaloneBotTool(name, rawArgs = {}, ctx = {}) {
   if (cleanName === 'manage_sticker_packs') {
     const actor = String(actorId || 'local-owner').slice(0, 160);
     const action = String(args.action || '').trim().toLowerCase();
+    if (!VALID_STICKER_PACK_ACTIONS.has(action)) {
+      throw makeStandaloneError('STICKER_PACK_ACTION_INVALID', 'Use list, save, add, use, send, or delete for sticker packs.');
+    }
     const slug = String(args.pack || 'recent').trim().toLowerCase();
     if (!store?.listStickerPacks || !store?.chooseStickerPackItem) {
       throw makeStandaloneError('STICKER_PACKS_UNAVAILABLE', 'Sticker-pack storage is not available.');
@@ -973,13 +1317,14 @@ export async function executeStandaloneBotTool(name, rawArgs = {}, ctx = {}) {
       if (typeof args.path !== 'string' || !args.path.trim()) {
         throw makeStandaloneError('STICKER_PACK_PATH_REQUIRED', 'Provide a verified local sticker or audio path.');
       }
-      const info = await stat(args.path).catch(() => null);
+      const verifiedPath = await resolveStandaloneStickerPath(args.path, { workspace, home, gateway, env });
+      const info = await stat(verifiedPath).catch(() => null);
       if (!info?.isFile()) throw makeStandaloneError('STICKER_PACK_PATH_INVALID', 'The sticker or audio path does not exist on disk.');
       const kind = args.kind || (String(args.mimetype || '').toLowerCase().startsWith('audio/') ? 'audio' : 'sticker');
       if (!['sticker', 'audio'].includes(kind)) {
         throw makeStandaloneError('STICKER_PACK_KIND_INVALID', 'Sticker-pack items must be kind sticker or audio.');
       }
-      const suffix = extname(args.path).toLowerCase();
+      const suffix = extname(verifiedPath).toLowerCase();
       const mime = String(args.mimetype || '').toLowerCase();
       if (kind === 'sticker' && suffix !== '.webp' && mime !== 'image/webp') {
         throw makeStandaloneError('STICKER_PACK_KIND_INVALID', 'Sticker items must be WebP media.');
@@ -994,8 +1339,8 @@ export async function executeStandaloneBotTool(name, rawArgs = {}, ctx = {}) {
         description: args.description,
         command: args.command,
         kind,
-        path: args.path,
-        fileName: args.fileName,
+        path: verifiedPath,
+        fileName: args.fileName || basename(verifiedPath),
         mimetype: args.mimetype,
         sourceMessageId: args.sourceMessageId
       });
@@ -1086,12 +1431,18 @@ export async function executeStandaloneBotTool(name, rawArgs = {}, ctx = {}) {
     if (!VALID_SYSTEM_UPDATE_ACTIONS.has(action)) {
       throw makeStandaloneError('CAPABILITY_UNSUPPORTED', `Unsupported manage_system_update action "${action}".`);
     }
+    if (args.remote !== undefined && !isValidGitRef(String(args.remote))) {
+      throw makeStandaloneError('MODEL_PROPOSAL_INVALID', 'Invalid git remote name.');
+    }
+    if (args.branch !== undefined && !isValidGitRef(String(args.branch))) {
+      throw makeStandaloneError('MODEL_PROPOSAL_INVALID', 'Invalid git branch name.');
+    }
     try {
       if (action === 'status') return await updater.getStatus();
       if (action === 'check') return await updater.checkForUpdates({ remote: args.remote, branch: args.branch });
       if (action === 'update') {
-        const allowDirty = args.allowDirty === true || String(args.allowDirty).toLowerCase() === 'true';
-        const restart = args.restart === undefined ? true : (args.restart === true || String(args.restart).toLowerCase() === 'true');
+        const allowDirty = args.allowDirty === true;
+        const restart = args.restart === undefined ? true : Boolean(args.restart);
         return await updater.applyUpdate({
           remote: args.remote || undefined,
           branch: args.branch || undefined,
@@ -1123,9 +1474,52 @@ export async function executeStandaloneBotTool(name, rawArgs = {}, ctx = {}) {
     const ownerActorId = actorId || 'local-owner';
     const chatId = conversationId || 'local-dashboard';
     const isWhatsAppChat = chatId !== 'local-dashboard' && chatId.includes('@');
-    const requestedScope = args.scope || null;
-    const effectiveScope = requestedScope || (isWhatsAppChat ? 'chat' : 'global');
     const action = String(args.action || 'list').trim().toLowerCase();
+    if (!VALID_TRIGGER_ACTIONS.has(action)) {
+      throw makeStandaloneError('MODEL_PROPOSAL_INVALID', 'Use list, get, create, update, enable, disable, or delete for manage_whatsapp_triggers.');
+    }
+    let requestedScope = null;
+    if (args.scope !== undefined && args.scope !== '') {
+      requestedScope = String(args.scope).trim().toLowerCase();
+      if (!new Set(['chat', 'global', 'all']).has(requestedScope)) {
+        throw makeStandaloneError('MODEL_PROPOSAL_INVALID', 'Use chat, global, or all for trigger scope.');
+      }
+      if (action !== 'list' && requestedScope === 'all') {
+        throw makeStandaloneError('MODEL_PROPOSAL_INVALID', 'Use scope="chat" or scope="global" for single-trigger operations.');
+      }
+    }
+    const effectiveScope = requestedScope || (isWhatsAppChat ? 'chat' : 'global');
+    if (['get', 'update', 'enable', 'disable', 'delete'].includes(action) && !(args.id || args.name)) {
+      throw makeStandaloneError('MODEL_PROPOSAL_INVALID', `Trigger action ${action} requires id or name.`);
+    }
+    if (action === 'create' && (!args.name || !String(args.name).trim())) {
+      throw makeStandaloneError('MODEL_PROPOSAL_INVALID', 'A trigger name is required.');
+    }
+    if (args.conditions !== undefined && !Array.isArray(args.conditions)) {
+      throw makeStandaloneError('MODEL_PROPOSAL_INVALID', 'Trigger conditions must be an array.');
+    }
+    if (args.actions !== undefined) {
+      if (!Array.isArray(args.actions)) throw makeStandaloneError('MODEL_PROPOSAL_INVALID', 'Trigger actions must be an array.');
+      const allowedActionTypes = new Set(['send_text', 'send_media', 'operation', 'quick_action', 'tool']);
+      for (const act of args.actions) {
+        if (!act || typeof act !== 'object' || Array.isArray(act)) {
+          throw makeStandaloneError('MODEL_PROPOSAL_INVALID', 'Each trigger action must be an object.');
+        }
+        const aType = String(act.type || '').trim().toLowerCase();
+        if (aType === 'agent' || aType === 'create_task') {
+          throw makeStandaloneError('CAPABILITY_UNSUPPORTED', `Trigger action type "${act.type}" is disabled in standalone trigger execution.`);
+        }
+        if (!allowedActionTypes.has(aType)) {
+          throw makeStandaloneError('MODEL_PROPOSAL_INVALID', `Unsupported trigger action type "${act.type}".`);
+        }
+        if (aType === 'operation' && isBlockedPairingOp(act.operation)) {
+          throw makeStandaloneError('CAPABILITY_UNSUPPORTED', `Trigger operation "${act.operation}" is blocked for pairing/connection safety.`);
+        }
+        if (aType === 'tool' && !SAFE_STANDALONE_TRIGGER_TOOLS.has(String(act.tool || '').trim())) {
+          throw makeStandaloneError('CAPABILITY_UNSUPPORTED', `Trigger tool "${act.tool}" is not allowed in direct trigger execution.`);
+        }
+      }
+    }
     const listForLookup = () => {
       if (requestedScope === 'global') return store.listWhatsAppTriggers({ scope: 'global' });
       if (requestedScope === 'chat') return store.listWhatsAppTriggers({ scope: 'chat', conversationId: chatId });
@@ -1137,10 +1531,21 @@ export async function executeStandaloneBotTool(name, rawArgs = {}, ctx = {}) {
           ]
         : store.listWhatsAppTriggers({ scope: 'all' });
     };
-    const find = () => listForLookup().find(item =>
-      (args.id && item.id === args.id)
-      || (args.name && item.name.toLowerCase() === String(args.name).toLowerCase())
-    );
+    const listVisibleTriggers = () => (isWhatsAppChat
+      ? [
+          ...store.listWhatsAppTriggers({ scope: 'chat', conversationId: chatId }),
+          ...store.listWhatsAppTriggers({ scope: 'global' })
+        ]
+      : store.listWhatsAppTriggers({ scope: 'all' }));
+    const find = () => {
+      const scoped = listForLookup();
+      const match = scoped.find(item =>
+        (args.id && item.id === args.id)
+        || (args.name && item.name.toLowerCase() === String(args.name).toLowerCase())
+      );
+      if (match || action !== 'update' || !args.id) return match;
+      return listVisibleTriggers().find(item => item.id === args.id);
+    };
     if (action === 'list') return { triggers: listForLookup() };
     if (action === 'get') {
       const found = find();
@@ -1154,6 +1559,7 @@ export async function executeStandaloneBotTool(name, rawArgs = {}, ctx = {}) {
       let actions = args.actions || [];
       let description = args.description || '';
       let bypassAgent = args.bypassAgent !== undefined ? Boolean(args.bypassAgent) : false;
+      let bypassReadMode = args.bypassReadMode !== undefined ? Boolean(args.bypassReadMode) : false;
       if (args.preset === 'antilink') {
         const antilink = makeAntilinkTrigger();
         eventType = antilink.eventType;
@@ -1161,25 +1567,38 @@ export async function executeStandaloneBotTool(name, rawArgs = {}, ctx = {}) {
         actions = actions.length ? actions : antilink.actions;
         description ||= antilink.description;
         if (args.bypassAgent === undefined) bypassAgent = Boolean(antilink.bypassAgent);
+        if (args.bypassReadMode === undefined) bypassReadMode = Boolean(antilink.bypassReadMode);
       }
       const existingInTarget = store.listWhatsAppTriggers({ conversationId: targetConvId });
       if (existingInTarget.some(item => item.name.toLowerCase() === String(args.name).toLowerCase())) {
         throw makeStandaloneError('TRIGGER_EXISTS', `A ${effectiveScope} trigger named "${args.name}" already exists.`);
       }
-      return store.createWhatsAppTrigger({ ownerActorId, conversationId: targetConvId, scope: effectiveScope, name: args.name, description, eventType, conditions, actions, enabled: args.enabled !== false, bypassAgent });
+      return store.createWhatsAppTrigger({ ownerActorId, conversationId: targetConvId, scope: effectiveScope, name: args.name, description, eventType, conditions, actions, enabled: args.enabled !== false, bypassAgent, bypassReadMode });
     }
     const found = find();
     if (!found) throw makeStandaloneError('TRIGGER_NOT_FOUND', 'No trigger with that id or name exists in this scope.');
     if (action === 'delete') return { deleted: store.deleteWhatsAppTrigger(found.id), id: found.id };
     if (action === 'enable' || action === 'disable') return store.updateWhatsAppTrigger(found.id, { enabled: action === 'enable' });
+    const nextConvId = requestedScope === 'global'
+      ? GLOBAL_TRIGGER_SCOPE
+      : (requestedScope === 'chat' ? chatId : found.conversationId);
+    const nextName = args.name || found.name;
+    if (nextConvId !== found.conversationId || nextName.toLowerCase() !== found.name.toLowerCase()) {
+      const targetSiblings = store.listWhatsAppTriggers({ conversationId: nextConvId }).filter(item => item.id !== found.id);
+      if (targetSiblings.some(item => item.name.toLowerCase() === nextName.toLowerCase())) {
+        throw makeStandaloneError('TRIGGER_EXISTS', `A trigger named "${nextName}" already exists in the target scope.`);
+      }
+    }
     return store.updateWhatsAppTrigger(found.id, {
-      name: args.name || found.name,
+      conversationId: nextConvId,
+      name: nextName,
       description: args.description ?? found.description,
       eventType: args.eventType || found.eventType,
       conditions: args.conditions ?? found.conditions,
       actions: args.actions ?? found.actions,
       enabled: args.enabled ?? found.enabled,
-      bypassAgent: args.bypassAgent !== undefined ? Boolean(args.bypassAgent) : found.bypassAgent
+      bypassAgent: args.bypassAgent !== undefined ? Boolean(args.bypassAgent) : found.bypassAgent,
+      bypassReadMode: args.bypassReadMode !== undefined ? Boolean(args.bypassReadMode) : Boolean(found.bypassReadMode)
     });
   }
 
@@ -1509,8 +1928,11 @@ export async function executeStandaloneBotTool(name, rawArgs = {}, ctx = {}) {
   }
 
   if (cleanName === 'run_python') {
+    if (typeof args.code !== 'string' || !args.code.trim() || args.code.length > 100_000) {
+      throw makeStandaloneError('COMMAND_INVALID', 'Provide Python 3 code up to 100,000 characters.');
+    }
     const pyEnv = sanitizeChildEnv(hw.buildEnv(env));
-    const timeoutMs = args.timeoutMs === undefined ? 120_000 : args.timeoutMs;
+    const timeoutMs = (args.timeoutMs === undefined || args.timeoutMs === null || args.timeoutMs === '') ? 120_000 : args.timeoutMs;
     if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 600_000) {
       throw makeStandaloneError('COMMAND_TIMEOUT_INVALID', 'Command timeout must be a positive safe integer no greater than 600000 ms.');
     }
@@ -1532,18 +1954,186 @@ export async function executeStandaloneBotTool(name, rawArgs = {}, ctx = {}) {
         };
       } catch {}
     }
-    const quotedCode = `'${String(args.code || '').replace(/'/g, "'\\''")}'`;
-    return runStandaloneCommand({ command: `python3 -c ${quotedCode}`, timeoutMs }, { workspace, store, correlationId: taskId, env: pyEnv });
+    return runStandaloneCommand({ command: 'python3 -', timeoutMs }, { workspace, store, correlationId: taskId, env: pyEnv, stdinText: args.code });
   }
 
   if (cleanName === 'run_command') {
     return runStandaloneCommand(args, { workspace, store, correlationId: taskId, env: sanitizeChildEnv(hw.buildEnv(env)) });
   }
 
-  if (['list_files', 'read_file', 'write_file'].includes(cleanName)) {
+  if (cleanName === 'read_file') {
+    const readArgs = normalizeStandaloneReadFileArgs(args);
+    if (typeof readArgs?.path !== 'string' || !readArgs.path.trim()) {
+      throw makeStandaloneError('WORKSPACE_PATH_INVALID', 'read_file requires a non-empty file path.');
+    }
+    if (readArgs.startLine !== undefined && (!Number.isSafeInteger(readArgs.startLine) || readArgs.startLine < 1)) {
+      throw makeStandaloneError('INPUT_INVALID', 'read_file.startLine must be a positive integer (>= 1).');
+    }
+    if (readArgs.endLine !== undefined && (!Number.isSafeInteger(readArgs.endLine) || readArgs.endLine < 1)) {
+      throw makeStandaloneError('INPUT_INVALID', 'read_file.endLine must be a positive integer (>= 1).');
+    }
+    if (readArgs.startLine !== undefined && readArgs.endLine !== undefined && readArgs.endLine < readArgs.startLine) {
+      throw makeStandaloneError('INPUT_INVALID', 'read_file.endLine must be greater than or equal to startLine.');
+    }
+
+    const resolveCandidate = async (candidatePath) => {
+      const expanded = expandStandaloneHome(candidatePath, env);
+      const ownerEligible = ['owner', 'local-owner'].includes(actorRole);
+      const wsBase = resolve(workspace);
+      try {
+        const wsLoc = workspacePath(workspace, expanded);
+        await assertNoSymlink(wsLoc.target, wsLoc.base);
+        const wsInfo = await stat(wsLoc.target).catch(() => null);
+        if (wsInfo) return { location: wsLoc, info: wsInfo };
+        if (hasExplicitRepoRoot && ownerEligible && resolve(repoRoot) !== wsBase) {
+          const repoLoc = workspacePath(repoRoot, expanded);
+          await assertNoSymlink(repoLoc.target, repoLoc.base);
+          const repoInfo = await stat(repoLoc.target).catch(() => null);
+          if (repoInfo) return { location: repoLoc, info: repoInfo };
+        }
+        return { location: wsLoc, info: null };
+      } catch (wsErr) {
+        if (wsErr?.code !== 'WORKSPACE_ACCESS_DENIED') throw wsErr;
+        if (home) {
+          const mediaInboundRoot = join(resolve(home), 'media', 'inbound');
+          const resolvedExpanded = isAbsolute(expanded) ? resolve(expanded) : null;
+          if (resolvedExpanded && (resolvedExpanded === mediaInboundRoot || resolvedExpanded.startsWith(mediaInboundRoot + sep))) {
+            const mediaLoc = workspacePath(mediaInboundRoot, resolvedExpanded);
+            await assertNoSymlink(mediaLoc.target, mediaLoc.base);
+            const mediaInfo = await stat(mediaLoc.target).catch(() => null);
+            return { location: { ...mediaLoc, relative: relative(resolve(home), mediaLoc.target) || mediaLoc.relative }, info: mediaInfo };
+          }
+        }
+        if (hasExplicitRepoRoot && ownerEligible && isAbsolute(expanded)) {
+          const repoBase = resolve(repoRoot);
+          const resolvedExpanded = resolve(expanded);
+          if (resolvedExpanded === repoBase || resolvedExpanded.startsWith(repoBase + sep)) {
+            const repoLoc = workspacePath(repoBase, resolvedExpanded);
+            await assertNoSymlink(repoLoc.target, repoLoc.base);
+            const repoInfo = await stat(repoLoc.target).catch(() => null);
+            return { location: repoLoc, info: repoInfo };
+          }
+        }
+        throw wsErr;
+      }
+    };
+
+    let effectiveStartLine = readArgs.startLine;
+    let effectiveEndLine = readArgs.endLine;
+    let resolved = await resolveCandidate(readArgs.path);
+    if (!resolved.info && effectiveStartLine === undefined && effectiveEndLine === undefined) {
+      const lineSuffix = readArgs.path.match(/^(.+?)(?::(\d+)(?:-(\d+))?|#L(\d+)(?:-L?(\d+))?)$/i);
+      if (lineSuffix) {
+        const cleanSubPath = lineSuffix[1].trim();
+        const sNum = Number(lineSuffix[2] || lineSuffix[4]);
+        const eRaw = lineSuffix[3] || lineSuffix[5];
+        if (cleanSubPath && Number.isSafeInteger(sNum) && sNum >= 1) {
+          const alt = await resolveCandidate(cleanSubPath);
+          if (alt.info) {
+            resolved = alt;
+            if (eRaw) {
+              const eNum = Number(eRaw);
+              if (Number.isSafeInteger(eNum) && eNum >= sNum) {
+                effectiveStartLine = sNum;
+                effectiveEndLine = eNum;
+              }
+            } else {
+              effectiveStartLine = Math.max(1, sNum - 25);
+              effectiveEndLine = sNum + 75;
+            }
+          }
+        }
+      }
+    }
+
+    const { location: targetLoc, info } = resolved;
+    if (!info) throw makeStandaloneError('WORKSPACE_NOT_FOUND', `Workspace file "${readArgs.path}" was not found.`);
+    if (info.isDirectory()) throw makeStandaloneError('WORKSPACE_IS_DIRECTORY', `"${targetLoc.relative}" is a directory; use list_files instead.`);
+    if (!info.isFile()) throw makeStandaloneError('WORKSPACE_NOT_FOUND', 'Workspace file was not found.');
+
+    await assertStandaloneTextReadable(targetLoc.target, targetLoc.relative, info.size);
+    const hasSlice = effectiveStartLine !== undefined || effectiveEndLine !== undefined;
+    if (!hasSlice) {
+      if (info.size > STANDALONE_READ_FULL_MAX_BYTES) {
+        throw makeStandaloneError('FILE_TOO_LARGE', `"${targetLoc.relative}" is ${(info.size / (1024 * 1024)).toFixed(2)} MB; pass startLine and endLine to read specific line slices.`);
+      }
+      const rawContent = await readFile(targetLoc.target, 'utf8');
+      return { path: targetLoc.relative, content: rawContent };
+    }
+
+    if (info.size > STANDALONE_READ_SLICE_MAX_BYTES) {
+      throw makeStandaloneError('FILE_TOO_LARGE', `"${targetLoc.relative}" exceeds the 32 MB line-slice read limit.`);
+    }
+    const startLine = Number.isInteger(effectiveStartLine) && effectiveStartLine >= 1 ? effectiveStartLine : 1;
+    const requestedEnd = Number.isInteger(effectiveEndLine) && effectiveEndLine >= startLine ? effectiveEndLine : startLine + 199;
+
+    if (info.size === 0) {
+      return {
+        path: targetLoc.relative,
+        startLine: 1,
+        endLine: 0,
+        totalLines: 0,
+        content: '',
+        eof: true,
+        message: 'File is empty (0 bytes).'
+      };
+    }
+
+    if (info.size > STANDALONE_READ_FULL_MAX_BYTES) {
+      const streamed = await readStandaloneUtf8SliceStream(targetLoc.target, startLine, requestedEnd);
+      const totalLines = streamed.totalLines;
+      if (startLine > totalLines) {
+        return {
+          path: targetLoc.relative,
+          startLine,
+          endLine: totalLines,
+          totalLines,
+          content: '',
+          eof: true,
+          message: `Requested startLine ${startLine} is beyond EOF (${totalLines} total lines).`
+        };
+      }
+      return {
+        path: targetLoc.relative,
+        startLine,
+        endLine: Math.min(totalLines, requestedEnd),
+        totalLines,
+        content: streamed.collected.join('\n')
+      };
+    }
+
+    const rawContent = await readFile(targetLoc.target, 'utf8');
+    const lines = rawContent.split(/\r?\n/);
+    const totalLines = lines.length;
+    if (startLine > totalLines) {
+      return {
+        path: targetLoc.relative,
+        startLine,
+        endLine: totalLines,
+        totalLines,
+        content: '',
+        eof: true,
+        message: `Requested startLine ${startLine} is beyond EOF (${totalLines} total lines).`
+      };
+    }
+    const endLine = Math.min(totalLines, requestedEnd);
+    const slice = lines.slice(startLine - 1, endLine).join('\n');
+    return { path: targetLoc.relative, startLine, endLine, totalLines, content: slice };
+  }
+
+  if (['list_files', 'write_file'].includes(cleanName)) {
+    if (cleanName === 'write_file' && (typeof args.path !== 'string' || !args.path.trim())) {
+      throw makeStandaloneError('WORKSPACE_PATH_INVALID', 'A workspace path is required.');
+    }
     const location = workspacePath(workspace, args.path || '.');
     await assertNoSymlink(location.target, location.base);
     if (cleanName === 'list_files') {
+      if (args.maxEntries !== undefined && (!Number.isSafeInteger(args.maxEntries) || args.maxEntries < 1)) {
+        throw makeStandaloneError('INPUT_INVALID', 'list_files.maxEntries must be a positive integer (>= 1).');
+      }
+      const targetInfo = await stat(location.target).catch(() => null);
+      if (!targetInfo) throw makeStandaloneError('WORKSPACE_NOT_FOUND', 'Workspace directory was not found.');
+      if (!targetInfo.isDirectory()) throw makeStandaloneError('WORKSPACE_NOT_DIRECTORY', `"${location.relative}" is not a directory; use read_file for files.`);
       if (!args.recursive) {
         const entries = await readdir(location.target, { withFileTypes: true }).catch(() => {
           throw makeStandaloneError('WORKSPACE_NOT_FOUND', 'Workspace directory was not found.');
@@ -1566,28 +2156,18 @@ export async function executeStandaloneBotTool(name, rawArgs = {}, ctx = {}) {
           collected.push({ name: relName, type });
           if (entry.isDirectory() && entry.name !== '.git' && entry.name !== 'node_modules') {
             await walk(join(dir, entry.name), relName);
+            if (truncated) return;
           }
         }
       };
       await walk(location.target, '');
       return { path: location.relative, recursive: true, truncated, entries: collected };
     }
-    if (cleanName === 'read_file') {
-      const info = await stat(location.target).catch(() => null);
-      if (!info?.isFile()) throw makeStandaloneError('WORKSPACE_NOT_FOUND', 'Workspace file was not found.');
-      const rawContent = await readFile(location.target, 'utf8');
-      if (args.startLine === undefined && args.endLine === undefined) {
-        return { path: location.relative, content: rawContent };
-      }
-      const lines = rawContent.split(/\r?\n/);
-      const totalLines = lines.length;
-      const startLine = Number.isInteger(args.startLine) && args.startLine >= 1 ? args.startLine : 1;
-      const requestedEnd = Number.isInteger(args.endLine) && args.endLine >= startLine ? args.endLine : Math.min(totalLines, startLine + 199);
-      const endLine = Math.min(totalLines, requestedEnd);
-      const slice = startLine > totalLines ? '' : lines.slice(startLine - 1, endLine).join('\n');
-      return { path: location.relative, startLine, endLine, totalLines, content: slice };
-    }
     if (cleanName === 'write_file') {
+      const existingTargetInfo = await lstat(location.target).catch(() => null);
+      if (existingTargetInfo?.isDirectory()) {
+        throw makeStandaloneError('WORKSPACE_IS_DIRECTORY', `"${location.relative}" is a directory and cannot be overwritten with write_file.`);
+      }
       if (typeof args.content !== 'string') throw makeStandaloneError('INPUT_INVALID', 'File content must be text.');
       const byteLength = Buffer.byteLength(args.content, 'utf8');
       let releaseDisk = null;
@@ -1597,8 +2177,13 @@ export async function executeStandaloneBotTool(name, rawArgs = {}, ctx = {}) {
       try {
         await mkdir(resolve(location.target, '..'), { recursive: true, mode: 0o700 });
         const temp = `${location.target}.emma-${process.pid}-${randomUUID()}.tmp`;
-        await writeFile(temp, args.content, { encoding: 'utf8', mode: 0o600, flag: 'wx' });
-        await rename(temp, location.target);
+        try {
+          await writeFile(temp, args.content, { encoding: 'utf8', mode: 0o600, flag: 'wx' });
+          await rename(temp, location.target);
+        } catch (writeErr) {
+          await unlink(temp).catch(() => {});
+          throw writeErr;
+        }
         store?.audit?.({ action: 'standalone.workspace.write', correlationId: taskId, details: { path: location.relative, bytes: args.content.length } });
         return { path: location.relative, bytes: args.content.length, written: true };
       } finally {
