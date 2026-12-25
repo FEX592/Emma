@@ -1792,6 +1792,162 @@ function normalizeOutboundCore(value) {
     .replace(/\s+/g, ' ')
     .trim();
 }
+const EXPLICIT_RESEND_RE = /\b(?:resend|re-send|send\s+(?:it|them|this|that|those|these|the\s+\w+(?:\s+\w+)?)?\s*(?:again|twice|two\s+times|multiple\s+times)|double[\s-]?send|repeat\s+(?:it|that|this|the\s+\w+)|another\s+copy|one\s+more\s+time|duplicate\s+(?:it|that|this))\b/i;
+
+function explicitlyRequestsRepeatSend(goalText) {
+  return EXPLICIT_RESEND_RE.test(String(goalText || ''));
+}
+
+function normalizeOutboundPathKey(rawPath, workspace = '') {
+  let clean = String(rawPath || '').trim();
+  if (!clean) return '';
+  if (/^file:\/\//i.test(clean)) {
+    clean = clean.replace(/^file:\/\//i, '');
+  }
+  const normalizedSlashes = clean.replace(/\\/g, '/');
+  try {
+    if (workspace && !normalizedSlashes.startsWith('/') && !/^[a-zA-Z]:\//.test(normalizedSlashes)) {
+      return resolve(workspace, normalizedSlashes).replace(/\\/g, '/').toLowerCase();
+    }
+    if (normalizedSlashes.startsWith('/')) {
+      return resolve(normalizedSlashes).replace(/\\/g, '/').toLowerCase();
+    }
+  } catch {}
+  return normalizedSlashes.replace(/^\.\//, '').replace(/\/+/g, '/').toLowerCase();
+}
+
+function normalizeOutboundMediaUrl(rawUrl) {
+  const clean = String(rawUrl || '').trim();
+  if (!clean) return '';
+  try {
+    const parsed = new URL(clean);
+    parsed.hash = '';
+    const pathname = parsed.pathname.replace(/\/+$/, '') || '/';
+    return `${parsed.protocol.toLowerCase()}//${parsed.host.toLowerCase()}${pathname}${parsed.search}`;
+  } catch {
+    return clean.toLowerCase().replace(/#.*$/, '').replace(/\/+$/, '');
+  }
+}
+
+function buildOutboundDedupeKeys(toolName, rawArgs, { defaultConversationId = '', workspace = '' } = {}) {
+  if (toolName !== 'whatsapp_operation') {
+    return { isOutbound: false, isMedia: false, targetJid: '', keys: [], label: '' };
+  }
+  const args = rawArgs && typeof rawArgs === 'object' ? rawArgs : {};
+  const op = String(args.operation || '').trim();
+  if (!op) return { isOutbound: false, isMedia: false, targetJid: '', keys: [], label: '' };
+  const interactAction = op === 'interact_message' ? resolveEffectiveInteractAction(args) : '';
+  if (op === 'interact_message' && isInteractMessageReadOnly(args)) {
+    return { isOutbound: false, isMedia: false, targetJid: '', keys: [], label: '' };
+  }
+  const isPollPublish = op === 'poll_results' && (args.publish === true || String(args.action || '').trim().toLowerCase() === 'snapshot');
+  const outboundOps = new Set([
+    'send_text', 'send_media', 'send_file', 'send_poll', 'vote_poll',
+    'send_interactive', 'send_location', 'forward_message', 'send_vcard',
+    'send_event', 'send_link_preview', 'send_call_button', 'sendMessage',
+    'relayMessage', 'raw_send', 'raw_relay', 'react', 'interact_message'
+  ]);
+  if (!outboundOps.has(op) && !isPollPublish) {
+    return { isOutbound: false, isMedia: false, targetJid: '', keys: [], label: '' };
+  }
+
+  const rawTarget = (op === 'sendMessage' || op === 'relayMessage') && Array.isArray(args.socketArgs)
+    ? args.socketArgs[0]
+    : (op === 'forward_message' || (op === 'interact_message' && ['forward', 'fw'].includes(interactAction))
+      ? (args.target || args.targetJid || args.jid)
+      : args.jid);
+  const targetJid = String(normalizeWhatsAppJid(rawTarget, defaultConversationId) || defaultConversationId || '').trim().toLowerCase();
+  if (!targetJid) return { isOutbound: false, isMedia: false, targetJid: '', keys: [], label: '' };
+
+  const keys = [];
+  let isMedia = false;
+  let label = '';
+
+  const isForward = op === 'forward_message' || (op === 'interact_message' && ['forward', 'fw'].includes(interactAction));
+  const isReact = op === 'react' || (op === 'interact_message' && ['react', 'unreact', 'sticker_react'].includes(interactAction));
+  const hasMediaFields = Boolean(args.path || args.url || args.mediaId);
+  const isMediaOp = op === 'send_media' || op === 'send_file' || (op === 'interact_message' && ['reply', 'quote', 'respond'].includes(interactAction) && hasMediaFields);
+
+  if (isMediaOp) {
+    isMedia = true;
+    const mediaId = String(args.mediaId || '').trim();
+    const pathKey = normalizeOutboundPathKey(args.path, workspace);
+    const urlKey = normalizeOutboundMediaUrl(args.url);
+    if (mediaId) keys.push(`media:${targetJid}:mediaId:${mediaId}`);
+    if (pathKey) keys.push(`media:${targetJid}:path:${pathKey}`);
+    if (urlKey) keys.push(`media:${targetJid}:url:${urlKey}`);
+    const baseName = args.path ? String(args.path).split(/[\\/]/).pop() : '';
+    label = baseName || args.url || mediaId || op;
+    if (!keys.length) {
+      const coreCaption = normalizeOutboundCore(args.caption || args.text || '');
+      if (coreCaption) keys.push(`media:${targetJid}:caption:${coreCaption}`);
+    }
+  } else if (isForward) {
+    const src = String(normalizeWhatsAppJid(args.sourceJid || args.fromJid || args.jid, defaultConversationId) || '*').trim().toLowerCase();
+    const msgId = String(args.messageId || args.quotedMessageId || '').trim();
+    if (msgId) {
+      keys.push(`forward:${targetJid}:${src}:${msgId}`);
+      label = `forward ${msgId}`;
+    }
+  } else if (isReact) {
+    const msgId = String(args.messageId || args.quotedMessageId || '').trim();
+    const emoji = String(interactAction === 'unreact' ? '' : (args.emoji || args.reaction || '')).trim();
+    if (msgId) {
+      keys.push(`react:${targetJid}:${msgId}:${emoji}`);
+      label = `${emoji || 'unreact'} on ${msgId}`;
+    }
+  } else if (op === 'send_text' || (op === 'interact_message' && ['reply', 'quote', 'respond'].includes(interactAction))) {
+    const rawText = String(args.text || args.caption || '').trim();
+    const core = normalizeOutboundCore(rawText);
+    const norm = rawText.toLowerCase().replace(/\s+/g, ' ').trim();
+    if (core && core.length >= 2) keys.push(`text:${targetJid}:${core}`);
+    else if (norm) keys.push(`text:${targetJid}:${norm}`);
+    label = rawText.slice(0, 60);
+  } else if (op === 'send_poll') {
+    const q = normalizeOutboundCore(args.question || args.title || '');
+    const opts = Array.isArray(args.options) ? args.options.map(o => normalizeOutboundCore(typeof o === 'string' ? o : (o?.text || o?.name || ''))).filter(Boolean).sort().join('|') : '';
+    if (q) keys.push(`poll:${targetJid}:${q}:${opts}`);
+    label = String(args.question || 'poll').slice(0, 60);
+  } else if (op === 'vote_poll') {
+    const msgId = String(args.messageId || '').trim();
+    const sels = Array.isArray(args.selectedOptions) ? [...args.selectedOptions].map(String).sort().join('|') : '';
+    if (msgId) keys.push(`vote:${targetJid}:${msgId}:${sels}`);
+    label = `vote ${msgId}`;
+  } else if (op === 'send_location') {
+    const lat = Number(args.latitude);
+    const lng = Number(args.longitude);
+    if (Number.isFinite(lat) && Number.isFinite(lng)) {
+      keys.push(`location:${targetJid}:${lat.toFixed(5)},${lng.toFixed(5)}`);
+      label = String(args.name || `${lat.toFixed(4)},${lng.toFixed(4)}`);
+    }
+  } else if (op === 'send_vcard') {
+    const contact = normalizeOutboundCore(args.fullName || args.name || args.phoneNumber || '');
+    if (contact) keys.push(`vcard:${targetJid}:${contact}`);
+    label = String(args.fullName || args.name || args.phoneNumber || 'contact').slice(0, 60);
+  } else if (op === 'send_event') {
+    const evt = normalizeOutboundCore(args.name || args.title || args.subject || '');
+    const start = String(args.startDate || '').trim();
+    if (evt) keys.push(`event:${targetJid}:${evt}:${start}`);
+    label = String(args.name || args.title || 'event').slice(0, 60);
+  } else if (isPollPublish) {
+    const msgId = String(args.messageId || '').trim();
+    if (msgId) keys.push(`poll_snapshot:${targetJid}:${msgId}`);
+    label = `poll snapshot ${msgId}`;
+  } else if (['send_interactive', 'send_link_preview', 'send_call_button'].includes(op)) {
+    const core = normalizeOutboundCore(args.text || args.caption || args.title || args.url || '');
+    if (core) keys.push(`interactive:${targetJid}:${op}:${core}`);
+    label = String(args.title || args.text || op).slice(0, 60);
+  } else if (['sendMessage', 'relayMessage', 'raw_send', 'raw_relay'].includes(op)) {
+    const payload = Array.isArray(args.socketArgs) ? args.socketArgs[1] : args.payload;
+    if (payload !== undefined) {
+      keys.push(`raw:${targetJid}:${op}:${safeJson(payload).slice(0, 400)}`);
+      label = op;
+    }
+  }
+
+  return { isOutbound: keys.length > 0, isMedia, targetJid, keys, label };
+}
+
 function isRedundantOutboundMeta(text, sentToChat = []) {
   const clean = String(text || '').trim();
   if (!clean) return true;
@@ -1802,6 +1958,8 @@ function isRedundantOutboundMeta(text, sentToChat = []) {
     const norm = clean.toLowerCase().replace(/\s+/g, ' ').trim();
     const core = normalizeOutboundCore(clean);
     if (/^(?:done|sent|ok|okay|message sent|sent successfully)[.!]*$/i.test(norm)) return true;
+    const hasSentMedia = list.some(item => item && ['send_media', 'send_file'].includes(item.kind));
+    if (hasSentMedia && /^(?:i(?:'ve| have)?\s+)?(?:already\s+)?sent\s+(?:(?:the|your|all|both)\s+)*(?:(?:audio|voice|music|media|video|image|photo|pdf)\s+)?(?:file|files|media|audio|song|songs|track|tracks|clip|clips|note|notes|voice\s*notes?|image|images|photo|photos|video|videos|document|documents|it|them)(?:\s+successfully|\s+now|\s+already|\s+over|\s+through)?[.!~]*$/i.test(norm)) return true;
     if (list.some(item => {
       const itemText = typeof item === 'string' ? item : (item && typeof item.text === 'string' ? item.text : '');
       if (!itemText.trim()) return false;
@@ -4950,7 +5108,64 @@ export class AgentRuntime {
     this.gatewayOnlineState = null;
     this.gatewayStateTransitions = [];
     this.activeChildren = new Set();
+    this.recentOutboundByChat = new Map();
+    this.inflightOutboundKeys = new Set();
     this.stopping = false;
+  }
+  _pruneRecentOutbound(now = Date.now()) {
+    const ttlMs = 15 * 60 * 1000;
+    for (const [chatKey, entries] of this.recentOutboundByChat.entries()) {
+      for (const [dedupeKey, meta] of entries.entries()) {
+        if (!meta || (now - meta.at) > ttlMs) entries.delete(dedupeKey);
+      }
+      if (entries.size === 0) this.recentOutboundByChat.delete(chatKey);
+    }
+    while (this.recentOutboundByChat.size > 100) {
+      const oldest = this.recentOutboundByChat.keys().next().value;
+      if (oldest === undefined) break;
+      this.recentOutboundByChat.delete(oldest);
+    }
+  }
+  _findRecentOutboundDuplicate(targetJid, keys, { now = Date.now() } = {}) {
+    if (!targetJid || !Array.isArray(keys) || keys.length === 0) return null;
+    this._pruneRecentOutbound(now);
+    const entries = this.recentOutboundByChat.get(String(targetJid).toLowerCase());
+    if (!entries) return null;
+    for (const key of keys) {
+      const hit = entries.get(key);
+      if (hit) return { key, ...hit };
+    }
+    return null;
+  }
+  _recordRecentOutboundKeys(targetJid, keys, { label = '', taskId = null, now = Date.now() } = {}) {
+    if (!targetJid || !Array.isArray(keys) || keys.length === 0) return;
+    this._pruneRecentOutbound(now);
+    const chatKey = String(targetJid).toLowerCase();
+    let entries = this.recentOutboundByChat.get(chatKey);
+    if (!entries) {
+      entries = new Map();
+      this.recentOutboundByChat.set(chatKey, entries);
+    }
+    for (const key of keys) {
+      entries.set(key, { at: now, label: String(label || '').slice(0, 80), taskId: taskId || null });
+    }
+    while (entries.size > 200) {
+      const oldest = entries.keys().next().value;
+      if (oldest === undefined) break;
+      entries.delete(oldest);
+    }
+  }
+  _reserveOutboundKeys(keys) {
+    if (!Array.isArray(keys) || keys.length === 0) return { ok: true, reserved: [] };
+    for (const key of keys) {
+      if (this.inflightOutboundKeys.has(key)) return { ok: false, conflictKey: key, reserved: [] };
+    }
+    for (const key of keys) this.inflightOutboundKeys.add(key);
+    return { ok: true, reserved: [...keys] };
+  }
+  _releaseOutboundKeys(keys) {
+    if (!Array.isArray(keys) || keys.length === 0) return;
+    for (const key of keys) this.inflightOutboundKeys.delete(key);
   }
   recordGatewayConnectionState(state, at = new Date().toISOString()) {
     if (typeof state !== 'string' || !state) return;
@@ -5770,6 +5985,40 @@ Return strictly one JSON object:
               feedback: `Pre-action rethink BLOCKED duplicate self-reply: you are replying to your own earlier message${selfReplyContext.targetOwnMessageText ? ` ("${selfReplyContext.targetOwnMessageText.slice(0, 100)}")` : ''} with text that repeats what you already sent. Stop replying to yourself unless adding distinct new follow-up info for the user.`
             };
           }
+        }
+        if (isEffectiveOutboundMsg || isEffectiveReact) {
+          const allowRepeatSend = explicitlyRequestsRepeatSend(resolvedTask?.goal);
+          const outboundInfo = buildOutboundDedupeKeys(cleanTool, effectiveArgs, {
+            defaultConversationId: resolvedTask?.conversationId || '',
+            workspace: this.workspace
+          });
+          if (outboundInfo.isOutbound && !allowRepeatSend) {
+            const taskSentKeys = resolvedContext?.sentOutboundKeys instanceof Set
+              ? resolvedContext.sentOutboundKeys
+              : new Set(Array.isArray(resolvedContext?.sentOutboundKeys) ? resolvedContext.sentOutboundKeys : []);
+            const hitTask = outboundInfo.keys.find(k => taskSentKeys.has(k));
+            const hitInflight = !hitTask && outboundInfo.keys.find(k => this.inflightOutboundKeys?.has?.(k));
+            const hitRecent = (!hitTask && !hitInflight)
+              ? this._findRecentOutboundDuplicate?.(outboundInfo.targetJid, outboundInfo.keys)
+              : null;
+            if (hitTask || hitInflight || hitRecent) {
+              const targetNote = outboundInfo.targetJid && outboundInfo.targetJid !== resolvedTask?.conversationId
+                ? ` to ${outboundInfo.targetJid}`
+                : ' to this chat';
+              const desc = outboundInfo.label ? ` (${outboundInfo.label})` : '';
+              return {
+                action: 'rethink',
+                deterministic: true,
+                code: 'ACTION_RETHINK_BLOCKED',
+                reason: hitInflight
+                  ? 'duplicate_outbound_inflight'
+                  : (outboundInfo.isMedia ? 'duplicate_outbound_media' : 'duplicate_outbound_send'),
+                feedback: `Pre-action rethink BLOCKED duplicate ${op}${desc}: that exact item ${hitInflight ? 'is ALREADY being sent right now' : 'was ALREADY sent'}${targetNote}! Do NOT send it again unnecessarily. Move on to the next unsent item, or finish cleanly with {"type":"no_reply"} if everything requested is already delivered.`
+              };
+            }
+          }
+        }
+        if (!targetJid || targetJid === resolvedTask.conversationId) {
           const outboundText = String(effectiveArgs?.text || effectiveArgs?.caption || '');
           const priorSentToChat = Array.isArray(resolvedContext?.sentToCurrentChat) ? resolvedContext.sentToCurrentChat : [];
           if (isReplyInteraction && outboundText.trim() && isRedundantOutboundMeta(outboundText, priorSentToChat)) {
@@ -6421,14 +6670,23 @@ Return EXACTLY ONE JSON object:
     const initialParticipants = Array.isArray(participants) && participants.length
       ? participants
       : (this.gateway?.getChatParticipants?.(task.conversationId) || []);
-    const sentToCurrentChat = Array.isArray(initialSent)
-      ? initialSent.filter(item => item && typeof item.text === 'string' && item.text.trim()).map(item => ({
-          kind: item.kind || 'ack',
-          text: item.text.trim(),
-          ...(item.messageId ? { messageId: item.messageId } : {}),
-          ...(item.quotedMessageId ? { quotedMessageId: item.quotedMessageId } : {})
-        }))
+    const persistedSentToChat = Array.isArray(task.checkpoint?.sentToCurrentChat)
+      ? task.checkpoint.sentToCurrentChat.filter(item => item && typeof item.text === 'string' && item.text.trim())
       : [];
+    const sentToCurrentChat = [
+      ...(Array.isArray(initialSent)
+        ? initialSent.filter(item => item && typeof item.text === 'string' && item.text.trim()).map(item => ({
+            kind: item.kind || 'ack',
+            text: item.text.trim(),
+            ...(item.messageId ? { messageId: item.messageId } : {}),
+            ...(item.quotedMessageId ? { quotedMessageId: item.quotedMessageId } : {})
+          }))
+        : []),
+      ...persistedSentToChat
+    ];
+    const sentOutboundKeys = new Set(
+      Array.isArray(task.checkpoint?.sentOutboundKeys) ? task.checkpoint.sentOutboundKeys.filter(k => typeof k === 'string' && k) : []
+    );
     const loadTaskSummary = () => this.store.getTaskSummary?.({
       actorId: isOwnerRole ? null : task.actorId,
       conversationId: task.conversationId && task.conversationId !== 'local-dashboard' ? task.conversationId : null,
@@ -6485,6 +6743,7 @@ Return EXACTLY ONE JSON object:
       recentWhatsAppEvents: this.store.listWhatsAppEvents?.({ conversationId: task.conversationId, limit: 8 }) || [],
       ackSent: sentToCurrentChat.some(item => item.kind === 'ack'),
       sentToCurrentChat,
+      sentOutboundKeys,
       lastSentMessageId: [...sentToCurrentChat].reverse().find(item => item.messageId)?.messageId || null,
       chatPriority: this.store.getChatPriority?.(task.conversationId) || null,
       chatPriorities: this.store.listChatPriorities?.(12) || [],
@@ -6559,6 +6818,8 @@ Return EXACTLY ONE JSON object:
           activePlan: context.activePlan,
           todoSummary: summarizeTodoList(context.todoList),
           toolResultsCount: context.toolResults.length,
+          sentOutboundKeys: [...sentOutboundKeys].slice(-120),
+          sentToCurrentChat: sentToCurrentChat.slice(-20),
           ...serializeToolCallHistoryForCheckpoint(context),
           pausedAtPhase: phase
         }, { note: latest.progressNote || `Paused cooperatively at ${phase}.`, trace: true });
@@ -7009,19 +7270,42 @@ Return EXACTLY ONE JSON object:
           attachPulledItem(result);
           context.recentInboundMedia = this.store.listInboundMedia?.({ conversationId: task.conversationId, limit: 6, allChats: task.conversationId === 'local-dashboard' }) || context.recentInboundMedia;
         }
-        if (['send_text', 'send_media', 'send_file', 'send_poll', 'vote_poll', 'send_interactive', 'send_location', 'sendMessage', 'relayMessage', 'interact_message'].includes(effectiveArgs?.operation)
+        if (['send_text', 'send_media', 'send_file', 'send_poll', 'vote_poll', 'send_interactive', 'send_location', 'forward_message', 'send_vcard', 'send_event', 'send_link_preview', 'send_call_button', 'sendMessage', 'relayMessage', 'raw_send', 'raw_relay', 'react', 'interact_message', 'poll_results'].includes(effectiveArgs?.operation)
           && !classifyToolExecutionFailure(toolName, result).failed
           && !classifyToolExecutionFailure(toolName, result).nonZeroExit
-          && !(effectiveArgs?.operation === 'interact_message' && isInteractMessageReadOnly(effectiveArgs))) {
+          && !(effectiveArgs?.operation === 'interact_message' && isInteractMessageReadOnly(effectiveArgs))
+          && !(effectiveArgs?.operation === 'poll_results' && !(effectiveArgs?.publish === true || String(effectiveArgs?.action || '').trim().toLowerCase() === 'snapshot'))) {
           const interactAct = effectiveArgs?.operation === 'interact_message' ? resolveEffectiveInteractAction(effectiveArgs) : '';
           const rawTarget = ['sendMessage', 'relayMessage'].includes(effectiveArgs?.operation) && Array.isArray(effectiveArgs?.socketArgs)
             ? effectiveArgs.socketArgs[0]
-            : effectiveArgs?.jid;
+            : (effectiveArgs?.operation === 'forward_message' || (effectiveArgs?.operation === 'interact_message' && ['forward', 'fw'].includes(interactAct))
+              ? (effectiveArgs?.target || effectiveArgs?.targetJid || effectiveArgs?.jid)
+              : effectiveArgs?.jid);
           const targetJid = normalizeWhatsAppJid(rawTarget, task.conversationId);
+          const outboundInfo = buildOutboundDedupeKeys(toolName, effectiveArgs, {
+            defaultConversationId: task.conversationId,
+            workspace: this.workspace
+          });
+          const committedKeys = [...outboundInfo.keys];
+          if (outboundInfo.isMedia && outboundInfo.targetJid) {
+            const resolvedResultPath = result?.path || result?.filePath;
+            const resPathKey = normalizeOutboundPathKey(resolvedResultPath, this.workspace);
+            if (resPathKey) committedKeys.push(`media:${outboundInfo.targetJid}:path:${resPathKey}`);
+            if (result?.mediaId) committedKeys.push(`media:${outboundInfo.targetJid}:mediaId:${String(result.mediaId).trim()}`);
+          }
+          if (committedKeys.length > 0) {
+            for (const key of committedKeys) sentOutboundKeys.add(key);
+            while (sentOutboundKeys.size > 200) {
+              const oldest = sentOutboundKeys.values().next().value;
+              if (oldest === undefined) break;
+              sentOutboundKeys.delete(oldest);
+            }
+            this._recordRecentOutboundKeys?.(outboundInfo.targetJid || targetJid, committedKeys, { label: outboundInfo.label, taskId });
+          }
           const isInteractReply = effectiveArgs?.operation === 'interact_message' && ['reply', 'quote', 'respond'].includes(interactAct);
           const isCurrentChatContent = Boolean(targetJid && targetJid === task.conversationId && (['send_text', 'send_media', 'send_file', 'send_interactive'].includes(effectiveArgs?.operation) || isInteractReply));
           const sentLabel = isCurrentChatContent
-            ? String(effectiveArgs?.text || effectiveArgs?.caption || effectiveArgs?.title || `[${effectiveArgs.operation}${effectiveArgs.path ? `: ${effectiveArgs.path.split('/').pop()}` : ''}]`)
+            ? String(effectiveArgs?.text || effectiveArgs?.caption || effectiveArgs?.title || `[${effectiveArgs.operation}${effectiveArgs.path ? `: ${effectiveArgs.path.split(/[\\/]/).pop()}` : ''}]`)
             : '';
           if (targetJid) {
             try {
@@ -7032,6 +7316,8 @@ Return EXACTLY ONE JSON object:
             recordOutboundToChat({
               kind: isInteractReply ? 'interact_reply' : effectiveArgs.operation,
               text: sentLabel,
+              ...(effectiveArgs?.path ? { path: String(effectiveArgs.path) } : {}),
+              ...(committedKeys.length ? { dedupeKeys: committedKeys } : {}),
               ...(result?.messageId ? { messageId: result.messageId } : {}),
               ...(effectiveArgs?.quotedMessageId ? { quotedMessageId: effectiveArgs.quotedMessageId } : {}),
               ...(result?.outboundEvent ? { outboundEvent: result.outboundEvent } : {})
@@ -7317,22 +7603,62 @@ Return EXACTLY ONE JSON object:
         if (stepRethink.action !== 'proceed') {
           throw new AgentError(stepRethink.code || 'ACTION_RETHINK_BLOCKED', stepRethink.feedback);
         }
-        const stepRes = await executeTool(stepTool, stepArgs, {
-          ...baseExecOpts,
-          hardware: this.hardware,
-          env: stepMeta?.env || process.env
-        });
-        applyToolSideEffects(stepTool, stepArgs, stepRes);
-        return stepRes;
+        const stepOutbound = !explicitlyRequestsRepeatSend(task.goal)
+          ? buildOutboundDedupeKeys(stepTool, stepArgs, { defaultConversationId: task.conversationId, workspace: this.workspace })
+          : { isOutbound: false, keys: [] };
+        const stepReservation = stepOutbound.isOutbound ? this._reserveOutboundKeys(stepOutbound.keys) : { ok: true, reserved: [] };
+        if (!stepReservation.ok) {
+          throw new AgentError('ACTION_RETHINK_BLOCKED', `Pre-action rethink BLOCKED duplicate ${stepArgs?.operation || stepTool}: this item is already being sent right now.`);
+        }
+        try {
+          const stepRes = await executeTool(stepTool, stepArgs, {
+            ...baseExecOpts,
+            hardware: this.hardware,
+            env: stepMeta?.env || process.env
+          });
+          applyToolSideEffects(stepTool, stepArgs, stepRes);
+          return stepRes;
+        } finally {
+          this._releaseOutboundKeys(stepReservation.reserved);
+        }
       };
       let result;
       updateToolCallLedger(context, ledgerId, { status: 'running', code: '' });
+      const singleOutbound = !explicitlyRequestsRepeatSend(task.goal)
+        ? buildOutboundDedupeKeys(call.tool, effectiveArgs, { defaultConversationId: task.conversationId, workspace: this.workspace })
+        : { isOutbound: false, keys: [] };
+      const singleReservation = singleOutbound.isOutbound ? this._reserveOutboundKeys(singleOutbound.keys) : { ok: true, reserved: [] };
+      if (!singleReservation.ok) {
+        const dupMsg = `Pre-action rethink BLOCKED duplicate ${effectiveArgs?.operation || call.tool}: this exact item is already being sent right now. Do NOT send it again unnecessarily.`;
+        updateToolCallLedger(context, ledgerId, { status: 'blocked', code: 'duplicate_outbound_inflight' });
+        context.messages.push({ role: 'system', content: dupMsg });
+        context.toolResults.push({
+          step,
+          tool: call.tool,
+          args: compactArgs(effectiveArgs),
+          result: { ok: false, blockedByRethink: true, code: 'ACTION_RETHINK_BLOCKED', reason: 'duplicate_outbound_inflight', message: dupMsg }
+        });
+        return { executed: false, rethought: true };
+      }
       try {
         result = await executeTool(call.tool, effectiveArgs, {
           ...baseExecOpts,
           hardware: this.hardware,
           quickActionStepRunner
         });
+        if (singleOutbound.isOutbound && singleReservation.reserved.length > 0) {
+          const singleSoftFail = classifyToolExecutionFailure(call.tool, result);
+          if (!singleSoftFail.failed && !singleSoftFail.nonZeroExit) {
+            const commitNow = [...singleReservation.reserved];
+            if (singleOutbound.isMedia && singleOutbound.targetJid) {
+              const resPathKey = normalizeOutboundPathKey(result?.path || result?.filePath, this.workspace);
+              if (resPathKey) commitNow.push(`media:${singleOutbound.targetJid}:path:${resPathKey}`);
+              if (result?.mediaId) commitNow.push(`media:${singleOutbound.targetJid}:mediaId:${String(result.mediaId).trim()}`);
+            }
+            for (const key of commitNow) sentOutboundKeys.add(key);
+            this._recordRecentOutboundKeys?.(singleOutbound.targetJid, commitNow, { label: singleOutbound.label, taskId });
+          }
+        }
       } catch (rawError) {
         const error = normalizeError(rawError);
         updateToolCallLedger(context, ledgerId, classifyToolLedgerStatus(call.tool, null, error));
@@ -7374,6 +7700,8 @@ Return EXACTLY ONE JSON object:
         context.toolResults.push({ step, tool: call.tool, args: compactArgs(call.arguments), result: { ok: false, error: error.code, message: error.message, retryable: error.retryable, hint } });
         checkLeashAfterStep({ isTodoOnly: isTodoCall, isMetaOnly: isMetaCall, hadSubstantiveProgress: false, isNovelOutcome: false, step });
         return { executed: false, rethought: false };
+      } finally {
+        this._releaseOutboundKeys(singleReservation.reserved);
       }
       updateToolCallLedger(context, ledgerId, classifyToolLedgerStatus(call.tool, result, null));
       context.toolResults.push({ step, tool: call.tool, args: compactArgs(effectiveArgs), result });
@@ -7451,7 +7779,9 @@ Return EXACTLY ONE JSON object:
             step,
             lastTool: call.tool,
             toolResultsCount: context.toolResults.length,
-            activePlan: context.activePlan
+            activePlan: context.activePlan,
+            ...(sentOutboundKeys.size > 0 ? { sentOutboundKeys: [...sentOutboundKeys].slice(-120) } : {}),
+            ...(sentToCurrentChat.length > 0 ? { sentToCurrentChat: sentToCurrentChat.slice(-20) } : {})
           }, {
             ...(currentTaskState.progressPct === 0 ? { progressPct: Math.min(85, step * 15) } : {})
           });
@@ -7471,11 +7801,17 @@ Return EXACTLY ONE JSON object:
     const executeToolCallsBatch = async (calls, step, stepId, { dedupeDuplicateEntries = false } = {}) => {
       const batchId = `b${step}`;
       const seenBatch = new Set();
+      const seenOutboundKeys = new Set();
+      const allowRepeatBatch = explicitlyRequestsRepeatSend(task.goal);
       const uniqueCalls = [];
       for (const call of calls) {
         const sig = semanticSignatureForCall(call.tool, call.arguments);
-        if (seenBatch.has(sig)) {
-          if (dedupeDuplicateEntries) {
+        const outboundInfo = !allowRepeatBatch
+          ? buildOutboundDedupeKeys(call.tool, call.arguments, { defaultConversationId: task.conversationId, workspace: this.workspace })
+          : { isOutbound: false, keys: [] };
+        const isDupOutbound = outboundInfo.isOutbound && outboundInfo.keys.some(k => seenOutboundKeys.has(k));
+        if (seenBatch.has(sig) || isDupOutbound) {
+          if (dedupeDuplicateEntries || isDupOutbound) {
             recordToolCallLedger(context, {
               step,
               batchId,
@@ -7484,11 +7820,25 @@ Return EXACTLY ONE JSON object:
               argHint: compactToolCallArgHint(call.tool, call.arguments),
               status: 'skipped_dup'
             });
-            context.toolResults.push({ step, tool: call.tool, args: compactArgs(call.arguments), result: { ok: false, skippedDuplicate: true, message: 'Duplicate identical call skipped within the same tool batch.' } });
+            context.toolResults.push({
+              step,
+              tool: call.tool,
+              args: compactArgs(call.arguments),
+              result: {
+                ok: false,
+                skippedDuplicate: true,
+                message: isDupOutbound
+                  ? 'Duplicate outbound send skipped within the same tool batch (same target and content/file).'
+                  : 'Duplicate identical call skipped within the same tool batch.'
+              }
+            });
           }
           continue;
         }
         seenBatch.add(sig);
+        if (outboundInfo.isOutbound) {
+          for (const k of outboundInfo.keys) seenOutboundKeys.add(k);
+        }
         uniqueCalls.push(call);
       }
       if (uniqueCalls.length === 0) return null;
@@ -7705,17 +8055,59 @@ Return EXACTLY ONE JSON object:
             if (stepRethink.action !== 'proceed') {
               throw new AgentError(stepRethink.code || 'ACTION_RETHINK_BLOCKED', stepRethink.feedback);
             }
-            const stepRes = await executeTool(stepTool, stepArgs, {
-              ...baseExecOpts,
-              env: stepMeta?.env || process.env
-            });
-            applyToolSideEffects(stepTool, stepArgs, stepRes);
-            return stepRes;
+            const stepOutbound = !explicitlyRequestsRepeatSend(task.goal)
+              ? buildOutboundDedupeKeys(stepTool, stepArgs, { defaultConversationId: task.conversationId, workspace: this.workspace })
+              : { isOutbound: false, keys: [] };
+            const stepReservation = stepOutbound.isOutbound ? this._reserveOutboundKeys(stepOutbound.keys) : { ok: true, reserved: [] };
+            if (!stepReservation.ok) {
+              throw new AgentError('ACTION_RETHINK_BLOCKED', `Pre-action rethink BLOCKED duplicate ${stepArgs?.operation || stepTool}: this item is already being sent right now.`);
+            }
+            try {
+              const stepRes = await executeTool(stepTool, stepArgs, {
+                ...baseExecOpts,
+                env: stepMeta?.env || process.env
+              });
+              applyToolSideEffects(stepTool, stepArgs, stepRes);
+              return stepRes;
+            } finally {
+              this._releaseOutboundKeys(stepReservation.reserved);
+            }
           };
-          return await executeTool(item.call.tool, item.effectiveArgs, {
-            ...baseExecOpts,
-            quickActionStepRunner
-          });
+          const itemOutbound = !explicitlyRequestsRepeatSend(task.goal)
+            ? buildOutboundDedupeKeys(item.call.tool, item.effectiveArgs, { defaultConversationId: task.conversationId, workspace: this.workspace })
+            : { isOutbound: false, keys: [] };
+          const itemReservation = itemOutbound.isOutbound ? this._reserveOutboundKeys(itemOutbound.keys) : { ok: true, reserved: [] };
+          if (!itemReservation.ok) {
+            return {
+              ok: false,
+              blockedByRethink: true,
+              code: 'ACTION_RETHINK_BLOCKED',
+              reason: 'duplicate_outbound_inflight',
+              message: `Pre-action rethink BLOCKED duplicate ${item.effectiveArgs?.operation || item.call.tool}: this exact item is already being sent right now.`
+            };
+          }
+          try {
+            const batchItemRes = await executeTool(item.call.tool, item.effectiveArgs, {
+              ...baseExecOpts,
+              quickActionStepRunner
+            });
+            if (itemOutbound.isOutbound && itemReservation.reserved.length > 0) {
+              const itemSoftFail = classifyToolExecutionFailure(item.call.tool, batchItemRes);
+              if (!itemSoftFail.failed && !itemSoftFail.nonZeroExit) {
+                const commitNow = [...itemReservation.reserved];
+                if (itemOutbound.isMedia && itemOutbound.targetJid) {
+                  const resPathKey = normalizeOutboundPathKey(batchItemRes?.path || batchItemRes?.filePath, this.workspace);
+                  if (resPathKey) commitNow.push(`media:${itemOutbound.targetJid}:path:${resPathKey}`);
+                  if (batchItemRes?.mediaId) commitNow.push(`media:${itemOutbound.targetJid}:mediaId:${String(batchItemRes.mediaId).trim()}`);
+                }
+                for (const key of commitNow) sentOutboundKeys.add(key);
+                this._recordRecentOutboundKeys?.(itemOutbound.targetJid, commitNow, { label: itemOutbound.label, taskId });
+              }
+            }
+            return batchItemRes;
+          } finally {
+            this._releaseOutboundKeys(itemReservation.reserved);
+          }
         },
         {
           laneForItem: item => inferHardwareLane(item.call.tool, item.effectiveArgs)

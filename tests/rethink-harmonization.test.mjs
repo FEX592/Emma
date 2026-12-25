@@ -1155,3 +1155,186 @@ test('rethinkAction blocks self-voice-note tool misuse while allowing existing, 
   assert.match(blockedPresence.feedback, /recording indicator/i);
 });
 
+test('outbound deduplication blocks duplicate audio files, variant send_media/send_file, forwards, parallel batches, and cross-task resends while allowing distinct items, failures, and explicit resends', async t => {
+  const { dir, store } = await makeTempRuntimeEnv(t);
+  const chatA = '15551234567@s.whatsapp.net';
+  const chatB = '120363025246125486@g.us';
+  const sentOps = [];
+  let failNextMedia = false;
+
+  const gateway = {
+    state: () => ({ state: 'paired', adapter: 'baileys', registered: true }),
+    capabilities: () => ['send_media', 'send_file', 'send_text', 'forward_message', 'interact_message'],
+    async executeOperation(args) {
+      if (failNextMedia && (args.operation === 'send_media' || args.operation === 'send_file')) {
+        failNextMedia = false;
+        throw new Error('temporary network drop');
+      }
+      sentOps.push(args);
+      return { ok: true, accepted: true, messageId: `OUT-${sentOps.length}` };
+    }
+  };
+
+  // 1) Parallel batch: song1.mp3 + song2.mp3 + duplicate ./song1.mp3 (as send_file with different caption)
+  //    + follow-up step retrying song1.mp3 (with ptt=true) + redundant "Sent the audio files!" final reply.
+  let step1 = 0;
+  const runtime = new AgentRuntime({
+    store,
+    settings: baseSettings,
+    workspace: dir,
+    gateway,
+    rethinkActions: false,
+    reviewResponses: false,
+    provider: {
+      async complete() {
+        step1 += 1;
+        if (step1 === 1) {
+          return {
+            type: 'tool_calls',
+            calls: [
+              { tool: 'whatsapp_operation', arguments: { operation: 'send_media', jid: chatA, mediaType: 'audio', ptt: false, path: 'downloads/song1.mp3', caption: 'Track 1' } },
+              { tool: 'whatsapp_operation', arguments: { operation: 'send_file', jid: chatA, mediaType: 'audio', ptt: false, path: './downloads/song1.mp3', caption: 'Duplicate copy' } },
+              { tool: 'whatsapp_operation', arguments: { operation: 'send_media', jid: chatA, mediaType: 'audio', ptt: false, path: 'downloads/song2.mp3', caption: 'Track 2' } }
+            ]
+          };
+        }
+        if (step1 === 2) {
+          return {
+            type: 'tool_call',
+            tool: 'whatsapp_operation',
+            arguments: { operation: 'send_media', jid: chatA, mediaType: 'audio', ptt: true, path: join(dir, 'downloads/song1.mp3') }
+          };
+        }
+        return { type: 'final', text: 'Sent the audio files!' };
+      }
+    }
+  });
+
+  const t1 = await runtime.createTask({ goal: 'Download and send the audio files', actorId: 'whatsapp:15551234567', actorRole: 'owner', conversationId: chatA });
+  await runtime.running.get(t1.id);
+  const t1Done = store.getTask(t1.id);
+  assert.equal(t1Done.status, 'completed');
+  assert.equal(sentOps.length, 2, 'song1.mp3 and song2.mp3 must each send exactly once');
+  assert.deepEqual(sentOps.map(o => o.path).sort(), ['downloads/song1.mp3', 'downloads/song2.mp3']);
+  assert.equal(t1Done.resultType, 'no_reply', 'redundant meta confirmation after send_media must be suppressed');
+
+  // 2) Cross-task duplicate send on the same chat without explicit resend intent -> BLOCKED
+  let step2 = 0;
+  runtime.provider = {
+    async complete() {
+      step2 += 1;
+      if (step2 === 1) {
+        return {
+          type: 'tool_call',
+          tool: 'whatsapp_operation',
+          arguments: { operation: 'send_media', jid: chatA, mediaType: 'audio', ptt: false, path: 'downloads/song1.mp3' }
+        };
+      }
+      return { type: 'no_reply', reason: 'already_sent' };
+    }
+  };
+  const t2 = await runtime.createTask({ goal: 'Check the audio files', actorId: 'whatsapp:15551234567', actorRole: 'owner', conversationId: chatA });
+  await runtime.running.get(t2.id);
+  assert.equal(sentOps.length, 2, 'cross-task duplicate audio send must be blocked');
+
+  // 3) Explicit user resend request -> ALLOWED
+  let step3 = 0;
+  runtime.provider = {
+    async complete() {
+      step3 += 1;
+      if (step3 === 1) {
+        return {
+          type: 'tool_call',
+          tool: 'whatsapp_operation',
+          arguments: { operation: 'send_media', jid: chatA, mediaType: 'audio', ptt: false, path: 'downloads/song1.mp3' }
+        };
+      }
+      return { type: 'no_reply', reason: 'resent' };
+    }
+  };
+  const t3 = await runtime.createTask({ goal: 'Please resend song1.mp3 again', actorId: 'whatsapp:15551234567', actorRole: 'owner', conversationId: chatA });
+  await runtime.running.get(t3.id);
+  assert.equal(sentOps.length, 3, 'explicit resend request must be allowed');
+
+  // 4) Duplicate forwards to same chat are blocked, while forwarding to a different chat succeeds.
+  let step4 = 0;
+  runtime.provider = {
+    async complete() {
+      step4 += 1;
+      if (step4 === 1) {
+        return {
+          type: 'tool_calls',
+          calls: [
+            { tool: 'whatsapp_operation', arguments: { operation: 'forward_message', sourceJid: chatA, target: chatB, messageId: 'MSG-99' } },
+            { tool: 'whatsapp_operation', arguments: { operation: 'interact_message', action: 'forward', sourceJid: chatA, target: chatB, messageId: 'MSG-99' } },
+            { tool: 'whatsapp_operation', arguments: { operation: 'forward_message', sourceJid: chatA, target: chatA, messageId: 'MSG-99' } }
+          ]
+        };
+      }
+      return { type: 'no_reply', reason: 'done' };
+    }
+  };
+  const t4 = await runtime.createTask({ goal: 'Forward MSG-99 to the group and here', actorId: 'whatsapp:15551234567', actorRole: 'owner', conversationId: chatA });
+  await runtime.running.get(t4.id);
+  const fwdOps = sentOps.slice(3);
+  assert.equal(fwdOps.length, 2, 'duplicate forward to same target blocked, distinct target allowed');
+
+  // 5) Failed send rolls back inflight reservation so retry succeeds on the next step.
+  failNextMedia = true;
+  let step5 = 0;
+  runtime.provider = {
+    async complete() {
+      step5 += 1;
+      if (step5 <= 2) {
+        return {
+          type: 'tool_call',
+          tool: 'whatsapp_operation',
+          arguments: { operation: 'send_media', jid: chatA, mediaType: 'audio', ptt: false, path: 'downloads/song3.mp3' }
+        };
+      }
+      return { type: 'no_reply', reason: 'done' };
+    }
+  };
+  const t5 = await runtime.createTask({ goal: 'Download and send song3.mp3', actorId: 'whatsapp:15551234567', actorRole: 'owner', conversationId: chatA });
+  await runtime.running.get(t5.id);
+  assert.equal(sentOps.slice(5).length, 1, 'retry after failed send must succeed');
+
+  // 6) Checkpoint persistence keeps sentOutboundKeys across task resume / fresh runtime.
+  const sentBeforeResume = sentOps.length;
+  const resumedTask = store.createTask({
+    goal: 'Finish sending the audio files',
+    actorId: 'whatsapp:15551234567',
+    actorRole: 'owner',
+    conversationId: chatA,
+    status: 'paused',
+    checkpoint: {
+      sentOutboundKeys: [`media:${chatA}:path:${join(dir, 'downloads/song4.mp3').replace(/\\/g, '/').toLowerCase()}`]
+    }
+  });
+  let step6 = 0;
+  const freshRuntime = new AgentRuntime({
+    store,
+    settings: baseSettings,
+    workspace: dir,
+    gateway,
+    rethinkActions: false,
+    reviewResponses: false,
+    provider: {
+      async complete() {
+        step6 += 1;
+        if (step6 === 1) {
+          return {
+            type: 'tool_call',
+            tool: 'whatsapp_operation',
+            arguments: { operation: 'send_media', jid: chatA, mediaType: 'audio', ptt: false, path: 'downloads/song4.mp3' }
+          };
+        }
+        return { type: 'no_reply', reason: 'already_sent' };
+      }
+    }
+  });
+  await freshRuntime.run(resumedTask.id);
+  assert.equal(sentOps.length, sentBeforeResume, 'resumed task must not re-send checkpointed media');
+});
+
+
