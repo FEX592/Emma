@@ -421,7 +421,7 @@ const TASK_MANAGER_TOOL = {
       title: { type: 'string', maxLength: 240 },
       goal: { type: 'string', maxLength: 4000 },
       priority: { type: 'string', enum: ['urgent', 'high', 'normal', 'low'] },
-      status: { type: 'string' },
+      status: { type: 'string', description: 'Task status (queued, running, paused, completed, failed, cancelled) or todoStatus for todo_* actions.' },
       todoId: { type: 'string', maxLength: 64 },
       todoStatus: { type: 'string', enum: ['pending', 'in_progress', 'completed', 'blocked', 'skipped'] },
       item: { type: 'object' },
@@ -790,6 +790,9 @@ function normalizeToolArguments(toolName, rawArgs, sourceAlias = '') {
       if (todoIdCandidate !== undefined && todoIdCandidate !== null && String(todoIdCandidate).trim()) args.todoId = String(todoIdCandidate).trim();
     }
     if (args.todoStatus === undefined && args.todo_status !== undefined) args.todoStatus = args.todo_status;
+    if (typeof args.action === 'string' && args.action.trim().toLowerCase() === 'update' && args.todoId !== undefined) {
+      args.action = 'todo_update';
+    }
     if (args.evidence === undefined && args.findings !== undefined) args.evidence = args.findings;
     if (args.notes === undefined && typeof args.note === 'string' && String(args.action || '').toLowerCase().startsWith('todo_')) {
       args.notes = args.note;
@@ -1057,6 +1060,30 @@ const VALID_TASK_ACTIONS = new Set(['list', 'get', 'summary', 'create', 'update'
 const VALID_TODO_ACTIONS = new Set(['todo_list', 'todo_set', 'todo_add', 'todo_update', 'todo_remove', 'todo_clear']);
 const VALID_TASK_PRIORITIES = new Set(['urgent', 'high', 'normal', 'low']);
 const VALID_TASK_STATUSES = new Set(['queued', 'running', 'paused', 'completed', 'failed', 'cancelled']);
+const TASK_STATUS_ALIASES = new Map([
+  ['in_progress', 'running'],
+  ['in-progress', 'running'],
+  ['inprogress', 'running'],
+  ['active', 'running'],
+  ['ongoing', 'running'],
+  ['working', 'running'],
+  ['doing', 'running'],
+  ['pending', 'queued'],
+  ['todo', 'queued'],
+  ['open', 'queued'],
+  ['waiting', 'paused'],
+  ['blocked', 'paused'],
+  ['stuck', 'paused'],
+  ['on_hold', 'paused'],
+  ['complete', 'completed'],
+  ['done', 'completed'],
+  ['finished', 'completed'],
+  ['canceled', 'cancelled'],
+  ['aborted', 'cancelled'],
+  ['stopped', 'cancelled'],
+  ['error', 'failed'],
+  ['errored', 'failed']
+]);
 const VALID_TASK_SCOPES = new Set(['current_chat', 'actor', 'all']);
 
 function validateStrictToolArguments(toolName, rawArgs, { liveWhatsappCapabilities = null, fromExecute = false } = {}) {
@@ -1311,7 +1338,8 @@ function validateStrictToolArguments(toolName, rawArgs, { liveWhatsappCapabiliti
         args.status = args.todoStatus;
       }
     } else if (args.status !== undefined) {
-      const s = String(args.status).trim().toLowerCase();
+      const rawStatus = String(args.status).trim().toLowerCase();
+      const s = VALID_TASK_STATUSES.has(rawStatus) ? rawStatus : (TASK_STATUS_ALIASES.get(rawStatus) || rawStatus);
       if (!VALID_TASK_STATUSES.has(s)) {
         throw new AgentError('MODEL_PROPOSAL_INVALID', `Unsupported task status "${args.status}". Valid statuses: ${[...VALID_TASK_STATUSES].join(', ')}.`);
       }

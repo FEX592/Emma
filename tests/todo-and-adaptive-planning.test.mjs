@@ -217,6 +217,29 @@ test('validateProposal supports adaptive plan_review steps and manage_tasks TODO
   assert.equal(todoAlias.arguments.todoId, 's1');
   assert.equal(todoAlias.arguments.status, 'completed');
   assert.equal(todoAlias.arguments.evidence, 'Verified with read_file');
+
+  const listAlias = validateProposal({
+    type: 'tool_call',
+    tool: 'manage_tasks',
+    arguments: { action: 'list', status: 'in_progress' }
+  }, 'task-1', 'step-3', OWNER_TOOLS);
+  assert.equal(listAlias.arguments.status, 'running');
+
+  const updateTodoRedirect = validateProposal({
+    type: 'tool_call',
+    tool: 'manage_tasks',
+    arguments: { action: 'update', todo_id: 's1', status: 'in_progress', note: 'Working on it' }
+  }, 'task-1', 'step-4', OWNER_TOOLS);
+  assert.equal(updateTodoRedirect.arguments.action, 'todo_update');
+  assert.equal(updateTodoRedirect.arguments.todoId, 's1');
+  assert.equal(updateTodoRedirect.arguments.status, 'in_progress');
+  assert.equal(updateTodoRedirect.arguments.notes, 'Working on it');
+
+  assert.throws(() => validateProposal({
+    type: 'tool_call',
+    tool: 'manage_tasks',
+    arguments: { action: 'list', status: 'bogus_status' }
+  }, 'task-1', 'step-5', OWNER_TOOLS), { code: 'MODEL_PROPOSAL_INVALID' });
 });
 
 test('AgentRuntime supports adaptive tool-assisted planning with persistent TODO tracking and direct-investigation prompts', async t => {
