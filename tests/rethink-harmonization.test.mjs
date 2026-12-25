@@ -1337,4 +1337,3 @@ test('outbound deduplication blocks duplicate audio files, variant send_media/se
   assert.equal(sentOps.length, sentBeforeResume, 'resumed task must not re-send checkpointed media');
 });
 
-

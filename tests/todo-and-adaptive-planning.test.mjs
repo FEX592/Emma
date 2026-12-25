@@ -744,7 +744,7 @@ test('AgentRuntime tight TODO leash stops TODO-only churn, open-TODO stagnation,
   assert.equal(churnPaused.status, 'paused');
   assert.equal(churnPaused.checkpoint?.loopWarning?.code, 'AGENT_LOOP_STUCK');
   assert.match(churnPaused.checkpoint?.loopWarning?.message || '', /consecutive TODO-only/i);
-  assert.equal(churnTurn, 8);
+  assert.equal(churnTurn, 5, 'loop_warning recovery rejects another todo_add instead of burning a second 3-turn churn cycle');
   const churnReloaded = store.getTask(churnTask.id);
   assert.equal(churnReloaded.checkpoint?.activeTodoFocus?.id, 'f1');
 

@@ -1665,7 +1665,7 @@ const TODO_STAGNATION_NUDGE_STEPS = 12;
 const MAX_STEPS_WITHOUT_SUBSTANTIVE_PROGRESS = 18;
 const MAX_TODO_ITEM_FLIPS = 3;
 const PROMPT_RESULT_LIMIT = 3000;
-const PROMPT_RESULT_KEEP = 8;
+const PROMPT_RESULT_KEEP = 6;
 const MAX_TOOL_CALL_HISTORY = 120;
 const PROMPT_TOOL_CALL_HISTORY_LINES = 24;
 const RETHINK_TOOL_CALL_HISTORY_LINES = 12;
@@ -3713,7 +3713,7 @@ export class OpenAIProvider {
     return this.complete(messages, tools, { ...opts, stream: true });
   }
 
-  async complete(messages, tools, { stream = false, onToken = null, effort = null, jsonMode = false, priority = 'normal', taskId = null, purpose = 'llm_request', signal = null, deadlineAt = null, maxRetries = null } = {}) {
+  async complete(messages, tools, { stream = false, onToken = null, effort = null, jsonMode = false, strictJsonSchema = false, priority = 'normal', taskId = null, purpose = 'llm_request', signal = null, deadlineAt = null, maxRetries = null } = {}) {
     this.lastUsage = null;
     this.lastRateLimitMetadata = null;
     this.lastResponseHeaders = null;
@@ -3769,7 +3769,7 @@ export class OpenAIProvider {
           const anthropicEffort = effort || (includeTools ? 'medium' : 'low');
           const buildAnthropicBody = (withTools, withMedia) => {
             const sysText = messages.filter(m => m.role === 'system').map(m => m.content).join('\n\n');
-            const finalSysText = withTools
+            const finalSysText = (withTools || strictJsonSchema)
               ? sysText
               : `${sysText}\nReturn exactly one JSON proposal object. Do not use markdown fences or citations outside the JSON.`;
             // Use ephemeral prompt caching on Anthropic when the static system prefix is sizable.
@@ -3866,7 +3866,7 @@ export class OpenAIProvider {
         let includeJsonMode = Boolean(jsonMode);
         let inlineSystem = caps.inlineSystem;
         const reasoningEffort = effort || (includeTools ? 'medium' : 'low');
-        let { response, payload } = await sendOnce(openAIRequestBody(this.settings.model, messages, tools, { includeTools, includeMedia, omitTemperature, inlineSystem, reasoningEffort, omitReasoning, jsonMode: includeJsonMode }));
+        let { response, payload } = await sendOnce(openAIRequestBody(this.settings.model, messages, tools, { includeTools, includeMedia, omitTemperature, inlineSystem, reasoningEffort, omitReasoning, jsonMode: includeJsonMode, strictJsonSchema }));
 
         for (let compatPass = 0; compatPass < 3; compatPass += 1) {
           const errStatus = Number(payload?.error?.code) || response.status;
@@ -3893,7 +3893,7 @@ export class OpenAIProvider {
             console.warn(`[EMMA provider] Model ${base.model} rejected tools (${detail.slice(0, 160)}); continuing without tools.`);
           }
           if (rejectsJsonMode) includeJsonMode = false;
-          ({ response, payload } = await sendOnce(openAIRequestBody(this.settings.model, messages, tools, { includeTools, includeMedia, omitTemperature, inlineSystem, reasoningEffort, omitReasoning, jsonMode: includeJsonMode })));
+          ({ response, payload } = await sendOnce(openAIRequestBody(this.settings.model, messages, tools, { includeTools, includeMedia, omitTemperature, inlineSystem, reasoningEffort, omitReasoning, jsonMode: includeJsonMode, strictJsonSchema })));
         }
 
         const respHeaders = normalizeHeaders(response.headers);
@@ -4275,7 +4275,7 @@ function formatAnthropicMessageContent(message, { includeMedia = true } = {}) {
 }
 
 function openAIRequestBody(model, messages, tools, options = true) {
-  const { includeTools = true, includeMedia = true, omitTemperature = false, inlineSystem = false, reasoningEffort = 'low', omitReasoning = false, jsonMode = false } = typeof options === 'boolean'
+  const { includeTools = true, includeMedia = true, omitTemperature = false, inlineSystem = false, reasoningEffort = 'low', omitReasoning = false, jsonMode = false, strictJsonSchema = false } = typeof options === 'boolean'
     ? { includeTools: options }
     : options;
   let preparedMessages = messages.map(m => {
@@ -4302,7 +4302,7 @@ function openAIRequestBody(model, messages, tools, options = true) {
   if (includeTools && tools?.length) {
     body.tools = tools.map(tool => ({ type: 'function', function: { name: tool.name, description: tool.description, parameters: tool.arguments } }));
     body.tool_choice = 'auto';
-  } else {
+  } else if (!strictJsonSchema) {
     body.messages = body.messages.map((message, idx) => (message.role === 'system' || (inlineSystem && idx === 0))
       ? (typeof message.content === 'string'
         ? { ...message, content: `${message.content}\nReturn exactly one JSON proposal object. Do not use markdown fences or citations outside the JSON.` }
@@ -4531,24 +4531,104 @@ function compactToolCallArgHint(tool, args = {}) {
   return collapsed.length > 52 ? `${collapsed.slice(0, 49)}...` : collapsed;
 }
 
-function classifyToolLedgerStatus(tool, result = null, error = null) {
+function summarizeToolOutcomeHint(tool, args = {}, result = null, error = null) {
+  const cleanLine = (val, cap = 85) => {
+    const collapsed = String(val || '').replace(/\s+/g, ' ').trim();
+    if (!collapsed) return '';
+    return collapsed.length > cap ? `${collapsed.slice(0, cap - 3)}...` : collapsed;
+  };
   if (error) {
-    return { status: 'err', code: String(error.code || 'ERROR').slice(0, 28) };
+    return cleanLine(error.message || error.code || 'error', 85);
+  }
+  if (!result || typeof result !== 'object') {
+    return cleanLine(result, 85);
+  }
+  if (result.blockedByRethink) {
+    return cleanLine(result.reason || result.message || 'blocked', 80);
+  }
+  if (result.skippedDuplicate) {
+    return 'skipped duplicate';
+  }
+  const name = String(tool || '').trim();
+  if (name === 'read_file') {
+    const lines = typeof result.totalLines === 'number'
+      ? `${result.totalLines}L`
+      : (typeof result.content === 'string' ? `${result.content.split(/\r?\n/).length}L` : '');
+    const snippet = typeof result.content === 'string' ? cleanLine(result.content, 60) : '';
+    return cleanLine([lines, snippet || result.message].filter(Boolean).join(': '), 85);
+  }
+  if (name === 'write_file') {
+    return cleanLine(result.message || (result.path ? `saved ${result.path}` : 'saved'), 85);
+  }
+  if (name === 'list_files') {
+    const entries = Array.isArray(result.entries) ? result.entries : (Array.isArray(result.files) ? result.files : []);
+    const preview = entries.slice(0, 4).map(e => (typeof e === 'string' ? e : e?.name || e?.path)).filter(Boolean).join(', ');
+    return entries.length ? cleanLine(`${entries.length} entries: ${preview}`, 85) : cleanLine(result.message || '0 entries', 85);
+  }
+  if (name === 'run_command' || name === 'run_python') {
+    if (result.timedOut) return 'timed out';
+    const exit = result.exitCode ?? 0;
+    const rawOut = exit !== 0
+      ? (result.stderr || result.stdout || result.message || '')
+      : (result.stdout || result.stderr || result.message || '');
+    const firstOrLast = String(rawOut || '').trim().split(/\r?\n/).filter(Boolean).slice(exit !== 0 ? -1 : 0)[0] || '';
+    return cleanLine(`exit=${exit}${firstOrLast ? ` | ${firstOrLast}` : ''}`, 88);
+  }
+  if (name === 'whatsapp_operation') {
+    const op = String(args?.operation || '').trim();
+    if (result.ok === false || result.error) return cleanLine(result.message || result.error || 'failed', 85);
+    if (op === 'discover') {
+      const s = Array.isArray(result.storeOperations) ? result.storeOperations.length : 0;
+      const g = Array.isArray(result.gatewayOperations) ? result.gatewayOperations.length : 0;
+      const c = Array.isArray(result.rawSocketCapabilities) ? result.rawSocketCapabilities.length : 0;
+      return cleanLine(`caps: ${s} store, ${g} gw, ${c} raw`, 85);
+    }
+    if (Array.isArray(result.groups)) return `${result.groups.length} groups`;
+    if (Array.isArray(result.messages)) return `${result.messages.length} msgs`;
+    if (Array.isArray(result.items)) return `${result.items.length} items`;
+    if (result.messageId) return cleanLine(`sent id=${result.messageId}`, 80);
+    if (result.verified === true || result.verification?.verified === true) return 'verified=true';
+    if (result.accepted) return 'accepted';
+    return cleanLine(result.message || result.status || 'ok', 85);
+  }
+  if (name === 'manage_tasks') {
+    const ts = result.todoSummary;
+    if (ts && typeof ts.total === 'number') return `todos ${ts.completed || 0}/${ts.total} done, ${ts.open || 0} open`;
+    if (Array.isArray(result.tasks)) return `${result.tasks.length} tasks`;
+    if (result.task?.ref) return cleanLine(`${result.task.ref} -> ${result.task.status}`, 80);
+    return cleanLine(result.message || 'ok', 85);
+  }
+  if (name === 'diagnose') {
+    if (result.summary) return cleanLine(result.summary, 85);
+    if (Array.isArray(result.failures)) return `${result.failures.length} failures`;
+    return cleanLine(result.status || result.message || 'ok', 85);
+  }
+  if (name === 'search_memory' || name === 'search_episodes') {
+    const list = result.memories || result.episodes || result.results || result.items || [];
+    return `${Array.isArray(list) ? list.length : 0} matches`;
+  }
+  return cleanLine(result.message || result.error || (result.ok === false ? 'failed' : ''), 85);
+}
+
+function classifyToolLedgerStatus(tool, result = null, error = null, args = {}) {
+  const outcomeHint = summarizeToolOutcomeHint(tool, args, result, error);
+  if (error) {
+    return { status: 'err', code: String(error.code || 'ERROR').slice(0, 28), outcomeHint };
   }
   if (result?.blockedByRethink) {
-    return { status: 'blocked', code: String(result.reason || result.code || 'rethink').slice(0, 28) };
+    return { status: 'blocked', code: String(result.reason || result.code || 'rethink').slice(0, 28), outcomeHint };
   }
   if (result?.skippedDuplicate) {
-    return { status: 'skipped_dup', code: '' };
+    return { status: 'skipped_dup', code: '', outcomeHint };
   }
   const sf = classifyToolExecutionFailure(tool, result);
   if (sf.failed) {
-    return { status: 'err', code: String(sf.code || 'FAILED').slice(0, 28) };
+    return { status: 'err', code: String(sf.code || 'FAILED').slice(0, 28), outcomeHint };
   }
   if (sf.nonZeroExit) {
-    return { status: 'nonzero', code: String(result?.exitCode ?? result?.code ?? 1).slice(0, 12) };
+    return { status: 'nonzero', code: String(result?.exitCode ?? result?.code ?? 1).slice(0, 12), outcomeHint };
   }
-  return { status: 'ok', code: '' };
+  return { status: 'ok', code: '', outcomeHint };
 }
 
 function recordToolCallLedger(context, entry = {}) {
@@ -4567,7 +4647,8 @@ function recordToolCallLedger(context, entry = {}) {
     tool: String(entry.tool || 'unknown'),
     argHint: String(entry.argHint || '').slice(0, 52),
     status: String(entry.status || 'checking'),
-    code: String(entry.code || '').slice(0, 28)
+    code: String(entry.code || '').slice(0, 28),
+    ...(entry.outcomeHint ? { outcomeHint: String(entry.outcomeHint).slice(0, 92) } : {})
   });
   while (context.toolCallHistory.length > MAX_TOOL_CALL_HISTORY) {
     const evicted = context.toolCallHistory.shift();
@@ -4585,6 +4666,7 @@ function updateToolCallLedger(context, id, patch = {}) {
     if (item && item.id === id) {
       if (patch.status !== undefined) item.status = String(patch.status);
       if (patch.code !== undefined) item.code = String(patch.code || '').slice(0, 28);
+      if (patch.outcomeHint !== undefined) item.outcomeHint = String(patch.outcomeHint || '').slice(0, 92);
       return;
     }
   }
@@ -4617,7 +4699,8 @@ function formatCompactToolCallHistory(context, { maxLines = PROMPT_TOOL_CALL_HIS
     const batchTag = item.batchSize > 1 ? ` [p${item.batchSize}]` : '';
     const argPart = item.argHint ? `(${item.argHint})` : '()';
     const statusPart = item.code ? `${item.status}:${item.code}` : item.status;
-    lines.push(`s${item.step}${batchTag} ${item.tool}${argPart} -> ${statusPart}`);
+    const hintPart = item.outcomeHint ? ` | ${item.outcomeHint}` : '';
+    lines.push(`s${item.step}${batchTag} ${item.tool}${argPart} -> ${statusPart}${hintPart}`);
   }
   return lines.join('\n');
 }
@@ -4645,7 +4728,7 @@ function promptForTask(task, context, tools, workspace = null) {
   const allowedNames = tools.map(x => x.name);
   const toolSet = new Set(allowedNames);
   const allMessages = Array.isArray(context.messages) ? context.messages : [];
-  const PROMPT_MESSAGE_KEEP = 24;
+  const PROMPT_MESSAGE_KEEP = 18;
   const boundedMessages = allMessages.length > PROMPT_MESSAGE_KEEP
     ? [
         ...allMessages.slice(0, 1),
@@ -4654,14 +4737,14 @@ function promptForTask(task, context, tools, workspace = null) {
       ]
     : allMessages;
   const recentToolSlice = context.toolResults.slice(-PROMPT_RESULT_KEEP);
-  const olderCutoff = Math.max(0, recentToolSlice.length - 4);
+  const olderCutoff = Math.max(0, recentToolSlice.length - 3);
   const observed = {
     messages: boundedMessages,
     toolResults: recentToolSlice.map((entry, idx) => ({
       step: entry.step,
       tool: entry.tool,
       args: compactArgs(entry.args),
-      result: idx < olderCutoff ? limitText(compactResult(entry.result), 700) : compactResult(entry.result)
+      result: idx < olderCutoff ? limitText(compactResult(entry.result), 550) : compactResult(entry.result)
     }))
   };
   const waId = context.whatsAppIdentity || {};
@@ -4856,8 +4939,13 @@ function promptForTask(task, context, tools, workspace = null) {
   ];
   if (screeningInfo) lines.push(`Triage context: ${JSON.stringify(screeningInfo)}${quietActionNote}`);
   lines.push(`Task manager state (${JSON.stringify(taskManagerPayload)})`);
+  if (context.parallelTasks) {
+    lines.push(`Parallel / active sibling tasks (live cross-task view — do NOT duplicate their inFlight/recent work or sends): ${JSON.stringify(context.parallelTasks)}`);
+  }
   if (adaptiveLessonsPayload.length) lines.push(`Adaptive lessons learned: ${JSON.stringify(adaptiveLessonsPayload)}`);
-  if (context.guardrailState && context.guardrailState.loopPressure !== 'normal') lines.push(`Guardrail status: ${JSON.stringify(context.guardrailState)}`);
+  if (context.guardrailState && context.guardrailState.loopPressure !== 'normal') {
+    lines.push(`Guardrail status (STOP repeating prior failed/blocked/identical calls — change strategy, diagnose once, or wrap up): ${JSON.stringify(context.guardrailState)}`);
+  }
   if (selfAwareness.inboundQuotedSelf || selfAwareness.lastChatMessageWasSelf || selfAwareness.whyNote) {
     lines.push(`Self-message awareness: ${JSON.stringify(selfAwarenessPayload)}`);
   }
@@ -4886,13 +4974,13 @@ function promptForTask(task, context, tools, workspace = null) {
   if (annotatedTranscript.length) lines.push(`Transcript (oldest first, isSelf=true is EMMA): ${JSON.stringify(annotatedTranscript)}`);
   if (Array.isArray(context.history) && context.history.length) lines.push(`Recent tasks in chat: ${JSON.stringify(context.history)}`);
   if (Array.isArray(context.episodes) && context.episodes.length) lines.push(`Relevant episodes: ${JSON.stringify(context.episodes)}`);
-  if (compactCalls) lines.push(`Previous tool calls in this task (compact ledger; [pN] = parallel batch, running = in flight):\n${compactCalls}`);
+  if (compactCalls) lines.push(`Previous tool calls in this task (compact ledger with outcome hints; [pN] = parallel batch, running = in flight):\n${compactCalls}`);
   if (observed.messages.length || observed.toolResults.length) lines.push(`Observed context and prior tool results: ${JSON.stringify(observed)}`);
-  if (context.activePlan?.length) lines.push(`Active plan: ${JSON.stringify(context.activePlan)}`);
+  if (context.activePlan?.length && !todoListForPrompt.length) lines.push(`Active plan: ${JSON.stringify(context.activePlan)}`);
   if (todoListForPrompt.length) {
     lines.push(`Persistent TODO list (${todoSummaryForPrompt.completed}/${todoSummaryForPrompt.total} done, ${todoSummaryForPrompt.open} open; adapt/revise the plan as evidence arrives): ${JSON.stringify(todoListForPrompt)}${todoLeashDirective}`);
   }
-  lines.push(`Reminders: Pre-action rethink & strict chat boundaries apply before consequential tools (never cold-DM group members; verify state changes before claiming done). ${toolGuidance}`);
+  lines.push(`Reminders: Pre-action rethink & strict chat boundaries apply before consequential tools (never cold-DM group members; verify state changes before claiming done; never repeat identical/failed/blocked tool calls or duplicate sibling tasks). ${toolGuidance}`);
   return lines.join('\n');
 }
 
@@ -5101,6 +5189,8 @@ export class AgentRuntime {
     this.onCapabilityNotification = typeof onCapabilityNotification === 'function' ? onCapabilityNotification : null;
     this.onRepairNotification = typeof onRepairNotification === 'function' ? onRepairNotification : null;
     this.running = new Map();
+    this.activeTaskStates = new Map();
+    this.recentCompletedTaskStates = new Map();
     this.taskMentions = new Map();
     this.taskReplyOptions = new Map();
     this.taskFollowUps = new Map();
@@ -5111,6 +5201,149 @@ export class AgentRuntime {
     this.recentOutboundByChat = new Map();
     this.inflightOutboundKeys = new Set();
     this.stopping = false;
+  }
+  _pruneRecentTaskStates(now = Date.now()) {
+    const ttlMs = 5 * 60 * 1000;
+    for (const [id, entry] of this.recentCompletedTaskStates.entries()) {
+      if (!entry || (now - (entry.finishedAt || 0)) > ttlMs) this.recentCompletedTaskStates.delete(id);
+    }
+    while (this.recentCompletedTaskStates.size > 12) {
+      const oldest = this.recentCompletedTaskStates.keys().next().value;
+      if (oldest === undefined) break;
+      this.recentCompletedTaskStates.delete(oldest);
+    }
+  }
+  _beginTaskActivity(task) {
+    if (!task?.id) return;
+    const cleanGoal = String(task.goal || '')
+      .replace(/^\[WhatsApp\s+(?:Group|DM|Event)[^\]]*\]:\s*/i, '')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, 120);
+    this.activeTaskStates.set(task.id, {
+      taskId: task.id,
+      ref: task.ref || String(task.id).slice(0, 8),
+      conversationId: task.conversationId || 'local-dashboard',
+      goal: cleanGoal,
+      status: 'running',
+      step: 0,
+      phase: 'starting',
+      inFlightTools: [],
+      recentTools: [],
+      startedAt: Date.now(),
+      updatedAt: Date.now()
+    });
+  }
+  _setTaskActivityPhase(taskId, { step = undefined, phase = undefined, inFlightTools = undefined } = {}) {
+    const entry = this.activeTaskStates.get(taskId);
+    if (!entry) return;
+    if (step !== undefined) entry.step = step;
+    if (phase !== undefined) entry.phase = phase;
+    if (inFlightTools !== undefined) {
+      entry.inFlightTools = Array.isArray(inFlightTools)
+        ? inFlightTools.slice(0, 6)
+        : [];
+    }
+    entry.updatedAt = Date.now();
+  }
+  _recordTaskActivityTool(taskId, { step, tool, argHint = '', status = 'ok', outcomeHint = '' } = {}) {
+    const entry = this.activeTaskStates.get(taskId);
+    if (!entry) return;
+    const label = `s${Number(step) || entry.step} ${tool}${argHint ? `(${argHint})` : ''}->${status}${outcomeHint ? `:${outcomeHint.slice(0, 48)}` : ''}`;
+    entry.recentTools.push(label);
+    if (entry.recentTools.length > 6) entry.recentTools.shift();
+    entry.updatedAt = Date.now();
+  }
+  _finishTaskActivity(taskId, status = 'completed') {
+    const entry = this.activeTaskStates.get(taskId);
+    this.activeTaskStates.delete(taskId);
+    if (!entry) return;
+    this._pruneRecentTaskStates();
+    this.recentCompletedTaskStates.set(taskId, {
+      ref: entry.ref,
+      conversationId: entry.conversationId,
+      goal: entry.goal,
+      status: String(status || 'completed'),
+      step: entry.step,
+      recentTools: entry.recentTools.slice(-4),
+      finishedAt: Date.now()
+    });
+  }
+  getParallelTasksSnapshot({ excludeTaskId = null, conversationId = null, storeSummary = null } = {}) {
+    const now = Date.now();
+    this._pruneRecentOutbound(now);
+    this._pruneRecentTaskStates(now);
+    const liveIds = new Set();
+    const liveSiblings = [];
+    for (const [id, st] of this.activeTaskStates.entries()) {
+      if (excludeTaskId && id === excludeTaskId) continue;
+      liveIds.add(id);
+      liveSiblings.push({
+        ref: st.ref,
+        sameChat: Boolean(conversationId && st.conversationId === conversationId),
+        ...(st.conversationId && st.conversationId !== conversationId ? { chat: String(st.conversationId).slice(0, 40) } : {}),
+        goal: st.goal,
+        status: st.status,
+        step: st.step,
+        phase: st.phase,
+        ...(st.inFlightTools.length ? { inFlight: st.inFlightTools } : {}),
+        ...(st.recentTools.length ? { recent: st.recentTools.slice(-4) } : {})
+      });
+    }
+    const dbActive = Array.isArray(storeSummary?.activeTasks) ? storeSummary.activeTasks : [];
+    for (const item of dbActive) {
+      if (!item?.id || (excludeTaskId && item.id === excludeTaskId) || liveIds.has(item.id)) continue;
+      liveIds.add(item.id);
+      liveSiblings.push({
+        ref: item.ref || String(item.id).slice(0, 8),
+        sameChat: Boolean(conversationId && item.conversationId === conversationId),
+        ...(item.conversationId && item.conversationId !== conversationId ? { chat: String(item.conversationId).slice(0, 40) } : {}),
+        goal: item.goal || item.title || '',
+        status: item.status,
+        ...(item.lastStep ? { step: item.lastStep } : {}),
+        ...(item.lastTool ? { lastTool: item.lastTool } : {})
+      });
+    }
+    liveSiblings.sort((a, b) => Number(b.sameChat) - Number(a.sameChat));
+    const recentCompleted = [];
+    for (const [id, st] of this.recentCompletedTaskStates.entries()) {
+      if (excludeTaskId && id === excludeTaskId) continue;
+      if ((now - (st.finishedAt || 0)) > 90_000) continue;
+      if (!st.recentTools.length && !(conversationId && st.conversationId === conversationId)) continue;
+      recentCompleted.push({
+        ref: st.ref,
+        sameChat: Boolean(conversationId && st.conversationId === conversationId),
+        goal: st.goal,
+        status: st.status,
+        ...(st.recentTools.length ? { recent: st.recentTools.slice(-3) } : {})
+      });
+    }
+    const chatOutboundMap = conversationId
+      ? this.recentOutboundByChat.get(String(conversationId).toLowerCase())
+      : null;
+    const recentChatSends = [];
+    const seenSendLabels = new Set();
+    if (chatOutboundMap) {
+      for (const meta of chatOutboundMap.values()) {
+        if (!meta || (now - (meta.at || 0)) > 120_000) continue;
+        if (excludeTaskId && meta.taskId && meta.taskId === excludeTaskId) continue;
+        const lbl = String(meta.label || '').trim();
+        if (!lbl || seenSendLabels.has(lbl)) continue;
+        seenSendLabels.add(lbl);
+        recentChatSends.push(lbl);
+        if (recentChatSends.length >= 5) break;
+      }
+    }
+    const siblings = [...liveSiblings.slice(0, 5), ...recentCompleted.slice(0, 3)].slice(0, 6);
+    if (!siblings.length && !recentChatSends.length && this.inflightOutboundKeys.size === 0) {
+      return null;
+    }
+    return {
+      runningCount: liveSiblings.filter(s => s.status === 'running').length,
+      ...(siblings.length ? { siblings } : {}),
+      ...(recentChatSends.length ? { recentChatSends } : {}),
+      ...(this.inflightOutboundKeys.size > 0 ? { inflightSends: this.inflightOutboundKeys.size } : {})
+    };
   }
   _pruneRecentOutbound(now = Date.now()) {
     const ttlMs = 15 * 60 * 1000;
@@ -5331,6 +5564,7 @@ Current connection: ${current}. Treat this as operational context, not as a mess
       ? this.store.getTaskSummary({ actorId: isOwner ? null : actorId, conversationId: chatId, limit: 5 })
       : null;
     const hasOpenTasks = taskSummary && taskSummary.activeTasks?.length > 0;
+    const parallelTasks = this.getParallelTasksSnapshot({ conversationId: chatId, storeSummary: taskSummary });
     const lessons = (this.store?.searchAdaptiveLessons && (actorId || incomingBody))
       ? this.store.searchAdaptiveLessons({ actorId: actorId || 'local-owner', conversationId: chatId, query: incomingBody, limit: 3 })
       : [];
@@ -5362,6 +5596,7 @@ Current connection: ${current}. Treat this as operational context, not as a mess
       inboundMessageEvent: normalizedInboundMsgEvent,
       recentWhatsAppEvents: Array.isArray(recentWhatsAppEvents) && recentWhatsAppEvents.length ? recentWhatsAppEvents.slice(0, 6) : undefined,
       ...(hasOpenTasks ? { openTasksSummary: taskSummary } : {}),
+      ...(parallelTasks ? { parallelTasks } : {}),
       ...(lessons.length ? { adaptiveHints: lessons.map(l => ({ domain: l.domain, lesson: l.lesson, resolution: l.resolution })) } : {}),
       attachments: Array.isArray(attachments) && attachments.length
         ? attachments.map(a => ({ kind: a.kind, fileName: a.fileName, mimetype: a.mimetype, bytes: a.bytes, hasTextPreview: Boolean(a.textPreview), downloaded: Boolean(a.downloaded) }))
@@ -5413,6 +5648,7 @@ Choose whichever natural action fits best:
    - Set "isTask": true ONLY when genuine external tools/files/commands/policy checks/multi-step work are needed. Asking you to use your voice, speak, talk, sing, or reply in a voice note is NEVER a tool task—respond normally with "isTask": false and no "ack" (just as when you decide to speak on your own). Include a short "ack" only when an immediate separate message would genuinely help because the person will otherwise wait through substantial non-voice tool work; omit it when a useful final answer is likely to be timely or an acknowledgment would merely repeat the request. Progress is optional and only for a meaningful wait or milestone.
    - Owner instructions about who/where to chat or not chat, or owner commands to check/pull updates or restart EMMA ("pull updates", "update and restart", "/update-restart"), MUST be isTask=true and use the owner-only policy/priority/update tool; do not merely acknowledge them.
    - ACTIVE TASK IN THIS CHAT: If openTasksSummary shows a running task, you are NOT blocked by it—still respond normally to casual chat or questions ("isTask": false) without waiting for it. If the user asks to stop, kill, cancel, abort, pause, resume, or check the status of a running task in this chat, set "isTask": true immediately so the tool loop calls manage_tasks right away.
+   - PARALLEL SIBLING TASKS: Inspect \`parallelTasks\` when present (\`inFlight\` active tools, \`recent\` finished tasks, and \`recentChatSends\`). If an active or just-finished sibling task in this chat is ALREADY handling or just answered this exact request (e.g., owner nudged or repeated the same ask), return {"shouldReply":false,"decision":"watch","reason":"handled_by_active_task"} instead of spawning a duplicate task.
 2. "act" ({"shouldReply":false,"decision":"act","needsAction":true,"quietAction":true,"suggestedAction":"...","reason":"..."} OR {"shouldReply":true,"decision":"act","needsAction":true,"quietAction":false,"ack":"...","suggestedAction":"..."}): Escalate seamlessly to the agent loop when YOU decide an actual necessary action of your own is needed right now (e.g. updating memory/priorities, inspecting files/system diagnostics, repairing state, or executing a verified needed task), even if nobody issued a formal command. Set "quietAction": true if no public chat reply is needed unless the action yields something worth telling the chat.
 3. "delay" ({"shouldReply":true,"decision":"delay","delayMs":3000,"reason":"..."}): Wait briefly (500-15000ms) before replying/acting when someone seems mid-thought or pausing feels more natural, then proceed.
 4. "watch" / "defer" ({"shouldReply":false,"decision":"watch","reason":"..."}): Quietly watch without interrupting when people are talking amongst themselves, a DM/tag is only a greeting or casual banter, or a reply adds no value. Even a direct address/question is not an automatic response requirement: decide whether an answer would actually help. Do not use this to dodge a clear substantive task or owner policy change.
@@ -5568,7 +5804,7 @@ Return STRICTLY ONE JSON object in this triage shape:
     };
 
     const runScreenCall = async extraMsgs => parseScreeningResult(
-      await completeWithRecoveryRetry(this.provider, [{ role: 'system', content: triageSystemPrompt }, userMessage, ...extraMsgs], [], { logger: this.logger, purpose: 'inbound_screening', isStopping: () => this.stopping, requestOptions: { jsonMode: true }, rateRegulator: this.rateRegulator, settings: this.settings })
+      await completeWithRecoveryRetry(this.provider, [{ role: 'system', content: triageSystemPrompt }, userMessage, ...extraMsgs], [], { logger: this.logger, purpose: 'inbound_screening', isStopping: () => this.stopping, requestOptions: { jsonMode: true, effort: 'low', strictJsonSchema: true }, rateRegulator: this.rateRegulator, settings: this.settings })
     );
 
     this.logger?.info?.('MODEL', 'Screening inbound message', {
@@ -5603,7 +5839,7 @@ Return STRICTLY ONE JSON object in this triage shape:
     const looksLikeActionOrQuestion = /\?$/.test(trimmedIncoming)
       || /\b(?:try|build|make|create|write|send|code|generate|fix|check|run|show|explain|help|tell|find|search|read|look|analyze|give|html|css|js|file|script)\b/i.test(trimmedIncoming);
 
-    if (!screened.shouldReply && !screened.invalid && !looksLikeQuietRequest && (isTagged || (isOwner && looksLikeActionOrQuestion))) {
+    if (!screened.shouldReply && !screened.invalid && screened.reason !== 'handled_by_active_task' && !looksLikeQuietRequest && (isTagged || (isOwner && looksLikeActionOrQuestion))) {
       const recheck = await runScreenCall([{
         role: 'user',
         content: `Independent relevance recheck: ${senderName || 'The user'}${isOwner ? ' (owner)' : ''} ${isTagged ? 'directly replied to or tagged you' : 'sent a message'} saying "${trimmedIncoming.slice(0, 200)}". Reassess whether a useful response or action is actually warranted. A direct message, tag, or question is not by itself a requirement to reply: return {"shouldReply":false,"decision":"watch","reason":"..."} if silence is genuinely more useful. If the request is substantive and a reply helps, engage with a concise natural answer, or mark isTask=true only when tools/files/commands are needed. Do not ignore a clear owner instruction that requires a persisted policy change.`
@@ -5673,6 +5909,11 @@ Return STRICTLY ONE JSON object in this triage shape:
         ? (context.triggerMessageId || null)
         : quotedMessageId;
     };
+    const parallelTasks = this.getParallelTasksSnapshot({
+      excludeTaskId: task?.id,
+      conversationId: task?.conversationId,
+      storeSummary: context?.taskSummary
+    });
     const reviewMessages = [
       {
         role: 'system',
@@ -5686,12 +5927,13 @@ Check every one of these:
    - Are there any \`unresolvedErrors\`, \`unverifiedMutations\` (including WhatsApp mute/unmute, block/unblock, group updates, reading priority, chat access, triggers, schedules, tasks, memory, files, code, or repairs), \`openPlanSteps\`, \`openTodoItems\`, \`openSubtasks\`, or \`softWarnings\`?
    - Does the draft claim a change succeeded, is done/muted/unmuted/blocked/fixed, or passed without real observed verification evidence (\`verification.verified === true\` or a subsequent read/check/test call), or hide a failure?
    If anything required by this specific task is still incomplete, unverified, or contradicted by \`toolResults\`, set \`"confirmation":{"confirmed":false,"missing":[...]}\` and return \`{"action":"rethink","feedback":"specific verification or fix needed for this task",...}\` instead of sending!
-1. THINKING OUT LOUD / LEAKED TOOL JSON / META CHATTER / DUPLICATES: Reject or rewrite anything like "... has been sent successfully", <think>/<thought> blocks, raw JSON tool payloads ({"write_file":...}, {"type":"tool_call"...}), ReAct traces ("Thought:", "Action:"), internal reasoning, or echoing someone else's casual message/emoji ("Tf🥲", "Sharp 😂"). If EMMA already sent the full substantive answer or file via whatsapp_operation to the current chat (in sentToCurrentChat with kind send_text/send_media/send_file) AND the draft merely repeats it, choose {"action":"silent","reason":"already_sent"}.
+1. THINKING OUT LOUD / LEAKED TOOL JSON / META CHATTER / DUPLICATES: Reject or rewrite anything like "... has been sent successfully", <think>/<thought> blocks, raw JSON tool payloads ({"write_file":...}, {"type":"tool_call"...}), ReAct traces ("Thought:", "Action:"), internal reasoning, or echoing someone else's casual message/emoji ("Tf🥲", "Sharp 😂"). If EMMA already sent the full substantive answer or file via whatsapp_operation to the current chat (in sentToCurrentChat with kind send_text/send_media/send_file) AND the draft merely repeats it, choose {"action":"silent","reason":"already_sent"}. If \`parallelTasks.recentChatSends\` shows a sibling task already delivered that same answer/file, choose {"action":"silent","reason":"already_sent_by_sibling"}.
 2. SHOULD EMMA EVEN REPLY? Independently weigh whether the draft adds useful information in context. A direct message, tag, question, ack, or completed tool action does not automatically require another message. Choose {"action":"silent","reason":"better_to_watch"} when no useful reply is needed (for example, casual banter, a greeting, an already clear answer, or an unnecessary follow-up). Do not silence a substantive result the person needs, a promised update that is genuinely outstanding, or a clear owner policy change that has not yet been applied. If content was already delivered, choose silent with reason "already_sent".
 3. MULTI-MESSAGE COHESION ("let them relate"): If sentToCurrentChat is non-empty (e.g. an ack, progress update, or send_file just went out), make sure this draft naturally connects to what EMMA already sent instead of sounding repetitive or disconnected. When replying to the user's request, use triggerMessageId when a quote is helpful; NEVER target EMMA's own earlier message/file with "previous" or its message ID.
 4. MISSING INFO / ACCURACY / EMPTY PROMISES: If EMMA needs to inspect tools, files, command output, logs/diagnostics (\`diagnose\`), memories, episodes, or group members instead of guessing—or run a small dynamic verification script/command when built-in read checks aren't enough—if the draft contradicts observed toolResults or makes an unverified claim, or if the draft only says "Let me check..." / "I will run..." without running a tool, choose {"action":"rethink","feedback":"specific guidance on what to check or verify"}.
 5. HUMAN EDITORIAL PASS — LENGTH, REALNESS & SMART MENTIONS: Read the draft as a real person receiving a WhatsApp text from EMMA—a feminine autonomous agent (she/her) with a sharp, witty, playful English-dub anime heroine personality—and rewrite anything that feels long, padded, or AI-written. Keep her authentic personality and banter while cutting ruthlessly to what the moment actually needs: a quick check-in or simple yes/no should usually be a few words or one short line; trim a bloated 3-sentence reply down to 1 crisp sentence whenever the rest is just throat-clearing, repeating the question, narrating routine checks, polite openers ("Sure!", "Of course!", "Great question!"), bulleting a 1-line answer, recaps, or filler closers ("Let me know if you need anything else!", "Hope that helps!"). There is NO fixed word or character limit—keep every real detail when genuine explanation, steps, or troubleshooting is needed or requested. Make it sound completely human: natural contractions, effortless flow, playful when relaxed, calm and plain for errors or serious topics. Never include stage directions, roleplay asterisks, parenthesized reactions, bracketed emotion tags, <emotion> tags, or TTS reaction markup. Never imitate the sender's dialect, accent, or slang. Do not sound like a third-party bot/gateway/support assistant. Never include raw numeric @digits or WhatsApp JIDs. When quoting someone's message (quotedMessageId), do NOT reflexively tag @Sender just to answer them—drop the @ and use their plain name naturally (e.g. "FEX, I'm done" instead of "@FEX, I'm done"). Only keep @Sender tagged alongside another person when the sentence connects multiple people (e.g. relating @Jed and @FEX), or tag someone who isn't the quoted sender. Keep voice only when it suits the content; use text for copyable code/URLs/dense structured data.
 6. SELF-MESSAGE AWARENESS (KNOW IF & WHY YOU ARE REPLYING TO YOUR OWN MESSAGE): Inspect selfReplyContext! Transcript items with role="assistant"/isSelf=true or [Replying to EMMA (your own earlier message)] are EMMA's OWN messages—never mistake them for a third party. Never reply to or quote EMMA’s own earlier bubble as the target. If a proposed quote is one of EMMA’s messages (including "previous"), redirect it to triggerMessageId when available or remove the quote; preserve a useful response to the human. Explicit whatsapp_operation sends that quote an EMMA bubble are blocked deterministically before execution.
+7. NO BOUNCE LOOPS (FIX INLINE OR SILENCE): Fix wording, length, tone, missing @mentions, delivery choice, or minor formatting directly by returning {"action":"send","text":"..."} instead of bouncing back to "rethink". Only choose "rethink" when verification/tool execution is genuinely missing or contradicted by \`toolResults\`—NEVER choose "rethink" when the draft already reports an honest observed limitation/failure or when \`reviewRounds.used >= reviewRounds.max\`.
 
 Return strictly one JSON object:
 - {"action":"send","text":"final polished reply","mentions":["Name"],"quotedMessageId":"optional messageId","delivery":"voice|text","confirmation":{"confirmed":true,"verified":["brief verified facts"],"missing":[]}}
@@ -5709,22 +5951,21 @@ Return strictly one JSON object:
           ackSent: Boolean(context.ackSent),
           voiceAvailable: true,
           screeningContext: context.screeningContext || null,
+          reviewRounds: { used: Number(context?.reviewRoundsUsed || 0), max: 2 },
           taskConfirmation: computedConfirmation,
-          activePlan: context.activePlan || undefined,
-          todoList: Array.isArray(context.todoList) && context.todoList.length ? context.todoList : undefined,
-          todoSummary: Array.isArray(context.todoList) && context.todoList.length ? summarizeTodoList(context.todoList) : undefined,
           selfReplyContext,
           rethinkHistory: (context.rethinkHistory || []).slice(-6),
           guardrailState: context.guardrailState || undefined,
           taskManager: context.taskSummary ? { currentRef: task.ref || String(task.id || '').slice(0, 8), counts: context.taskSummary.counts } : undefined,
+          ...(parallelTasks ? { parallelTasks } : {}),
           adaptiveLessons: (context.adaptiveLessons || []).slice(0, 4).map(l => ({ domain: l.domain, lesson: l.lesson, resolution: l.resolution })),
           triggerMessageId: context.triggerMessageId || undefined,
           lastSentMessageId: context.lastSentMessageId || undefined,
           participants: participantNames,
           sentToCurrentChat: sentRecords,
-          memories: (context.memories || []).slice(0, 12),
-          recentTranscript: annotateTranscriptSelfMarkers((context.transcript || []).slice(-12)),
-          toolResults: context.toolResults.slice(-8).map(entry => ({ step: entry.step, tool: entry.tool, args: entry.args, result: compactResult(entry.result) })),
+          memories: (context.memories || []).slice(0, 8),
+          recentTranscript: annotateTranscriptSelfMarkers((context.transcript || []).slice(-10)),
+          toolResults: context.toolResults.slice(-5).map(entry => ({ step: entry.step, tool: entry.tool, args: compactArgs(entry.args), result: limitText(compactResult(entry.result), 450) })),
           draft: { type: proposal.type, text: proposal.text, ...(proposal.delivery ? { delivery: proposal.delivery } : {}), ...(proposal.speechText ? { speechText: proposal.speechText } : {}), mentions: proposal.mentions || [], quotedMessageId: proposal.quotedMessageId || undefined }
         })
       }
@@ -5734,7 +5975,7 @@ Return strictly one JSON object:
       return { action: 'silent', reason: hasAlreadyDeliveredContent ? 'already_sent' : 'duplicate_reply' };
     }
     try {
-      const raw = await completeWithRecoveryRetry(this.provider, reviewMessages, [], { logger: this.logger, purpose: 'response_review', isStopping: () => this.stopping, rateRegulator: this.rateRegulator, settings: this.settings });
+      const raw = await completeWithRecoveryRetry(this.provider, reviewMessages, [], { logger: this.logger, taskId: task?.id || null, purpose: 'response_review', isStopping: () => this.stopping, requestOptions: { jsonMode: true, effort: 'low', strictJsonSchema: true }, rateRegulator: this.rateRegulator, settings: this.settings });
       const parsed = raw && typeof raw === 'object' ? raw : tryParseJsonObject(String(raw || ''));
       const action = typeof parsed?.action === 'string' ? parsed.action.trim().toLowerCase() : '';
       const confirmation = parsed?.confirmation && typeof parsed.confirmation === 'object'
@@ -6242,6 +6483,19 @@ Return strictly one JSON object:
     const gwStateVal = typeof this.gateway?.state === 'function'
       ? (this.gateway.state()?.state || 'unknown')
       : (typeof this.gateway?.executeOperation === 'function' ? 'assumed_ready' : 'unavailable');
+    const parallelTasks = this.getParallelTasksSnapshot({
+      excludeTaskId: task?.id,
+      conversationId: task?.conversationId,
+      storeSummary: context?.taskSummary
+    });
+    const capSnapshot = toolName === 'whatsapp_operation' && liveCaps
+      ? (() => {
+          const allCaps = [...liveCaps];
+          const opLow = op.toLowerCase();
+          const matched = opLow ? allCaps.filter(c => c.toLowerCase().includes(opLow)) : [];
+          return [...new Set([...matched, ...allCaps])].slice(0, 35);
+        })()
+      : null;
     const rethinkMessages = [
       {
         role: 'system',
@@ -6255,6 +6509,7 @@ Before EMMA carries out this consequential tool action, pause and verify careful
 4. TOOL & SOCKET AVAILABILITY: Confirm the tool is allowed, arguments/JIDs are verified (no guessed targets), and the WhatsApp gateway/socket is paired and exposes the requested capability.
 5. MEMORY & ADAPTATION DISCIPLINE: Read supplied durable memory and adaptive lessons before acting. Avoid repeating patterns that previously failed or got blocked unless inputs/conditions meaningfully changed.
 6. SELF-MESSAGE AWARENESS (IF & WHY): Check proposedAction.selfReplyContext! If EMMA is replying to or quoting her OWN message (isReplyingToOwnMessage=true), inspect targetOwnMessageText and verify WHY: allow ONLY purposeful follow-up chaining or clarification for the user; BLOCK with action="rethink" if she is mistaking her own message for a third party or wasting a redundant self-reply!
+7. NO CONCURRENT CONFLICT OR BLIND RETRIES: Check \`previousToolCalls\`, \`rethinkHistory\`, and \`parallelTasks\`! If \`previousToolCalls\`/\`rethinkHistory\` shows this exact failing/blocked call was already attempted unchanged, OR \`parallelTasks\` shows a sibling task already \`inFlight\` or in \`recentChatSends\` performing the same mutation/send, return \`action:"rethink"\` with specific pivot guidance. NEVER block legitimate read-only verification/diagnostic checks or meaningfully altered retries.
 Return strictly ONE JSON object:
 - {"action":"proceed"}
 - {"action":"rethink","reason":"short reason","feedback":"specific guidance telling EMMA what to adjust, verify, or avoid instead"}`
@@ -6269,6 +6524,7 @@ Return strictly ONE JSON object:
           screeningContext: context?.screeningContext || null,
           guardrailState: context?.guardrailState || undefined,
           taskManager: context?.taskSummary ? { currentRef: task.ref || String(task.id || '').slice(0, 8), counts: context.taskSummary.counts } : undefined,
+          ...(parallelTasks ? { parallelTasks } : {}),
           rethinkHistory: (context?.rethinkHistory || []).slice(-4),
           adaptiveLessons: (context?.adaptiveLessons || []).slice(0, 4).map(l => ({ domain: l.domain, toolName: l.toolName, errorCode: l.errorCode, lesson: l.lesson, resolution: l.resolution })),
           proposedAction: {
@@ -6279,20 +6535,20 @@ Return strictly ONE JSON object:
             selfReplyContext
           },
           availability: {
-            allowedTools: [...allowedNames],
+            ...(toolName === 'manage_capabilities' ? { allowedTools: [...allowedNames] } : {}),
             gatewayAttached: typeof this.gateway?.executeOperation === 'function',
             gatewayState: gwStateVal,
-            liveWhatsappCapabilities: liveCaps ? [...liveCaps].slice(0, 60) : null
+            ...(capSnapshot ? { liveWhatsappCapabilities: capSnapshot } : {})
           },
           recentTranscript: annotateTranscriptSelfMarkers((context?.transcript || []).slice(-6)),
           previousToolCalls: formatCompactToolCallHistory(context, { maxLines: RETHINK_TOOL_CALL_HISTORY_LINES }) || undefined,
-          priorToolResults: (context?.toolResults || []).slice(-5).map(entry => ({ step: entry.step, tool: entry.tool, args: entry.args, result: compactResult(entry.result) }))
+          priorToolResults: (context?.toolResults || []).slice(-4).map(entry => ({ step: entry.step, tool: entry.tool, args: compactArgs(entry.args), result: limitText(compactResult(entry.result), 450) }))
         })
       }
     ];
 
     try {
-      const raw = await completeWithRecoveryRetry(this.provider, rethinkMessages, [], { logger: this.logger, purpose: 'pre_action_rethink', isStopping: () => this.stopping, rateRegulator: this.rateRegulator, settings: this.settings });
+      const raw = await completeWithRecoveryRetry(this.provider, rethinkMessages, [], { logger: this.logger, taskId: task?.id || null, purpose: 'pre_action_rethink', isStopping: () => this.stopping, requestOptions: { jsonMode: true, effort: 'low', strictJsonSchema: true }, rateRegulator: this.rateRegulator, settings: this.settings });
       const parsed = raw && typeof raw === 'object' ? raw : tryParseJsonObject(String(raw || ''));
       const decision = typeof parsed?.action === 'string' ? parsed.action.trim().toLowerCase() : '';
       if (['rethink', 'block', 'abort', 'deny', 'reject'].includes(decision) || parsed?.allow === false || parsed?.proceed === false) {
@@ -6314,7 +6570,7 @@ Return strictly ONE JSON object:
       { role: 'user', content: JSON.stringify({ diagnostic: String(diagnostic || 'No diagnostic details were recorded.').slice(0, 1800) }) }
     ];
     try {
-      const result = await completeWithRecoveryRetry(this.provider, messages, [], { logger: this.logger, purpose: 'failure_explanation', isStopping: () => this.stopping, rateRegulator: this.rateRegulator, settings: this.settings });
+      const result = await completeWithRecoveryRetry(this.provider, messages, [], { logger: this.logger, purpose: 'failure_explanation', isStopping: () => this.stopping, requestOptions: { jsonMode: true, effort: 'low' }, rateRegulator: this.rateRegulator, settings: this.settings });
       const rawText = typeof result?.text === 'string' ? result.text.trim().slice(0, 1200) : '';
       const guarded = guardOutboundText(rawText);
       if (!guarded.ok || result?.type !== 'final' || guarded.text.length < 12) return safeFallback;
@@ -6416,8 +6672,10 @@ Return EXACTLY ONE JSON object:
     try {
       const raw = await completeWithRecoveryRetry(this.provider, messages, [], {
         logger: this.logger,
+        taskId: event?.taskId || null,
         purpose: 'system_notification',
         isStopping: () => this.stopping,
+        requestOptions: { jsonMode: true, effort: 'low', strictJsonSchema: true },
         rateRegulator: this.rateRegulator,
         settings: this.settings
       });
@@ -6492,7 +6750,7 @@ Return EXACTLY ONE JSON object:
       const res = await completeWithRecoveryRetry(this.provider, [
         { role: 'system', content: 'You are EMMA, a feminine autonomous agent (she/her) and teenage anime-dub heroine texting directly from your own WhatsApp. Keep your expressive, witty, lightly teasing voice in clear standard English while sounding completely human (natural contractions, zero stiff bot/support tone); never imitate the sender\'s dialect, accent, pidgin, slang-heavy register, or speech style. Reply with ONE very short natural line saying you accepted the task and are starting work right now (for example, "Ugh, fine, I\'m on it—give me a second~"). Never call anyone "queen" or "bestie". Never mention JSON, tools, gateways, or system prompts. Return {"type":"final","text":"..."}.' },
         { role: 'user', content: JSON.stringify({ goal: String(goal).slice(0, 400), senderName, isGroup }) }
-      ], [], { logger: this.logger, purpose: 'task_acknowledgement', isStopping: () => this.stopping, rateRegulator: this.rateRegulator, settings: this.settings });
+      ], [], { logger: this.logger, purpose: 'task_acknowledgement', isStopping: () => this.stopping, requestOptions: { jsonMode: true, effort: 'low' }, rateRegulator: this.rateRegulator, settings: this.settings });
       const text = typeof res?.text === 'string' ? res.text.trim() : '';
       const guarded = guardOutboundText(text);
       if (guarded.ok && guarded.text.length >= 4 && guarded.text.length <= 220) return guarded.text;
@@ -6594,7 +6852,10 @@ Return EXACTLY ONE JSON object:
         }
         throw error;
       })
-      .finally(() => this.running.delete(taskId));
+      .finally(() => {
+        this.running.delete(taskId);
+        this._finishTaskActivity(taskId, this.store.getTask(taskId)?.status || 'finished');
+      });
     this.running.set(taskId, promise); return promise;
   }
   async _run(taskId, { onAck = null, onProgress = null, onOutboundAction = null, onBackgroundResult = null, participants = null, attachments = [], triggerMessageId = null, quotedMessageId = null, autoTaskAck = false, initialSent = [], isTagged = false, screeningContext = null, inboundEvent = null, inboundMessageEvent = null, runtimeDepth = 0 } = {}) {
@@ -6649,8 +6910,8 @@ Return EXACTLY ONE JSON object:
       err.__deferredFailStuck = true;
       throw err;
     };
-    const completeModelRequest = async (requestMessages, requestTools, { step, purpose = 'task' } = {}) => {
-      const raw = await completeWithRecoveryRetry(this.provider, requestMessages, requestTools, { logger: this.logger, store: this.store, taskId, step, purpose, isStopping: () => this.stopping, rateRegulator: this.rateRegulator, settings: this.settings });
+    const completeModelRequest = async (requestMessages, requestTools, { step, purpose = 'task', requestOptions = null } = {}) => {
+      const raw = await completeWithRecoveryRetry(this.provider, requestMessages, requestTools, { logger: this.logger, store: this.store, taskId, step, purpose, isStopping: () => this.stopping, ...(requestOptions ? { requestOptions } : {}), rateRegulator: this.rateRegulator, settings: this.settings });
       const reportedTokens = Number(
         this.provider?.lastUsage?.total_tokens
         ?? this.provider?.lastUsage?.totalTokens
@@ -6667,6 +6928,7 @@ Return EXACTLY ONE JSON object:
       return raw;
     };
     this.store.updateTask(taskId, { status: 'running', controlSignal: 'none' });
+    this._beginTaskActivity(task);
     const initialParticipants = Array.isArray(participants) && participants.length
       ? participants
       : (this.gateway?.getChatParticipants?.(task.conversationId) || []);
@@ -7004,8 +7266,16 @@ Return EXACTLY ONE JSON object:
     let lastFailEditEpoch = -1;
     let totalEditTestFailCycles = 0;
     const blockedSigCounts = new Map();
+    const blockedSignaturesSet = new Set();
+    const earlyLoopWarnings = new Set();
     const seenPlanHashes = new Map();
     const seenPlanTitleHashes = new Map();
+    const pushEarlyLoopWarning = (warnKey, text) => {
+      if (!warnKey || earlyLoopWarnings.has(warnKey)) return;
+      earlyLoopWarnings.add(warnKey);
+      context.messages.push({ role: 'system', content: text });
+    };
+    const buildBlockedNote = (toolName, reason, feedback) => `Blocked ${toolName} (${reason || 'policy'}): ${limitText(feedback, 220)}`;
     const syncGuardrailState = () => {
       const todoSummary = summarizeTodoList(context.todoList);
       const activeTodoFocus = getActiveTodoFocus(context.todoList);
@@ -7083,6 +7353,7 @@ Return EXACTLY ONE JSON object:
       nonZeroSinceEditCounts.clear();
       outcomeCounts.clear();
       blockedSigCounts.clear();
+      earlyLoopWarnings.clear();
       seenPlanHashes.clear();
       seenPlanTitleHashes.clear();
       syncGuardrailState();
@@ -7497,13 +7768,19 @@ Return EXACTLY ONE JSON object:
       }
       const isDiscoverOp = call.tool === 'whatsapp_operation' && String(effectiveArgs?.operation || '').toLowerCase() === 'discover';
       const isMetaCall = isTodoCall || isDiscoverOp;
+      const callArgHint = compactToolCallArgHint(call.tool, effectiveArgs);
       const ledgerId = recordToolCallLedger(context, {
         step,
         batchId: null,
         batchSize: 1,
         tool: call.tool,
-        argHint: compactToolCallArgHint(call.tool, effectiveArgs),
+        argHint: callArgHint,
         status: 'checking'
+      });
+      this._setTaskActivityPhase(taskId, {
+        step,
+        phase: 'tool',
+        inFlightTools: [`${call.tool}(${callArgHint})`]
       });
       const rethink = await this.rethinkAction({
         task,
@@ -7515,15 +7792,28 @@ Return EXACTLY ONE JSON object:
         allowModelCheck: !context.screeningContext?.directQuickAction && this.rethinkActions && modelRethinkBlocksTotal < MAX_MODEL_RETHINK_BLOCKS_TOTAL
       });
       if (rethink.action !== 'proceed') {
+        const blockCode = String(rethink.reason || rethink.code || 'rethink').slice(0, 28);
+        const blockHint = limitText(rethink.reason || rethink.feedback || 'blocked', 80);
         updateToolCallLedger(context, ledgerId, {
           status: 'blocked',
-          code: String(rethink.reason || rethink.code || 'rethink').slice(0, 28)
+          code: blockCode,
+          outcomeHint: blockHint
         });
+        this._recordTaskActivityTool(taskId, {
+          step,
+          tool: call.tool,
+          argHint: callArgHint,
+          status: 'blocked',
+          outcomeHint: blockHint
+        });
+        this._setTaskActivityPhase(taskId, { step, phase: 'after_tool', inFlightTools: [] });
+        blockedSignaturesSet.add(signature);
+        let blockCount = 0;
         if (rethink.deterministic) {
           deterministicRethinkBlocks += 1;
           totalDeterministicRethinkBlocks += 1;
           const blockKey = `${signature}\u0000${rethink.reason || 'blocked'}`;
-          const blockCount = (blockedSigCounts.get(blockKey) || 0) + 1;
+          blockCount = (blockedSigCounts.get(blockKey) || 0) + 1;
           blockedSigCounts.set(blockKey, blockCount);
           context.rethinkHistory.push({ step, tool: call.tool, reason: rethink.reason, feedback: rethink.feedback });
           syncGuardrailState();
@@ -7536,7 +7826,7 @@ Return EXACTLY ONE JSON object:
           actionRethinkRounds += 1;
           modelRethinkBlocksTotal += 1;
           const blockKey = `${signature}\u0000${rethink.reason || 'model_rethink'}`;
-          const blockCount = (blockedSigCounts.get(blockKey) || 0) + 1;
+          blockCount = (blockedSigCounts.get(blockKey) || 0) + 1;
           blockedSigCounts.set(blockKey, blockCount);
           context.rethinkHistory.push({ step, tool: call.tool, reason: rethink.reason, feedback: rethink.feedback });
           syncGuardrailState();
@@ -7549,7 +7839,10 @@ Return EXACTLY ONE JSON object:
         if (rethink.repairNotification) {
           this.emitRepairNotification(rethink.repairNotification, { taskId });
         }
-        context.messages.push({ role: 'system', content: rethink.feedback });
+        context.messages.push({ role: 'system', content: buildBlockedNote(call.tool, rethink.reason, rethink.feedback) });
+        if (blockCount === 2) {
+          pushEarlyLoopWarning(`blk:${signature}`, `Early loop warning: ${call.tool}(${callArgHint}) was blocked twice (${rethink.reason || 'policy'}). Do NOT call it again; pivot or finish honestly.`);
+        }
         context.toolResults.push({
           step,
           tool: call.tool,
@@ -7630,8 +7923,11 @@ Return EXACTLY ONE JSON object:
       const singleReservation = singleOutbound.isOutbound ? this._reserveOutboundKeys(singleOutbound.keys) : { ok: true, reserved: [] };
       if (!singleReservation.ok) {
         const dupMsg = `Pre-action rethink BLOCKED duplicate ${effectiveArgs?.operation || call.tool}: this exact item is already being sent right now. Do NOT send it again unnecessarily.`;
-        updateToolCallLedger(context, ledgerId, { status: 'blocked', code: 'duplicate_outbound_inflight' });
-        context.messages.push({ role: 'system', content: dupMsg });
+        updateToolCallLedger(context, ledgerId, { status: 'blocked', code: 'duplicate_outbound_inflight', outcomeHint: 'already sending' });
+        this._recordTaskActivityTool(taskId, { step, tool: call.tool, argHint: callArgHint, status: 'blocked', outcomeHint: 'already sending' });
+        this._setTaskActivityPhase(taskId, { step, phase: 'after_tool', inFlightTools: [] });
+        blockedSignaturesSet.add(signature);
+        context.messages.push({ role: 'system', content: buildBlockedNote(call.tool, 'duplicate_outbound_inflight', dupMsg) });
         context.toolResults.push({
           step,
           tool: call.tool,
@@ -7661,7 +7957,10 @@ Return EXACTLY ONE JSON object:
         }
       } catch (rawError) {
         const error = normalizeError(rawError);
-        updateToolCallLedger(context, ledgerId, classifyToolLedgerStatus(call.tool, null, error));
+        const errLedger = classifyToolLedgerStatus(call.tool, null, error, effectiveArgs);
+        updateToolCallLedger(context, ledgerId, errLedger);
+        this._recordTaskActivityTool(taskId, { step, tool: call.tool, argHint: callArgHint, status: errLedger.status, outcomeHint: errLedger.outcomeHint });
+        this._setTaskActivityPhase(taskId, { step, phase: 'after_tool', inFlightTools: [] });
         if (rawError?.__deferredFailStuck) throw rawError;
         if (error.code === 'AGENT_LOOP_STUCK') failStuck('AGENT_LOOP_STUCK', error.message);
         emitRepairNotificationsForTool(call.tool, effectiveArgs, null, { failed: true, error });
@@ -7686,6 +7985,9 @@ Return EXACTLY ONE JSON object:
           }
           throw fail(Object.assign(error, { message: `${error.message} (last of ${consecutiveToolFailures} consecutive ${call.tool} failures)` }));
         }
+        if (sameErrCount === 2) {
+          pushEarlyLoopWarning(`err:${errKey}`, `Early loop warning: ${call.tool}(${callArgHint}) failed twice with ${error.code}. Fix the inputs/path or switch approach instead of retrying unchanged.`);
+        }
         const recoveryLessons = this.store.searchAdaptiveLessons?.({
           actorId: task.actorId,
           conversationId: task.conversationId,
@@ -7703,7 +8005,10 @@ Return EXACTLY ONE JSON object:
       } finally {
         this._releaseOutboundKeys(singleReservation.reserved);
       }
-      updateToolCallLedger(context, ledgerId, classifyToolLedgerStatus(call.tool, result, null));
+      const resLedger = classifyToolLedgerStatus(call.tool, result, null, effectiveArgs);
+      updateToolCallLedger(context, ledgerId, resLedger);
+      this._recordTaskActivityTool(taskId, { step, tool: call.tool, argHint: callArgHint, status: resLedger.status, outcomeHint: resLedger.outcomeHint });
+      this._setTaskActivityPhase(taskId, { step, phase: 'after_tool', inFlightTools: [] });
       context.toolResults.push({ step, tool: call.tool, args: compactArgs(effectiveArgs), result });
       const softFailure = classifyToolExecutionFailure(call.tool, result);
       const outcomeHash = hashToolObservation(call.tool, result);
@@ -7715,6 +8020,9 @@ Return EXACTLY ONE JSON object:
       outcomeCounts.set(outcomeKey, outcomeRepeatCount);
       if (!softFailure.nonZeroExit && outcomeRepeatCount >= MAX_STATIC_REPEATED_OUTCOMES) {
         failStuck('AGENT_LOOP_STUCK', `The same ${call.tool} call produced the exact same output ${outcomeRepeatCount} times without progress.`);
+      }
+      if (!softFailure.nonZeroExit && outcomeRepeatCount === 2) {
+        pushEarlyLoopWarning(`out:${outcomeKey}`, `Early loop warning: ${call.tool}(${callArgHint}) returned identical output twice (${resLedger.outcomeHint || 'same result'}). Stop repeating this lookup/action; advance to the next step or answer with what you already observed.`);
       }
       let hadSubstantiveProgress = !isTodoCall && !softFailure.failed && !softFailure.nonZeroExit;
       if (isDiscoverOp) {
@@ -7751,6 +8059,9 @@ Return EXACTLY ONE JSON object:
             : `Repeated ${call.tool} failures (${softFailure.code}, ${sameErrCount}x; ${consecutiveToolFailures} consecutive / ${totalToolFailures} total failures): ${softFailure.message}`;
           failStuck('AGENT_LOOP_STUCK', label);
         }
+        if (sameErrCount === 2) {
+          pushEarlyLoopWarning(`serr:${errKey}`, `Early loop warning: ${call.tool}(${callArgHint}) failed twice with ${softFailure.code}. Change approach or inputs before trying again.`);
+        }
       } else if (softFailure.nonZeroExit) {
         const normCmd = normalizeCommandForLoopKey(call.tool, effectiveArgs);
         const cmdKey = `${call.tool}:${normCmd}\u0000epoch:${workspaceEditEpoch}\u0000NONZERO_EXIT`;
@@ -7765,6 +8076,9 @@ Return EXACTLY ONE JSON object:
         }
         if (totalEditTestFailCycles >= MAX_EDIT_TEST_FAIL_CYCLES) {
           failStuck('AGENT_LOOP_STUCK', `Repeated edit-then-test failure cycle (${totalEditTestFailCycles} cycles) did not fix the failing ${call.tool} command.`);
+        }
+        if (nzCount === 2) {
+          pushEarlyLoopWarning(`nz:${cmdKey}`, `Early loop warning: ${call.tool}(${callArgHint}) exited non-zero twice without a workspace edit in between. Inspect the error or edit/change strategy instead of re-running unchanged.`);
         }
       } else if (!isTodoCall) {
         consecutiveToolFailures = 0;
@@ -7893,15 +8207,27 @@ Return EXACTLY ONE JSON object:
         }
         const deterministic = this.deterministicToolCheck(call.tool, effectiveArgs, { task, context, tools, liveCaps });
         if (deterministic.action !== 'proceed') {
+          const detCode = String(deterministic.reason || deterministic.code || 'rethink').slice(0, 28);
+          const detHint = limitText(deterministic.reason || deterministic.feedback || 'blocked', 80);
+          const detArgHint = compactToolCallArgHint(call.tool, effectiveArgs);
           recordToolCallLedger(context, {
             step,
             batchId,
             batchSize,
             tool: call.tool,
-            argHint: compactToolCallArgHint(call.tool, effectiveArgs),
+            argHint: detArgHint,
             status: 'blocked',
-            code: String(deterministic.reason || deterministic.code || 'rethink').slice(0, 28)
+            code: detCode,
+            outcomeHint: detHint
           });
+          this._recordTaskActivityTool(taskId, {
+            step,
+            tool: call.tool,
+            argHint: detArgHint,
+            status: 'blocked',
+            outcomeHint: detHint
+          });
+          blockedSignaturesSet.add(signature);
           deterministicRethinkBlocks += 1;
           totalDeterministicRethinkBlocks += 1;
           const blockKey = `${signature}\u0000${deterministic.reason || 'blocked'}`;
@@ -7917,7 +8243,10 @@ Return EXACTLY ONE JSON object:
           if (deterministicRethinkBlocks >= MAX_CONSECUTIVE_TOOL_FAILURES || totalDeterministicRethinkBlocks >= MAX_DETERMINISTIC_RETHINK_BLOCKS_TOTAL || blockCount >= 3) {
             failStuck(deterministic.code || 'ACTION_RETHINK_BLOCKED', deterministic.feedback);
           }
-          context.messages.push({ role: 'system', content: deterministic.feedback });
+          context.messages.push({ role: 'system', content: buildBlockedNote(call.tool, deterministic.reason, deterministic.feedback) });
+          if (blockCount === 2) {
+            pushEarlyLoopWarning(`blk:${signature}`, `Early loop warning: ${call.tool}(${detArgHint}) was blocked twice (${deterministic.reason || 'policy'}). Do NOT call it again; pivot or finish honestly.`);
+          }
           context.toolResults.push({
             step,
             tool: call.tool,
@@ -7969,10 +8298,21 @@ Return EXACTLY ONE JSON object:
             ? modelChecks[i].value
             : { action: 'proceed', reason: 'rethink_fallback_proceed' };
           if (rethink && rethink.action !== 'proceed') {
+            const modBlockHint = limitText(rethink.reason || rethink.feedback || 'blocked', 80);
+            const modArgHint = compactToolCallArgHint(item.call.tool, item.effectiveArgs);
             updateToolCallLedger(context, item.ledgerId, {
               status: 'blocked',
-              code: String(rethink.reason || rethink.code || 'rethink').slice(0, 28)
+              code: String(rethink.reason || rethink.code || 'rethink').slice(0, 28),
+              outcomeHint: modBlockHint
             });
+            this._recordTaskActivityTool(taskId, {
+              step,
+              tool: item.call.tool,
+              argHint: modArgHint,
+              status: 'blocked',
+              outcomeHint: modBlockHint
+            });
+            blockedSignaturesSet.add(item.signature);
             actionRethinkRounds += 1;
             modelRethinkBlocksTotal += 1;
             const blockKey = `${item.signature}\u0000${rethink.reason || 'model_rethink'}`;
@@ -7985,7 +8325,10 @@ Return EXACTLY ONE JSON object:
             if (blockCount >= 3 || modelRethinkBlocksTotal >= MAX_MODEL_RETHINK_BLOCKS_TOTAL) {
               failStuck(rethink.code || 'ACTION_RETHINK_BLOCKED', rethink.feedback);
             }
-            context.messages.push({ role: 'system', content: rethink.feedback });
+            context.messages.push({ role: 'system', content: buildBlockedNote(item.call.tool, rethink.reason, rethink.feedback) });
+            if (blockCount === 2) {
+              pushEarlyLoopWarning(`blk:${item.signature}`, `Early loop warning: ${item.call.tool}(${modArgHint}) was blocked twice (${rethink.reason || 'policy'}). Do NOT call it again; pivot or finish honestly.`);
+            }
             context.toolResults.push({
               step,
               tool: item.call.tool,
@@ -8036,6 +8379,11 @@ Return EXACTLY ONE JSON object:
       for (const item of prepared) {
         updateToolCallLedger(context, item.ledgerId, { status: 'running', code: '' });
       }
+      this._setTaskActivityPhase(taskId, {
+        step,
+        phase: 'tool_batch',
+        inFlightTools: prepared.map(item => `${item.call.tool}(${compactToolCallArgHint(item.call.tool, item.effectiveArgs)})`)
+      });
       const settled = await this.hardware.runParallelSettled(
         prepared,
         async item => {
@@ -8121,13 +8469,16 @@ Return EXACTLY ONE JSON object:
       let batchHadNovelOutcome = false;
       for (let i = 0; i < prepared.length; i += 1) {
         const { call, effectiveArgs, signature, ledgerId } = prepared[i];
+        const callArgHint = compactToolCallArgHint(call.tool, effectiveArgs);
         const callIsTodo = isTodoManageTaskCall(call.tool, effectiveArgs);
         const callIsMeta = isMetaCallItem(call.tool, effectiveArgs);
         lastExecutedTool = call.tool;
         const entry = settled[i];
         if (entry.status === 'fulfilled') {
           const result = entry.value;
-          updateToolCallLedger(context, ledgerId, classifyToolLedgerStatus(call.tool, result, null));
+          const resLedger = classifyToolLedgerStatus(call.tool, result, null, effectiveArgs);
+          updateToolCallLedger(context, ledgerId, resLedger);
+          this._recordTaskActivityTool(taskId, { step, tool: call.tool, argHint: callArgHint, status: resLedger.status, outcomeHint: resLedger.outcomeHint });
           context.toolResults.push({ step, tool: call.tool, args: compactArgs(effectiveArgs), result });
           const softFailure = classifyToolExecutionFailure(call.tool, result);
           const outcomeHash = hashToolObservation(call.tool, result);
@@ -8141,6 +8492,9 @@ Return EXACTLY ONE JSON object:
           outcomeCounts.set(outcomeKey, outcomeRepeatCount);
           if (!softFailure.nonZeroExit && outcomeRepeatCount >= MAX_STATIC_REPEATED_OUTCOMES) {
             failStuck('AGENT_LOOP_STUCK', `The same ${call.tool} call produced the exact same output ${outcomeRepeatCount} times without progress.`);
+          }
+          if (!softFailure.nonZeroExit && outcomeRepeatCount === 2) {
+            pushEarlyLoopWarning(`out:${outcomeKey}`, `Early loop warning: ${call.tool}(${callArgHint}) returned identical output twice (${resLedger.outcomeHint || 'same result'}). Stop repeating it unchanged.`);
           }
           if (!softFailure.failed && !softFailure.nonZeroExit && call.tool === 'write_file' && result?.ok !== false) {
             const targetPath = String(result?.path || effectiveArgs?.path || '').trim();
@@ -8174,6 +8528,9 @@ Return EXACTLY ONE JSON object:
                 : `Repeated ${call.tool} failures (${softFailure.code}, ${sameErrCount}x; ${consecutiveToolFailures} consecutive / ${totalToolFailures} total failures): ${softFailure.message}`;
               failStuck('AGENT_LOOP_STUCK', label);
             }
+            if (sameErrCount === 2) {
+              pushEarlyLoopWarning(`serr:${errKey}`, `Early loop warning: ${call.tool}(${callArgHint}) failed twice with ${softFailure.code}. Change approach or inputs before retrying.`);
+            }
           } else if (softFailure.nonZeroExit) {
             batchHadNonZero = true;
             const normCmd = normalizeCommandForLoopKey(call.tool, effectiveArgs);
@@ -8189,6 +8546,9 @@ Return EXACTLY ONE JSON object:
             }
             if (totalEditTestFailCycles >= MAX_EDIT_TEST_FAIL_CYCLES) {
               failStuck('AGENT_LOOP_STUCK', `Repeated edit-then-test failure cycle (${totalEditTestFailCycles} cycles) did not fix the failing ${call.tool} command.`);
+            }
+            if (nzCount === 2) {
+              pushEarlyLoopWarning(`nz:${cmdKey}`, `Early loop warning: ${call.tool}(${callArgHint}) exited non-zero twice without an edit. Inspect errors or change strategy before re-running.`);
             }
           } else if (!callIsMeta) {
             batchHadSubstantiveSuccess = true;
@@ -8206,7 +8566,9 @@ Return EXACTLY ONE JSON object:
         } else {
           batchHadFailure = true;
           const error = normalizeError(entry.reason);
-          updateToolCallLedger(context, ledgerId, classifyToolLedgerStatus(call.tool, null, error));
+          const errLedger = classifyToolLedgerStatus(call.tool, null, error, effectiveArgs);
+          updateToolCallLedger(context, ledgerId, errLedger);
+          this._recordTaskActivityTool(taskId, { step, tool: call.tool, argHint: callArgHint, status: errLedger.status, outcomeHint: errLedger.outcomeHint });
           if (entry.reason?.__deferredFailStuck) throw entry.reason;
           if (error.code === 'AGENT_LOOP_STUCK') failStuck('AGENT_LOOP_STUCK', error.message);
           emitRepairNotificationsForTool(call.tool, effectiveArgs, null, { failed: true, error });
@@ -8231,6 +8593,9 @@ Return EXACTLY ONE JSON object:
             }
             throw fail(Object.assign(error, { message: `${error.message} (last of ${consecutiveToolFailures} consecutive ${call.tool} failures)` }));
           }
+          if (sameErrCount === 2) {
+            pushEarlyLoopWarning(`err:${errKey}`, `Early loop warning: ${call.tool}(${callArgHint}) failed twice with ${error.code}. Fix inputs or pivot before retrying.`);
+          }
           const recoveryLessons = this.store.searchAdaptiveLessons?.({
             actorId: task.actorId,
             conversationId: task.conversationId,
@@ -8245,6 +8610,7 @@ Return EXACTLY ONE JSON object:
           context.toolResults.push({ step, tool: call.tool, args: compactArgs(call.arguments), result: { ok: false, error: error.code, message: error.message, retryable: error.retryable, hint } });
         }
       }
+      this._setTaskActivityPhase(taskId, { step, phase: 'after_tool', inFlightTools: [] });
       if (!batchHadFailure && !batchHadNonZero && !batchIsTodoOnly) {
         consecutiveToolFailures = 0;
       }
@@ -8312,6 +8678,15 @@ Return EXACTLY ONE JSON object:
           proposal = pendingLoopRecoveryProposal;
           pendingLoopRecoveryProposal = null;
         } else {
+          if (this.activeTaskStates.size > 1) {
+            context.taskSummary = loadTaskSummary();
+          }
+          context.parallelTasks = this.getParallelTasksSnapshot({
+            excludeTaskId: taskId,
+            conversationId: task.conversationId,
+            storeSummary: context.taskSummary
+          });
+          this._setTaskActivityPhase(taskId, { step, phase: 'model', inFlightTools: [] });
           this.logger?.model?.(`Requesting model step ${step}`, { taskId: taskId.slice(0, 8), provider: this.settings?.provider, model: this.settings?.model, attachments: context.attachments.length || undefined });
           const userPromptMsg = { role: 'user', content: promptForTask(task, context, tools, this.workspace) };
           if (context.attachments.length > 0) userPromptMsg.attachments = context.attachments;
@@ -8355,12 +8730,22 @@ Return EXACTLY ONE JSON object:
           this.store.addTaskTrace({ taskId, stepId, event: 'proposal.repair', details: { code: repairCause.code, reason: repairCause.message, tool: repairCause.details?.tool } });
           this.logger?.warn?.('MODEL', 'Repairing invalid model proposal', { taskId: taskId.slice(0, 8), code: repairCause.code, reason: repairCause.message });
           const allowedList = tools.map(t => t.name).join(', ');
+          const compactRepairHistory = formatCompactToolCallHistory(context, { maxLines: 6 });
+          const recentRepairObs = context.toolResults
+            .slice(-2)
+            .map(entry => `- ${entry.tool}: ${limitText(compactResult(entry.result), 260)}`)
+            .join('\n');
+          const repairBrief = [
+            `Task goal: ${limitText(String(task.goal || ''), 280)}`,
+            compactRepairHistory ? `Recent tool calls:\n${compactRepairHistory}` : '',
+            recentRepairObs ? `Latest observations:\n${recentRepairObs}` : ''
+          ].filter(Boolean).join('\n\n');
           const correction = tools.length === 0
-            ? `${messages[1].content}\n\nYour previous response was unusable (${repairCause.code}: ${repairCause.message}). No tools are enabled or needed for speaking with your voice. Do NOT call any tools (including whatsapp_operation, run_command, run_python, "final", or "no_reply"). Simply reply normally with {"type":"final","delivery":"voice","text":"...","speechText":"..."}.`
-            : `${messages[1].content}\n\nYour previous response was unusable (${repairCause.code}: ${repairCause.message}). Try once more. Final/clarification/progress responses MUST include a non-empty string in text. If you are done and want to reply to the user, respond directly with plain text (or JSON text {"type":"final","text":"..."}) — do NOT call "final" or "no_reply" as a tool name. If invoking a tool, call ONLY exact top-level tool names from [${allowedList}] and ONLY exact supported whatsapp_operation names.`;
+            ? `${repairBrief}\n\nYour previous response was unusable (${repairCause.code}: ${repairCause.message}). No tools are enabled or needed for speaking with your voice. Do NOT call any tools (including whatsapp_operation, run_command, run_python, "final", or "no_reply"). Simply reply normally with {"type":"final","delivery":"voice","text":"...","speechText":"..."}.`
+            : `${repairBrief}\n\nYour previous response was unusable (${repairCause.code}: ${repairCause.message}). Try once more. Final/clarification/progress responses MUST include a non-empty string in text. If you are done and want to reply to the user, respond directly with plain text (or JSON text {"type":"final","text":"..."}) — do NOT call "final" or "no_reply" as a tool name. If invoking a tool, call ONLY exact top-level tool names from [${allowedList}] and ONLY exact supported whatsapp_operation names.`;
           try {
             const retryUserMsg = { role: 'user', content: correction, ...(context.attachments.length > 0 ? { attachments: context.attachments } : {}) };
-            raw = await completeModelRequest([messages[0], retryUserMsg], tools, { step, purpose: 'proposal_repair' });
+            raw = await completeModelRequest([messages[0], retryUserMsg], tools, { step, purpose: 'proposal_repair', requestOptions: { effort: 'low' } });
             proposal = validateProposal(raw, taskId, stepId, tools, proposalOptions);
           } catch (error) {
             if (error?.__deferredFailStuck) throw error;
@@ -8509,6 +8894,7 @@ Return EXACTLY ONE JSON object:
           )
         );
         if (!directQuickAction && hasRiskForModelReview && reviewRounds < 2) {
+          context.reviewRoundsUsed = reviewRounds;
           const decision = await this.reviewResponse({
             task,
             context,
@@ -8765,7 +9151,7 @@ Return EXACTLY ONE JSON object:
             const wrapRaw = await completeWithRecoveryRetry(this.provider, [
               { role: 'system', content: 'You are wrapping up a task that reached its loop or budget safety limit. Summarize only verified facts from this run concisely and honestly without inventing results.' },
               { role: 'user', content: wrapUpPrompt }
-            ], [], { logger: this.logger, store: this.store, taskId, purpose: 'stuck_wrapup', isStopping: () => this.stopping, rateRegulator: this.rateRegulator, settings: this.settings });
+            ], [], { logger: this.logger, store: this.store, taskId, purpose: 'stuck_wrapup', isStopping: () => this.stopping, requestOptions: { effort: 'low' }, rateRegulator: this.rateRegulator, settings: this.settings });
             let candidate = '';
             if (typeof wrapRaw === 'string') {
               candidate = wrapRaw.trim();
@@ -8837,9 +9223,26 @@ Return EXACTLY ONE JSON object:
         && !context.screeningContext?.directQuickAction;
       if (canAttemptRecovery) {
         try {
+          context.parallelTasks = this.getParallelTasksSnapshot({
+            excludeTaskId: taskId,
+            conversationId: task.conversationId,
+            storeSummary: context.taskSummary
+          });
+          this._setTaskActivityPhase(taskId, { step: lastActiveStep + 1, phase: 'loop_recovery', inFlightTools: [] });
+          const blockedLines = (context.toolCallHistory || [])
+            .filter(item => item && ['blocked', 'err', 'nonzero'].includes(item.status))
+            .slice(-5)
+            .map(item => `- ${item.tool}(${item.argHint || ''}) -> ${item.status}${item.code ? `:${item.code}` : ''}${item.outcomeHint ? ` | ${item.outcomeHint}` : ''}`);
+          const recoveryDirective = [
+            'LOOP RECOVERY DIRECTIVE (task paused — pick ONE real exit or genuinely new strategy):',
+            trippedSig ? `- Tripped signature: ${trippedSig}` : '',
+            blockedLines.length ? `- Recent failed/blocked calls:\n${blockedLines.join('\n')}` : '',
+            '- FORBIDDEN now: returning plan_review, progress, todo_* churn, or repeating any blocked/failed call.',
+            '- ALLOWED now: execute a genuinely different tool/argument, run diagnose, or return final/clarification/no_reply with verified findings.'
+          ].filter(Boolean).join('\n');
           const recoveryMessages = [
             { role: 'system', content: `${runtimeSystemPrompt(this.workspace, tools, this.hardware)}\n\n${this.gatewayConnectionPrompt()}` },
-            { role: 'user', content: promptForTask(task, context, tools, this.workspace), ...(context.attachments.length > 0 ? { attachments: context.attachments } : {}) }
+            { role: 'user', content: `${promptForTask(task, context, tools, this.workspace)}\n\n${recoveryDirective}`, ...(context.attachments.length > 0 ? { attachments: context.attachments } : {}) }
           ];
           const recoveryRaw = await completeModelRequest(recoveryMessages, tools, { step: lastActiveStep + 1, purpose: 'loop_warning' });
           const recoveryProposal = validateProposal(recoveryRaw, taskId, randomUUID(), tools, { liveWhatsappCapabilities: liveWhatsappCaps() });
@@ -8849,7 +9252,15 @@ Return EXACTLY ONE JSON object:
               ? recoveryProposal.calls.map(c => semanticSignatureForCall(c.tool, c.arguments)).sort().join(' | ')
               : '';
           const repeatedTrippedAction = Boolean(trippedSig && recoverySig && recoverySig === trippedSig);
-          if (!repeatedTrippedAction && ['final', 'clarification', 'no_reply', 'plan_review', 'tool_call', 'tool_calls'].includes(recoveryProposal.type)) {
+          const repeatedBlockedAction = recoveryProposal.type === 'tool_call'
+            ? blockedSignaturesSet.has(recoverySig)
+            : (recoveryProposal.type === 'tool_calls'
+              ? recoveryProposal.calls.some(c => blockedSignaturesSet.has(semanticSignatureForCall(c.tool, c.arguments)))
+              : false);
+          const isMetaChurnRecovery = ['plan_review', 'progress'].includes(recoveryProposal.type)
+            || (recoveryProposal.type === 'tool_call' && isTodoManageTaskCall(recoveryProposal.tool, recoveryProposal.arguments))
+            || (recoveryProposal.type === 'tool_calls' && recoveryProposal.calls.every(c => isTodoManageTaskCall(c.tool, c.arguments)));
+          if (!repeatedTrippedAction && !repeatedBlockedAction && !isMetaChurnRecovery && ['final', 'clarification', 'no_reply', 'tool_call', 'tool_calls'].includes(recoveryProposal.type)) {
             this.store.updateTask(taskId, {
               status: 'running',
               controlSignal: 'none',
@@ -8867,8 +9278,14 @@ Return EXACTLY ONE JSON object:
             nextStartStep = lastActiveStep + 1;
             continue;
           }
-          if (repeatedTrippedAction) {
-            this.logger?.warn?.('AGENT', `Task ${taskId.slice(0, 8)} stayed paused: model repeated the same tripped action after warning`, { code: loopWarning.code, round: loopBreakCount });
+          if (repeatedTrippedAction || repeatedBlockedAction || isMetaChurnRecovery) {
+            this.logger?.warn?.('AGENT', `Task ${taskId.slice(0, 8)} stayed paused: model repeated tripped/blocked/meta action after warning`, {
+              code: loopWarning.code,
+              round: loopBreakCount,
+              repeatedTrippedAction,
+              repeatedBlockedAction,
+              isMetaChurnRecovery
+            });
           }
         } catch (recoveryErr) {
           if (recoveryErr?.code === 'AGENT_BUDGET_EXCEEDED' || this.stopping) {
@@ -8905,7 +9322,7 @@ Return EXACTLY ONE JSON object:
           const warnRaw = await completeWithRecoveryRetry(this.provider, [
             { role: 'system', content: 'A task was paused by the loop safety guard (it is paused, not failed). Summarize only verified facts concisely and honestly and note what should happen next.' },
             { role: 'user', content: warnPrompt }
-          ], [], { logger: this.logger, store: this.store, taskId, purpose: 'loop_warning', isStopping: () => this.stopping, rateRegulator: this.rateRegulator, settings: this.settings });
+          ], [], { logger: this.logger, store: this.store, taskId, purpose: 'loop_warning', isStopping: () => this.stopping, requestOptions: { effort: 'low' }, rateRegulator: this.rateRegulator, settings: this.settings });
           let candidate = '';
           if (typeof warnRaw === 'string') {
             candidate = warnRaw.trim();

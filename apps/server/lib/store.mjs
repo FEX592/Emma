@@ -1216,10 +1216,17 @@ export class Store {
     `).all(...openParams, cap);
     const activeTasks = activeRows.map(row => {
       const formatted = this.formatTaskRow(row, { includeCheckpoint: true });
+      const compactGoal = String(formatted.goal || '')
+        .replace(/^\[WhatsApp\s+(?:Group|DM|Event)[^\]]*\]:\s*/i, '')
+        .replace(/\s+/g, ' ')
+        .trim()
+        .slice(0, 140);
       return {
         ref: formatted.ref,
         id: formatted.id,
         title: formatted.title,
+        ...(compactGoal && compactGoal !== formatted.title ? { goal: compactGoal } : {}),
+        ...(formatted.conversationId ? { conversationId: formatted.conversationId } : {}),
         status: formatted.status,
         priority: formatted.priority,
         progressPct: formatted.progressPct,

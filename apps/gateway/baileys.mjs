@@ -533,11 +533,16 @@ function extractContextInfo(content) {
 function inferMediaKind(typeKey, mediaObj) {
   const knownKind = MEDIA_MESSAGE_TYPES.get(typeKey);
   if (knownKind) return knownKind;
+  const lowerKey = String(typeKey || '').toLowerCase();
+  if (lowerKey.includes('sticker')) return 'sticker';
+  if (lowerKey.includes('ptv')) return 'video';
   const mimetype = String(mediaObj?.mimetype || '').split(';')[0].trim().toLowerCase();
   if (mimetype.startsWith('image/')) return 'image';
   if (mimetype.startsWith('video/')) return 'video';
   if (mimetype.startsWith('audio/')) return 'audio';
-  if (typeKey.toLowerCase().includes('sticker')) return 'sticker';
+  if (lowerKey.includes('image')) return 'image';
+  if (lowerKey.includes('video')) return 'video';
+  if (lowerKey.includes('audio')) return 'audio';
   return 'document';
 }
 function extractMediaInfo(content) {
@@ -545,7 +550,10 @@ function extractMediaInfo(content) {
   for (const [typeKey, mediaObj] of Object.entries(content)) {
     if (!mediaObj || typeof mediaObj !== 'object') continue;
     if (MEDIA_MESSAGE_TYPES.has(typeKey)) return { key: typeKey, kind: MEDIA_MESSAGE_TYPES.get(typeKey), payload: mediaObj };
-    if (!(mediaObj.mediaKey || mediaObj.directPath || mediaObj.fileLength) || !mediaObj.mimetype) continue;
+    if (NON_CONVERSATIONAL_MESSAGE_TYPES.has(typeKey) || (mediaObj.message && typeof mediaObj.message === 'object')) continue;
+    const hasMediaPointer = Boolean(mediaObj.mediaKey || mediaObj.directPath || mediaObj.fileLength || mediaObj.url || mediaObj.thumbnailDirectPath);
+    const looksLikeMediaKey = /(?:image|video|audio|document|sticker|ptv)Message$/i.test(typeKey);
+    if (!hasMediaPointer || (!mediaObj.mimetype && !looksLikeMediaKey)) continue;
     return { key: typeKey, kind: inferMediaKind(typeKey, mediaObj), payload: mediaObj };
   }
   return null;
@@ -3732,9 +3740,14 @@ export class BaileysAdapter {
       : (rawMime || (mediaKind === 'image' ? 'image/jpeg' : mediaKind === 'sticker' ? 'image/webp' : mediaKind === 'audio' ? 'audio/ogg' : mediaKind === 'video' ? 'video/mp4' : 'application/octet-stream'));
     const declaredBytes = Number(mediaObj.fileLength || 0);
     const canonicalMediaKey = `${mediaKind}Message`;
-    const downloadMessage = mediaInfo?.key && mediaInfo.key !== canonicalMediaKey
-      ? { ...rawMessage, message: { [canonicalMediaKey]: mediaObj } }
-      : rawMessage;
+    const isDirectlyPresent = Boolean(
+      rawMessage?.message
+      && typeof rawMessage.message === 'object'
+      && rawMessage.message[canonicalMediaKey] === mediaObj
+    );
+    const downloadMessage = isDirectlyPresent
+      ? rawMessage
+      : { ...rawMessage, message: { [canonicalMediaKey]: mediaObj } };
     const hasDownloadKeys = Boolean(mediaObj.mediaKey || mediaObj.directPath || this.customMediaDownloader);
     if (!hasDownloadKeys || !this.mediaDownloader) {
       return { kind: mediaKind, mimetype, fileName: safeFileName, bytes: declaredBytes || 0, downloaded: false, isViewOnce };

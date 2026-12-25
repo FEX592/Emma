@@ -1708,4 +1708,89 @@ test('BaileysAdapter detects LID @EMMA mentions via group metadata and signalRep
   await adapter.shutdown();
 });
 
+test('BaileysAdapter unwraps audioStickerMessage wrappers and direct audioStickerMessage payloads into stickerMessage for downloadMediaMessage', async t => {
+  const { extractMessageContent, assertMediaContent, downloadMediaMessage } = await import('gitplog');
+  const downloadedMessages = [];
+  const received = [];
+  const fixture = await setup({
+    registered: true,
+    onMessage: message => received.push(message),
+    mediaDownloader: async msg => {
+      downloadedMessages.push(msg);
+      extractMessageContent(msg.message);
+      assertMediaContent(msg.message);
+      return Buffer.from('RIFF\x00\x00\x00\x00WEBPVP8 ');
+    }
+  });
+  t.after(() => rm(fixture.home, { recursive: true, force: true }));
+  await fixture.adapter.initialize();
+
+  const chatJid = '15551234567@s.whatsapp.net';
+  const wrappedStickerMsg = {
+    key: { remoteJid: chatJid, id: 'audio-sticker-wrapped-1', fromMe: false },
+    message: {
+      audioStickerMessage: {
+        message: {
+          stickerMessage: {
+            url: 'https://mmg.whatsapp.net/o1/v/t62.15575-24/wrapped-sticker',
+            directPath: '/o1/v/t62.15575-24/wrapped-sticker',
+            mediaKey: Buffer.alloc(32, 7),
+            mimetype: 'image/webp',
+            fileLength: 16
+          }
+        }
+      }
+    }
+  };
+
+  // Confirm upstream gitplog downloadMediaMessage fails if raw wrapped audioStickerMessage is passed unmodified
+  await assert.rejects(
+    () => downloadMediaMessage(wrappedStickerMsg, 'buffer', {}),
+    /"audioStickerMessage" message is not a media message/
+  );
+
+  await fixture.adapter.handleMessages({
+    type: 'notify',
+    messages: [wrappedStickerMsg]
+  });
+
+  await fixture.adapter.handleMessages({
+    type: 'notify',
+    messages: [{
+      key: { remoteJid: chatJid, id: 'audio-sticker-direct-1', fromMe: false },
+      message: {
+        audioStickerMessage: {
+          url: 'https://mmg.whatsapp.net/o1/v/t62.15575-24/direct-sticker',
+          directPath: '/o1/v/t62.15575-24/direct-sticker',
+          mediaKey: Buffer.alloc(32, 9),
+          mimetype: 'image/webp',
+          fileLength: 16
+        }
+      }
+    }]
+  });
+
+  assert.equal(received.length, 2);
+  assert.equal(downloadedMessages.length, 2);
+  for (const dm of downloadedMessages) {
+    assert.equal(Boolean(dm.message?.stickerMessage), true);
+    assert.equal(Boolean(dm.message?.audioStickerMessage), false);
+    assert.ok(assertMediaContent(dm.message));
+  }
+
+  assert.deepEqual(received[0].meta.wrapperTypes, ['audioStickerMessage']);
+  assert.equal(received[0].meta.mediaKind, 'sticker');
+  assert.equal(received[0].meta.attachments[0].kind, 'sticker');
+  assert.equal(received[0].meta.attachments[0].fileName, 'sticker.webp');
+  assert.equal(received[0].meta.attachments[0].downloaded, true);
+
+  assert.equal(received[1].meta.mediaKind, 'sticker');
+  assert.equal(received[1].meta.attachments[0].kind, 'sticker');
+  assert.equal(received[1].meta.attachments[0].fileName, 'sticker.webp');
+  assert.equal(received[1].meta.attachments[0].downloaded, true);
+
+  await fixture.adapter.shutdown();
+});
+
+
 
