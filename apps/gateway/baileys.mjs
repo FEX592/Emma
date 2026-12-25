@@ -25,6 +25,7 @@ import makeWASocket, {
 import QRCode from 'qrcode';
 import {
   GATEWAY_CONVENIENCE_OPERATIONS,
+  PAIRING_CONNECTION_BLOCKED_SOCKET_METHODS,
   STORE_WHATSAPP_OPERATIONS,
   guardOutboundText,
   isInteractMessageReadOnly,
@@ -32,6 +33,7 @@ import {
   isValidSocketMethodPath,
   resolveEffectiveInteractAction
 } from '../agent/outbound-guard.mjs';
+import { inspectInstalledBaileysPackage } from '../agent/execution-orchestrator.mjs';
 import {
   MENTION_ALL_MEMBER_LIMIT,
   MENTION_OUTCOMES,
@@ -848,6 +850,8 @@ export function encryptPollVotePayload({ creationKey, creationMessage = null, se
   const encPayload = aesEncryptGCM(encoded, encDerivedKey, encIv, aad);
   return { encPayload, encIv };
 }
+
+const ACTIVE_AUTH_DIR_OWNERS = new Map();
 
 export class BaileysAdapter {
   constructor({ home, onMessage = null, onEvent = null, onState = null, onHistorySync = null, getHistorySyncAnchors = null, historySync = undefined, logger = undefined, appLogger = null, socketFactory = makeWASocket, authStateLoader = useMultiFileAuthState, mediaDownloader = undefined, versionFetcher = fetchLatestWaWebVersion, antiBan = undefined, browser = undefined, browserProfile = undefined } = {}) {
@@ -2015,6 +2019,14 @@ export class BaileysAdapter {
 
   async connect() {
     if (this.stopped) return this.state(); if (this.connecting) return this.connecting;
+    const existingOwner = ACTIVE_AUTH_DIR_OWNERS.get(this.authDir);
+    if (existingOwner && existingOwner !== this && existingOwner.sock && !existingOwner.stopped) {
+      throw Object.assign(
+        new Error('Another active BaileysGateway instance already owns this WhatsApp auth directory. Reuse the existing socket instance.'),
+        { code: 'SOCKET_OWNERSHIP_CONFLICT' }
+      );
+    }
+    ACTIVE_AUTH_DIR_OWNERS.set(this.authDir, this);
     this.connecting = (async () => {
       await mkdir(this.authDir, { recursive: true, mode: 0o700 });
       await chmod(this.authDir, 0o700).catch(() => {});
@@ -4699,6 +4711,36 @@ export class BaileysAdapter {
     ])].sort();
   }
 
+  socketInfo() {
+    const allCaps = this.capabilities();
+    const rawMethods = allCaps.filter(m => !STORE_WHATSAPP_OPERATIONS.has(m) && !GATEWAY_CONVENIENCE_OPERATIONS.has(m));
+    const readOnlyMethods = rawMethods.filter(m => isReadOnlySocketMethod(m));
+    const mutatingMethods = rawMethods.filter(m => !isReadOnlySocketMethod(m));
+    const rawJid = this.sock?.user?.id || this.authState?.creds?.me?.id || '';
+    const pkg = inspectInstalledBaileysPackage(process.cwd());
+    return {
+      state: this.status,
+      adapter: this.kind,
+      registered: Boolean(this.authState?.creds?.registered),
+      socketReady: Boolean(this.sock),
+      ownJid: rawJid ? identityJid(rawJid) : null,
+      ownName: this.sock?.user?.name || this.authState?.creds?.me?.name || null,
+      browserProfile: this.browserProfile,
+      singleSocketOwner: ACTIVE_AUTH_DIR_OWNERS.get(this.authDir) === this,
+      package: pkg,
+      methods: {
+        totalCount: allCaps.length,
+        storeCount: STORE_WHATSAPP_OPERATIONS.size,
+        gatewayConvenienceCount: GATEWAY_CONVENIENCE_OPERATIONS.size,
+        rawSocketCount: rawMethods.length,
+        readOnlyMethods,
+        mutatingMethods
+      },
+      blockedPairingLifecycleMethods: [...PAIRING_CONNECTION_BLOCKED_SOCKET_METHODS].sort(),
+      eventBoundary: 'Direct ev.on listener attachment stays owned by BaileysAdapter; inspect inbound/outbound events via operation="list_events" or subscribe via manage_whatsapp_triggers.'
+    };
+  }
+
   resolveSocketCallable(op) {
     if (!this.sock || typeof op !== 'string') return null;
     const trimmed = op.trim();
@@ -4960,6 +5002,7 @@ export class BaileysAdapter {
     const isHd = parseBoolFlag(hd, false);
     const isUnpinFlag = parseBoolFlag(unpin, false);
     if (op === 'discover') return this.capabilities();
+    if (op === 'socket_info') return this.socketInfo();
     if (op === 'mention_capabilities') return this.getGroupMentionCapabilities(requireJid(), { refresh: true });
     if (op === 'list_media') return this.listInboundMedia({ jid, kind: kind || mediaType, query, limit });
     if (op === 'pull_media') return this.pullInboundMedia({ jid, messageId, quotedMessageId, kind: kind || mediaType, query });
@@ -7624,10 +7667,12 @@ export class BaileysAdapter {
       try { socket.ws?.close?.(); } catch {}
     }
     await Promise.allSettled([...this.pendingCredSaves]);
+    if (ACTIVE_AUTH_DIR_OWNERS.get(this.authDir) === this) ACTIVE_AUTH_DIR_OWNERS.delete(this.authDir);
     this.status = this.authState?.creds?.registered ? 'reconnecting' : 'unpaired';
   }
   async disconnect() {
     this.stopped = true;
+    if (ACTIVE_AUTH_DIR_OWNERS.get(this.authDir) === this) ACTIVE_AUTH_DIR_OWNERS.delete(this.authDir);
     this.antiBan.reset();
     clearTimeout(this.reconnectTimer);
     this.reconnectTimer = null;

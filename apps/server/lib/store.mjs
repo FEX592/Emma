@@ -10,6 +10,20 @@ import {
   applyTodoAction,
   estimateTodoProgressPct
 } from '../../agent/todo.mjs';
+import {
+  normalizeExecutionPlan,
+  summarizeExecutionPlan,
+  applyExecutionPlanAction,
+  estimateExecutionProgressPct,
+  projectExecutionPlanToTodos,
+  reconcileExecutionPlanWithTodos,
+  normalizeOutboundLedger,
+  upsertOutboundLedgerEntry,
+  summarizeOutboundLedger,
+  attachOutboundRefToStep,
+  getActiveExecutionStep,
+  assertValidTaskTransition
+} from '../../agent/task-plan.mjs';
 
 const STOP_WORDS = new Set(['the','and','for','with','that','this','from','into','then','please','emma','about','what','when','where','how','can','could','would','should','have','has','was','are','you','your','why','did','does','not','but','all','any','get','got','just','also']);
 // Light stemming so "groups"/"grouped"/"grouping" all match "group".
@@ -337,7 +351,11 @@ export class Store {
       due_at: 'TEXT',
       started_at: 'TEXT',
       completed_at: 'TEXT',
-      todo_json: "TEXT NOT NULL DEFAULT '[]'"
+      todo_json: "TEXT NOT NULL DEFAULT '[]'",
+      execution_plan_json: "TEXT NOT NULL DEFAULT '[]'",
+      outbound_log_json: "TEXT NOT NULL DEFAULT '[]'",
+      retry_count: 'INTEGER NOT NULL DEFAULT 0',
+      pause_reason: 'TEXT'
     });
     this.ensureColumns('agent_episodes', { status: "TEXT NOT NULL DEFAULT 'completed'", error_code: 'TEXT', conversation_id: 'TEXT' });
     this.ensureColumns('api_rate_profiles', { cooldown_source: "TEXT NOT NULL DEFAULT 'unknown'" });
@@ -702,6 +720,16 @@ export class Store {
         if (!row.todoJson) return [];
         try { return normalizeTodoList(JSON.parse(row.todoJson)); } catch { return []; }
       })(),
+      executionPlan: (() => {
+        if (!row.executionPlanJson) return [];
+        try { return normalizeExecutionPlan(JSON.parse(row.executionPlanJson)); } catch { return []; }
+      })(),
+      outboundLog: (() => {
+        if (!row.outboundLogJson) return [];
+        try { return normalizeOutboundLedger(JSON.parse(row.outboundLogJson)); } catch { return []; }
+      })(),
+      retryCount: Number.isFinite(Number(row.retryCount)) ? Math.max(0, Number(row.retryCount)) : 0,
+      pauseReason: row.pauseReason || null,
       controlSignal: row.controlSignal || 'none',
       dueAt: row.dueAt || null,
       startedAt: row.startedAt || null,
@@ -714,33 +742,39 @@ export class Store {
       updatedAt: row.updatedAt
     };
     out.todoSummary = summarizeTodoList(out.todoList);
+    out.planSummary = summarizeExecutionPlan(out.executionPlan);
+    out.outboundSummary = summarizeOutboundLedger(out.outboundLog);
     if (includeCheckpoint) {
       out.checkpoint = row.checkpointJson ? JSON.parse(row.checkpointJson) : null;
     }
     return out;
   }
 
-  createTask({ goal, actorId, actorRole, conversationId, title = null, priority = 'normal', parentTaskId = null, tags = [], todoList = [], checkpoint = null, dueAt = null, status = 'queued' }) {
+  createTask({ goal, actorId, actorRole, conversationId, title = null, priority = 'normal', parentTaskId = null, tags = [], todoList = [], executionPlan = [], outboundLog = [], checkpoint = null, dueAt = null, status = 'queued' }) {
     const id = crypto.randomUUID();
     const now = new Date().toISOString();
     const safeTitle = this.deriveTaskTitle(goal, title);
     const safePriority = this.normalizeTaskPriority(priority);
     const safeTags = this.normalizeTaskTags(tags);
-    const safeTodoList = normalizeTodoList(todoList, { now, redactFn: redact });
+    const safeExecutionPlan = normalizeExecutionPlan(executionPlan, { now, redactFn: redact });
+    const safeTodoList = todoList.length > 0
+      ? normalizeTodoList(todoList, { now, redactFn: redact })
+      : (safeExecutionPlan.length > 0 ? projectExecutionPlanToTodos(safeExecutionPlan, { now, redactFn: redact }) : []);
+    const safeOutboundLog = normalizeOutboundLedger(outboundLog, { redactFn: redact });
     const safeStatus = ['queued', 'paused'].includes(status) ? status : 'queued';
     let resolvedParent = null;
     if (parentTaskId) {
       resolvedParent = this.findTask(parentTaskId) || (this.getTask(parentTaskId)?.id || null);
     }
     this.stmt(`
-      INSERT INTO tasks(id,conversation_id,actor_id,actor_role,goal,status,title,priority,parent_task_id,progress_pct,tags_json,notes_json,todo_json,control_signal,due_at,checkpoint_json,created_at,updated_at)
-      VALUES(?,?,?,?,?,?,?,?,?,?,?,'[]',?,'none',?,?,?,?)
+      INSERT INTO tasks(id,conversation_id,actor_id,actor_role,goal,status,title,priority,parent_task_id,progress_pct,tags_json,notes_json,todo_json,execution_plan_json,outbound_log_json,retry_count,pause_reason,control_signal,due_at,checkpoint_json,created_at,updated_at)
+      VALUES(?,?,?,?,?,?,?,?,?,?,?,'[]',?,?,?,0,NULL,'none',?,?,?,?)
     `).run(
       id, conversationId, actorId, actorRole, goal, safeStatus, safeTitle, safePriority,
-      resolvedParent, 0, JSON.stringify(safeTags), JSON.stringify(safeTodoList), dueAt ? String(dueAt).slice(0, 64) : null,
+      resolvedParent, 0, JSON.stringify(safeTags), JSON.stringify(safeTodoList), JSON.stringify(safeExecutionPlan), JSON.stringify(safeOutboundLog), dueAt ? String(dueAt).slice(0, 64) : null,
       checkpoint && typeof checkpoint === 'object' ? JSON.stringify(checkpoint) : null, now, now
     );
-    this.audit({ action: 'agent.task.create', correlationId: id, details: { actorId, actorRole, priority: safePriority, status: safeStatus, parentTaskId: resolvedParent || undefined, goalLength: goal.length, todoCount: safeTodoList.length } });
+    this.audit({ action: 'agent.task.create', correlationId: id, details: { actorId, actorRole, priority: safePriority, status: safeStatus, parentTaskId: resolvedParent || undefined, goalLength: goal.length, todoCount: safeTodoList.length, planSteps: safeExecutionPlan.length } });
     try {
       this.addTaskTrace({ taskId: id, event: 'task.created', details: { goal: String(goal).slice(0, 300), priority: safePriority, actorId, conversationId } });
     } catch {}
@@ -752,7 +786,10 @@ export class Store {
     const row = this.stmt(`
       SELECT id,conversation_id AS conversationId,actor_id AS actorId,actor_role AS actorRole,goal,status,
              title,priority,parent_task_id AS parentTaskId,progress_pct AS progressPct,progress_note AS progressNote,
-             tags_json AS tagsJson,notes_json AS notesJson,todo_json AS todoJson,control_signal AS controlSignal,due_at AS dueAt,
+             tags_json AS tagsJson,notes_json AS notesJson,todo_json AS todoJson,
+             execution_plan_json AS executionPlanJson,outbound_log_json AS outboundLogJson,
+             retry_count AS retryCount,pause_reason AS pauseReason,
+             control_signal AS controlSignal,due_at AS dueAt,
              started_at AS startedAt,completed_at AS completedAt,checkpoint_json AS checkpointJson,
              approved_plan_hash AS approvedPlanHash,result,result_type AS resultType,error_code AS errorCode,
              created_at AS createdAt,updated_at AS updatedAt
@@ -821,7 +858,10 @@ export class Store {
     const rows = this.db.prepare(`
       SELECT id,conversation_id AS conversationId,actor_id AS actorId,actor_role AS actorRole,goal,status,
              title,priority,parent_task_id AS parentTaskId,progress_pct AS progressPct,progress_note AS progressNote,
-             tags_json AS tagsJson,notes_json AS notesJson,todo_json AS todoJson,control_signal AS controlSignal,due_at AS dueAt,
+             tags_json AS tagsJson,notes_json AS notesJson,todo_json AS todoJson,
+             execution_plan_json AS executionPlanJson,outbound_log_json AS outboundLogJson,
+             retry_count AS retryCount,pause_reason AS pauseReason,
+             control_signal AS controlSignal,due_at AS dueAt,
              started_at AS startedAt,completed_at AS completedAt,checkpoint_json AS checkpointJson,
              approved_plan_hash AS approvedPlanHash,result,result_type AS resultType,error_code AS errorCode,
              created_at AS createdAt,updated_at AS updatedAt
@@ -929,6 +969,10 @@ export class Store {
       tags: 'tags_json',
       notes: 'notes_json',
       todoList: 'todo_json',
+      executionPlan: 'execution_plan_json',
+      outboundLog: 'outbound_log_json',
+      retryCount: 'retry_count',
+      pauseReason: 'pause_reason',
       controlSignal: 'control_signal',
       dueAt: 'due_at',
       startedAt: 'started_at',
@@ -940,9 +984,13 @@ export class Store {
       const existing = this.stmt('SELECT started_at AS startedAt FROM tasks WHERE id=?').get(id);
       if (existing && !existing.startedAt) nextPatch.startedAt = now;
     }
+    if (nextPatch.status === 'running' && !Object.hasOwn(nextPatch, 'pauseReason')) {
+      nextPatch.pauseReason = null;
+    }
     if (['completed', 'failed', 'cancelled'].includes(nextPatch.status) && !Object.hasOwn(nextPatch, 'completedAt')) {
       nextPatch.completedAt = now;
       if (!Object.hasOwn(nextPatch, 'controlSignal')) nextPatch.controlSignal = 'none';
+      if (!Object.hasOwn(nextPatch, 'pauseReason')) nextPatch.pauseReason = null;
     }
     if (Object.hasOwn(nextPatch, 'priority')) nextPatch.priority = this.normalizeTaskPriority(nextPatch.priority);
     if (Object.hasOwn(nextPatch, 'progressPct')) {
@@ -951,12 +999,16 @@ export class Store {
     }
     if (Object.hasOwn(nextPatch, 'title') && typeof nextPatch.title === 'string') nextPatch.title = redact(nextPatch.title.trim()).slice(0, 140);
     if (Object.hasOwn(nextPatch, 'progressNote')) nextPatch.progressNote = nextPatch.progressNote ? redact(String(nextPatch.progressNote)).slice(0, 500) : null;
+    if (Object.hasOwn(nextPatch, 'pauseReason')) nextPatch.pauseReason = nextPatch.pauseReason ? redact(String(nextPatch.pauseReason)).slice(0, 300) : null;
+    if (Object.hasOwn(nextPatch, 'retryCount')) nextPatch.retryCount = Math.max(0, Math.floor(Number(nextPatch.retryCount) || 0));
     if (Object.hasOwn(nextPatch, 'tags')) nextPatch.tags = this.normalizeTaskTags(nextPatch.tags);
     if (Object.hasOwn(nextPatch, 'todoList')) nextPatch.todoList = normalizeTodoList(nextPatch.todoList, { now, redactFn: redact });
+    if (Object.hasOwn(nextPatch, 'executionPlan')) nextPatch.executionPlan = normalizeExecutionPlan(nextPatch.executionPlan, { now, redactFn: redact });
+    if (Object.hasOwn(nextPatch, 'outboundLog')) nextPatch.outboundLog = normalizeOutboundLedger(nextPatch.outboundLog, { redactFn: redact });
     for (const [key, column] of Object.entries(map)) {
       if (!Object.hasOwn(nextPatch, key)) continue;
       fields.push(`${column}=?`);
-      if (key === 'checkpoint' || key === 'tags' || key === 'notes' || key === 'todoList') values.push(nextPatch[key] === null ? null : JSON.stringify(nextPatch[key]));
+      if (key === 'checkpoint' || key === 'tags' || key === 'notes' || key === 'todoList' || key === 'executionPlan' || key === 'outboundLog') values.push(nextPatch[key] === null ? null : JSON.stringify(nextPatch[key]));
       else values.push(nextPatch[key]);
     }
     if (!fields.length) return this.getTask(id);
@@ -985,7 +1037,7 @@ export class Store {
     return updated;
   }
 
-  controlTask(idOrRef, { action, actorId = null, isOwner = false, title, goal, priority, progressPct, note, dueAt, tags, checkpoint } = {}) {
+  controlTask(idOrRef, { action, actorId = null, isOwner = false, title, goal, priority, progressPct, note, dueAt, tags, checkpoint, force = false, isLive = null, cascade = true } = {}) {
     const resolvedId = this.findTask(idOrRef) || idOrRef;
     const task = resolvedId ? this.getTask(resolvedId) : null;
     if (!task) throw Object.assign(new Error(`Task "${idOrRef}" was not found.`), { code: 'TASK_NOT_FOUND' });
@@ -994,73 +1046,186 @@ export class Store {
     }
     const act = String(action || '').trim().toLowerCase();
     const now = new Date().toISOString();
+    const prevCp = task.checkpoint && typeof task.checkpoint === 'object' ? task.checkpoint : {};
+    const shouldForce = Boolean(force || isLive === false);
     if (act === 'pause') {
       if (['completed', 'failed', 'cancelled'].includes(task.status)) {
         throw Object.assign(new Error(`Cannot pause a task that is already ${task.status}.`), { code: 'TASK_INVALID_STATE' });
       }
-      if (task.status === 'paused') return { changed: false, cooperative: false, task };
-      if (task.status === 'running') {
+      const nextReason = note !== undefined ? redact(String(note)).slice(0, 500) : null;
+      if (task.status === 'paused') {
+        if (nextReason && nextReason !== task.pauseReason) {
+          const updated = this.updateTask(task.id, {
+            pauseReason: nextReason,
+            progressNote: nextReason,
+            checkpoint: { ...prevCp, pauseReasonUpdatedAt: now }
+          });
+          this.addTaskTrace({ taskId: task.id, event: 'task.pause_updated', details: { by: actorId || 'agent' } });
+          return { changed: true, alreadyPaused: true, cooperative: false, task: updated };
+        }
+        return { changed: false, alreadyPaused: true, cooperative: false, task };
+      }
+      let subtasksPaused = 0;
+      if (cascade !== false) {
+        const activeSubtasks = this.db.prepare("SELECT id, status FROM tasks WHERE parent_task_id=? AND status IN ('queued','running')").all(task.id);
+        for (const sub of activeSubtasks) {
+          try {
+            const subRes = this.controlTask(sub.id, {
+              action: 'pause',
+              actorId,
+              isOwner: true,
+              note: 'Parent task paused.',
+              force: Boolean(force),
+              isLive: null,
+              cascade: true
+            });
+            if (subRes?.changed) subtasksPaused += 1;
+          } catch {}
+        }
+      }
+      if (task.status === 'running' && !shouldForce) {
+        if (task.controlSignal === 'pause') {
+          if (nextReason && nextReason !== task.pauseReason) {
+            const updated = this.updateTask(task.id, {
+              pauseReason: nextReason,
+              progressNote: nextReason,
+              checkpoint: { ...prevCp, pauseReasonUpdatedAt: now }
+            });
+            return { changed: true, alreadyRequested: true, cooperative: true, subtasksPaused, task: updated };
+          }
+          return { changed: false, alreadyRequested: true, cooperative: true, subtasksPaused, task };
+        }
+        const reason = nextReason || 'Pause requested via task manager.';
         const updated = this.updateTask(task.id, {
           controlSignal: 'pause',
-          ...(note !== undefined ? { progressNote: note } : { progressNote: 'Pause requested; saving checkpoint at next safe boundary.' })
+          pauseReason: reason,
+          progressNote: note !== undefined ? reason : 'Pause requested; saving checkpoint at next safe boundary.',
+          checkpoint: { ...prevCp, pausedRequestedAt: now }
         });
-        this.addTaskTrace({ taskId: task.id, event: 'task.pause_requested', details: { by: actorId || 'agent' } });
-        return { changed: true, cooperative: true, task: updated };
+        this.addTaskTrace({ taskId: task.id, event: 'task.pause_requested', details: { by: actorId || 'agent', subtasksPaused } });
+        return { changed: true, cooperative: true, subtasksPaused, task: updated };
       }
+      assertValidTaskTransition(task.status, 'paused', { action: act });
+      const reason = nextReason || (shouldForce && task.status === 'running' ? 'Paused forcibly (task not actively running).' : 'Paused via task manager.');
       const updated = this.updateTask(task.id, {
         status: 'paused',
         controlSignal: 'none',
-        ...(note !== undefined ? { progressNote: note } : {})
+        pauseReason: reason,
+        progressNote: note !== undefined ? reason : reason,
+        checkpoint: { ...prevCp, pausedAt: now, pausedAtPhase: shouldForce && task.status === 'running' ? 'forced' : (prevCp.pausedAtPhase || 'queued') }
       });
-      this.addTaskTrace({ taskId: task.id, event: 'task.paused', details: { by: actorId || 'agent' } });
-      return { changed: true, cooperative: false, task: updated };
+      this.addTaskTrace({ taskId: task.id, event: 'task.paused', details: { by: actorId || 'agent', forced: Boolean(shouldForce && task.status === 'running'), subtasksPaused } });
+      return { changed: true, cooperative: false, forced: Boolean(shouldForce && task.status === 'running'), subtasksPaused, task: updated };
     }
     if (act === 'resume' || act === 'retry') {
-      if (task.status === 'running') return { changed: false, alreadyRunning: true, task };
-      if (act === 'resume' && task.status === 'completed') {
-        throw Object.assign(new Error('This task is already completed.'), { code: 'TASK_INVALID_STATE' });
+      if (task.status === 'running' && !shouldForce) return { changed: false, alreadyRunning: true, task };
+      if (task.status === 'running' && shouldForce && act === 'resume') {
+        // Recover an orphaned running task by re-queuing it cleanly with its checkpoint intact.
+      } else {
+        if (act === 'resume' && task.status === 'completed') {
+          throw Object.assign(new Error('This task is already completed.'), { code: 'TASK_INVALID_STATE' });
+        }
+        assertValidTaskTransition(task.status, 'queued', { explicitRetry: act === 'retry', action: act });
       }
+      const pausedSubtaskRows = this.db.prepare("SELECT id FROM tasks WHERE parent_task_id=? AND status='paused'").all(task.id);
+      let subtasksResumed = 0;
+      if (cascade === true && pausedSubtaskRows.length > 0) {
+        for (const sub of pausedSubtaskRows) {
+          try {
+            const subRes = this.controlTask(sub.id, { action: 'resume', actorId, isOwner: true, note: 'Parent task resumed.', cascade: true });
+            if (subRes?.changed) subtasksResumed += 1;
+          } catch {}
+        }
+      }
+      const nextRetryCount = act === 'retry' ? (Number(task.retryCount || 0) + 1) : Number(task.retryCount || 0);
       const updated = this.updateTask(task.id, {
         status: 'queued',
         controlSignal: 'none',
+        pauseReason: null,
         errorCode: null,
         completedAt: null,
+        retryCount: nextRetryCount,
+        checkpoint: {
+          ...prevCp,
+          resumedAt: now,
+          resumedFromStatus: task.status,
+          ...(prevCp.pausedAtPhase ? { lastPausedAtPhase: prevCp.pausedAtPhase } : {})
+        },
         ...(note !== undefined ? { progressNote: note } : { progressNote: `${act === 'retry' ? 'Retried' : 'Resumed'} at ${now}` })
       });
-      this.addTaskTrace({ taskId: task.id, event: act === 'retry' ? 'task.retried' : 'task.resumed', details: { by: actorId || 'agent', previousStatus: task.status } });
-      return { changed: true, readyToRun: true, task: updated };
+      this.addTaskTrace({
+        taskId: task.id,
+        event: act === 'retry' ? 'task.retried' : 'task.resumed',
+        details: { by: actorId || 'agent', previousStatus: task.status, retryCount: nextRetryCount, pausedSubtasks: pausedSubtaskRows.length, subtasksResumed }
+      });
+      return {
+        changed: true,
+        readyToRun: true,
+        pausedSubtasks: pausedSubtaskRows.length,
+        subtasksResumed,
+        task: updated
+      };
     }
     if (act === 'cancel') {
       if (task.status === 'completed') {
         throw Object.assign(new Error('Completed tasks cannot be cancelled.'), { code: 'TASK_INVALID_STATE' });
       }
-      if (task.status === 'cancelled') return { changed: false, task };
-      
-      const subtasks = this.db.prepare("SELECT id, status FROM tasks WHERE parent_task_id=? AND status NOT IN ('completed','failed','cancelled')").all(task.id);
-      for (const sub of subtasks) {
-        try {
-          this.controlTask(sub.id, { action: 'cancel', actorId, isOwner: true, note: 'Parent task cancelled.' });
-        } catch {}
+      if (task.status === 'cancelled') return { changed: false, alreadyCancelled: true, task };
+      assertValidTaskTransition(task.status, 'cancelled', { action: act });
+
+      let subtasksCancelled = 0;
+      if (cascade !== false) {
+        const subtasks = this.db.prepare("SELECT id, status FROM tasks WHERE parent_task_id=? AND status NOT IN ('completed','failed','cancelled')").all(task.id);
+        for (const sub of subtasks) {
+          try {
+            const subRes = this.controlTask(sub.id, { action: 'cancel', actorId, isOwner: true, note: 'Parent task cancelled.', force: Boolean(force), cascade: true });
+            if (subRes?.changed) subtasksCancelled += 1;
+          } catch {}
+        }
       }
 
-      if (task.status === 'running') {
+      if (task.status === 'running' && !shouldForce) {
+        if (task.controlSignal === 'cancel') {
+          return { changed: false, alreadyRequested: true, cooperative: true, subtasksCancelled, task };
+        }
         const updated = this.updateTask(task.id, {
           controlSignal: 'cancel',
-          ...(note !== undefined ? { progressNote: note } : { progressNote: 'Cancellation requested.' })
+          progressNote: note !== undefined ? note : 'Cancellation requested.',
+          checkpoint: { ...prevCp, cancelRequestedAt: now }
         });
-        this.addTaskTrace({ taskId: task.id, event: 'task.cancel_requested', details: { by: actorId || 'agent', subtasksCancelled: subtasks.length } });
-        return { changed: true, cooperative: true, task: updated };
+        this.addTaskTrace({ taskId: task.id, event: 'task.cancel_requested', details: { by: actorId || 'agent', subtasksCancelled } });
+        return { changed: true, cooperative: true, subtasksCancelled, task: updated };
       }
       const updated = this.updateTask(task.id, {
         status: 'cancelled',
         controlSignal: 'none',
+        pauseReason: null,
         completedAt: now,
-        ...(note !== undefined ? { progressNote: note } : { progressNote: 'Cancelled by task manager.' })
+        progressNote: note !== undefined ? note : (shouldForce && task.status === 'running' ? 'Cancelled forcibly (task not actively running).' : 'Cancelled by task manager.'),
+        checkpoint: { ...prevCp, cancelledAt: now }
       });
-      this.addTaskTrace({ taskId: task.id, event: 'task.cancelled', details: { by: actorId || 'agent', subtasksCancelled: subtasks.length } });
-      return { changed: true, cooperative: false, task: updated };
+      this.addTaskTrace({ taskId: task.id, event: 'task.cancelled', details: { by: actorId || 'agent', forced: Boolean(shouldForce && task.status === 'running'), subtasksCancelled } });
+      return { changed: true, cooperative: false, forced: Boolean(shouldForce && task.status === 'running'), subtasksCancelled, task: updated };
+    }
+    if (act === 'steer') {
+      if (['completed', 'failed', 'cancelled'].includes(task.status)) {
+        throw Object.assign(new Error(`Cannot steer a task that is already ${task.status}.`), { code: 'TASK_INVALID_STATE' });
+      }
+      const cleanNote = redact(String(note || '').trim()).slice(0, 800);
+      if (!cleanNote) throw Object.assign(new Error('Provide non-empty steer guidance in note.'), { code: 'TASK_INVALID' });
+      const existingNotes = Array.isArray(task.notes) ? task.notes : [];
+      const nextNotes = [...existingNotes, { at: now, by: actorId || 'agent', kind: 'steer', text: cleanNote }].slice(-30);
+      const updated = this.updateTask(task.id, {
+        notes: nextNotes,
+        progressNote: `Steered: ${cleanNote.slice(0, 200)}`,
+        checkpoint: { ...prevCp, lastSteeredAt: now, pendingSteer: cleanNote.slice(0, 400) }
+      });
+      this.addTaskMessage({ taskId: task.id, role: 'system', content: `LIVE TASK STEER/REDIRECT from ${actorId || 'user'}: ${cleanNote}. Adjust your next step immediately to honor this guidance while preserving verified completed work and avoiding duplicate sends.` });
+      this.addTaskTrace({ taskId: task.id, event: 'task.steered', details: { by: actorId || 'agent', status: task.status } });
+      return { changed: true, steered: true, task: updated };
     }
     if (act === 'complete') {
+      assertValidTaskTransition(task.status, 'completed', { action: act });
       const updated = this.updateTask(task.id, {
         status: 'completed',
         controlSignal: 'none',
@@ -1149,6 +1314,9 @@ export class Store {
       todoList: res.todoList,
       checkpoint: { ...prevCheckpoint, todoSummary: { total: res.summary.total, completed: res.summary.completed, in_progress: res.summary.in_progress, pending: res.summary.pending, blocked: res.summary.blocked, open: res.summary.open }, updatedAt: now }
     };
+    if (Array.isArray(task.executionPlan) && task.executionPlan.length > 0) {
+      patch.executionPlan = reconcileExecutionPlanWithTodos(task.executionPlan, res.todoList, { now });
+    }
     if (syncProgress && res.todoList.length > 0 && task.status !== 'completed') {
       const est = estimateTodoProgressPct(res.todoList);
       if (est !== null) patch.progressPct = Math.min(95, est);
@@ -1172,6 +1340,177 @@ export class Store {
       ...(res.updated ? { updated: res.updated } : {}),
       ...(res.removed ? { removed: res.removed } : {})
     };
+  }
+
+  getTaskExecutionPlan(idOrRef) {
+    const resolvedId = this.findTask(idOrRef) || idOrRef;
+    const task = resolvedId ? this.getTask(resolvedId) : null;
+    if (!task) return null;
+    return {
+      taskId: task.id,
+      taskRef: task.ref,
+      executionPlan: Array.isArray(task.executionPlan) ? task.executionPlan : [],
+      planSummary: summarizeExecutionPlan(task.executionPlan),
+      outboundLog: Array.isArray(task.outboundLog) ? task.outboundLog : [],
+      outboundSummary: summarizeOutboundLedger(task.outboundLog)
+    };
+  }
+
+  updateTaskExecutionPlan(idOrRef, { action = 'plan_get', steps, items, stepId, todoId, id, title, order, status, target, expectedOutcome, evidence, findings, notes, note, error, reason, outboundRef, outboundRefs, actorId = null, isOwner = false, syncProgress = true, syncTodo = true, trace = true, replaceCompleted = false, allowParallel = false } = {}) {
+    const resolvedId = this.findTask(idOrRef) || idOrRef;
+    const task = resolvedId ? this.getTask(resolvedId) : null;
+    if (!task) throw Object.assign(new Error(`Task "${idOrRef}" was not found.`), { code: 'TASK_NOT_FOUND' });
+    if (!isOwner && actorId && task.actorId !== actorId) {
+      throw Object.assign(new Error('You can only inspect or update execution steps on your own tasks.'), { code: 'ACCESS_DENIED' });
+    }
+    const now = new Date().toISOString();
+    const res = applyExecutionPlanAction(task.executionPlan, {
+      action,
+      steps,
+      items,
+      stepId: stepId ?? todoId ?? id,
+      title,
+      order,
+      status,
+      target,
+      expectedOutcome,
+      evidence: evidence ?? findings,
+      notes: notes ?? note,
+      error: error ?? reason,
+      outboundRef,
+      outboundRefs,
+      allowParallel
+    }, { now, redactFn: redact, replaceCompleted, allowParallel });
+    if (!res.changed) {
+      return {
+        changed: false,
+        task,
+        executionPlan: res.executionPlan,
+        planSummary: res.planSummary
+      };
+    }
+    const prevCheckpoint = task.checkpoint && typeof task.checkpoint === 'object' ? task.checkpoint : {};
+    const patch = {
+      executionPlan: res.executionPlan,
+      checkpoint: {
+        ...prevCheckpoint,
+        activePlan: res.executionPlan,
+        planSummary: {
+          total: res.planSummary.total,
+          open: res.planSummary.open,
+          completed: res.planSummary.completed,
+          in_progress: res.planSummary.in_progress,
+          failed: res.planSummary.failed,
+          blocked: res.planSummary.blocked,
+          skipped: res.planSummary.skipped
+        },
+        ...(res.planSummary.activeStep ? { activeStep: res.planSummary.activeStep } : { activeStep: null }),
+        updatedAt: now
+      }
+    };
+    if (syncTodo) {
+      patch.todoList = projectExecutionPlanToTodos(res.executionPlan, { now, redactFn: redact });
+    }
+    if (syncProgress && res.executionPlan.length > 0 && task.status !== 'completed') {
+      const est = estimateExecutionProgressPct(res.executionPlan);
+      if (est !== null) patch.progressPct = Math.min(95, est);
+    }
+    const updatedTask = this.updateTask(task.id, patch);
+    if (trace) {
+      try {
+        this.addTaskTrace({
+          taskId: task.id,
+          event: 'task.plan_updated',
+          details: {
+            action,
+            total: res.planSummary.total,
+            open: res.planSummary.open,
+            completed: res.planSummary.completed,
+            inProgress: res.planSummary.in_progress,
+            failed: res.planSummary.failed,
+            blocked: res.planSummary.blocked,
+            activeStepId: res.planSummary.activeStep?.id || null
+          }
+        });
+      } catch {}
+    }
+    return {
+      changed: true,
+      task: updatedTask,
+      executionPlan: updatedTask.executionPlan,
+      planSummary: updatedTask.planSummary,
+      todoList: updatedTask.todoList,
+      todoSummary: updatedTask.todoSummary,
+      ...(res.updated ? { updated: res.updated } : {}),
+      ...(res.completedStep ? { completedStep: res.completedStep } : {}),
+      ...(res.startedStep ? { startedStep: res.startedStep } : {}),
+      ...(res.previousStatus ? { previousStatus: res.previousStatus } : {}),
+      ...(res.planHash ? { planHash: res.planHash } : {})
+    };
+  }
+
+  getTaskOutboundLog(idOrRef) {
+    const resolvedId = this.findTask(idOrRef) || idOrRef;
+    const task = resolvedId ? this.getTask(resolvedId) : null;
+    if (!task) return null;
+    return {
+      taskId: task.id,
+      taskRef: task.ref,
+      outboundLog: Array.isArray(task.outboundLog) ? task.outboundLog : [],
+      outboundSummary: summarizeOutboundLedger(task.outboundLog)
+    };
+  }
+
+  recordTaskOutbound(idOrRef, entry = {}, { attachToStep = true, trace = false } = {}) {
+    const resolvedId = this.findTask(idOrRef) || idOrRef;
+    const task = resolvedId ? this.getTask(resolvedId) : null;
+    if (!task) return null;
+    const now = new Date().toISOString();
+    const activeStepId = attachToStep && !entry.stepId && Array.isArray(task.executionPlan) && task.executionPlan.length > 0
+      ? (getActiveExecutionStep(task.executionPlan)?.id || null)
+      : null;
+    const entryWithStep = activeStepId ? { ...entry, stepId: activeStepId } : entry;
+    const { ledger, entry: savedEntry, updated } = upsertOutboundLedgerEntry(task.outboundLog, entryWithStep, { now, redactFn: redact });
+    const summary = summarizeOutboundLedger(ledger);
+    const prevCheckpoint = task.checkpoint && typeof task.checkpoint === 'object' ? task.checkpoint : {};
+    const patch = {
+      outboundLog: ledger,
+      checkpoint: {
+        ...prevCheckpoint,
+        outboundSummary: {
+          total: summary.total,
+          sent: summary.sent,
+          failed: summary.failed,
+          pending: summary.pending,
+          blocked: summary.blocked,
+          distinctRecipients: summary.distinctRecipients
+        },
+        updatedAt: now
+      }
+    };
+    if (attachToStep && savedEntry.stepId && Array.isArray(task.executionPlan) && task.executionPlan.length > 0) {
+      patch.executionPlan = attachOutboundRefToStep(task.executionPlan, savedEntry.stepId, savedEntry.id);
+    }
+    const updatedTask = this.updateTask(task.id, patch);
+    if (trace) {
+      try {
+        this.addTaskTrace({
+          taskId: task.id,
+          event: savedEntry.status === 'failed' ? 'task.outbound_failed' : 'task.outbound_recorded',
+          details: {
+            outboundId: savedEntry.id,
+            stepId: savedEntry.stepId || null,
+            operation: savedEntry.operation,
+            kind: savedEntry.kind,
+            targetJid: savedEntry.targetJid || null,
+            status: savedEntry.status,
+            messageId: savedEntry.messageId || null,
+            errorCode: savedEntry.errorCode || null
+          }
+        });
+      } catch {}
+    }
+    return { entry: savedEntry, updated, outboundLog: updatedTask.outboundLog, outboundSummary: updatedTask.outboundSummary, task: updatedTask };
   }
 
   getTaskSummary({ actorId = null, conversationId = null, excludeTaskId = null, limit = 8 } = {}) {
@@ -1203,7 +1542,10 @@ export class Store {
     const activeRows = this.db.prepare(`
       SELECT id,conversation_id AS conversationId,actor_id AS actorId,actor_role AS actorRole,goal,status,
              title,priority,parent_task_id AS parentTaskId,progress_pct AS progressPct,progress_note AS progressNote,
-             tags_json AS tagsJson,notes_json AS notesJson,todo_json AS todoJson,control_signal AS controlSignal,due_at AS dueAt,
+             tags_json AS tagsJson,notes_json AS notesJson,todo_json AS todoJson,
+             execution_plan_json AS executionPlanJson,outbound_log_json AS outboundLogJson,
+             retry_count AS retryCount,pause_reason AS pauseReason,
+             control_signal AS controlSignal,due_at AS dueAt,
              started_at AS startedAt,completed_at AS completedAt,checkpoint_json AS checkpointJson,
              approved_plan_hash AS approvedPlanHash,result,result_type AS resultType,error_code AS errorCode,
              created_at AS createdAt,updated_at AS updatedAt
@@ -1237,24 +1579,132 @@ export class Store {
         ...(formatted.checkpoint?.step ? { lastStep: formatted.checkpoint.step } : {}),
         ...(formatted.checkpoint?.lastTool ? { lastTool: formatted.checkpoint.lastTool } : {}),
         ...(formatted.todoSummary?.total > 0 ? { todoSummary: { total: formatted.todoSummary.total, open: formatted.todoSummary.open, completed: formatted.todoSummary.completed, in_progress: formatted.todoSummary.in_progress, blocked: formatted.todoSummary.blocked } } : {}),
+        ...(formatted.planSummary?.total > 0 ? { planSummary: { total: formatted.planSummary.total, open: formatted.planSummary.open, completed: formatted.planSummary.completed, in_progress: formatted.planSummary.in_progress, failed: formatted.planSummary.failed, blocked: formatted.planSummary.blocked, skipped: formatted.planSummary.skipped, ...(formatted.planSummary.activeStep ? { activeStep: formatted.planSummary.activeStep } : {}) } } : {}),
+        ...(formatted.outboundSummary?.total > 0 ? { outboundSummary: { total: formatted.outboundSummary.total, sent: formatted.outboundSummary.sent, failed: formatted.outboundSummary.failed, pending: formatted.outboundSummary.pending, distinctRecipients: formatted.outboundSummary.distinctRecipients } } : {}),
+        ...(formatted.retryCount > 0 ? { retryCount: formatted.retryCount } : {}),
+        ...(formatted.pauseReason ? { pauseReason: formatted.pauseReason } : {}),
         updatedAt: formatted.updatedAt
       };
     });
     return { counts, activeTasks };
   }
 
+  controlTasksBatch({ action, scope = 'current_chat', actorId = null, isOwner = false, conversationId = null, excludeTaskId = null, note, force = false, cascade = true, isLiveFn = null } = {}) {
+    const act = String(action || '').trim().toLowerCase();
+    const mappedAction = act === 'pause_all' ? 'pause' : (act === 'cancel_all' ? 'cancel' : act);
+    if (!['pause', 'cancel'].includes(mappedAction)) {
+      throw Object.assign(new Error(`Unsupported batch task control action "${action}".`), { code: 'TASK_INVALID' });
+    }
+    const cleanScope = String(scope || 'current_chat').trim().toLowerCase();
+    if (cleanScope === 'all' && !isOwner) {
+      throw Object.assign(new Error('Only configured owners can control tasks across scope "all".'), { code: 'ACCESS_DENIED' });
+    }
+    const targetStatuses = mappedAction === 'pause' ? ['queued', 'running'] : ['queued', 'running', 'paused'];
+    const where = [`status IN (${targetStatuses.map(() => '?').join(',')})`];
+    const params = [...targetStatuses];
+    if (cleanScope === 'current_chat') {
+      if (conversationId) {
+        where.push('conversation_id=?');
+        params.push(String(conversationId));
+      }
+      if (!isOwner && actorId) {
+        where.push('actor_id=?');
+        params.push(String(actorId));
+      }
+    } else if (cleanScope === 'actor' && actorId) {
+      where.push('actor_id=?');
+      params.push(String(actorId));
+    }
+    if (excludeTaskId) {
+      where.push('id!=?');
+      params.push(String(excludeTaskId));
+    }
+    const rows = this.db.prepare(`SELECT id FROM tasks WHERE ${where.join(' AND ')} ORDER BY updated_at DESC LIMIT 100`).all(...params);
+    const affected = [];
+    let cooperativeCount = 0;
+    let skippedCount = 0;
+    for (const row of rows) {
+      try {
+        const isLive = typeof isLiveFn === 'function' ? Boolean(isLiveFn(row.id)) : null;
+        const res = this.controlTask(row.id, { action: mappedAction, actorId, isOwner, note, force, isLive, cascade });
+        if (res?.changed) {
+          affected.push({ id: row.id, ref: row.id.slice(0, 8), status: res.task?.status, cooperative: Boolean(res.cooperative), forced: Boolean(res.forced) });
+          if (res.cooperative) cooperativeCount += 1;
+        } else {
+          skippedCount += 1;
+        }
+      } catch {
+        skippedCount += 1;
+      }
+    }
+    return { action: act, scope: cleanScope, affectedCount: affected.length, cooperativeCount, skippedCount, tasks: affected };
+  }
+
   completeTask(id, result, resultType = 'final') {
+    const current = this.getTask(id);
+    if (current && ['cancelled', 'paused'].includes(current.status)) {
+      return current;
+    }
+    if (current && current.status === 'running' && ['pause', 'cancel'].includes(current.controlSignal)) {
+      const now = new Date().toISOString();
+      const prevCp = current.checkpoint && typeof current.checkpoint === 'object' ? current.checkpoint : {};
+      if (current.controlSignal === 'cancel') {
+        const cancelled = this.updateTask(id, {
+          status: 'cancelled',
+          controlSignal: 'none',
+          pauseReason: null,
+          completedAt: now,
+          checkpoint: { ...prevCp, cancelledAt: now, pausedAtPhase: 'before_complete' }
+        });
+        this.addTaskTrace({ taskId: id, event: 'task.cancelled', details: { phase: 'before_complete_guard' } });
+        return cancelled;
+      }
+      const paused = this.updateTask(id, {
+        status: 'paused',
+        controlSignal: 'none',
+        checkpoint: { ...prevCp, pausedAt: now, pausedAtPhase: 'before_complete', pendingFinalDraft: redact(String(result || '')).slice(0, 800) }
+      });
+      this.addTaskTrace({ taskId: id, event: 'task.paused', details: { phase: 'before_complete_guard' } });
+      return paused;
+    }
     return this.updateTask(id, {
       status: 'completed',
       result: String(result),
       resultType,
       errorCode: null,
+      pauseReason: null,
       progressPct: 100,
       controlSignal: 'none'
     });
   }
 
   failTask(id, error, { result = null } = {}) {
+    const current = this.getTask(id);
+    if (current && ['completed', 'cancelled', 'paused'].includes(current.status)) {
+      return current;
+    }
+    if (current && current.status === 'running' && ['pause', 'cancel'].includes(current.controlSignal)) {
+      const now = new Date().toISOString();
+      const prevCp = current.checkpoint && typeof current.checkpoint === 'object' ? current.checkpoint : {};
+      if (current.controlSignal === 'cancel') {
+        const cancelled = this.updateTask(id, {
+          status: 'cancelled',
+          controlSignal: 'none',
+          pauseReason: null,
+          completedAt: now,
+          checkpoint: { ...prevCp, cancelledAt: now, pausedAtPhase: 'error_guard' }
+        });
+        this.addTaskTrace({ taskId: id, event: 'task.cancelled', details: { phase: 'error_guard' } });
+        return cancelled;
+      }
+      const paused = this.updateTask(id, {
+        status: 'paused',
+        controlSignal: 'none',
+        checkpoint: { ...prevCp, pausedAt: now, pausedAtPhase: 'error_guard' }
+      });
+      this.addTaskTrace({ taskId: id, event: 'task.paused', details: { phase: 'error_guard' } });
+      return paused;
+    }
     const cleanResult = typeof result === 'string' && result.trim() ? result.trim() : null;
     const task = this.updateTask(id, {
       status: 'failed',

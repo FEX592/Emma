@@ -1031,7 +1031,9 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
         : (typeof autoTaskAck === 'boolean' ? autoTaskAck : false);
 
       let progressCount = 0;
+      let progressSeq = 0;
       let lastProgressAt = 0;
+      let progressInFlight = false;
       const bodyText = transcriptContent;
       const taskGoal = isGroup ? `[${senderName}${auth.isOwner ? ' · owner' : ''}]: ${bodyText}` : bodyText;
       const task = await agent.createTask({
@@ -1090,23 +1092,32 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
         },
         onProgress: async (text, taskId) => {
           const now = Date.now();
-          if (progressCount >= 1 || now - lastProgressAt < 8_000) return null;
-          progressCount += 1;
-          lastProgressAt = now;
+          if (progressInFlight || progressCount >= 4 || (lastProgressAt > 0 && now - lastProgressAt < 8_000)) return null;
           const formatted = String(text || '').trim();
-          const progressQuote = lastBotMessageId || message.messageId || null;
-          const progressRes = await sendSafeReply(message.chatId, formatted, taskId, {
-            quotedMessageId: progressQuote,
-            fromMe: Boolean(lastBotMessageId && progressQuote === lastBotMessageId),
-            dedupeKey: `${message.chatId}:${message.messageId}:progress`,
-            inboundMessageId: message.messageId,
-            taskId,
-            kind: 'progress',
-            allowOwnerPolicyChange,
-            allowAcceptedInbound
-          });
-          if (progressRes?.ok) recordSentMessage(progressRes.text || formatted, progressRes.messageId || null);
-          return progressRes;
+          if (!formatted) return null;
+          progressInFlight = true;
+          const seq = ++progressSeq;
+          try {
+            const progressQuote = lastBotMessageId || message.messageId || null;
+            const progressRes = await sendSafeReply(message.chatId, formatted, taskId, {
+              quotedMessageId: progressQuote,
+              fromMe: Boolean(lastBotMessageId && progressQuote === lastBotMessageId),
+              dedupeKey: `${message.chatId}:${message.messageId}:progress:${seq}`,
+              inboundMessageId: message.messageId,
+              taskId,
+              kind: 'progress',
+              allowOwnerPolicyChange,
+              allowAcceptedInbound
+            });
+            if (progressRes?.ok) {
+              progressCount += 1;
+              lastProgressAt = Date.now();
+              recordSentMessage(progressRes.text || formatted, progressRes.messageId || null);
+            }
+            return progressRes;
+          } finally {
+            progressInFlight = false;
+          }
         }
       });
       updateInbound('task_created', task.id);

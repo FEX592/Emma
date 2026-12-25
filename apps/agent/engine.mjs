@@ -23,6 +23,17 @@ import {
 import { evaluateTaskConfirmation } from './task-review.mjs';
 import { getDefaultContextIntelligence } from './context-intelligence.mjs';
 import {
+  BackgroundProcessRegistry,
+  assertAuthorizedCwd,
+  assertCommandRespectsBoundaries,
+  assertNotProtectedAuthPath,
+  classifyExecutionFailure,
+  discoverEnvironmentCapabilities,
+  recommendExecutionStrategy,
+  sanitizeCommandEnvOverrides,
+  spillLargeOutput
+} from './execution-orchestrator.mjs';
+import {
   assessReasoningEffort,
   assessUncertainty,
   buildContextRetrievalHints,
@@ -56,6 +67,20 @@ import {
   isTodoStatusClosed,
   todoTitleFingerprint
 } from './todo.mjs';
+import {
+  normalizeExecutionPlan,
+  normalizeStepStatus,
+  summarizeExecutionPlan,
+  getActiveExecutionStep,
+  reconcileExecutionPlanWithTodos,
+  projectExecutionPlanToTodos,
+  computeExecutionPlanHash,
+  hasDistinctMultiOutboundPlan,
+  normalizeOutboundLedger,
+  summarizeOutboundLedger,
+  shouldEmitMidTaskUpdate,
+  buildMidTaskProgressMessage
+} from './task-plan.mjs';
 import {
   formatQuickActionSummary,
   executeFastQuickActionTask,
@@ -313,10 +338,28 @@ const FILE_TOOL_DEFINITIONS = [
   { name: 'list_files', description: 'List files under the configured agent workspace root. Set recursive=true to inspect subdirectories quickly in one call.', arguments: { type: 'object', properties: { path: { type: 'string' }, recursive: { type: 'boolean', description: 'Walk subdirectories recursively (skips .git and node_modules unless directly inspected).' }, maxEntries: { type: 'integer', minimum: 1, maximum: 500, description: 'Maximum entries to return when recursive is true (default 200).' } } } },
   { name: 'read_file', description: 'Read a UTF-8 text file in the agent workspace (or repository / inbound media attachment paths for authorized roles). For large files, pass optional 1-indexed startLine and endLine (~80-120 lines per slice) to read exact sections without truncation.', arguments: { type: 'object', required: ['path'], properties: { path: { type: 'string' }, startLine: { type: 'integer', minimum: 1 }, endLine: { type: 'integer', minimum: 1 } } } },
   { name: 'write_file', description: 'Create or replace a UTF-8 text file inside the configured agent workspace root.', arguments: { type: 'object', required: ['path', 'content'], properties: { path: { type: 'string' }, content: { type: 'string' } } } },
-  { name: 'run_command', description: 'Run any shell command directly as EMMA inside its existing dedicated Linux/proot environment. Use it to explore and operate that environment, manage packages/processes/services, run programs, and create or use scripts. No nested sandbox or command allowlist is applied. timeoutMs is optional (default 120000 ms, max 600000 ms).', arguments: { type: 'object', required: ['command'], properties: { command: { type: 'string', minLength: 1 }, timeoutMs: { type: 'integer', minimum: 1 } } } },
+  {
+    name: 'run_command',
+    description: 'Direct shell & native process execution inside EMMA’s authorized directory. Prefer argv=[bin, ...args] (shell: false, injection-safe) over command string when running binaries/scripts. Supports cwd (within authorized directory), env (non-secret overrides), stdin, background=true, and processAction (run|ps|logs|stop) with procId. Large outputs spill to stdoutPath/stderrPath. Only pairing/auth files and directories outside the authorized directory are blocked.',
+    arguments: {
+      type: 'object',
+      properties: {
+        command: { type: 'string', minLength: 1 },
+        argv: { type: 'array', items: { type: 'string' }, minItems: 1, maxItems: 128, description: 'Preferred argument-array execution (shell: false), e.g. ["git", "status", "--short"].' },
+        cwd: { type: 'string', maxLength: 512, description: 'Working directory inside the authorized workspace.' },
+        env: { type: 'object', description: 'Optional non-sensitive string environment variable overrides.' },
+        stdin: { type: 'string', maxLength: 262144, description: 'Optional text piped to process stdin.' },
+        background: { type: 'boolean', description: 'Run detached in background and return procId/pid/logPath.' },
+        processAction: { type: 'string', enum: ['run', 'ps', 'logs', 'stop'], description: 'Manage background processes launched by run_command.' },
+        procId: { type: 'string', maxLength: 64, description: 'Background process ID for logs/stop.' },
+        tailBytes: { type: 'integer', minimum: 512, maximum: 131072, description: 'Max bytes to tail for processAction="logs".' },
+        timeoutMs: { type: 'integer', minimum: 1 }
+      }
+    }
+  },
   { name: 'run_python', description: 'Execute Python 3 code directly with the same EMMA environment, working directory, timeout, and output handling as run_command. Use for calculations, data processing, APIs, files, and automation scripts. The code runs with EMMA process permissions.', arguments: { type: 'object', required: ['code'], properties: { code: { type: 'string', minLength: 1, maxLength: 100000 }, timeoutMs: { type: 'integer', minimum: 1 } } } }
 ];
-const WHATSAPP_TOOL = { name: 'whatsapp_operation', description: 'Live WhatsApp gateway + raw Baileys/gitplog socket access (only pairing/lifecycle methods like requestPairingCode, fetchQRCode, logout, end, connect, reconnect, disconnect, shutdown, ws, ev, authState, saveCreds are blocked). Pass operation="discover" to list live socket methods, or pass any raw method name with socketArgs=[...]. Common ops: raw_send, raw_relay, raw_query, raw_node, list_events, list_media, pull_media, interact_message, inspect_message, vote_poll, poll_results, send_interactive, send_text, send_media/send_file, react, edit_message, delete_message, forward_message, detect_device, mark_read, read_chat_history, set_reading_priority, get_reading_priorities, send_poll, send_location, send_presence, send_vcard, send_event, send_link_preview, send_call_button, chat_customize, sticker_react, find_group, list_groups, group_metadata, group_online, group_update, group_create, group_join, group_invite_info, group_requests, contact_lookup, contact_action, profile_picture, set_profile_picture, remove_profile_picture, update_profile, resolve_jid, fetch_status, privacy_settings, blocklist, favorites, pin_message, star_message, chat_modify, status_post, group_status, status_action, call_link, newsletter_action, community_action, ai_group, business_action, account_action, report_whatsapp, group_participants, block_contact, unblock_contact, mention_capabilities. Use load_skill("index_tools.md") or sockets/ docs for details. Refer to people/groups by name unless raw IDs requested.', arguments: { type: 'object', required: ['operation'], properties: { operation: { type: 'string', description: 'Store/gateway op or raw Baileys/gitplog method name.' }, event: { type: 'string' }, direction: { type: 'string', enum: ['inbound', 'outbound'] }, actionableOnly: { type: 'boolean' }, query: { type: 'string' }, limit: { type: 'integer', minimum: 1, maximum: 50 }, jid: { type: 'string' }, target: { type: 'string' }, targetJid: { type: 'string' }, sourceJid: { type: 'string' }, text: { type: 'string' }, mediaId: { type: 'string' }, kind: { type: 'string', enum: ['image', 'video', 'audio', 'document', 'sticker'] }, messageId: { type: 'string' }, messageIds: { type: 'array', items: { type: 'string' } }, quotedMessageId: { type: 'string' }, priority: { type: 'string', enum: ['high', 'normal', 'low', 'muted'] }, reason: { type: 'string' }, emoji: { type: 'string' }, fromMe: { type: 'boolean' }, participant: { type: 'string' }, mediaType: { type: 'string', enum: ['image', 'video', 'audio', 'document', 'sticker'] }, path: { type: 'string' }, url: { type: 'string' }, title: { type: 'string' }, caption: { type: 'string' }, filename: { type: 'string' }, mimetype: { type: 'string' }, ptt: { type: 'boolean' }, gifPlayback: { type: 'boolean' }, asDocument: { type: 'boolean' }, asIcs: { type: 'boolean' }, exportGroup: { type: 'boolean' }, viewOnce: { type: 'boolean' }, hidetag: { type: 'boolean' }, mentionAll: { type: 'boolean' }, allowNoMention: { type: 'boolean' }, allowMassIndividualFallback: { type: 'boolean' }, hd: { type: 'boolean' }, download: { type: 'boolean' }, unpin: { type: 'boolean' }, star: { type: 'boolean' }, enabled: { type: 'boolean' }, action: { type: 'string' }, interactionAction: { type: 'string' }, chatAction: { type: 'string' }, feature: { type: 'string' }, value: { type: 'string' }, values: { type: 'array', items: { type: 'string' } }, inviteCode: { type: 'string' }, code: { type: 'string' }, link: { type: 'string' }, groupJid: { type: 'string' }, serverId: { type: 'string' }, publish: { type: 'boolean' }, newOwnerJid: { type: 'string' }, userJid: { type: 'string' }, after: { type: 'number' }, before: { type: 'number' }, updates: { type: 'object' }, content: { type: 'object' }, payload: { type: 'object' }, message: { type: 'object' }, options: { type: 'object' }, node: { type: 'object' }, stanza: { type: 'object' }, timeoutMs: { type: 'number' }, bypassAntiBan: { type: 'boolean' }, bypassGuard: { type: 'boolean' }, typing: { type: 'boolean' }, backgroundColor: { type: 'string' }, bubble: { type: 'string' }, theme: { type: 'string' }, dimLevel: { type: 'number' }, mode: { type: 'string' }, count: { type: 'integer', minimum: 1 }, privateName: { type: 'string' }, privateEmoji: { type: 'string' }, status: { type: 'string' }, bio: { type: 'string' }, label: { type: 'string' }, labelId: { type: 'string' }, shortcut: { type: 'string' }, phoneNumber: { type: 'string' }, email: { type: 'string' }, org: { type: 'string' }, username: { type: 'string' }, fullName: { type: 'string' }, notify: { type: 'string' }, botUser: { type: 'string' }, websites: { type: 'array', items: { type: 'string' } }, collections: { type: 'array', items: { type: 'string' } }, orderId: { type: 'string' }, token: { type: 'string' }, productId: { type: 'string' }, price: { type: 'number' }, currency: { type: 'string' }, chatBlocking: { type: 'boolean' }, allow: { type: 'boolean' }, allowNonContacts: { type: 'boolean' }, noticeId: { type: 'string' }, noticeVersion: { type: 'string' }, callId: { type: 'string' }, deviceJid: { type: 'string' }, startDate: { type: 'string' }, endDate: { type: 'string' }, callType: { type: 'string' }, isScheduleCall: { type: 'boolean' }, extraGuestsAllowed: { type: 'boolean' }, isCancelled: { type: 'boolean' }, hideVoter: { type: 'boolean' }, canAddOption: { type: 'boolean' }, toAnnouncementGroup: { type: 'boolean' }, pollType: { type: 'string' }, correctAnswer: { type: 'string' }, selectedOptions: { type: 'array', items: { type: 'string' } }, option: { type: 'string' }, buttons: { type: 'array', items: { type: 'object' } }, nativeFlow: { type: 'array', items: { type: 'object' } }, cards: { type: 'array', items: { type: 'object' } }, sections: { type: 'array', items: { type: 'object' } }, album: { type: 'array', items: { type: 'object' } }, buttonText: { type: 'string' }, footer: { type: 'string' }, subtitle: { type: 'string' }, mentions: { type: 'array', items: { type: 'string' } }, jids: { type: 'array', items: { type: 'string' } }, socketArgs: { type: 'array' }, numbers: { type: 'array', items: { type: 'string' } }, participants: { type: 'array', items: { type: 'string' } }, participantAction: { type: 'string', enum: ['add', 'remove', 'promote', 'demote'] }, groupAction: { type: 'string', enum: ['subject', 'description', 'setting', 'lock_all', 'unlock_all', 'invite_code', 'revoke_invite', 'leave', 'ephemeral', 'approval_mode', 'member_add_mode', 'history', 'member_label'] }, subject: { type: 'string' }, description: { type: 'string' }, setting: { type: 'string' }, duration: { type: 'string' }, question: { type: 'string' }, options: { type: 'array' }, selectableCount: { type: 'integer', minimum: 1 }, latitude: { type: 'number' }, longitude: { type: 'number' }, name: { type: 'string' }, address: { type: 'string' }, state: { type: 'string', enum: ['available', 'unavailable', 'composing', 'recording', 'paused'] } } } };
+const WHATSAPP_TOOL = { name: 'whatsapp_operation', description: 'Full live WhatsApp gateway + raw Baileys/gitplog socket access (only pairing/auth/connection lifecycle methods like requestPairingCode, fetchQRCode, logout, end, connect, reconnect, disconnect, shutdown, ws, ev, authState, authDir, creds, keys, saveCreds, useMultiFileAuthState, makeWASocket are blocked). Pass operation="discover" for capability names, "socket_info" for structured live socket state + readOnly/mutating methods + gitplog package docs/types paths, or pass any raw method name with socketArgs=[...]. Common ops: raw_send, raw_relay, raw_query, raw_node, list_events, list_media, pull_media, interact_message, inspect_message, vote_poll, poll_results, send_interactive, send_text, send_media/send_file, react, edit_message, delete_message, forward_message, detect_device, mark_read, read_chat_history, set_reading_priority, get_reading_priorities, send_poll, send_location, send_presence, send_vcard, send_event, send_link_preview, send_call_button, chat_customize, sticker_react, find_group, list_groups, group_metadata, group_online, group_update, group_create, group_join, group_invite_info, group_requests, contact_lookup, contact_action, profile_picture, set_profile_picture, remove_profile_picture, update_profile, resolve_jid, fetch_status, privacy_settings, blocklist, favorites, pin_message, star_message, chat_modify, status_post, group_status, status_action, call_link, newsletter_action, community_action, ai_group, business_action, account_action, report_whatsapp, group_participants, block_contact, unblock_contact, mention_capabilities. Use load_skill("index_tools.md") or sockets/ docs for details. Refer to people/groups by name unless raw IDs requested.', arguments: { type: 'object', required: ['operation'], properties: { operation: { type: 'string', description: 'Store/gateway op or raw Baileys/gitplog method name.' }, event: { type: 'string' }, direction: { type: 'string', enum: ['inbound', 'outbound'] }, actionableOnly: { type: 'boolean' }, query: { type: 'string' }, limit: { type: 'integer', minimum: 1, maximum: 50 }, jid: { type: 'string' }, target: { type: 'string' }, targetJid: { type: 'string' }, sourceJid: { type: 'string' }, text: { type: 'string' }, mediaId: { type: 'string' }, kind: { type: 'string', enum: ['image', 'video', 'audio', 'document', 'sticker'] }, messageId: { type: 'string' }, messageIds: { type: 'array', items: { type: 'string' } }, quotedMessageId: { type: 'string' }, priority: { type: 'string', enum: ['high', 'normal', 'low', 'muted'] }, reason: { type: 'string' }, emoji: { type: 'string' }, fromMe: { type: 'boolean' }, participant: { type: 'string' }, mediaType: { type: 'string', enum: ['image', 'video', 'audio', 'document', 'sticker'] }, path: { type: 'string' }, url: { type: 'string' }, title: { type: 'string' }, caption: { type: 'string' }, filename: { type: 'string' }, mimetype: { type: 'string' }, ptt: { type: 'boolean' }, gifPlayback: { type: 'boolean' }, asDocument: { type: 'boolean' }, asIcs: { type: 'boolean' }, exportGroup: { type: 'boolean' }, viewOnce: { type: 'boolean' }, hidetag: { type: 'boolean' }, mentionAll: { type: 'boolean' }, allowNoMention: { type: 'boolean' }, allowMassIndividualFallback: { type: 'boolean' }, hd: { type: 'boolean' }, download: { type: 'boolean' }, unpin: { type: 'boolean' }, star: { type: 'boolean' }, enabled: { type: 'boolean' }, action: { type: 'string' }, interactionAction: { type: 'string' }, chatAction: { type: 'string' }, feature: { type: 'string' }, value: { type: 'string' }, values: { type: 'array', items: { type: 'string' } }, inviteCode: { type: 'string' }, code: { type: 'string' }, link: { type: 'string' }, groupJid: { type: 'string' }, serverId: { type: 'string' }, publish: { type: 'boolean' }, newOwnerJid: { type: 'string' }, userJid: { type: 'string' }, after: { type: 'number' }, before: { type: 'number' }, updates: { type: 'object' }, content: { type: 'object' }, payload: { type: 'object' }, message: { type: 'object' }, options: { type: 'object' }, node: { type: 'object' }, stanza: { type: 'object' }, timeoutMs: { type: 'number' }, bypassAntiBan: { type: 'boolean' }, bypassGuard: { type: 'boolean' }, typing: { type: 'boolean' }, backgroundColor: { type: 'string' }, bubble: { type: 'string' }, theme: { type: 'string' }, dimLevel: { type: 'number' }, mode: { type: 'string' }, count: { type: 'integer', minimum: 1 }, privateName: { type: 'string' }, privateEmoji: { type: 'string' }, status: { type: 'string' }, bio: { type: 'string' }, label: { type: 'string' }, labelId: { type: 'string' }, shortcut: { type: 'string' }, phoneNumber: { type: 'string' }, email: { type: 'string' }, org: { type: 'string' }, username: { type: 'string' }, fullName: { type: 'string' }, notify: { type: 'string' }, botUser: { type: 'string' }, websites: { type: 'array', items: { type: 'string' } }, collections: { type: 'array', items: { type: 'string' } }, orderId: { type: 'string' }, token: { type: 'string' }, productId: { type: 'string' }, price: { type: 'number' }, currency: { type: 'string' }, chatBlocking: { type: 'boolean' }, allow: { type: 'boolean' }, allowNonContacts: { type: 'boolean' }, noticeId: { type: 'string' }, noticeVersion: { type: 'string' }, callId: { type: 'string' }, deviceJid: { type: 'string' }, startDate: { type: 'string' }, endDate: { type: 'string' }, callType: { type: 'string' }, isScheduleCall: { type: 'boolean' }, extraGuestsAllowed: { type: 'boolean' }, isCancelled: { type: 'boolean' }, hideVoter: { type: 'boolean' }, canAddOption: { type: 'boolean' }, toAnnouncementGroup: { type: 'boolean' }, pollType: { type: 'string' }, correctAnswer: { type: 'string' }, selectedOptions: { type: 'array', items: { type: 'string' } }, option: { type: 'string' }, buttons: { type: 'array', items: { type: 'object' } }, nativeFlow: { type: 'array', items: { type: 'object' } }, cards: { type: 'array', items: { type: 'object' } }, sections: { type: 'array', items: { type: 'object' } }, album: { type: 'array', items: { type: 'object' } }, buttonText: { type: 'string' }, footer: { type: 'string' }, subtitle: { type: 'string' }, mentions: { type: 'array', items: { type: 'string' } }, jids: { type: 'array', items: { type: 'string' } }, socketArgs: { type: 'array' }, numbers: { type: 'array', items: { type: 'string' } }, participants: { type: 'array', items: { type: 'string' } }, participantAction: { type: 'string', enum: ['add', 'remove', 'promote', 'demote'] }, groupAction: { type: 'string', enum: ['subject', 'description', 'setting', 'lock_all', 'unlock_all', 'invite_code', 'revoke_invite', 'leave', 'ephemeral', 'approval_mode', 'member_add_mode', 'history', 'member_label'] }, subject: { type: 'string' }, description: { type: 'string' }, setting: { type: 'string' }, duration: { type: 'string' }, question: { type: 'string' }, options: { type: 'array' }, selectableCount: { type: 'integer', minimum: 1 }, latitude: { type: 'number' }, longitude: { type: 'number' }, name: { type: 'string' }, address: { type: 'string' }, state: { type: 'string', enum: ['available', 'unavailable', 'composing', 'recording', 'paused'] } } } };
 const MEMORY_TOOLS = [
   { name: 'save_memory', description: 'Remember a durable, non-secret fact across future tasks. Use a short stable key in the form topic.detail (reuse the key to correct it). scope: actor (this person), chat (shared within this group or DM conversation), or global (shared across all chats; owners only). kind: preference (how they want things done), rule (a standing instruction), fact, person, project, lesson (something learned from a mistake). Set importance 1-5 (5 = must never forget) and pinned=true for standing preferences/rules. Avoid temporary details and credentials.', arguments: { type: 'object', required: ['key', 'content'], properties: { key: { type: 'string', minLength: 1, maxLength: 80 }, content: { type: 'string', minLength: 1, maxLength: 2000 }, scope: { type: 'string', enum: ['actor', 'chat', 'global', 'all', 'chats'] }, kind: { type: 'string', enum: ['preference', 'rule', 'fact', 'person', 'project', 'lesson'] }, importance: { type: 'integer', minimum: 1, maximum: 5 }, pinned: { type: 'boolean' } } } },
   { name: 'search_memory', description: "Search only this person's and global memories by default; never dump another person's or group memory. Use scope=chat or scope=all for shared memory across chats/groups, or about=<exact owner-linked person label> plus a specific query to fetch only relevant actor memories for that linked person. Empty queries never retrieve linked-person memories.", arguments: { type: 'object', properties: { query: { type: 'string', maxLength: 200 }, kind: { type: 'string', enum: ['preference', 'rule', 'fact', 'person', 'project', 'lesson'] }, scope: { type: 'string', enum: ['actor', 'chat', 'global', 'all', 'chats'] }, about: { type: 'string', maxLength: 80, description: 'Exact label of a person explicitly linked by the owner in this chat; requires a specific non-empty query and returns only relevant memories for that person.' } } } },
@@ -326,12 +369,12 @@ const MEMORY_TOOLS = [
 const DIAGNOSTIC_TOOLS = [
   {
     name: 'diagnose',
-    description: 'Inspect EMMA subsystems: recent_failures, task (by 8-char ref), system, logs, whatsapp, provider (LLM/TTS + rate regulation, probe=true), rate_limits (API traffic/quotas/pools), context (context telemetry & adaptive reasoning), automation, database, self_test.',
+    description: 'Inspect EMMA subsystems: recent_failures, task (by 8-char ref), system, capabilities (live CLI/runtimes/scripts/gitplog API/socket discovery), logs, whatsapp, provider (LLM/TTS + rate regulation, probe=true), rate_limits (API traffic/quotas/pools), context (context telemetry & adaptive reasoning), automation, database, self_test.',
     arguments: {
       type: 'object',
       required: ['scope'],
       properties: {
-        scope: { type: 'string', enum: ['recent_failures', 'task', 'system', 'logs', 'whatsapp', 'provider', 'rate_limits', 'context', 'automation', 'database', 'self_test'] },
+        scope: { type: 'string', enum: ['recent_failures', 'task', 'system', 'capabilities', 'logs', 'whatsapp', 'provider', 'rate_limits', 'context', 'automation', 'database', 'self_test'] },
         ref: { type: 'string' },
         level: { type: 'string', enum: ['debug', 'info', 'warn', 'error'] },
         tag: { type: 'string' },
@@ -425,26 +468,34 @@ const STICKER_PACK_TOOL = {
 };
 const TASK_MANAGER_TOOL = {
   name: 'manage_tasks',
-  description: 'Persistent Task Manager & TODO list: list, get, summary, create, update, checkpoint, pause, resume, retry, cancel, complete, add_note, todo_list, todo_set, todo_add, todo_update, todo_remove, todo_clear. Omit taskId to target current task.',
+  description: 'Persistent Task Manager, Defined Execution Plan & Outbound Tracker: list, get, summary, create, update, checkpoint, pause, resume, retry, cancel, steer, pause_all, cancel_all, complete, add_note, plan_get, plan_set, plan_update, plan_step_start, plan_step_complete, plan_step_fail, plan_step_skip, plan_advance, outbound_list, todo_list, todo_set, todo_add, todo_update, todo_remove, todo_clear. Omit taskId to target current task.',
   arguments: {
     type: 'object',
     required: ['action'],
     properties: {
-      action: { type: 'string', enum: ['list', 'get', 'summary', 'create', 'update', 'checkpoint', 'pause', 'resume', 'retry', 'cancel', 'complete', 'add_note', 'todo_list', 'todo_set', 'todo_add', 'todo_update', 'todo_remove', 'todo_clear'] },
+      action: { type: 'string', enum: ['list', 'get', 'summary', 'create', 'update', 'checkpoint', 'pause', 'resume', 'retry', 'cancel', 'steer', 'pause_all', 'cancel_all', 'complete', 'add_note', 'plan_get', 'plan_set', 'plan_update', 'plan_step_start', 'plan_step_complete', 'plan_step_fail', 'plan_step_skip', 'plan_advance', 'outbound_list', 'todo_list', 'todo_set', 'todo_add', 'todo_update', 'todo_remove', 'todo_clear'] },
       taskId: { type: 'string' },
       parentTaskId: { type: 'string' },
       title: { type: 'string', maxLength: 240 },
       goal: { type: 'string', maxLength: 4000 },
       priority: { type: 'string', enum: ['urgent', 'high', 'normal', 'low'] },
-      status: { type: 'string', description: 'Task status (queued, running, paused, completed, failed, cancelled) or todoStatus for todo_* actions.' },
+      status: { type: 'string', description: 'Task status (queued, running, paused, completed, failed, cancelled), step status for plan_* actions, or todoStatus for todo_* actions.' },
+      stepId: { type: 'string', maxLength: 64 },
+      order: { type: 'integer', minimum: 1, maximum: 40 },
+      steps: { type: 'array', items: { type: 'object' }, maxItems: 40 },
+      target: { type: 'string', maxLength: 180 },
+      expectedOutcome: { type: 'string', maxLength: 300 },
+      allowParallel: { type: 'boolean' },
+      outboundRef: { type: 'string', maxLength: 120 },
       todoId: { type: 'string', maxLength: 64 },
       todoStatus: { type: 'string', enum: ['pending', 'in_progress', 'completed', 'blocked', 'skipped'] },
       item: { type: 'object' },
       items: { type: 'array', items: { type: 'object' }, maxItems: 50 },
       notes: { type: 'string', maxLength: 500 },
       evidence: { type: 'string', maxLength: 500 },
+      error: { type: 'string', maxLength: 400 },
       progressPct: { type: 'integer', minimum: 0, maximum: 100 },
-      note: { type: 'string', maxLength: 500 },
+      note: { type: 'string', maxLength: 800 },
       dueAt: { type: 'string', maxLength: 64 },
       tags: { type: 'array', items: { type: 'string' }, maxItems: 12 },
       checkpoint: { type: 'object' },
@@ -452,6 +503,8 @@ const TASK_MANAGER_TOOL = {
       query: { type: 'string', maxLength: 200 },
       includeCompleted: { type: 'boolean' },
       replaceCompleted: { type: 'boolean' },
+      force: { type: 'boolean', description: 'Force pause/cancel/resume on a stuck or orphaned running task.' },
+      cascade: { type: 'boolean', description: 'Apply pause/cancel/resume to child subtasks (default true for pause/cancel, false for resume).' },
       runNow: { type: 'boolean' },
       limit: { type: 'integer', minimum: 1, maximum: 50 }
     }
@@ -475,7 +528,7 @@ const MEMORY_LINK_TOOL = { name: 'manage_memory_links', description: 'Owner-only
 const SCHEDULE_TOOL = { name: 'manage_scheduled_task', description: 'Owner-only durable scheduler (runAt ISO-8601+Z or 5-field cronExpression+timezone). Prefer actionType=send_text|quick_action|operation|tool with actionPayload (runs directly without agent loop); use agent only when AI reasoning is required.', arguments: { type: 'object', required: ['action'], properties: { action: { type: 'string', enum: ['create', 'list', 'pause', 'resume', 'cancel'] }, id: { type: 'string' }, goal: { type: 'string', maxLength: 4000 }, runAt: { type: 'string' }, cronExpression: { type: 'string' }, timezone: { type: 'string' }, destination: { type: 'string' }, actionType: { type: 'string', enum: ['auto', 'send_text', 'quick_action', 'operation', 'tool', 'agent'] }, actionPayload: { type: 'object' } } } };
 const WHATSAPP_TRIGGER_TOOL = { name: 'manage_whatsapp_triggers', description: 'Owner-only standalone WhatsApp event triggers (scope="chat"|"global"; always run outside agent loop, log trigger.executed). Match eventType (exact/wildcard/*) + conditions. Actions: send_text, send_media, operation (non-pairing), quick_action, safe tool. bypassAgent/bypassReadMode auto-set on preset="antilink".', arguments: { type: 'object', required: ['action'], properties: { action: { type: 'string', enum: ['list', 'get', 'create', 'update', 'enable', 'disable', 'delete'] }, id: { type: 'string' }, name: { type: 'string' }, scope: { type: 'string', enum: ['chat', 'global', 'all'] }, description: { type: 'string' }, eventType: { type: 'string' }, conditions: { type: 'array', items: { type: 'object' } }, actions: { type: 'array', items: { type: 'object' } }, preset: { type: 'string', enum: ['antilink'] }, bypassAgent: { type: 'boolean' }, bypassReadMode: { type: 'boolean' }, enabled: { type: 'boolean' } } } };
 const SYSTEM_UPDATE_TOOL = { name: 'manage_system_update', description: 'Owner-only self-update & restart manager (status, check, update via git pull --ff-only + clean detached ./run.sh restart, restart).', arguments: { type: 'object', required: ['action'], properties: { action: { type: 'string', enum: ['status', 'check', 'update', 'restart'] }, remote: { type: 'string', maxLength: 64 }, branch: { type: 'string', maxLength: 128 }, allowDirty: { type: 'boolean' }, restart: { type: 'boolean' } } } };
-const CAPABILITY_TOOL = { name: 'manage_capabilities', description: 'Owner-only capability overlay manager (status, stage_tool on emma-capabilities branch).', arguments: { type: 'object', required: ['action'], properties: { action: { type: 'string', enum: ['status', 'stage_tool'] }, manifest: { type: 'object' } } } };
+const CAPABILITY_TOOL = { name: 'manage_capabilities', description: 'Owner-only capability discovery & overlay manager (status, discover, stage_tool on emma-capabilities branch).', arguments: { type: 'object', required: ['action'], properties: { action: { type: 'string', enum: ['status', 'discover', 'stage_tool'] }, query: { type: 'string', maxLength: 500 }, manifest: { type: 'object' } } } };
 const SANDBOX_TOOL = {
   name: 'manage_sandbox',
   description: 'Owner-only portable sandbox manager (status, discover, config_get, config_set, env_list, env_create, env_inspect, env_update, env_remove, exec, ps, logs, stop, files, install, diagnose, repair, audit). Expands execution safely with honest backend isolation levels.',
@@ -584,7 +637,7 @@ function hashPlanTitles(steps) {
 }
 function normalizeCommandForLoopKey(toolName, args) {
   const raw = toolName === 'run_command'
-    ? String(args?.command || '')
+    ? (Array.isArray(args?.argv) && args.argv.length ? args.argv.join(' ') : String(args?.command || ''))
     : (toolName === 'run_python' ? String(args?.code || '') : '');
   return raw
     .replace(/\s+#.*$/gm, '')
@@ -713,6 +766,17 @@ function isTodoManageTaskCall(toolName, args) {
   const action = String(args?.action || '').trim().toLowerCase();
   return VALID_TODO_ACTIONS.has(action);
 }
+function isPlanManageTaskCall(toolName, args) {
+  if (toolName !== 'manage_tasks') return false;
+  const action = String(args?.action || '').trim().toLowerCase();
+  return VALID_PLAN_ACTIONS.has(action) || action === 'outbound_list';
+}
+const TRACKED_OUTBOUND_WHATSAPP_OPS = new Set([
+  'send_text', 'send_media', 'send_file', 'send_poll', 'vote_poll', 'send_interactive',
+  'send_location', 'forward_message', 'send_vcard', 'send_event', 'send_link_preview',
+  'send_call_button', 'sendMessage', 'relayMessage', 'raw_send', 'raw_relay', 'react',
+  'interact_message', 'poll_results'
+]);
 
 function proposalText(value) {
   for (const key of ['text', 'answer', 'content', 'response', 'output_text', 'reply', 'message', 'final', 'summary', 'output', 'result', 'value']) {
@@ -782,7 +846,7 @@ function normalizeToolArguments(toolName, rawArgs, sourceAlias = '') {
   if (!rawArgs || typeof rawArgs !== 'object' || Array.isArray(rawArgs)) return rawArgs;
   const args = { ...rawArgs };
   if (toolName === 'run_command') {
-    if (args.command === undefined || args.command === null) {
+    if ((args.command === undefined || args.command === null) && !Array.isArray(args.argv)) {
       const candidate = args.cmd ?? args.script ?? args.code ?? args.input;
       if (typeof candidate === 'string') {
         args.command = candidate;
@@ -791,6 +855,10 @@ function normalizeToolArguments(toolName, rawArgs, sourceAlias = '') {
         delete args.code;
         delete args.input;
       }
+    }
+    if (args.processAction === undefined && typeof args.action === 'string' && ['run', 'ps', 'logs', 'stop'].includes(args.action.trim().toLowerCase())) {
+      args.processAction = args.action.trim().toLowerCase();
+      delete args.action;
     }
     if (args.timeoutMs === undefined || args.timeoutMs === null || args.timeoutMs === '') {
       const coercedTimeout = coerceOptionalLineInt(args.timeout);
@@ -1000,6 +1068,34 @@ function normalizeToolArguments(toolName, rawArgs, sourceAlias = '') {
         args.action = 'todo_clear';
       } else if (loweredAct === 'list_todos' || loweredAct === 'get_todos') {
         args.action = 'todo_list';
+      } else if (loweredAct === 'set_plan' || loweredAct === 'define_plan' || loweredAct === 'plan') {
+        args.action = Array.isArray(args.steps) || Array.isArray(args.items) ? 'plan_set' : 'plan_get';
+      } else if (loweredAct === 'get_plan' || loweredAct === 'list_plan' || loweredAct === 'list_steps') {
+        args.action = 'plan_get';
+      } else if (loweredAct === 'start_step' || loweredAct === 'step_start') {
+        args.action = 'plan_step_start';
+      } else if (loweredAct === 'complete_step' || loweredAct === 'step_complete' || loweredAct === 'finish_step') {
+        args.action = 'plan_step_complete';
+      } else if (loweredAct === 'fail_step' || loweredAct === 'step_fail') {
+        args.action = 'plan_step_fail';
+      } else if (loweredAct === 'skip_step' || loweredAct === 'step_skip') {
+        args.action = 'plan_step_skip';
+      } else if (loweredAct === 'next_step' || loweredAct === 'advance_plan' || loweredAct === 'advance') {
+        args.action = 'plan_advance';
+      } else if (loweredAct === 'list_outbound' || loweredAct === 'outbound' || loweredAct === 'outbound_log') {
+        args.action = 'outbound_list';
+      } else if (['stop', 'abort', 'kill', 'terminate'].includes(loweredAct)) {
+        args.action = 'cancel';
+      } else if (['hold', 'freeze', 'suspend'].includes(loweredAct)) {
+        args.action = 'pause';
+      } else if (['unpause', 'continue'].includes(loweredAct)) {
+        args.action = 'resume';
+      } else if (['redirect', 'guide', 'instruct'].includes(loweredAct)) {
+        args.action = 'steer';
+      } else if (['stop_all', 'kill_all', 'abort_all'].includes(loweredAct)) {
+        args.action = 'cancel_all';
+      } else if (['hold_all', 'freeze_all', 'suspend_all'].includes(loweredAct)) {
+        args.action = 'pause_all';
       } else {
         args.action = loweredAct;
       }
@@ -1008,6 +1104,11 @@ function normalizeToolArguments(toolName, rawArgs, sourceAlias = '') {
       const idCandidate = args.id ?? args.ref ?? args.task_id;
       if (typeof idCandidate === 'string' && idCandidate.trim()) args.taskId = idCandidate.trim();
       else delete args.taskId;
+    }
+    if (args.stepId === undefined || args.stepId === null || (typeof args.stepId === 'string' && !args.stepId.trim())) {
+      const stepIdCandidate = args.step_id ?? args.todoId ?? args.todo_id;
+      if (stepIdCandidate !== undefined && stepIdCandidate !== null && String(stepIdCandidate).trim()) args.stepId = String(stepIdCandidate).trim();
+      else delete args.stepId;
     }
     if (args.todoId === undefined || args.todoId === null || (typeof args.todoId === 'string' && !args.todoId.trim())) {
       const todoIdCandidate = args.todo_id ?? args.itemId ?? args.item_id ?? args.stepId ?? args.step_id;
@@ -1019,7 +1120,7 @@ function normalizeToolArguments(toolName, rawArgs, sourceAlias = '') {
       args.action = 'todo_update';
     }
     if ((args.evidence === undefined || args.evidence === null) && args.findings !== undefined && args.findings !== null) args.evidence = args.findings;
-    if ((args.notes === undefined || args.notes === null) && typeof args.note === 'string' && String(args.action || '').toLowerCase().startsWith('todo_')) {
+    if ((args.notes === undefined || args.notes === null) && typeof args.note === 'string' && /^(?:todo_|plan_)/.test(String(args.action || '').toLowerCase())) {
       args.notes = args.note;
     }
     if ((args.parentTaskId === undefined || args.parentTaskId === null) && typeof args.parent_task_id === 'string' && args.parent_task_id.trim()) {
@@ -1289,7 +1390,7 @@ const VALID_PARTICIPANT_ACTIONS = new Set(['add', 'remove', 'promote', 'demote']
 const VALID_GROUP_UPDATE_ACTIONS = new Set(['subject', 'description', 'setting', 'lock_all', 'unlock_all', 'invite_code', 'revoke_invite', 'leave', 'ephemeral', 'approval_mode', 'member_add_mode', 'history', 'member_label']);
 const VALID_GROUP_SETTINGS = new Set(['announcement', 'not_announcement', 'locked', 'unlocked']);
 const VALID_PRESENCE_STATES = new Set(['available', 'unavailable', 'composing', 'recording', 'paused']);
-const VALID_DIAGNOSE_SCOPES = new Set(['recent_failures', 'task', 'system', 'logs', 'whatsapp', 'provider', 'rate_limits', 'context', 'automation', 'database', 'sandbox', 'resources', 'self_test']);
+const VALID_DIAGNOSE_SCOPES = new Set(['recent_failures', 'task', 'system', 'capabilities', 'logs', 'whatsapp', 'provider', 'rate_limits', 'context', 'automation', 'database', 'sandbox', 'resources', 'self_test']);
 const VALID_REPAIR_ACTIONS = new Set(['reconnect_whatsapp', 'dedupe_memory', 'close_stuck_tasks', 'recover_inbound_queue', 'rebuild_indexes', 'clear_gateway_caches', 'repair_sandbox', 'cleanup_resources']);
 const VALID_SANDBOX_ACTIONS = new Set(['status', 'discover', 'config_get', 'config_set', 'env_list', 'env_create', 'env_inspect', 'env_update', 'env_remove', 'exec', 'ps', 'logs', 'stop', 'files', 'install', 'diagnose', 'repair', 'audit']);
 const VALID_RESOURCES_ACTIONS = new Set(['status', 'discover', 'discover_skill_repos', 'inspect_repo', 'inspect', 'evaluate', 'list_skills', 'adopt_skill', 'install_skill', 'set_skill_active', 'check_updates', 'update_skill', 'rollback_skill', 'test_resource', 'remove_skill', 'acquire', 'security_check', 'project_deps', 'cleanup', 'diagnose']);
@@ -1300,7 +1401,7 @@ const VALID_CHAT_ACCESS_ACTIONS = new Set([
   'allow_channel', 'mute_channel', 'unmute_channel'
 ]);
 const VALID_STICKER_PACK_ACTIONS = new Set(['list', 'save', 'add', 'use', 'send', 'delete']);
-const VALID_CAPABILITY_ACTIONS = new Set(['status', 'stage_tool']);
+const VALID_CAPABILITY_ACTIONS = new Set(['status', 'discover', 'stage_tool']);
 const VALID_GROUP_TAGGER_MODES = new Set(['anyone', 'owners_only', 'allowlist']);
 const VALID_QUICK_ACTION_ACTIONS = new Set(['list', 'find', 'inspect', 'run', 'create', 'edit', 'save', 'delete']);
 const VALID_SCHEDULE_ACTIONS = new Set(['create', 'list', 'pause', 'resume', 'cancel']);
@@ -1312,7 +1413,8 @@ const VALID_GROUP_READ_MODES = new Set(['adaptive', 'random', 'tagged_only', 'co
 const VALID_NON_OWNER_TOOLS = new Set(['owners_only', 'chat']);
 const VALID_MEMORY_SCOPES = new Set(['actor', 'chat', 'global', 'all', 'chats']);
 const VALID_MEMORY_KINDS = new Set(['preference', 'rule', 'fact', 'person', 'project', 'lesson']);
-const VALID_TASK_ACTIONS = new Set(['list', 'get', 'summary', 'create', 'update', 'checkpoint', 'pause', 'resume', 'retry', 'cancel', 'complete', 'add_note', 'todo_list', 'todo_set', 'todo_add', 'todo_update', 'todo_remove', 'todo_clear']);
+const VALID_TASK_ACTIONS = new Set(['list', 'get', 'summary', 'create', 'update', 'checkpoint', 'pause', 'resume', 'retry', 'cancel', 'steer', 'pause_all', 'cancel_all', 'complete', 'add_note', 'plan_get', 'plan_set', 'plan_update', 'plan_step_start', 'plan_step_complete', 'plan_step_fail', 'plan_step_skip', 'plan_advance', 'outbound_list', 'todo_list', 'todo_set', 'todo_add', 'todo_update', 'todo_remove', 'todo_clear']);
+const VALID_PLAN_ACTIONS = new Set(['plan_get', 'plan_set', 'plan_update', 'plan_step_start', 'plan_step_complete', 'plan_step_fail', 'plan_step_skip', 'plan_advance']);
 const VALID_TODO_ACTIONS = new Set(['todo_list', 'todo_set', 'todo_add', 'todo_update', 'todo_remove', 'todo_clear']);
 const VALID_TASK_PRIORITIES = new Set(['urgent', 'high', 'normal', 'low']);
 const VALID_TASK_STATUSES = new Set(['queued', 'running', 'paused', 'completed', 'failed', 'cancelled']);
@@ -1574,8 +1676,31 @@ function validateStrictToolArguments(toolName, rawArgs, { liveWhatsappCapabiliti
     return args;
   }
   if (toolName === 'run_command') {
-    if (typeof args.command !== 'string' || !args.command.trim()) {
-      throw new AgentError('COMMAND_INVALID', 'Provide a non-empty shell command.');
+    const procAction = args.processAction ? String(args.processAction).trim().toLowerCase() : 'run';
+    if (!['run', 'ps', 'logs', 'stop'].includes(procAction)) {
+      throw new AgentError('COMMAND_INVALID', `Unsupported processAction "${procAction}". Use run, ps, logs, or stop.`);
+    }
+    args.processAction = procAction;
+    if (procAction === 'logs' || procAction === 'stop') {
+      if (typeof args.procId !== 'string' || !args.procId.trim()) {
+        throw new AgentError('COMMAND_INVALID', `processAction="${procAction}" requires procId.`);
+      }
+      return args;
+    }
+    if (procAction === 'ps') return args;
+    const hasArgv = Array.isArray(args.argv) && args.argv.length > 0 && args.argv.every(x => typeof x === 'string');
+    const hasCommand = typeof args.command === 'string' && args.command.trim().length > 0;
+    if (!hasArgv && !hasCommand) {
+      throw new AgentError('COMMAND_INVALID', 'Provide a non-empty command string or argv string array.');
+    }
+    if (hasArgv && (!args.argv[0] || !args.argv[0].trim())) {
+      throw new AgentError('COMMAND_INVALID', 'argv[0] must be a non-empty executable name or path.');
+    }
+    if (args.env !== undefined && args.env !== null && (typeof args.env !== 'object' || Array.isArray(args.env))) {
+      throw new AgentError('COMMAND_INVALID', 'env must be an object of string key/value pairs.');
+    }
+    if (args.stdin !== undefined && args.stdin !== null && typeof args.stdin !== 'string') {
+      throw new AgentError('COMMAND_INVALID', 'stdin must be a string.');
     }
     if (args.timeoutMs !== undefined && (!Number.isSafeInteger(args.timeoutMs) || args.timeoutMs < 1 || args.timeoutMs > 600_000)) {
       throw new AgentError('COMMAND_TIMEOUT_INVALID', 'Command timeout must be a positive safe integer no greater than 600000 ms.');
@@ -1699,6 +1824,10 @@ function validateStrictToolArguments(toolName, rawArgs, { liveWhatsappCapabiliti
       if (args.todoStatus !== undefined && args.status === undefined) {
         args.status = args.todoStatus;
       }
+    } else if (VALID_PLAN_ACTIONS.has(action)) {
+      if (args.status !== undefined) {
+        args.status = normalizeStepStatus(args.status, 'pending');
+      }
     } else if (args.status !== undefined) {
       const rawStatus = String(args.status).trim().toLowerCase();
       const s = VALID_TASK_STATUSES.has(rawStatus) ? rawStatus : (TASK_STATUS_ALIASES.get(rawStatus) || rawStatus);
@@ -1729,6 +1858,9 @@ function validateStrictToolArguments(toolName, rawArgs, { liveWhatsappCapabiliti
     }
     if (action === 'add_note' && (typeof args.note !== 'string' || !args.note.trim())) {
       throw new AgentError('MODEL_PROPOSAL_INVALID', 'manage_tasks action="add_note" requires non-empty note text.');
+    }
+    if (action === 'steer' && (typeof args.note !== 'string' || !args.note.trim())) {
+      throw new AgentError('MODEL_PROPOSAL_INVALID', 'manage_tasks action="steer" requires non-empty guidance in note.');
     }
     return args;
   }
@@ -1880,11 +2012,20 @@ export function validateProposal(rawValue, taskId, stepId, availableTools = TOOL
       };
       if (isObj && step.id) out.id = String(step.id).slice(0, 64);
       if (isObj && step.title) out.title = String(step.title).slice(0, 240);
-      if (isObj && step.status !== undefined) out.status = normalizeTodoStatus(step.status, 'pending');
+      if (isObj && step.action) out.action = String(step.action).slice(0, 80);
+      if (isObj && (step.target || step.recipient || step.jid)) out.target = String(step.target || step.recipient || step.jid).slice(0, 180);
+      if (isObj && (step.expectedOutcome || step.expected_outcome || step.criteria)) out.expectedOutcome = String(step.expectedOutcome || step.expected_outcome || step.criteria).slice(0, 300);
+      if (isObj && Array.isArray(step.dependsOn)) out.dependsOn = step.dependsOn.map(String).slice(0, 12);
+      if (isObj && step.isOutbound === true) out.isOutbound = true;
+      if (isObj && step.allowParallel === true) out.allowParallel = true;
+      if (isObj && step.status !== undefined) out.status = normalizeStepStatus(step.status, 'pending');
       if (isObj && (step.notes !== undefined || step.note !== undefined)) out.notes = String(step.notes ?? step.note).slice(0, 500);
       if (isObj && (step.evidence !== undefined || step.findings !== undefined)) out.evidence = String(step.evidence ?? step.findings).slice(0, 500);
       return out;
     });
+    if (typeof value.userUpdate === 'string' && value.userUpdate.trim()) {
+      proposal.userUpdate = value.userUpdate.trim().slice(0, 240);
+    }
     proposal.planHash = hashPlan(proposal.steps);
   }
   return proposal;
@@ -2077,23 +2218,77 @@ async function readUtf8SliceStream(filePath, startLine, requestedEndLine) {
   }
 }
 
-async function runCommand(args, { workspace, store, taskId, activeChildren = null, env = process.env, stdinText = null }) {
-  if (typeof args.command !== 'string' || !args.command.trim()) throw new AgentError('COMMAND_INVALID', 'Provide a non-empty shell command.');
+const DEFAULT_BG_PROCESS_REGISTRY = new BackgroundProcessRegistry();
+
+async function runCommand(args, { workspace, store, taskId, activeChildren = null, env = process.env, stdinText = null, authDirs = [], bgRegistry = DEFAULT_BG_PROCESS_REGISTRY }) {
+  const procAction = args.processAction ? String(args.processAction).trim().toLowerCase() : 'run';
+  if (procAction === 'ps') {
+    return { ok: true, processes: bgRegistry.list({ includeExited: true }) };
+  }
+  if (procAction === 'logs') {
+    return bgRegistry.logs(args.procId, { tailBytes: args.tailBytes });
+  }
+  if (procAction === 'stop') {
+    return bgRegistry.stop(args.procId);
+  }
+  const hasArgv = Array.isArray(args.argv) && args.argv.length > 0;
+  if (!hasArgv && (typeof args.command !== 'string' || !args.command.trim())) {
+    throw new AgentError('COMMAND_INVALID', 'Provide a non-empty shell command or argv array.');
+  }
   const timeoutMs = (args.timeoutMs === undefined || args.timeoutMs === null || args.timeoutMs === '') ? 120_000 : args.timeoutMs;
   if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 600_000) throw new AgentError('COMMAND_TIMEOUT_INVALID', 'Command timeout must be a positive safe integer no greater than 600000 ms.');
   const maxCaptureBytes = 128 * 1024;
   const root = resolve(workspace);
   const rootInfo = await stat(root).catch(() => null);
   if (!rootInfo?.isDirectory()) throw new AgentError('WORKSPACE_NOT_FOUND', 'The configured agent root was not found.');
-  store.audit({ action: 'agent.command.start', correlationId: taskId, details: { timeoutMs, commandLength: typeof stdinText === 'string' ? stdinText.length : args.command.length } });
+
+  // Strictly enforce working-directory confinement inside the authorized directory and block auth paths.
+  const effectiveCwd = assertAuthorizedCwd(args.cwd, root, { authDirs });
+  await assertNoSymlink(effectiveCwd, root);
+  const cwdInfo = await stat(effectiveCwd).catch(() => null);
+  if (!cwdInfo?.isDirectory()) throw new AgentError('WORKSPACE_NOT_FOUND', `Working directory "${args.cwd || '.'}" was not found.`);
+
+  assertCommandRespectsBoundaries({
+    command: hasArgv ? '' : args.command,
+    argv: hasArgv ? args.argv : null,
+    cwd: effectiveCwd,
+    authDirs
+  });
+
+  const { env: extraEnv, blocked: blockedEnvKeys } = sanitizeCommandEnvOverrides(args.env);
+  const safeEnv = { ...sanitizeChildEnv(env || process.env), ...extraEnv };
+  const effectiveStdin = typeof stdinText === 'string' ? stdinText : (typeof args.stdin === 'string' ? args.stdin : null);
+  const execFileName = hasArgv ? String(args.argv[0]) : resolveShell(safeEnv);
+  const execArgs = hasArgv ? args.argv.slice(1).map(String) : ['-c', args.command];
+
+  if (args.background === true) {
+    store.audit({ action: 'agent.command.bg_start', correlationId: taskId, details: { mode: hasArgv ? 'argv' : 'shell', cwd: relative(root, effectiveCwd) || '.', blockedEnvKeys: blockedEnvKeys.length || undefined } });
+    const started = await bgRegistry.start({
+      file: execFileName,
+      args: execArgs,
+      shell: false,
+      cwd: effectiveCwd,
+      env: safeEnv,
+      label: hasArgv ? args.argv.join(' ') : args.command,
+      taskId,
+      stdinText: effectiveStdin
+    });
+    return { ...started, ...(blockedEnvKeys.length ? { blockedEnvKeys } : {}) };
+  }
+
+  store.audit({ action: 'agent.command.start', correlationId: taskId, details: { mode: hasArgv ? 'argv' : 'shell', cwd: relative(root, effectiveCwd) || '.', timeoutMs, commandLength: typeof effectiveStdin === 'string' ? effectiveStdin.length : (hasArgv ? args.argv.join(' ').length : args.command.length) } });
   return await new Promise((resolvePromise, rejectPromise) => {
     let stdout = ''; let stderr = ''; let stdoutTruncated = false; let stderrTruncated = false; let timedOut = false; let killTimer = null;
-    const safeEnv = sanitizeChildEnv(env || process.env);
-    const hasStdin = typeof stdinText === 'string';
-    const child = spawn(resolveShell(safeEnv), ['-c', args.command], { cwd: root, env: safeEnv, detached: true, stdio: [hasStdin ? 'pipe' : 'ignore', 'pipe', 'pipe'] });
+    const rawStdoutChunks = [];
+    const rawStderrChunks = [];
+    let stdoutBytes = 0;
+    let stderrBytes = 0;
+    const MAX_SPILL_CAPTURE_BYTES = 10 * 1024 * 1024;
+    const hasStdin = typeof effectiveStdin === 'string';
+    const child = spawn(execFileName, execArgs, { cwd: effectiveCwd, env: safeEnv, shell: false, detached: true, stdio: [hasStdin ? 'pipe' : 'ignore', 'pipe', 'pipe'] });
     if (hasStdin && child.stdin) {
       child.stdin.on('error', () => {});
-      child.stdin.end(stdinText);
+      child.stdin.end(effectiveStdin);
     }
     const terminateChild = () => {
       try { process.kill(-child.pid, 'SIGTERM'); } catch {}
@@ -2109,7 +2304,10 @@ async function runCommand(args, { workspace, store, taskId, activeChildren = nul
       if (timer) clearTimeout(timer);
       if (killTimer) clearTimeout(killTimer);
     };
-    const capture = (current, chunk, setValue, setTruncated) => {
+    const capture = (current, chunk, setValue, setTruncated, rawChunks, getBytes, setBytes) => {
+      const nextBytes = getBytes() + chunk.length;
+      setBytes(nextBytes);
+      if (nextBytes <= MAX_SPILL_CAPTURE_BYTES) rawChunks.push(chunk);
       const incoming = chunk.toString('utf8');
       const combined = current + incoming;
       if (Buffer.byteLength(combined, 'utf8') <= maxCaptureBytes) setValue(combined);
@@ -2121,15 +2319,38 @@ async function runCommand(args, { workspace, store, taskId, activeChildren = nul
         setTruncated(true);
       }
     };
-    child.stdout.on('data', chunk => capture(stdout, chunk, value => { stdout = value; }, value => { stdoutTruncated ||= value; }));
-    child.stderr.on('data', chunk => capture(stderr, chunk, value => { stderr = value; }, value => { stderrTruncated ||= value; }));
+    child.stdout.on('data', chunk => capture(stdout, chunk, value => { stdout = value; }, value => { stdoutTruncated ||= value; }, rawStdoutChunks, () => stdoutBytes, v => { stdoutBytes = v; }));
+    child.stderr.on('data', chunk => capture(stderr, chunk, value => { stderr = value; }, value => { stderrTruncated ||= value; }, rawStderrChunks, () => stderrBytes, v => { stderrBytes = v; }));
     let settled = false;
-    const finalize = (exitCode, signal) => {
+    const finalize = async (exitCode, signal) => {
       if (settled) return;
       settled = true;
       cleanup();
-      const result = { exitCode, signal, timedOut, stdout, stderr, stdoutTruncated, stderrTruncated };
-      store.audit({ action: 'agent.command.finish', correlationId: taskId, outcome: timedOut ? 'timeout' : exitCode === 0 ? 'success' : 'nonzero', details: { exitCode, timedOut, stdoutTruncated, stderrTruncated } });
+      let stdoutPath = null;
+      let stderrPath = null;
+      if (stdoutTruncated && rawStdoutChunks.length) {
+        stdoutPath = await spillLargeOutput(Buffer.concat(rawStdoutChunks).toString('utf8'), { stream: 'stdout', taskId });
+      }
+      if (stderrTruncated && rawStderrChunks.length) {
+        stderrPath = await spillLargeOutput(Buffer.concat(rawStderrChunks).toString('utf8'), { stream: 'stderr', taskId });
+      }
+      const result = {
+        exitCode,
+        signal,
+        timedOut,
+        stdout,
+        stderr,
+        stdoutTruncated,
+        stderrTruncated,
+        ...(hasArgv ? { mode: 'argv' } : {}),
+        ...(stdoutPath ? { stdoutPath } : {}),
+        ...(stderrPath ? { stderrPath } : {}),
+        ...(blockedEnvKeys.length ? { blockedEnvKeys } : {})
+      };
+      if (!timedOut && exitCode !== 0 && exitCode !== null) {
+        result.recoveryHint = classifyExecutionFailure({ tool: 'run_command', result });
+      }
+      store.audit({ action: 'agent.command.finish', correlationId: taskId, outcome: timedOut ? 'timeout' : exitCode === 0 ? 'success' : 'nonzero', details: { exitCode, timedOut, stdoutTruncated, stderrTruncated, mode: hasArgv ? 'argv' : 'shell' } });
       resolvePromise(result);
     };
     const timer = setTimeout(() => {
@@ -2151,7 +2372,7 @@ async function runCommand(args, { workspace, store, taskId, activeChildren = nul
       if (settled) return;
       settled = true;
       cleanup();
-      rejectPromise(new AgentError('COMMAND_EXECUTION_FAILED', `The command could not start (${error.code || 'spawn error'}).`));
+      rejectPromise(new AgentError('COMMAND_EXECUTION_FAILED', `The command could not start (${error.code || 'spawn error'}).`, false, { recoveryHint: classifyExecutionFailure({ tool: 'run_command', error }) }));
     });
     child.once('close', (exitCode, signal) => {
       finalize(exitCode, signal);
@@ -2716,6 +2937,23 @@ async function diagnose(args, { store, gateway, settings, env, logger = null, wo
   if (!VALID_DIAGNOSE_SCOPES.has(scope)) {
     throw new AgentError('DIAGNOSE_SCOPE_INVALID', `scope must be one of: ${[...VALID_DIAGNOSE_SCOPES].join(', ')}.`);
   }
+  if (scope === 'capabilities') {
+    const tools = toolsFor('owner', { capabilities });
+    const qas = listQuickActions(workspace, { strict: false });
+    const discovered = await discoverEnvironmentCapabilities({
+      workspace: workspace || process.cwd(),
+      repoRoot: repoRoot || process.cwd(),
+      env: env || process.env,
+      gateway,
+      tools,
+      quickActions: qas,
+      backgroundProcesses: DEFAULT_BG_PROCESS_REGISTRY.list({ includeExited: false })
+    });
+    const strategy = args.query
+      ? recommendExecutionStrategy({ goal: args.query, availableTools: discovered.registeredTools, whatsappPaired: discovered.whatsapp.state === 'paired' })
+      : null;
+    return { scope: 'capabilities', ...discovered, ...(strategy ? { recommendedStrategy: strategy } : {}) };
+  }
   const result = await runDiagnostics(args, { store, gateway, settings, env, logger, workspace, home, repoRoot, capabilities, hardware, rateRegulator, sandbox, resources, contextIntelligence });
   if (scope === 'task' && !result) {
     throw new AgentError('DIAGNOSE_REF_NOT_FOUND', 'No task matches that Reference. Use the 8-character Reference from the error message, or scope=recent_failures.');
@@ -3223,7 +3461,7 @@ function describeOutboundWhatsAppEvent(operationArgs, result, fallbackChatId = n
 }
 
 export async function executeTool(name, args, options = {}) {
-  const { workspace, store, taskId, actorId, actorRole, conversationId, memoryLinkOwnerActorId = null, gateway, scheduler = null, updater = null, settings = null, logger = null, repoRoot = process.cwd(), home = null, env = process.env, activeChildren = null, triggerMessageId = null, quotedMessageId = null, quickActionStepRunner = null, launchTask = null, runtimeDepth = 0, capabilities = [], hardware = null, rateRegulator = null, sandbox = null, resources = null, contextIntelligence = null } = options;
+  const { workspace, store, taskId, actorId, actorRole, conversationId, memoryLinkOwnerActorId = null, gateway, scheduler = null, updater = null, settings = null, logger = null, repoRoot = process.cwd(), home = null, env = process.env, activeChildren = null, triggerMessageId = null, quotedMessageId = null, quickActionStepRunner = null, launchTask = null, controlTaskFn = null, controlTasksBatchFn = null, runtimeDepth = 0, capabilities = [], hardware = null, rateRegulator = null, sandbox = null, resources = null, contextIntelligence = null } = options;
   const hasExplicitRepoRoot = Boolean(options && Object.prototype.hasOwnProperty.call(options, 'repoRoot') && options.repoRoot);
   const hw = hardware || getDefaultHardwareCoordinator();
   const customCapability = Array.isArray(capabilities) ? capabilities.find(tool => tool.name === name) : null;
@@ -3284,10 +3522,32 @@ export async function executeTool(name, args, options = {}) {
     if (!['owner', 'local-owner'].includes(actorRole)) throw new AgentError('ACCESS_DENIED', 'Only the owner can manage capability tools.');
     const capArgs = validateStrictToolArguments('manage_capabilities', normalizeToolArguments('manage_capabilities', args), { fromExecute: true });
     if (capArgs.action === 'status') return capabilityStatus({ repoRoot, home: home || resolve(process.env.HOME || '.', '.emma') });
+    if (capArgs.action === 'discover') {
+      const tools = toolsFor(actorRole, { capabilities });
+      const qas = listQuickActions(workspace, { strict: false });
+      const discovered = await discoverEnvironmentCapabilities({
+        workspace: workspace || process.cwd(),
+        repoRoot: repoRoot || process.cwd(),
+        env: env || process.env,
+        gateway,
+        tools,
+        quickActions: qas,
+        backgroundProcesses: DEFAULT_BG_PROCESS_REGISTRY.list({ includeExited: false })
+      });
+      if (capArgs.query) {
+        const gwStateVal = typeof gateway?.state === 'function' ? gateway.state()?.state : null;
+        discovered.recommendedStrategy = recommendExecutionStrategy({
+          goal: String(capArgs.query),
+          availableTools: tools.map(t => t.name),
+          whatsappPaired: gwStateVal === 'paired'
+        });
+      }
+      return discovered;
+    }
     if (capArgs.action === 'stage_tool') {
       return stageCapabilityTool({ repoRoot, home: home || resolve(process.env.HOME || '.', '.emma'), manifest: capArgs.manifest });
     }
-    throw new AgentError('CAPABILITY_INVALID', 'Use action=status or action=stage_tool.');
+    throw new AgentError('CAPABILITY_INVALID', 'Use action=status, action=discover, or action=stage_tool.');
   }
   if (name === 'manage_sandbox') {
     if (!['owner', 'local-owner'].includes(actorRole)) {
@@ -3698,11 +3958,109 @@ export async function executeTool(name, args, options = {}) {
       }
       return { created: true, launched, ...(launchSkippedReason ? { launchSkippedReason } : {}), task: store.getTask(created.id) || created };
     }
-    const targetRef = validatedArgs.taskId || (['checkpoint', 'update', 'add_note', 'complete', 'pause', 'cancel', 'todo_list', 'todo_set', 'todo_add', 'todo_update', 'todo_remove', 'todo_clear'].includes(act) ? taskId : null);
+    if (act === 'pause_all' || act === 'cancel_all') {
+      const batchScope = validatedArgs.scope || (conversationId && conversationId !== 'local-dashboard' ? 'current_chat' : 'actor');
+      try {
+        const batchFn = typeof controlTasksBatchFn === 'function' ? controlTasksBatchFn : null;
+        if (batchFn) {
+          return batchFn({
+            action: act,
+            scope: batchScope,
+            actorId: actorId || 'local-owner',
+            isOwner,
+            conversationId,
+            excludeTaskId: taskId || null,
+            note: validatedArgs.note,
+            force: validatedArgs.force === true,
+            cascade: validatedArgs.cascade !== false
+          });
+        }
+        return store.controlTasksBatch({
+          action: act,
+          scope: batchScope,
+          actorId: actorId || 'local-owner',
+          isOwner,
+          conversationId,
+          excludeTaskId: taskId || null,
+          note: validatedArgs.note,
+          force: validatedArgs.force === true,
+          cascade: validatedArgs.cascade !== false
+        });
+      } catch (error) {
+        if (error instanceof AgentError) throw error;
+        if (error?.code && ['TASK_NOT_FOUND', 'ACCESS_DENIED', 'TASK_INVALID_STATE', 'TASK_INVALID'].includes(error.code)) {
+          throw new AgentError(error.code, error.message, false);
+        }
+        throw normalizeError(error);
+      }
+    }
+    const targetRef = validatedArgs.taskId || (['checkpoint', 'update', 'add_note', 'steer', 'complete', 'pause', 'cancel', 'plan_get', 'plan_set', 'plan_update', 'plan_step_start', 'plan_step_complete', 'plan_step_fail', 'plan_step_skip', 'plan_advance', 'outbound_list', 'todo_list', 'todo_set', 'todo_add', 'todo_update', 'todo_remove', 'todo_clear'].includes(act) ? taskId : null);
     if (!targetRef) {
       throw new AgentError('MODEL_PROPOSAL_INVALID', `manage_tasks action="${act}" requires taskId.`);
     }
     const resolvedTarget = store.findTask(targetRef) || targetRef;
+    if (act === 'outbound_list') {
+      const ownerCheckTask = store.getTask(resolvedTarget);
+      if (!ownerCheckTask) throw new AgentError('TASK_NOT_FOUND', `Task "${targetRef}" was not found.`);
+      if (!isOwner && actorId && ownerCheckTask.actorId !== actorId) {
+        throw new AgentError('ACCESS_DENIED', 'You can only inspect outbound deliveries on your own tasks.');
+      }
+      const outRes = store.getTaskOutboundLog?.(resolvedTarget) || { taskId: ownerCheckTask.id, taskRef: ownerCheckTask.ref, outboundLog: [], outboundSummary: summarizeOutboundLedger([]) };
+      return { action: act, ...outRes, changed: false };
+    }
+    if (VALID_PLAN_ACTIONS.has(act)) {
+      try {
+        if (act === 'plan_get') {
+          const ownerCheckTask = store.getTask(resolvedTarget);
+          if (!ownerCheckTask) throw new AgentError('TASK_NOT_FOUND', `Task "${targetRef}" was not found.`);
+          if (!isOwner && actorId && ownerCheckTask.actorId !== actorId) {
+            throw new AgentError('ACCESS_DENIED', 'You can only inspect execution steps on your own tasks.');
+          }
+          const found = store.getTaskExecutionPlan?.(resolvedTarget) || { taskId: ownerCheckTask.id, taskRef: ownerCheckTask.ref, executionPlan: [], planSummary: summarizeExecutionPlan([]) };
+          return { action: act, ...found, changed: false };
+        }
+        const planRes = store.updateTaskExecutionPlan(resolvedTarget, {
+          action: act,
+          steps: validatedArgs.steps,
+          items: validatedArgs.items,
+          stepId: validatedArgs.stepId ?? validatedArgs.todoId,
+          title: validatedArgs.title,
+          order: validatedArgs.order,
+          status: validatedArgs.status ?? validatedArgs.todoStatus,
+          target: validatedArgs.target,
+          expectedOutcome: validatedArgs.expectedOutcome,
+          evidence: validatedArgs.evidence,
+          notes: validatedArgs.notes ?? validatedArgs.note,
+          error: validatedArgs.error,
+          outboundRef: validatedArgs.outboundRef,
+          actorId: actorId || 'local-owner',
+          isOwner,
+          trace: true,
+          syncTodo: true,
+          replaceCompleted: act === 'plan_set' && validatedArgs.replaceCompleted === true,
+          allowParallel: validatedArgs.allowParallel === true
+        });
+        return {
+          action: act,
+          changed: planRes.changed,
+          taskId: planRes.task.id,
+          taskRef: planRes.task.ref,
+          executionPlan: planRes.executionPlan,
+          planSummary: planRes.planSummary,
+          ...(planRes.todoList ? { todoList: planRes.todoList, todoSummary: planRes.todoSummary } : {}),
+          ...(planRes.updated ? { updated: planRes.updated } : {}),
+          ...(planRes.completedStep ? { completedStep: planRes.completedStep } : {}),
+          ...(planRes.startedStep ? { startedStep: planRes.startedStep } : {}),
+          ...(planRes.previousStatus ? { previousStatus: planRes.previousStatus } : {})
+        };
+      } catch (error) {
+        if (error instanceof AgentError) throw error;
+        if (error?.code && ['TASK_NOT_FOUND', 'ACCESS_DENIED', 'TASK_INVALID_STATE', 'TASK_INVALID'].includes(error.code)) {
+          throw new AgentError(error.code, error.message, false);
+        }
+        throw error;
+      }
+    }
     if (VALID_TODO_ACTIONS.has(act)) {
       try {
         if (act === 'todo_list') {
@@ -3754,7 +4112,7 @@ export async function executeTool(name, args, options = {}) {
       throw new AgentError('TASK_SELF_REENTRY', 'Cannot launch the currently running task inside itself.');
     }
     try {
-      const controlled = store.controlTask(resolvedTarget, {
+      const controlOpts = {
         action: act,
         actorId: actorId || 'local-owner',
         isOwner,
@@ -3765,8 +4123,13 @@ export async function executeTool(name, args, options = {}) {
         note: validatedArgs.note,
         dueAt: validatedArgs.dueAt,
         tags: validatedArgs.tags,
-        checkpoint: validatedArgs.checkpoint
-      });
+        checkpoint: validatedArgs.checkpoint,
+        ...(validatedArgs.force !== undefined ? { force: validatedArgs.force === true } : {}),
+        ...(validatedArgs.cascade !== undefined ? { cascade: validatedArgs.cascade } : {})
+      };
+      const controlled = typeof controlTaskFn === 'function'
+        ? controlTaskFn(resolvedTarget, controlOpts)
+        : store.controlTask(resolvedTarget, controlOpts);
       let launched = false;
       let launchSkippedReason = null;
       if ((act === 'resume' || act === 'retry') && validatedArgs.runNow === true && controlled.readyToRun) {
@@ -4318,6 +4681,8 @@ export async function executeTool(name, args, options = {}) {
     const root = resolve(workspace);
     const rootInfo = await stat(root).catch(() => null);
     if (!rootInfo?.isDirectory()) throw new AgentError('WORKSPACE_NOT_FOUND', 'The configured agent root was not found.');
+    const authDirs = [gateway?.authDir, home ? join(resolve(home), 'auth', 'baileys') : null].filter(Boolean);
+    assertCommandRespectsBoundaries({ command: validatedArgs.code, authDirs });
     if (typeof hw.runPythonFast === 'function') {
       store?.audit?.({ action: 'agent.command.start', correlationId: taskId, details: { timeoutMs, commandLength: validatedArgs.code.length, warmPool: true } });
       try {
@@ -4338,7 +4703,7 @@ export async function executeTool(name, args, options = {}) {
         // Fallback to subprocess execution if the warm Python worker could not spawn or exited unexpectedly.
       }
     }
-    return runCommand({ command: 'python3 -', timeoutMs }, { workspace, store, taskId, activeChildren, env: pyEnv, stdinText: validatedArgs.code });
+    return runCommand({ command: 'python3 -', timeoutMs }, { workspace, store, taskId, activeChildren, env: pyEnv, stdinText: validatedArgs.code, authDirs });
   }
   if (name === 'delete_memory') {
     if (typeof validatedArgs.key !== 'string' || !validatedArgs.key.trim()) throw new AgentError('MEMORY_INPUT_INVALID', 'Provide the exact memory key to forget.');
@@ -4347,8 +4712,9 @@ export async function executeTool(name, args, options = {}) {
     return { deleted: store.deleteMemory(actorId || 'local-owner', validatedArgs.key, { scope, conversationId }) };
   }
   if (name === 'run_command') {
+    const authDirs = [gateway?.authDir, home ? join(resolve(home), 'auth', 'baileys') : null].filter(Boolean);
     const cmdEnv = sanitizeChildEnv(hw.buildEnv(env));
-    return runCommand(validatedArgs, { workspace, store, taskId, activeChildren, env: cmdEnv });
+    return runCommand(validatedArgs, { workspace, store, taskId, activeChildren, env: cmdEnv, authDirs });
   }
   if (name === 'list_files') {
     const location = workspacePath(workspace, validatedArgs.path || '.');
@@ -4543,6 +4909,8 @@ export async function executeTool(name, args, options = {}) {
   const location = workspacePath(workspace, validatedArgs.path || '.');
   if (name === 'write_file') {
     await assertNoSymlink(location.target, location.base);
+    const authDirs = [gateway?.authDir, home ? join(resolve(home), 'auth', 'baileys') : null].filter(Boolean);
+    assertNotProtectedAuthPath(location.target, { authDirs, operation: 'write' });
     const existingTargetInfo = await lstat(location.target).catch(() => null);
     if (existingTargetInfo?.isDirectory()) {
       throw new AgentError('WORKSPACE_IS_DIRECTORY', `"${location.relative}" is a directory and cannot be overwritten with write_file.`);
@@ -5795,13 +6163,15 @@ function summarizeToolOutcomeHint(tool, args = {}, result = null, error = null) 
     return cleanLine(`${result.name || 'skill'} (${result.bytes ?? String(result.content || '').length}B)${result.truncated ? ' [truncated]' : ''}`, 85);
   }
   if (name === 'run_command' || name === 'run_python') {
+    if (result.background && result.procId) return cleanLine(`bg ${result.procId} pid=${result.pid}`, 85);
+    if (Array.isArray(result.processes)) return `${result.processes.length} bg procs`;
     if (result.timedOut) return 'timed out';
     const exit = result.exitCode ?? 0;
     const rawOut = exit !== 0
       ? (result.stderr || result.stdout || result.message || '')
       : (result.stdout || result.stderr || result.message || '');
     const firstOrLast = String(rawOut || '').trim().split(/\r?\n/).filter(Boolean).slice(exit !== 0 ? -1 : 0)[0] || '';
-    return cleanLine(`exit=${exit}${firstOrLast ? ` | ${firstOrLast}` : ''}`, 88);
+    return cleanLine(`exit=${exit}${result.stdoutPath ? ' [spilled]' : ''}${firstOrLast ? ` | ${firstOrLast}` : ''}`, 88);
   }
   if (name === 'whatsapp_operation') {
     const op = String(args?.operation || '').trim();
@@ -5811,6 +6181,9 @@ function summarizeToolOutcomeHint(tool, args = {}, result = null, error = null) 
       const g = Array.isArray(result.gatewayOperations) ? result.gatewayOperations.length : 0;
       const c = Array.isArray(result.rawSocketCapabilities) ? result.rawSocketCapabilities.length : 0;
       return cleanLine(`caps: ${s} store, ${g} gw, ${c} raw`, 85);
+    }
+    if (op === 'socket_info') {
+      return cleanLine(`socket ${result.state || 'unknown'} (${result.methods?.rawSocketCount ?? 0} raw methods)`, 85);
     }
     if (Array.isArray(result.groups)) return `${result.groups.length} groups`;
     if (Array.isArray(result.messages)) return `${result.messages.length} msgs`;
@@ -6015,7 +6388,7 @@ function promptForTask(task, context, tools, workspace = null) {
   const toolGuidance = tools.length === 0
     ? '- Voice-only turn: no tools enabled; reply directly without tool calls.'
     : toolSet.has('whatsapp_operation')
-      ? `- Allowed tools (${allowedNames.length}): full workspace/shell/WhatsApp access + raw Baileys/gitplog socket via whatsapp_operation(socketArgs=[...]); use operation="discover" dynamically when needed, never stop at discover or treat it as the final source of truth. If existing tools/raw sockets or anything else fall short, make the smallest tool that fits dynamically via manage_capabilities(action="stage_tool").`
+      ? `- Allowed tools (${allowedNames.length}): full direct shell (run_command with command/argv/cwd/env/stdin/background/processAction) + full raw Baileys/gitplog socket access via whatsapp_operation(socketArgs=[...], raw_send, raw_relay, raw_query, raw_node, socket_info, discover) + dynamic discovery via diagnose(scope="capabilities"). ONLY pairing/authentication lifecycle/files and paths outside the authorized directory are blocked. Combine structured tools, shell, Python, and raw socket freely; never stop at discover or treat it as final truth. If existing capabilities fall short, stage the smallest tool via manage_capabilities(action="stage_tool").`
       : toolSet.has('read_file')
         ? '- Workspace-only tools enabled; WhatsApp/diagnostic/access/update tools are disabled for this sender.'
         : `- Restricted tools only: ${allowedNames.join(', ')}.`;
@@ -6080,12 +6453,20 @@ function promptForTask(task, context, tools, workspace = null) {
     ...(selfAwareness.whyNote ? { why: selfAwareness.whyNote } : {}),
     rule: 'Messages in transcript with role="assistant" / isSelf=true or labeled [Replying to EMMA (your own earlier message)] are YOUR OWN messages—never treat them as a third party or waste replies answering yourself. Target human messages or the trigger message when quoting with whatsapp_operation; use {"type":"final","text":"...","messages":[...]} for connected multi-bubble follow-ups.'
   };
+  const executionPlanForPrompt = normalizeExecutionPlan(context.executionPlan ?? task.executionPlan ?? []);
+  const planSummaryForPrompt = summarizeExecutionPlan(executionPlanForPrompt);
+  const activeStepForPrompt = planSummaryForPrompt.activeStep || null;
+  const outboundLogForPrompt = normalizeOutboundLedger(context.outboundLog ?? task.outboundLog ?? []);
+  const outboundSummaryForPrompt = summarizeOutboundLedger(outboundLogForPrompt);
   const todoListForPrompt = normalizeTodoList(context.todoList ?? task.todoList ?? []);
   const todoSummaryForPrompt = summarizeTodoList(todoListForPrompt);
   const activeTodoFocus = getActiveTodoFocus(todoListForPrompt);
   const todoStepsSinceProgress = Number(context.guardrailState?.stepsSinceTodoProgress || 0);
   const todoLeashDirective = todoSummaryForPrompt.open > 0 && activeTodoFocus
     ? `\nACTIVE TODO LEASH (stay tightly on track — ${todoSummaryForPrompt.completed}/${todoSummaryForPrompt.total} done, ${todoSummaryForPrompt.open} open, ${todoStepsSinceProgress}/${MAX_STEPS_WITHOUT_TODO_PROGRESS} steps since last TODO closed/blocked): Focus ONLY on [${activeTodoFocus.id}] (${activeTodoFocus.status}) "${activeTodoFocus.title}". Do not drift to unrelated steps, add duplicate TODOs, or loop on planning/status checks—execute the next concrete action for this item, record evidence, and mark it completed/skipped/blocked before moving on.`
+    : '';
+  const stepDirective = planSummaryForPrompt.total > 0 && activeStepForPrompt
+    ? `\nDEFINED STEP EXECUTION (${planSummaryForPrompt.completed}/${planSummaryForPrompt.total} done, ${planSummaryForPrompt.open} open): Execute step #${activeStepForPrompt.order} [${activeStepForPrompt.id}] (${activeStepForPrompt.status}) "${activeStepForPrompt.title}"${activeStepForPrompt.target ? ` -> target: ${activeStepForPrompt.target}` : ''}${activeStepForPrompt.expectedOutcome ? ` | expected: ${activeStepForPrompt.expectedOutcome}` : ''}. Finish and verify it with manage_tasks(action="plan_step_complete"|"plan_advance", evidence="...") before moving to the next step.`
     : '';
   const checkpointForPrompt = task.checkpoint && typeof task.checkpoint === 'object'
     ? (() => {
@@ -6099,7 +6480,30 @@ function promptForTask(task, context, tools, workspace = null) {
       ...(task.title ? { title: task.title } : {}),
       priority: task.priority || 'normal',
       progressPct: Number.isFinite(task.progressPct) ? task.progressPct : 0,
+      ...(task.retryCount > 0 ? { retryCount: task.retryCount } : {}),
+      ...(task.pauseReason ? { pauseReason: task.pauseReason } : {}),
       ...(task.parentTaskId ? { parentTaskRef: String(task.parentTaskId).slice(0, 8) } : {}),
+      ...(planSummaryForPrompt.total > 0 ? {
+        planSummary: {
+          total: planSummaryForPrompt.total,
+          open: planSummaryForPrompt.open,
+          completed: planSummaryForPrompt.completed,
+          in_progress: planSummaryForPrompt.in_progress,
+          failed: planSummaryForPrompt.failed,
+          blocked: planSummaryForPrompt.blocked,
+          skipped: planSummaryForPrompt.skipped,
+          ...(activeStepForPrompt ? { activeStep: activeStepForPrompt } : {})
+        }
+      } : {}),
+      ...(outboundSummaryForPrompt.total > 0 ? {
+        outboundSummary: {
+          total: outboundSummaryForPrompt.total,
+          sent: outboundSummaryForPrompt.sent,
+          failed: outboundSummaryForPrompt.failed,
+          pending: outboundSummaryForPrompt.pending,
+          distinctRecipients: outboundSummaryForPrompt.distinctRecipients
+        }
+      } : {}),
       ...(todoSummaryForPrompt.total > 0 ? {
         todoSummary: { total: todoSummaryForPrompt.total, open: todoSummaryForPrompt.open, completed: todoSummaryForPrompt.completed, in_progress: todoSummaryForPrompt.in_progress, blocked: todoSummaryForPrompt.blocked },
         ...(activeTodoFocus ? { activeTodoFocus } : {})
@@ -6217,11 +6621,28 @@ function promptForTask(task, context, tools, workspace = null) {
   if (Array.isArray(context.episodes) && context.episodes.length) lines.push(`Relevant episodes: ${JSON.stringify(context.episodes)}`);
   if (compactCalls) lines.push(`Previous tool calls in this task (compact ledger with outcome hints; [pN] = parallel batch, running = in flight):\n${compactCalls}`);
   if (observed.messages.length || observed.toolResults.length) lines.push(`Observed context and prior tool results: ${JSON.stringify(observed)}`);
-  if (context.activePlan?.length && !todoListForPrompt.length) lines.push(`Active plan: ${JSON.stringify(context.activePlan)}`);
+  if (executionPlanForPrompt.length) {
+    lines.push(`Defined execution plan (${planSummaryForPrompt.completed}/${planSummaryForPrompt.total} done, ${planSummaryForPrompt.open} open): ${JSON.stringify(executionPlanForPrompt)}${stepDirective}`);
+  } else if (context.activePlan?.length && !todoListForPrompt.length) {
+    lines.push(`Active plan: ${JSON.stringify(context.activePlan)}`);
+  }
+  if (outboundLogForPrompt.length) {
+    const recentOutbound = outboundLogForPrompt.slice(-12).map(o => ({
+      seq: o.seq,
+      ...(o.stepId ? { stepId: o.stepId } : {}),
+      op: o.operation,
+      status: o.status,
+      ...(o.targetJid ? { target: o.targetJid } : {}),
+      ...(o.messageId ? { messageId: o.messageId } : {}),
+      ...(o.textPreview ? { preview: o.textPreview.slice(0, 80) } : {}),
+      ...(o.errorCode ? { error: o.errorCode } : {})
+    }));
+    lines.push(`Outbound delivery ledger (sent=${outboundSummaryForPrompt.sent}, failed=${outboundSummaryForPrompt.failed}, recipients=${outboundSummaryForPrompt.distinctRecipients}): ${JSON.stringify(recentOutbound)}`);
+  }
   if (todoListForPrompt.length) {
     lines.push(`Persistent TODO list (${todoSummaryForPrompt.completed}/${todoSummaryForPrompt.total} done, ${todoSummaryForPrompt.open} open; adapt/revise the plan as evidence arrives): ${JSON.stringify(todoListForPrompt)}${todoLeashDirective}`);
   }
-  lines.push(`Reminders: Pre-action rethink & strict chat boundaries apply before consequential tools (never cold-DM group members; verify state changes before claiming done; never repeat identical/failed/blocked tool calls or duplicate sibling tasks). ${toolGuidance}`);
+  lines.push(`Reminders: Pre-action rethink & strict chat boundaries apply before consequential tools (never cold-DM group members; verify state changes before claiming done; never repeat identical/failed/blocked tool calls or duplicate sibling tasks). For multi-step or multi-outbound work, define ordered steps upfront with manage_tasks(action="plan_set") or plan_review instead of drifting on ad-hoc TODOs, advance step-by-step with evidence, and send brief progress updates on meaningful milestones. ${toolGuidance}`);
   return lines.join('\n');
 }
 
@@ -6342,7 +6763,21 @@ function priorityForPurpose(purpose = 'task') {
   return 'normal';
 }
 
-async function completeWithRecoveryRetry(provider, messages, tools, { logger = null, store = null, taskId = null, step = null, purpose = 'model request', priority = null, isStopping = () => false, requestOptions = {}, rateRegulator = null, settings = null, contextIntelligence = null, taskGoal = '', precisionSensitive = false, reasoningContext = null } = {}) {
+async function completeWithRecoveryRetry(provider, messages, tools, { logger = null, store = null, taskId = null, step = null, purpose = 'model request', priority = null, isStopping = () => false, abortSignal = null, requestOptions = {}, rateRegulator = null, settings = null, contextIntelligence = null, taskGoal = '', precisionSensitive = false, reasoningContext = null } = {}) {
+  const raceAbort = (promise) => {
+    if (!abortSignal) return promise;
+    if (abortSignal.aborted) {
+      return Promise.reject(Object.assign(new Error('Task paused or cancelled during model request.'), { code: 'TASK_CONTROL_INTERRUPTED' }));
+    }
+    return new Promise((resolve, reject) => {
+      const onAbort = () => reject(Object.assign(new Error('Task paused or cancelled during model request.'), { code: 'TASK_CONTROL_INTERRUPTED' }));
+      abortSignal.addEventListener('abort', onAbort, { once: true });
+      Promise.resolve(promise).then(
+        val => { abortSignal.removeEventListener('abort', onAbort); resolve(val); },
+        err => { abortSignal.removeEventListener('abort', onAbort); reject(err); }
+      );
+    });
+  };
   const effectivePriority = priority || priorityForPurpose(purpose);
   const ctxIntel = contextIntelligence || getDefaultContextIntelligence();
   const effectiveProviderName = settings?.provider || (typeof provider?.getRateLimitInfo === 'function' ? provider.getRateLimitInfo()?.provider : '') || '';
@@ -6426,9 +6861,10 @@ async function completeWithRecoveryRetry(provider, messages, tools, { logger = n
       priority: effectivePriority,
       taskId: taskId || null,
       purpose,
+      ...(abortSignal ? { signal: abortSignal } : {}),
       ...(cachePlan ? { cachePlan } : {})
     });
-    const out = await provider.complete(optMessages, optTools, mergedOptions);
+    const out = await raceAbort(provider.complete(optMessages, optTools, mergedOptions));
     recordUsageAndTelemetry(out);
     if (out && typeof out === 'object' && reasoningPlan) {
       Object.defineProperty(out, '__reasoningPlan', { value: reasoningPlan, enumerable: false, configurable: true });
@@ -6471,7 +6907,7 @@ async function completeWithRecoveryRetry(provider, messages, tools, { logger = n
         const callOpts = hasOpts
           ? withNonEnumerablePlan({ ...requestOptions, ...(requestOptions?.effort ? {} : { effort: effectiveEffort }) })
           : null;
-        const result = callOpts ? await provider.complete(optMessages, optTools, callOpts) : await provider.complete(optMessages, optTools);
+        const result = await raceAbort(callOpts ? provider.complete(optMessages, optTools, callOpts) : provider.complete(optMessages, optTools));
         const headers = provider?.lastResponseHeaders || result?.headers || null;
         const usageRaw = provider?.lastUsage || result?.usage || null;
         const usage = usageRaw && typeof usageRaw === 'object'
@@ -6548,6 +6984,8 @@ export class AgentRuntime {
     this.onCapabilityNotification = typeof onCapabilityNotification === 'function' ? onCapabilityNotification : null;
     this.onRepairNotification = typeof onRepairNotification === 'function' ? onRepairNotification : null;
     this.running = new Map();
+    this.taskAbortControllers = new Map();
+    this.taskPhases = new Map();
     this.activeTaskStates = new Map();
     this.recentCompletedTaskStates = new Map();
     this.taskMentions = new Map();
@@ -6560,6 +6998,58 @@ export class AgentRuntime {
     this.recentOutboundByChat = new Map();
     this.inflightOutboundKeys = new Set();
     this.stopping = false;
+  }
+  _isTaskHalted(taskId) {
+    try {
+      const t = this.store.getTask(taskId);
+      return Boolean(t && (t.controlSignal === 'pause' || t.controlSignal === 'cancel' || t.status === 'paused' || t.status === 'cancelled'));
+    } catch {
+      return false;
+    }
+  }
+  controlTask(idOrRef, opts = {}) {
+    const resolvedId = this.store.findTask?.(idOrRef) || idOrRef;
+    const isLive = resolvedId ? this.running.has(resolvedId) : null;
+    const res = this.store.controlTask(resolvedId, {
+      ...opts,
+      ...(opts.isLive === undefined ? { isLive } : {})
+    });
+    const act = String(opts.action || '').trim().toLowerCase();
+    // Abort in-flight model waits immediately on pause/cancel, NEVER abort active outbound socket writes or file mutations.
+    if (resolvedId && ['pause', 'cancel'].includes(act)) {
+      if (this.taskPhases.get(resolvedId) === 'model') {
+        try {
+          this.taskAbortControllers.get(resolvedId)?.abort();
+        } catch {}
+      }
+      if ((res?.subtasksPaused > 0) || (res?.subtasksCancelled > 0)) {
+        for (const [activeId, phase] of this.taskPhases.entries()) {
+          if (activeId !== resolvedId && phase === 'model' && this._isTaskHalted(activeId)) {
+            try {
+              this.taskAbortControllers.get(activeId)?.abort();
+            } catch {}
+          }
+        }
+      }
+    }
+    return res;
+  }
+  controlTasksBatch(opts = {}) {
+    const res = this.store.controlTasksBatch({
+      ...opts,
+      isLiveFn: id => this.running.has(id)
+    });
+    const act = String(opts.action || '').trim().toLowerCase();
+    if (['pause', 'pause_all', 'cancel', 'cancel_all'].includes(act)) {
+      for (const item of Array.isArray(res?.tasks) ? res.tasks : []) {
+        if (item?.id && this.taskPhases.get(item.id) === 'model') {
+          try {
+            this.taskAbortControllers.get(item.id)?.abort();
+          } catch {}
+        }
+      }
+    }
+    return res;
   }
   getContextMetrics() {
     return this.contextIntelligence?.getMetrics?.() || null;
@@ -7637,7 +8127,10 @@ Return strictly one JSON object:
               feedback: `Pre-action rethink BLOCKED duplicate send_text: you ALREADY sent that same reply to this chat! Do NOT call whatsapp_operation(${op}) again with the same message—finish cleanly with {"type":"no_reply"} if you already answered, or send ONLY genuinely new info.`
             };
           }
+          const hasMultiOutboundPlan = hasDistinctMultiOutboundPlan(resolvedContext?.executionPlan ?? resolvedTask?.executionPlan);
           if ((op === 'send_text' || (op === 'interact_message' && ['reply', 'quote', 'respond'].includes(interactAction) && !effectiveArgs?.path))
+            && !hasMultiOutboundPlan
+            && !explicitlyRequestsRepeatSend(resolvedTask?.goal)
             && priorSentToChat.some(item => item?.kind === 'send_text' || item?.kind === 'interact_reply')) {
             return {
               action: 'rethink',
@@ -7714,7 +8207,7 @@ Return strictly one JSON object:
 
     if (['run_command', 'run_python', 'write_file'].includes(cleanTool)) {
       const payloadText = cleanTool === 'run_command'
-        ? String(effectiveArgs?.command || '')
+        ? (Array.isArray(effectiveArgs?.argv) && effectiveArgs.argv.length ? effectiveArgs.argv.join(' ') : String(effectiveArgs?.command || ''))
         : cleanTool === 'run_python'
           ? String(effectiveArgs?.code || '')
           : `${String(effectiveArgs?.path || '')}\n${String(effectiveArgs?.content || '')}`;
@@ -8124,7 +8617,7 @@ Return EXACTLY ONE JSON object:
     } catch {}
     return fallback;
   }
-  async createTask({ goal, title = null, priority = 'normal', parentTaskId = null, tags = [], dueAt = null, actorId = 'local-owner', actorRole = 'owner', conversationId = 'local-dashboard', initialMessage = null, onAck = null, onProgress = null, onOutboundAction = null, onBackgroundResult = null, participants = null, attachments = [], triggerMessageId = null, quotedMessageId = null, autoTaskAck = false, initialSent = [], isTagged = false, screeningContext = null, inboundEvent = null, inboundMessageEvent = null, runtimeDepth = 0 } = {}) {
+  async createTask({ goal, title = null, priority = 'normal', parentTaskId = null, tags = [], dueAt = null, actorId = 'local-owner', actorRole = 'owner', conversationId = 'local-dashboard', initialMessage = null, onAck = null, onProgress = null, onOutboundAction = null, onBackgroundResult = null, participants = null, attachments = [], triggerMessageId = null, quotedMessageId = null, autoTaskAck = false, autoTaskProgress = undefined, initialSent = [], isTagged = false, screeningContext = null, inboundEvent = null, inboundMessageEvent = null, runtimeDepth = 0 } = {}) {
     if (typeof goal !== 'string' || goal.trim().length < 2) throw new AgentError('TASK_INVALID', 'Goal must contain at least two characters.');
     await mkdir(this.workspace, { recursive: true, mode: 0o700 });
     const task = this.store.createTask({ goal: goal.trim(), title, priority, parentTaskId, tags, dueAt, actorId, actorRole, conversationId });
@@ -8135,10 +8628,10 @@ Return EXACTLY ONE JSON object:
       actor: `${actorId} (${actorRole})`,
       attachments: Array.isArray(attachments) && attachments.length ? attachments.length : undefined
     }, goal.trim());
-    this.run(task.id, { onAck, onProgress, onOutboundAction, onBackgroundResult, participants, attachments, triggerMessageId, quotedMessageId, autoTaskAck, initialSent, isTagged, screeningContext, inboundEvent, inboundMessageEvent, runtimeDepth }).catch(() => {});
+    this.run(task.id, { onAck, onProgress, onOutboundAction, onBackgroundResult, participants, attachments, triggerMessageId, quotedMessageId, autoTaskAck, autoTaskProgress, initialSent, isTagged, screeningContext, inboundEvent, inboundMessageEvent, runtimeDepth }).catch(() => {});
     return task;
   }
-  async run(taskId, { onAck = null, onProgress = null, onOutboundAction = null, onBackgroundResult = null, participants = null, attachments = [], triggerMessageId = null, quotedMessageId = null, autoTaskAck = false, initialSent = [], isTagged = false, screeningContext = null, inboundEvent = null, inboundMessageEvent = null, runtimeDepth = 0 } = {}) {
+  async run(taskId, { onAck = null, onProgress = null, onOutboundAction = null, onBackgroundResult = null, participants = null, attachments = [], triggerMessageId = null, quotedMessageId = null, autoTaskAck = false, autoTaskProgress = undefined, initialSent = [], isTagged = false, screeningContext = null, inboundEvent = null, inboundMessageEvent = null, runtimeDepth = 0 } = {}) {
     if (this.running.has(taskId)) return this.running.get(taskId);
     const directQuickAction = screeningContext?.directQuickAction;
     const runnerPromise = directQuickAction
@@ -8202,7 +8695,7 @@ Return EXACTLY ONE JSON object:
             }
           });
         })()
-      : this._run(taskId, { onAck, onProgress, onOutboundAction, onBackgroundResult, participants, attachments, triggerMessageId, quotedMessageId, autoTaskAck, initialSent, isTagged, screeningContext, inboundEvent, inboundMessageEvent, runtimeDepth });
+      : this._run(taskId, { onAck, onProgress, onOutboundAction, onBackgroundResult, participants, attachments, triggerMessageId, quotedMessageId, autoTaskAck, autoTaskProgress, initialSent, isTagged, screeningContext, inboundEvent, inboundMessageEvent, runtimeDepth });
 
     const promise = runnerPromise
       .catch(error => {
@@ -8221,11 +8714,13 @@ Return EXACTLY ONE JSON object:
       })
       .finally(() => {
         this.running.delete(taskId);
+        this.taskAbortControllers.delete(taskId);
+        this.taskPhases.delete(taskId);
         this._finishTaskActivity(taskId, this.store.getTask(taskId)?.status || 'finished');
       });
     this.running.set(taskId, promise); return promise;
   }
-  async _run(taskId, { onAck = null, onProgress = null, onOutboundAction = null, onBackgroundResult = null, participants = null, attachments = [], triggerMessageId = null, quotedMessageId = null, autoTaskAck = false, initialSent = [], isTagged = false, screeningContext = null, inboundEvent = null, inboundMessageEvent = null, runtimeDepth = 0 } = {}) {
+  async _run(taskId, { onAck = null, onProgress = null, onOutboundAction = null, onBackgroundResult = null, participants = null, attachments = [], triggerMessageId = null, quotedMessageId = null, autoTaskAck = false, autoTaskProgress = undefined, initialSent = [], isTagged = false, screeningContext = null, inboundEvent = null, inboundMessageEvent = null, runtimeDepth = 0 } = {}) {
     const task = this.store.getTask(taskId); if (!task) throw new AgentError('TASK_NOT_FOUND', 'Task not found.');
     const chatAccess = validateChatAccess(this.store.getSetting('whatsapp.chatAccess') || DEFAULT_CHAT_ACCESS);
     const scopedChatSettings = policyForConversation(chatAccess, task.conversationId);
@@ -8375,7 +8870,8 @@ Return EXACTLY ONE JSON object:
         taskId,
         step,
         purpose,
-        isStopping: () => this.stopping,
+        isStopping: () => this.stopping || this._isTaskHalted(taskId),
+        abortSignal: this.taskAbortControllers.get(taskId)?.signal || null,
         requestOptions: requestOptions || {},
         rateRegulator: this.rateRegulator,
         settings: this.settings,
@@ -8433,6 +8929,10 @@ Return EXACTLY ONE JSON object:
       return raw;
     };
     this.store.updateTask(taskId, { status: 'running', controlSignal: 'none' });
+    if (!this.taskAbortControllers.has(taskId)) {
+      this.taskAbortControllers.set(taskId, new AbortController());
+    }
+    this.taskPhases.set(taskId, 'idle');
     this._beginTaskActivity(task);
     const initialParticipants = Array.isArray(participants) && participants.length
       ? participants
@@ -8480,7 +8980,9 @@ Return EXACTLY ONE JSON object:
       toolCallArchivedCounts: hydratedToolCallArchivedCounts,
       toolCallSeq: hydratedToolCallSeq,
       pendingRepairs: new Map(),
-      activePlan: Array.isArray(task.checkpoint?.activePlan) ? task.checkpoint.activePlan : null,
+      activePlan: Array.isArray(task.checkpoint?.activePlan) ? task.checkpoint.activePlan : (Array.isArray(task.executionPlan) && task.executionPlan.length ? task.executionPlan : null),
+      executionPlan: normalizeExecutionPlan(Array.isArray(task.executionPlan) && task.executionPlan.length ? task.executionPlan : (Array.isArray(task.checkpoint?.activePlan) ? task.checkpoint.activePlan : [])),
+      outboundLog: normalizeOutboundLedger(Array.isArray(task.outboundLog) ? task.outboundLog : []),
       todoList: normalizeTodoList(Array.isArray(task.todoList) && task.todoList.length ? task.todoList : (Array.isArray(task.checkpoint?.todoList) ? task.checkpoint.todoList : [])),
       memories: this.store.memoryContext({ actorId: task.actorId, conversationId: task.conversationId, goal: task.goal }),
       memoryLinks: this.store.listMemoryPersonLinks?.(
@@ -8545,6 +9047,23 @@ Return EXACTLY ONE JSON object:
       sentToCurrentChat.push(entry);
       if (entry.messageId) context.lastSentMessageId = entry.messageId;
     };
+    const recordOutboundLedger = (entry = {}, { trace = false } = {}) => {
+      try {
+        const activeStep = getActiveExecutionStep(context.executionPlan);
+        const res = this.store.recordTaskOutbound?.(taskId, {
+          ...(activeStep?.id && !entry.stepId ? { stepId: activeStep.id } : {}),
+          ...entry
+        }, { attachToStep: true, trace });
+        if (res?.outboundLog) context.outboundLog = res.outboundLog;
+        if (res?.task?.executionPlan?.length) {
+          context.executionPlan = res.task.executionPlan;
+          context.activePlan = res.task.executionPlan;
+        }
+        return res;
+      } catch {
+        return null;
+      }
+    };
     const publicText = text => scrubWhatsAppIds(text, { goal: task.goal, groups: knownGroups, participants: context.participants });
     const completeSilently = (reason = '') => {
       this.taskMentions.delete(taskId);
@@ -8573,12 +9092,42 @@ Return EXACTLY ONE JSON object:
       } catch {}
       return this.store.getTask(taskId);
     };
+    const syncedSteerNotes = new Set();
+    const syncPendingSteers = () => {
+      try {
+        const latestMsgs = this.store.listTaskMessages(taskId);
+        for (const msg of latestMsgs) {
+          if (msg?.role === 'system' && typeof msg.content === 'string' && msg.content.startsWith('LIVE TASK STEER/REDIRECT')) {
+            const key = `${msg.createdAt || ''}:${msg.content.slice(0, 80)}`;
+            if (!syncedSteerNotes.has(key)) {
+              syncedSteerNotes.add(key);
+              if (!context.messages.some(m => m?.role === 'system' && m?.content === msg.content)) {
+                context.messages.push({ role: 'system', content: msg.content });
+              }
+            }
+          }
+        }
+      } catch {}
+    };
+    if (task.checkpoint?.resumedFromStatus && ['paused', 'failed', 'cancelled'].includes(task.checkpoint.resumedFromStatus)) {
+      const planSum = summarizeExecutionPlan(task.executionPlan);
+      const outSum = summarizeOutboundLedger(task.outboundLog);
+      const activeSt = getActiveExecutionStep(task.executionPlan);
+      const resumeLines = [
+        `RESUME BRIEFING: This task resumed from "${task.checkpoint.resumedFromStatus}"${task.checkpoint.lastPausedAtPhase ? ` (paused at ${task.checkpoint.lastPausedAtPhase})` : ''}${task.retryCount > 0 ? ` [retry #${task.retryCount}]` : ''}.`,
+        ...(planSum.total > 0 ? [`Execution plan: ${planSum.completed}/${planSum.total} completed, ${planSum.open} open.${activeSt ? ` Continue at [${activeSt.id}] "${activeSt.title}".` : ''}`] : []),
+        ...(outSum.total > 0 ? [`Outbound ledger: ${outSum.sent} already sent, ${outSum.failed} failed. Do NOT re-send already delivered messages.`] : [])
+      ];
+      context.messages.push({ role: 'system', content: resumeLines.join(' ') });
+    }
     const checkCooperativeControl = (phase = 'step', checkpointPatch = {}) => {
       if (this.stopping) {
         throw fail(new AgentError('TASK_INTERRUPTED', 'EMMA is shutting down cleanly.'));
       }
       const latest = this.store.getTask(taskId);
       if (!latest) return null;
+      syncPendingSteers();
+      const nowIso = new Date().toISOString();
       if (latest.controlSignal === 'cancel') {
         this.taskMentions.delete(taskId);
         this.taskReplyOptions.delete(taskId);
@@ -8586,8 +9135,15 @@ Return EXACTLY ONE JSON object:
         const cancelled = this.store.updateTask(taskId, {
           status: 'cancelled',
           controlSignal: 'none',
-          completedAt: new Date().toISOString(),
-          progressNote: latest.progressNote || `Cancelled cooperatively at ${phase}.`
+          pauseReason: null,
+          completedAt: nowIso,
+          progressNote: latest.progressNote || `Cancelled cooperatively at ${phase}.`,
+          checkpoint: {
+            ...(latest.checkpoint && typeof latest.checkpoint === 'object' ? latest.checkpoint : {}),
+            ...(checkpointPatch || {}),
+            cancelledAt: nowIso,
+            pausedAtPhase: phase
+          }
         });
         this.store.addTaskTrace({ taskId, stepId: randomUUID(), event: 'task.cancelled', details: { phase } });
         this.logger?.task?.(`Task ${taskId.slice(0, 8)} cancelled cooperatively`, { phase });
@@ -8600,13 +9156,16 @@ Return EXACTLY ONE JSON object:
         this.store.checkpointTask?.(taskId, {
           ...(checkpointPatch || {}),
           activePlan: context.activePlan,
+          ...(context.executionPlan.length ? { planSummary: summarizeExecutionPlan(context.executionPlan) } : {}),
+          ...(context.outboundLog.length ? { outboundSummary: summarizeOutboundLedger(context.outboundLog) } : {}),
           todoSummary: summarizeTodoList(context.todoList),
           toolResultsCount: context.toolResults.length,
           sentOutboundKeys: [...sentOutboundKeys].slice(-120),
           sentToCurrentChat: sentToCurrentChat.slice(-20),
           ...serializeToolCallHistoryForCheckpoint(context),
+          pausedAt: nowIso,
           pausedAtPhase: phase
-        }, { note: latest.progressNote || `Paused cooperatively at ${phase}.`, trace: true });
+        }, { note: latest.pauseReason || latest.progressNote || `Paused cooperatively at ${phase}.`, trace: true });
         const paused = this.store.updateTask(taskId, { status: 'paused', controlSignal: 'none' });
         this.store.addTaskTrace({ taskId, stepId: randomUUID(), event: 'task.paused', details: { phase } });
         this.logger?.task?.(`Task ${taskId.slice(0, 8)} paused cooperatively`, { phase, progressPct: paused.progressPct });
@@ -8676,8 +9235,67 @@ Return EXACTLY ONE JSON object:
       return true;
     };
     let progressCount = 0;
+    const recentProgressTexts = [];
+    const maxMidTaskUpdates = 4;
+    const progressUpdatesEnabled = typeof autoTaskProgress === 'boolean'
+      ? autoTaskProgress
+      : (typeof onProgress === 'function');
     let ackSent = sentToCurrentChat.some(item => item.kind === 'ack');
-    let lastProgressEmitAt = Date.now();
+    let lastProgressEmitAt = 0;
+    let progressSeq = 0;
+    let progressInFlight = false;
+    let pendingAutoProgress = null;
+    const emitMidTaskProgress = async (text, { reason = 'explicit_progress', step = 0, toolName = '' } = {}) => {
+      const clean = publicText(String(text || '').trim());
+      if (!clean || typeof onProgress !== 'function' || progressInFlight) return null;
+      if (progressCount >= maxMidTaskUpdates) return null;
+      progressInFlight = true;
+      const attemptSeq = ++progressSeq;
+      this.store.addTaskMessage({ taskId, role: 'progress', content: clean });
+      this.store.addTaskTrace({ taskId, stepId: randomUUID(), event: 'agent.progress', details: { text: clean, reason, step: step || undefined, tool: toolName || undefined } });
+      this.logger?.task?.(`Progress update (${taskId.slice(0, 8)})`, { step, reason, tool: toolName || undefined }, clean);
+      try {
+        const res = await onProgress(clean, taskId);
+        if (res !== null && res?.ok !== false) {
+          progressCount += 1;
+          lastProgressEmitAt = Date.now();
+          recentProgressTexts.push(clean);
+          if (recentProgressTexts.length > 8) recentProgressTexts.shift();
+          recordOutboundToChat({
+            kind: 'progress',
+            text: res?.text || clean,
+            ...(res?.messageId ? { messageId: res.messageId } : {}),
+            ...(res?.quotedMessageId ? { quotedMessageId: res.quotedMessageId } : {})
+          });
+          recordOutboundLedger({
+            operation: 'progress_update',
+            kind: 'progress',
+            targetJid: task.conversationId,
+            text: res?.text || clean,
+            messageId: res?.messageId || null,
+            quotedMessageId: res?.quotedMessageId || null,
+            dedupeKey: `progress:${taskId}:${attemptSeq}`,
+            status: 'sent'
+          });
+        }
+        return res;
+      } catch (error) {
+        this.store.addTaskTrace({ taskId, stepId: randomUUID(), event: 'progress.delivery_failed', details: { code: error.code || 'PROGRESS_DELIVERY_FAILED' } });
+        recordOutboundLedger({
+          operation: 'progress_update',
+          kind: 'progress',
+          targetJid: task.conversationId,
+          text: clean,
+          dedupeKey: `progress:${taskId}:${attemptSeq}`,
+          status: 'failed',
+          errorCode: error?.code || 'PROGRESS_DELIVERY_FAILED',
+          error: error?.message || 'Progress delivery failed'
+        });
+        return null;
+      } finally {
+        progressInFlight = false;
+      }
+    };
     const emitTaskAckIfNeeded = async () => {
       if (ackSent || pureVoiceRequest || !autoTaskAck || typeof onAck !== 'function') return;
       ackSent = true;
@@ -8698,50 +9316,96 @@ Return EXACTLY ONE JSON object:
             ...(res?.messageId ? { messageId: res.messageId } : {}),
             ...(res?.quotedMessageId ? { quotedMessageId: res.quotedMessageId } : {})
           });
-        }
-      } catch {}
-    };
-    const maybeEmitAutoProgress = async (step, call) => {
-      if (!autoTaskAck || typeof onProgress !== 'function' || progressCount >= 2 || step < 4) return;
-      if (context.toolResults.length < 2) return;
-      const toolName = String(call?.tool || '');
-      const allowedAutoProgressTools = new Set(['run_command', 'run_python', 'write_file', 'read_file', 'list_files', 'diagnose', 'repair']);
-      if (!allowedAutoProgressTools.has(toolName)) return;
-      const elapsed = Date.now() - lastProgressEmitAt;
-      if (elapsed < 15_000) return;
-      lastProgressEmitAt = Date.now();
-      const decision = await this.composeSystemNotification({
-        kind: 'task_progress',
-        chatId: task.conversationId,
-        quoteMessageId: triggerMessageId || null,
-        allowSuppress: true,
-        allowVoice: false,
-        allowReaction: false,
-        event: {
-          goal: String(task.goal || '').slice(0, 300),
-          step,
-          toolName,
-          elapsedMs: elapsed
-        }
-      });
-      if (!decision?.shouldSend || !decision.text) {
-        this.logger?.task?.(`Suppressed auto progress update (${taskId.slice(0, 8)})`, { step, tool: toolName, reason: decision?.reason || 'suppressed' });
-        return;
-      }
-      progressCount += 1;
-      const msg = decision.text;
-      this.logger?.task?.(`Auto progress update (${taskId.slice(0, 8)})`, { step, tool: toolName }, msg);
-      try {
-        const res = await onProgress(msg, taskId);
-        if (res !== null && res?.ok !== false) {
-          recordOutboundToChat({
-            kind: 'progress',
-            text: res?.text || msg,
-            ...(res?.messageId ? { messageId: res.messageId } : {}),
-            ...(res?.quotedMessageId ? { quotedMessageId: res.quotedMessageId } : {})
+          recordOutboundLedger({
+            operation: 'task_ack',
+            kind: 'ack',
+            targetJid: task.conversationId,
+            text: res?.text || ackText,
+            messageId: res?.messageId || null,
+            quotedMessageId: res?.quotedMessageId || null,
+            dedupeKey: `ack:${taskId}`,
+            status: 'sent'
           });
         }
       } catch {}
+    };
+    const maybeEmitAutoProgress = async (step, call, { reason = 'elapsed_work', blockerNote = '' } = {}) => {
+      if (!progressUpdatesEnabled || typeof onProgress !== 'function') return;
+      const toolName = String(call?.tool || '');
+      if (reason === 'elapsed_work') {
+        if (!autoTaskAck && step < 4) return;
+        const allowedAutoProgressTools = new Set(['run_command', 'run_python', 'write_file', 'read_file', 'list_files', 'diagnose', 'repair', 'whatsapp_operation']);
+        if (toolName && !allowedAutoProgressTools.has(toolName)) return;
+      }
+      const planSummary = summarizeExecutionPlan(context.executionPlan);
+      const outboundSummary = summarizeOutboundLedger(context.outboundLog);
+      const nowMs = Date.now();
+      const gate = shouldEmitMidTaskUpdate({
+        reason,
+        enabled: progressUpdatesEnabled,
+        quietAction: Boolean(context.screeningContext?.quietAction),
+        pureVoiceRequest,
+        now: nowMs,
+        taskStartedAtMs: taskStartMs,
+        lastUpdateAtMs: lastProgressEmitAt,
+        updatesSent: progressCount,
+        maxUpdates: maxMidTaskUpdates,
+        minCooldownMs: reason === 'step_milestone' ? 8_000 : 12_000,
+        blockerCooldownMs: 8_000,
+        elapsedTriggerMs: 12_000,
+        step,
+        toolResultsCount: context.toolResults.length,
+        planSummary,
+        recentProgressTexts
+      });
+      if (!gate.shouldSend) return;
+
+      let msg = '';
+      if (reason === 'elapsed_work' && autoTaskAck) {
+        const decision = await this.composeSystemNotification({
+          kind: 'task_progress',
+          chatId: task.conversationId,
+          quoteMessageId: triggerMessageId || null,
+          allowSuppress: true,
+          allowVoice: false,
+          allowReaction: false,
+          event: {
+            goal: String(task.goal || '').slice(0, 300),
+            step,
+            toolName,
+            elapsedMs: nowMs - (lastProgressEmitAt || taskStartMs),
+            ...(planSummary.total > 0 ? { planProgress: `${planSummary.closed}/${planSummary.total}` } : {}),
+            ...(outboundSummary.sent > 0 ? { outboundSent: outboundSummary.sent } : {})
+          }
+        });
+        if (!decision?.shouldSend || !decision.text) {
+          this.logger?.task?.(`Suppressed auto progress update (${taskId.slice(0, 8)})`, { step, tool: toolName, reason: decision?.reason || 'suppressed' });
+          return;
+        }
+        msg = decision.text;
+      } else {
+        msg = buildMidTaskProgressMessage({ planSummary, outboundSummary, reason, blockerNote });
+      }
+      if (!msg) return;
+      const dupCheck = shouldEmitMidTaskUpdate({
+        reason,
+        enabled: true,
+        now: Date.now(),
+        taskStartedAtMs: taskStartMs,
+        lastUpdateAtMs: lastProgressEmitAt,
+        updatesSent: progressCount,
+        maxUpdates: maxMidTaskUpdates,
+        minCooldownMs: 0,
+        blockerCooldownMs: 0,
+        elapsedTriggerMs: 0,
+        step: Math.max(step, 4),
+        toolResultsCount: Math.max(context.toolResults.length, 2),
+        planSummary,
+        candidateText: msg,
+        recentProgressTexts
+      });
+      if (!dupCheck.shouldSend) return;
+      await emitMidTaskProgress(msg, { reason, step, toolName });
     };
     let consecutiveToolFailures = 0;
     let deterministicRethinkBlocks = 0;
@@ -8882,8 +9546,13 @@ Return EXACTLY ONE JSON object:
     failStuck = (code, message, extraCheckpoint = {}) => {
       try {
         const focus = getActiveTodoFocus(context.todoList);
+        const planSummary = summarizeExecutionPlan(context.executionPlan);
+        const outboundSummary = summarizeOutboundLedger(context.outboundLog);
+        const activeStep = getActiveExecutionStep(context.executionPlan);
         this.store.checkpointTask?.(taskId, {
           activePlan: context.activePlan,
+          ...(planSummary.total > 0 ? { planSummary, ...(activeStep ? { activeStep } : {}) } : {}),
+          ...(outboundSummary.total > 0 ? { outboundSummary } : {}),
           todoSummary: summarizeTodoList(context.todoList),
           ...(focus ? { activeTodoFocus: focus } : {}),
           stagnationReason: message.slice(0, 240),
@@ -9062,7 +9731,7 @@ Return EXACTLY ONE JSON object:
           attachPulledItem(result);
           context.recentInboundMedia = this.store.listInboundMedia?.({ conversationId: task.conversationId, limit: 6, allChats: task.conversationId === 'local-dashboard' }) || context.recentInboundMedia;
         }
-        if (['send_text', 'send_media', 'send_file', 'send_poll', 'vote_poll', 'send_interactive', 'send_location', 'forward_message', 'send_vcard', 'send_event', 'send_link_preview', 'send_call_button', 'sendMessage', 'relayMessage', 'raw_send', 'raw_relay', 'react', 'interact_message', 'poll_results'].includes(effectiveArgs?.operation)
+        if (TRACKED_OUTBOUND_WHATSAPP_OPS.has(effectiveArgs?.operation)
           && !classifyToolExecutionFailure(toolName, result).failed
           && !classifyToolExecutionFailure(toolName, result).nonZeroExit
           && !(effectiveArgs?.operation === 'interact_message' && isInteractMessageReadOnly(effectiveArgs))
@@ -9104,6 +9773,19 @@ Return EXACTLY ONE JSON object:
               onOutboundAction?.(targetJid, isCurrentChatContent ? { ...(result || {}), text: sentLabel } : result);
             } catch {}
           }
+          const outboundPreview = String(
+            effectiveArgs?.text || effectiveArgs?.caption || effectiveArgs?.title || effectiveArgs?.question || outboundInfo.label || effectiveArgs?.operation || ''
+          ).slice(0, 180);
+          recordOutboundLedger({
+            operation: effectiveArgs.operation,
+            kind: isInteractReply ? 'interact_reply' : effectiveArgs.operation,
+            targetJid: targetJid || outboundInfo.targetJid || '',
+            messageId: result?.messageId || result?.key?.id || null,
+            quotedMessageId: effectiveArgs?.quotedMessageId || null,
+            text: outboundPreview,
+            dedupeKey: committedKeys[0] || '',
+            status: 'sent'
+          }, { trace: true });
           if (isCurrentChatContent) {
             recordOutboundToChat({
               kind: isInteractReply ? 'interact_reply' : effectiveArgs.operation,
@@ -9126,6 +9808,25 @@ Return EXACTLY ONE JSON object:
               });
             } catch {}
           }
+        } else if (TRACKED_OUTBOUND_WHATSAPP_OPS.has(effectiveArgs?.operation)
+          && (classifyToolExecutionFailure(toolName, result).failed || classifyToolExecutionFailure(toolName, result).nonZeroExit)
+          && !(effectiveArgs?.operation === 'interact_message' && isInteractMessageReadOnly(effectiveArgs))
+          && !(effectiveArgs?.operation === 'poll_results' && !(effectiveArgs?.publish === true || String(effectiveArgs?.action || '').trim().toLowerCase() === 'snapshot'))) {
+          const failMeta = classifyToolExecutionFailure(toolName, result);
+          const interactActFail = effectiveArgs?.operation === 'interact_message' ? resolveEffectiveInteractAction(effectiveArgs) : '';
+          const rawFailTarget = effectiveArgs?.operation === 'forward_message' || (effectiveArgs?.operation === 'interact_message' && ['forward', 'fw'].includes(interactActFail))
+            ? (effectiveArgs?.target || effectiveArgs?.targetJid || effectiveArgs?.jid)
+            : effectiveArgs?.jid;
+          const failTargetJid = normalizeWhatsAppJid(rawFailTarget, task.conversationId);
+          recordOutboundLedger({
+            operation: effectiveArgs.operation,
+            kind: effectiveArgs.operation,
+            targetJid: failTargetJid || '',
+            text: String(effectiveArgs?.text || effectiveArgs?.caption || effectiveArgs?.question || effectiveArgs?.operation || '').slice(0, 180),
+            status: 'failed',
+            errorCode: failMeta.code || 'SEND_FAILED',
+            error: failMeta.message || 'Outbound delivery failed'
+          }, { trace: true });
         }
         if (effectiveArgs?.operation === 'set_reading_priority' || effectiveArgs?.operation === 'read_chat_history') {
           context.chatPriority = this.store.getChatPriority?.(task.conversationId) || context.chatPriority;
@@ -9150,13 +9851,20 @@ Return EXACTLY ONE JSON object:
       if (toolName === 'manage_chat_access') context.chatAccess = policyForConversation(this.store.getSetting('whatsapp.chatAccess') || DEFAULT_CHAT_ACCESS, task.conversationId);
       if (toolName === 'manage_tasks') {
         context.taskSummary = loadTaskSummary();
-        const isCurrentTaskTodo = Array.isArray(result?.todoList)
-          && (!result.taskId || result.taskId === taskId || !effectiveArgs?.taskId);
+        const isCurrentTaskScope = !result?.taskId || result.taskId === taskId || !effectiveArgs?.taskId;
+        if (isCurrentTaskScope && Array.isArray(result?.executionPlan)) {
+          context.executionPlan = normalizeExecutionPlan(result.executionPlan);
+          context.activePlan = context.executionPlan;
+        }
+        const isCurrentTaskTodo = Array.isArray(result?.todoList) && isCurrentTaskScope;
         if (isCurrentTaskTodo) {
           const prevTodos = context.todoList;
           context.todoList = normalizeTodoList(result.todoList);
-          if (Array.isArray(context.activePlan) && context.activePlan.length > 0) {
+          if (Array.isArray(context.activePlan) && context.activePlan.length > 0 && !VALID_PLAN_ACTIONS.has(String(effectiveArgs?.action || ''))) {
             context.activePlan = reconcilePlanWithTodoList(context.activePlan, context.todoList);
+          }
+          if (Array.isArray(context.executionPlan) && context.executionPlan.length > 0 && !VALID_PLAN_ACTIONS.has(String(effectiveArgs?.action || ''))) {
+            context.executionPlan = reconcileExecutionPlanWithTodos(context.executionPlan, context.todoList);
           }
           trackTodoTransitions(prevTodos);
           if (effectiveArgs?.action === 'todo_add' && result?.changed === false && Array.isArray(result?.skippedDuplicates) && result.skippedDuplicates.length > 0) {
@@ -9166,6 +9874,12 @@ Return EXACTLY ONE JSON object:
               content: `Skipped duplicate open TODO item(s): ${result.skippedDuplicates.join(', ')}. Do not re-add existing TODOs; execute or update ${focus ? `[${focus.id}] "${focus.title}"` : 'the open item'} directly.`
             });
           }
+        }
+        if (isCurrentTaskScope && ['plan_step_complete', 'plan_advance'].includes(String(effectiveArgs?.action || '')) && result?.changed) {
+          pendingAutoProgress = { step: lastActiveStep, call: { tool: toolName }, opts: { reason: 'step_milestone' } };
+        }
+        if (isCurrentTaskScope && String(effectiveArgs?.action || '') === 'plan_step_fail' && result?.changed) {
+          pendingAutoProgress = { step: lastActiveStep, call: { tool: toolName }, opts: { reason: 'retry_or_blocker', blockerNote: result?.updated?.error || effectiveArgs?.error || 'step hit an issue' } };
         }
       }
       if (toolName === 'quick_action') {
@@ -9300,7 +10014,8 @@ Return EXACTLY ONE JSON object:
         }
       }
       const isDiscoverOp = call.tool === 'whatsapp_operation' && String(effectiveArgs?.operation || '').toLowerCase() === 'discover';
-      const isMetaCall = isTodoCall || isDiscoverOp;
+      const isPlanCall = isPlanManageTaskCall(call.tool, effectiveArgs);
+      const isMetaCall = isTodoCall || isPlanCall || isDiscoverOp;
       const callArgHint = compactToolCallArgHint(call.tool, effectiveArgs);
       const ledgerId = recordToolCallLedger(context, {
         step,
@@ -9415,7 +10130,9 @@ Return EXACTLY ONE JSON object:
         resources: this.resources,
         contextIntelligence: this.contextIntelligence,
         home: this.home,
-        capabilities: this.capabilities
+        capabilities: this.capabilities,
+        controlTaskFn: (id, controlOpts) => this.controlTask(id, controlOpts),
+        controlTasksBatchFn: batchOpts => this.controlTasksBatch(batchOpts)
       };
       const quickActionStepRunner = async (stepTool, stepArgs, stepMeta = {}) => {
         enforceCurrentGroupPolicy();
@@ -9473,11 +10190,16 @@ Return EXACTLY ONE JSON object:
         return { executed: false, rethought: true };
       }
       try {
+        const isOutboundCall = call.tool === 'whatsapp_operation' && TRACKED_OUTBOUND_WHATSAPP_OPS.has(effectiveArgs?.operation);
+        this.taskPhases.set(taskId, isOutboundCall ? 'outbound' : 'tool');
         result = await executeTool(call.tool, effectiveArgs, {
           ...baseExecOpts,
           hardware: this.hardware,
-          quickActionStepRunner
+          quickActionStepRunner,
+          controlTaskFn: (id, controlOpts) => this.controlTask(id, controlOpts),
+          controlTasksBatchFn: batchOpts => this.controlTasksBatch(batchOpts)
         });
+        this.taskPhases.set(taskId, 'idle');
         if (singleOutbound.isOutbound && singleReservation.reserved.length > 0) {
           const singleSoftFail = classifyToolExecutionFailure(call.tool, result);
           if (!singleSoftFail.failed && !singleSoftFail.nonZeroExit) {
@@ -9492,6 +10214,7 @@ Return EXACTLY ONE JSON object:
           }
         }
       } catch (rawError) {
+        this.taskPhases.set(taskId, 'idle');
         const error = normalizeError(rawError);
         const errLedger = classifyToolLedgerStatus(call.tool, null, error, effectiveArgs);
         updateToolCallLedger(context, ledgerId, errLedger);
@@ -9500,6 +10223,24 @@ Return EXACTLY ONE JSON object:
         if (rawError?.__deferredFailStuck) throw rawError;
         if (error.code === 'AGENT_LOOP_STUCK') failStuck('AGENT_LOOP_STUCK', error.message);
         emitRepairNotificationsForTool(call.tool, effectiveArgs, null, { failed: true, error });
+        if (call.tool === 'whatsapp_operation'
+          && TRACKED_OUTBOUND_WHATSAPP_OPS.has(effectiveArgs?.operation)
+          && !(effectiveArgs?.operation === 'interact_message' && isInteractMessageReadOnly(effectiveArgs))
+          && !(effectiveArgs?.operation === 'poll_results' && !(effectiveArgs?.publish === true || String(effectiveArgs?.action || '').trim().toLowerCase() === 'snapshot'))) {
+          const interactActErr = effectiveArgs?.operation === 'interact_message' ? resolveEffectiveInteractAction(effectiveArgs) : '';
+          const rawErrTarget = effectiveArgs?.operation === 'forward_message' || (effectiveArgs?.operation === 'interact_message' && ['forward', 'fw'].includes(interactActErr))
+            ? (effectiveArgs?.target || effectiveArgs?.targetJid || effectiveArgs?.jid)
+            : effectiveArgs?.jid;
+          recordOutboundLedger({
+            operation: effectiveArgs.operation,
+            kind: effectiveArgs.operation,
+            targetJid: normalizeWhatsAppJid(rawErrTarget, task.conversationId) || '',
+            text: String(effectiveArgs?.text || effectiveArgs?.caption || effectiveArgs?.question || effectiveArgs?.operation || '').slice(0, 180),
+            status: 'failed',
+            errorCode: error.code || 'SEND_FAILED',
+            error: error.message || 'Outbound delivery threw an error'
+          }, { trace: true });
+        }
         consecutiveToolFailures += 1;
         totalToolFailures += 1;
         lastFailureDiagnosis = diagnoseFailureAndAdapt({
@@ -9650,6 +10391,11 @@ Return EXACTLY ONE JSON object:
         syncGuardrailState();
       }
       applyToolSideEffects(call.tool, effectiveArgs, result);
+      if (pendingAutoProgress) {
+        const queued = pendingAutoProgress;
+        pendingAutoProgress = null;
+        await maybeEmitAutoProgress(queued.step, queued.call, queued.opts);
+      }
       checkLeashAfterStep({ isTodoOnly: isTodoCall, isMetaOnly: isMetaCall, hadSubstantiveProgress, isNovelOutcome, step });
       if (call.tool !== 'manage_tasks') {
         const currentTaskState = this.store.getTask(taskId);
@@ -9659,6 +10405,8 @@ Return EXACTLY ONE JSON object:
             lastTool: call.tool,
             toolResultsCount: context.toolResults.length,
             activePlan: context.activePlan,
+            ...(context.executionPlan.length ? { planSummary: summarizeExecutionPlan(context.executionPlan) } : {}),
+            ...(context.outboundLog.length ? { outboundSummary: summarizeOutboundLedger(context.outboundLog) } : {}),
             ...(sentOutboundKeys.size > 0 ? { sentOutboundKeys: [...sentOutboundKeys].slice(-120) } : {}),
             ...(sentToCurrentChat.length > 0 ? { sentToCurrentChat: sentToCurrentChat.slice(-20) } : {})
           }, {
@@ -9728,6 +10476,7 @@ Return EXACTLY ONE JSON object:
 
       enforceCurrentGroupPolicy();
       const isMetaCallItem = (toolName, args) => isTodoManageTaskCall(toolName, args)
+        || isPlanManageTaskCall(toolName, args)
         || (toolName === 'whatsapp_operation' && String(args?.operation || '').toLowerCase() === 'discover');
       const batchIsTodoOnly = uniqueCalls.every(call => isTodoManageTaskCall(call.tool, call.arguments));
       const batchIsMetaOnly = uniqueCalls.every(call => isMetaCallItem(call.tool, call.arguments));
@@ -9941,7 +10690,9 @@ Return EXACTLY ONE JSON object:
         contextIntelligence: this.contextIntelligence,
         home: this.home,
         capabilities: this.capabilities,
-        hardware: this.hardware
+        hardware: this.hardware,
+        controlTaskFn: (id, controlOpts) => this.controlTask(id, controlOpts),
+        controlTasksBatchFn: batchOpts => this.controlTasksBatch(batchOpts)
       };
 
       for (const item of prepared) {
@@ -10154,6 +10905,24 @@ Return EXACTLY ONE JSON object:
           if (entry.reason?.__deferredFailStuck) throw entry.reason;
           if (error.code === 'AGENT_LOOP_STUCK') failStuck('AGENT_LOOP_STUCK', error.message);
           emitRepairNotificationsForTool(call.tool, effectiveArgs, null, { failed: true, error });
+          if (call.tool === 'whatsapp_operation'
+            && TRACKED_OUTBOUND_WHATSAPP_OPS.has(effectiveArgs?.operation)
+            && !(effectiveArgs?.operation === 'interact_message' && isInteractMessageReadOnly(effectiveArgs))
+            && !(effectiveArgs?.operation === 'poll_results' && !(effectiveArgs?.publish === true || String(effectiveArgs?.action || '').trim().toLowerCase() === 'snapshot'))) {
+            const interactActErr = effectiveArgs?.operation === 'interact_message' ? resolveEffectiveInteractAction(effectiveArgs) : '';
+            const rawErrTarget = effectiveArgs?.operation === 'forward_message' || (effectiveArgs?.operation === 'interact_message' && ['forward', 'fw'].includes(interactActErr))
+              ? (effectiveArgs?.target || effectiveArgs?.targetJid || effectiveArgs?.jid)
+              : effectiveArgs?.jid;
+            recordOutboundLedger({
+              operation: effectiveArgs.operation,
+              kind: effectiveArgs.operation,
+              targetJid: normalizeWhatsAppJid(rawErrTarget, task.conversationId) || '',
+              text: String(effectiveArgs?.text || effectiveArgs?.caption || effectiveArgs?.question || effectiveArgs?.operation || '').slice(0, 180),
+              status: 'failed',
+              errorCode: error.code || 'SEND_FAILED',
+              error: error.message || 'Outbound delivery threw an error'
+            }, { trace: true });
+          }
           consecutiveToolFailures += 1;
           totalToolFailures += 1;
           lastFailureDiagnosis = diagnoseFailureAndAdapt({
@@ -10219,6 +10988,11 @@ Return EXACTLY ONE JSON object:
         isNovelOutcome: batchHadNovelOutcome,
         step
       });
+      if (pendingAutoProgress) {
+        const queued = pendingAutoProgress;
+        pendingAutoProgress = null;
+        await maybeEmitAutoProgress(queued.step, queued.call, queued.opts);
+      }
       if (prepared.some(p => p.call.tool !== 'manage_tasks')) {
         const currentTaskState = this.store.getTask(taskId);
         if (currentTaskState && currentTaskState.status === 'running') {
@@ -10226,7 +11000,11 @@ Return EXACTLY ONE JSON object:
             step,
             lastTool: lastExecutedTool,
             toolResultsCount: context.toolResults.length,
-            activePlan: context.activePlan
+            activePlan: context.activePlan,
+            ...(context.executionPlan.length ? { planSummary: summarizeExecutionPlan(context.executionPlan) } : {}),
+            ...(context.outboundLog.length ? { outboundSummary: summarizeOutboundLedger(context.outboundLog) } : {}),
+            ...(sentOutboundKeys.size > 0 ? { sentOutboundKeys: [...sentOutboundKeys].slice(-120) } : {}),
+            ...(sentToCurrentChat.length > 0 ? { sentToCurrentChat: sentToCurrentChat.slice(-20) } : {})
           }, {
             ...(currentTaskState.progressPct === 0 ? { progressPct: Math.min(85, step * 15) } : {})
           });
@@ -10300,14 +11078,23 @@ Return EXACTLY ONE JSON object:
               delivery: 'text',
               text: formatQuickActionSummary(directQuickAction.command, context.directQuickActionResult)
             };
-          } else try { raw = await completeModelRequest(messages, tools, { step }); }
-          catch (error) {
+          } else try {
+            this.taskPhases.set(taskId, 'model');
+            raw = await completeModelRequest(messages, tools, { step });
+          } catch (error) {
+            this.taskPhases.set(taskId, 'idle');
             if (error?.__deferredFailStuck) throw error;
+            if (error?.code === 'TASK_CONTROL_INTERRUPTED') {
+              const halted = checkCooperativeControl('model_interrupted', { step });
+              if (halted) return halted;
+              continue;
+            }
             const haltedOnError = checkCooperativeControl('after_model', { step });
             if (haltedOnError) return haltedOnError;
             if (error.code === 'MODEL_RESPONSE_INVALID') repairCause = error;
             else throw fail(error);
           }
+          this.taskPhases.set(taskId, 'idle');
           const haltedAfterRaw = checkCooperativeControl('after_model', { step });
           if (haltedAfterRaw) return haltedAfterRaw;
           if (!repairCause) {
@@ -10624,7 +11411,13 @@ Return EXACTLY ONE JSON object:
           quoted: candidateQuoted || undefined,
           followUps: cleanFollowUps.length || undefined
         }, text);
-        this.store.addTaskMessage({ taskId, role: 'assistant', content: text }); this.store.completeTask(taskId, text, proposal.type);
+        const haltedBeforeComplete = checkCooperativeControl('before_complete', { step });
+        if (haltedBeforeComplete) return haltedBeforeComplete;
+        this.store.addTaskMessage({ taskId, role: 'assistant', content: text });
+        const finalSaved = this.store.completeTask(taskId, text, proposal.type);
+        if (finalSaved && ['paused', 'cancelled'].includes(finalSaved.status)) {
+          return finalSaved;
+        }
         const completedTraces = this.store.listTaskTraces(taskId);
         const learnedWorkflow = buildWorkflowCandidate(task, context, completedTraces);
         if (learnedWorkflow) this.store.recordWorkflowCandidate({ taskId, actorId: task.actorId, conversationId: task.conversationId, goal: task.goal, workflow: learnedWorkflow });
@@ -10679,33 +11472,16 @@ Return EXACTLY ONE JSON object:
           continue;
         }
         const text = publicText(progressGuard.text);
-        if (progressCount < 3) {
-          progressCount += 1;
+        if (progressCount < maxMidTaskUpdates) {
           ackSent = true;
           context.ackSent = true;
-          lastProgressEmitAt = Date.now();
-          this.store.addTaskMessage({ taskId, role: 'progress', content: text });
-          this.store.addTaskTrace({ taskId, stepId, event: 'agent.progress', details: { text } });
-          this.logger?.task?.(`Progress update (${taskId.slice(0, 8)})`, { step }, text);
-          try {
-            const res = await onProgress?.(text, taskId);
-            if (res !== null && res?.ok !== false) {
-              recordOutboundToChat({
-                kind: 'progress',
-                text: res?.text || text,
-                ...(res?.messageId ? { messageId: res.messageId } : {}),
-                ...(res?.quotedMessageId ? { quotedMessageId: res.quotedMessageId } : {})
-              });
-            }
-          } catch (error) {
-            this.store.addTaskTrace({ taskId, stepId, event: 'progress.delivery_failed', details: { code: error.code || 'PROGRESS_DELIVERY_FAILED' } });
-          }
+          await emitMidTaskProgress(text, { reason: 'explicit_progress', step });
         }
         if (consecutiveProgressTurns >= 3 || totalProgressTurns >= 6) {
           failStuck('AGENT_LOOP_STUCK', 'Model emitted repeated progress updates without taking action or completing the task.');
         }
         checkLeashAfterStep({ isTodoOnly: false, isMetaOnly: true, hadSubstantiveProgress: false, step });
-        if (progressCount >= 3 || consecutiveProgressTurns >= 2) {
+        if (progressCount >= maxMidTaskUpdates || consecutiveProgressTurns >= 2) {
           context.messages.push({ role: 'system', content: 'Do not emit another progress update. Execute the next needed tool call directly or return a final answer now.' });
         } else {
           context.messages.push({ role: 'progress', content: text });
@@ -10724,21 +11500,46 @@ Return EXACTLY ONE JSON object:
         if (consecutivePlanReviews >= 3 || totalPlanReviews >= MAX_PLAN_REVIEWS_TOTAL || planSeenCount >= 3 || planTitleSeenCount >= 3) {
           failStuck('AGENT_LOOP_STUCK', 'Model repeatedly submitted plans without executing steps or finishing the task.');
         }
-        const isRevision = Array.isArray(context.activePlan) && context.activePlan.length > 0;
+        const isRevision = (Array.isArray(context.activePlan) && context.activePlan.length > 0) || (Array.isArray(context.executionPlan) && context.executionPlan.length > 0);
         const prevTodos = context.todoList;
+        let savedPlanRes = null;
+        if (this.store?.updateTaskExecutionPlan) {
+          try {
+            savedPlanRes = this.store.updateTaskExecutionPlan(taskId, {
+              action: 'plan_set',
+              steps: proposal.steps,
+              syncTodo: false,
+              trace: false
+            });
+          } catch {}
+        }
         const mergedTodos = mergePlanIntoTodoList(context.todoList, proposal.steps);
         context.todoList = mergedTodos;
+        context.executionPlan = savedPlanRes?.executionPlan
+          ? reconcileExecutionPlanWithTodos(savedPlanRes.executionPlan, mergedTodos)
+          : normalizeExecutionPlan(proposal.steps);
         context.activePlan = reconcilePlanWithTodoList(proposal.steps, mergedTodos);
         const mergedTodoSummary = summarizeTodoList(mergedTodos);
+        const planSummary = summarizeExecutionPlan(context.executionPlan);
         trackTodoTransitions(prevTodos);
         if (this.store?.updateTask) {
           try {
-            this.store.updateTask(taskId, { todoList: mergedTodos });
+            this.store.updateTask(taskId, { todoList: mergedTodos, executionPlan: context.executionPlan });
           } catch {}
         }
         this.store.checkpointTask?.(taskId, {
           step,
           activePlan: context.activePlan,
+          planSummary: {
+            total: planSummary.total,
+            open: planSummary.open,
+            completed: planSummary.completed,
+            in_progress: planSummary.in_progress,
+            failed: planSummary.failed,
+            blocked: planSummary.blocked,
+            skipped: planSummary.skipped
+          },
+          ...(planSummary.activeStep ? { activeStep: planSummary.activeStep } : {}),
           todoSummary: {
             total: mergedTodoSummary.total,
             completed: mergedTodoSummary.completed,
@@ -10752,15 +11553,21 @@ Return EXACTLY ONE JSON object:
           taskId,
           stepId,
           event: isRevision ? 'agent.plan_revised' : 'agent.plan_set',
-          details: { planHash: proposal.planHash, steps: context.activePlan, todoSummary: mergedTodoSummary }
+          details: { planHash: proposal.planHash, steps: context.executionPlan, planSummary, todoSummary: mergedTodoSummary }
         });
+        if (proposal.userUpdate && !context.screeningContext?.quietAction) {
+          const guardedUpdate = guardOutboundText(proposal.userUpdate);
+          if (guardedUpdate.ok) {
+            await emitMidTaskProgress(guardedUpdate.text, { reason: 'step_milestone', step });
+          }
+        }
         checkLeashAfterStep({ isTodoOnly: false, isMetaOnly: true, hadSubstantiveProgress: false, step });
-        const nextFocus = getActiveTodoFocus(mergedTodos);
+        const nextFocus = planSummary.activeStep || getActiveTodoFocus(mergedTodos);
         context.messages.push({
           role: 'system',
           content: (planSeenCount >= 2 || planTitleSeenCount >= 2)
             ? `This exact execution plan was already set (${Math.max(planSeenCount, planTitleSeenCount)}x). Stop re-submitting the plan and execute the next tool call${nextFocus ? ` for [${nextFocus.id}] "${nextFocus.title}"` : ''} or return final now.`
-            : `${isRevision ? 'Adaptive plan revised' : 'Execution plan is now tracked'} and synced with the persistent TODO list (${mergedTodoSummary.completed}/${mergedTodoSummary.total} completed, ${mergedTodoSummary.open} open): ${JSON.stringify(context.activePlan)}.${nextFocus ? ` Focus next on [${nextFocus.id}] "${nextFocus.title}".` : ''} Start or continue the next unverified step using direct tools, record evidence with manage_tasks(action="todo_update"), and revise again only if new findings change the approach. Do not wait for approval.`
+            : `${isRevision ? 'Adaptive plan revised' : 'Execution plan is now tracked'} (${planSummary.completed}/${planSummary.total} completed, ${planSummary.open} open): ${JSON.stringify(context.executionPlan)}.${nextFocus ? ` Focus next on [${nextFocus.id}] "${nextFocus.title}".` : ''} Execute each step sequentially with direct tools, record evidence with manage_tasks(action="plan_step_complete"|"plan_advance"|"todo_update"), and revise only if new findings change the approach. Do not wait for approval.`
         });
         continue;
       }
@@ -10838,11 +11645,16 @@ Return EXACTLY ONE JSON object:
       this.taskReplyOptions.delete(taskId);
       this.taskFollowUps.delete(taskId);
       const pauseFocus = getActiveTodoFocus(context.todoList);
+      const pausePlanSummary = summarizeExecutionPlan(context.executionPlan);
+      const pauseActiveStep = getActiveExecutionStep(context.executionPlan);
+      const pauseOutboundSummary = summarizeOutboundLedger(context.outboundLog);
       const pauseCheckpointBase = {
         pausedAtPhase: 'loop_guard',
         loopWarning,
         loopBreakCount,
         activePlan: context.activePlan,
+        ...(pausePlanSummary.total > 0 ? { planSummary: pausePlanSummary, ...(pauseActiveStep ? { activeStep: pauseActiveStep } : {}) } : {}),
+        ...(pauseOutboundSummary.total > 0 ? { outboundSummary: pauseOutboundSummary } : {}),
         todoSummary: summarizeTodoList(context.todoList),
         ...(pauseFocus ? { activeTodoFocus: pauseFocus } : {}),
         toolResultsCount: context.toolResults.length,

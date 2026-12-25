@@ -1,5 +1,11 @@
 import { getActiveTodoFocus, normalizeTodoList, reconcilePlanWithTodoList, summarizeTodoList } from './todo.mjs';
 import {
+  normalizeExecutionPlan,
+  summarizeExecutionPlan,
+  normalizeOutboundLedger,
+  summarizeOutboundLedger
+} from './task-plan.mjs';
+import {
   isInteractMessageReadOnly,
   NEWSLETTER_READ_ONLY_ACTIONS,
   resolveEffectiveInteractAction
@@ -53,18 +59,23 @@ export function stripGoalWrapper(rawGoal) {
   return text.trim();
 }
 
-export function analyzeTaskRequirements(taskGoal, { activePlan = null, todoList = null, subtasks = [] } = {}) {
+export function analyzeTaskRequirements(taskGoal, { activePlan = null, executionPlan = null, todoList = null, outboundLog = null, subtasks = [] } = {}) {
   const cleanGoal = stripGoalWrapper(taskGoal);
   const todoItems = normalizeTodoList(todoList);
   const todoSummary = summarizeTodoList(todoItems);
-  const rawPlanSteps = Array.isArray(activePlan)
-    ? activePlan
-    : (Array.isArray(activePlan?.steps) ? activePlan.steps : []);
-  // Keep plan review reconciled with persistent TODO state so closing a TODO
-  // item never traps the agent in a stale OPEN_PLAN_STEPS rejection loop.
+  const structuredPlan = normalizeExecutionPlan(executionPlan);
+  const rawPlanSteps = structuredPlan.length > 0
+    ? structuredPlan
+    : (Array.isArray(activePlan)
+      ? activePlan
+      : (Array.isArray(activePlan?.steps) ? activePlan.steps : []));
+  // Keep plan review reconciled with persistent TODO state only when using legacy activePlan
+  // (or when structured plan items were explicitly updated via todo_update).
   const planSteps = todoItems.length > 0 && rawPlanSteps.length > 0
     ? reconcilePlanWithTodoList(rawPlanSteps, todoItems)
     : rawPlanSteps;
+  const planSummary = summarizeExecutionPlan(planSteps);
+  const outboundSummary = summarizeOutboundLedger(normalizeOutboundLedger(outboundLog));
   const openPlanSteps = planSteps
     .filter(step => {
       if (!step || typeof step !== 'object') return false;
@@ -90,11 +101,13 @@ export function analyzeTaskRequirements(taskGoal, { activePlan = null, todoList 
     isCodeOrDebugTask,
     hasPlan: planSteps.length > 0,
     planSteps: planSteps.slice(0, 12),
+    planSummary,
     openPlanSteps,
     hasTodos: todoItems.length > 0,
     todoSummary,
     openTodoItems,
     activeTodoFocus,
+    outboundSummary,
     openSubtasks
   };
 }
@@ -234,7 +247,7 @@ function isVerificationCall(entry) {
   if (tool === 'quick_action' && ['run', 'inspect', 'list', 'find'].includes(String(args.action || '').toLowerCase())) return true;
   if (tool === 'manage_whatsapp_triggers' && ['list', 'get'].includes(String(args.action || '').toLowerCase())) return true;
   if (tool === 'manage_scheduled_task' && ['list', 'get', 'status'].includes(String(args.action || '').toLowerCase())) return true;
-  if (tool === 'manage_tasks' && ['list', 'get', 'status', 'inspect', 'todo_list'].includes(String(args.action || '').toLowerCase())) return true;
+  if (tool === 'manage_tasks' && ['list', 'get', 'status', 'inspect', 'todo_list', 'plan_get', 'outbound_list'].includes(String(args.action || '').toLowerCase())) return true;
   if (tool === 'manage_system_update' && ['status', 'check'].includes(String(args.action || '').toLowerCase())) return true;
   if (tool === 'whatsapp_operation') {
     const op = String(args.operation || '').trim();
@@ -277,7 +290,9 @@ export function evaluateTaskConfirmation({
   const proposalType = String(proposal?.type || 'final').toLowerCase();
   const reqs = analyzeTaskRequirements(goal, {
     activePlan: context?.activePlan || null,
+    executionPlan: context?.executionPlan ?? task?.executionPlan ?? null,
     todoList: context?.todoList ?? task?.todoList ?? null,
+    outboundLog: context?.outboundLog ?? task?.outboundLog ?? null,
     subtasks
   });
   const toolResults = Array.isArray(context?.toolResults) ? context.toolResults : [];
@@ -412,6 +427,14 @@ export function evaluateTaskConfirmation({
         fix: `Complete, skip, or update the remaining TODO items via manage_tasks (or honestly report what is blocked/pending) before sending the final response.${focusHint}`
       });
     }
+    if (reqs.outboundSummary.failed > 0 && claimsSuccess && !claimsFailureOrBlocker && !acknowledgesPartial) {
+      const sample = reqs.outboundSummary.failedItems.slice(0, 3).map(item => `${item.operation}${item.targetJid ? `->${item.targetJid}` : ''} (${item.errorCode || 'FAILED'})`).join(', ');
+      hardBlockers.push({
+        code: 'UNRESOLVED_OUTBOUND_FAILURE',
+        reason: `${reqs.outboundSummary.failed} outbound delivery/action(s) failed (${sample}), yet the draft claims success.`,
+        fix: 'Retry the failed outbound action(s) if safe, or honestly report which deliveries succeeded and which failed.'
+      });
+    }
     const isTraceOrVerifyGoal = TRACE_OR_INVESTIGATE_GOAL_RE.test(reqs.cleanGoal);
     const isCapabilityLookupGoal = CAPABILITY_LOOKUP_GOAL_RE.test(reqs.cleanGoal);
     if (usedDiscover && nonDiscoverSuccesses === 0 && (isTraceOrVerifyGoal || claimsVerification) && !isCapabilityLookupGoal && !claimsFailureOrBlocker && !acknowledgesPartial) {
@@ -506,8 +529,10 @@ export function evaluateTaskConfirmation({
       unresolvedErrors,
       unverifiedMutations,
       openPlanSteps: reqs.openPlanSteps,
+      planSummary: reqs.planSummary,
       openTodoItems: reqs.openTodoItems,
       todoSummary: reqs.todoSummary,
+      outboundSummary: reqs.outboundSummary,
       openSubtasks: reqs.openSubtasks
     }
   };

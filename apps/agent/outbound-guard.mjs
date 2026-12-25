@@ -178,7 +178,8 @@ export const GATEWAY_CONVENIENCE_OPERATIONS = new Set([
   'raw_send',
   'raw_relay',
   'raw_query',
-  'raw_node'
+  'raw_node',
+  'socket_info'
 ]);
 
 export const INTERACT_MESSAGE_READ_ONLY_ACTIONS = new Set([
@@ -424,7 +425,19 @@ export const PAIRING_CONNECTION_BLOCKED_SOCKET_METHODS = new Set([
   'ev',
   'authState',
   'auth',
+  'authDir',
+  'creds',
+  'keys',
   'saveCreds',
+  'useMultiFileAuthState',
+  'makeWASocket',
+  'makeCacheableSignalKeyStore',
+  'pendingPairing',
+  'pairingRetries',
+  'refreshWaVersion',
+  'clearAuthState',
+  'deleteSession',
+  'reset',
   '__proto__',
   'constructor',
   'prototype'
@@ -459,6 +472,10 @@ const SUPPORTED_WHATSAPP_OPERATIONS_LOWER = new Map(
 
 export const WHATSAPP_OPERATION_ALIASES = new Map([
   ['discover', 'discover'],
+  ['socket_info', 'socket_info'],
+  ['inspect_socket', 'socket_info'],
+  ['socket_state', 'socket_info'],
+  ['baileys_info', 'socket_info'],
   ['send_text', 'send_text'],
   ['send_message', 'send_text'],
   ['sendmessage', 'send_text'],
