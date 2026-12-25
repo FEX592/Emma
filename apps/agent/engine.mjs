@@ -26,12 +26,14 @@ import {
   assessReasoningEffort,
   assessUncertainty,
   buildContextRetrievalHints,
+  buildEscalationRequest,
   classifyOutcomeEvidence,
   diagnoseFailureAndAdapt,
   evaluatePlanConsistency,
   evaluateReasoningEfficiency,
   validateLessonCandidate
 } from './reasoning.mjs';
+import { ESCALATION_TRIGGERS } from './reasoning-effort-controller.mjs';
 import {
   buildPostTaskReflection,
   buildNotificationFromReflection,
@@ -324,12 +326,12 @@ const MEMORY_TOOLS = [
 const DIAGNOSTIC_TOOLS = [
   {
     name: 'diagnose',
-    description: 'Inspect EMMA subsystems: recent_failures, task (by 8-char ref), system, logs, whatsapp, provider (LLM/TTS + rate regulation, probe=true), rate_limits (API traffic/quotas/pools), automation, database, self_test.',
+    description: 'Inspect EMMA subsystems: recent_failures, task (by 8-char ref), system, logs, whatsapp, provider (LLM/TTS + rate regulation, probe=true), rate_limits (API traffic/quotas/pools), context (context telemetry & adaptive reasoning), automation, database, self_test.',
     arguments: {
       type: 'object',
       required: ['scope'],
       properties: {
-        scope: { type: 'string', enum: ['recent_failures', 'task', 'system', 'logs', 'whatsapp', 'provider', 'rate_limits', 'automation', 'database', 'self_test'] },
+        scope: { type: 'string', enum: ['recent_failures', 'task', 'system', 'logs', 'whatsapp', 'provider', 'rate_limits', 'context', 'automation', 'database', 'self_test'] },
         ref: { type: 'string' },
         level: { type: 'string', enum: ['debug', 'info', 'warn', 'error'] },
         tag: { type: 'string' },
@@ -1287,7 +1289,7 @@ const VALID_PARTICIPANT_ACTIONS = new Set(['add', 'remove', 'promote', 'demote']
 const VALID_GROUP_UPDATE_ACTIONS = new Set(['subject', 'description', 'setting', 'lock_all', 'unlock_all', 'invite_code', 'revoke_invite', 'leave', 'ephemeral', 'approval_mode', 'member_add_mode', 'history', 'member_label']);
 const VALID_GROUP_SETTINGS = new Set(['announcement', 'not_announcement', 'locked', 'unlocked']);
 const VALID_PRESENCE_STATES = new Set(['available', 'unavailable', 'composing', 'recording', 'paused']);
-const VALID_DIAGNOSE_SCOPES = new Set(['recent_failures', 'task', 'system', 'logs', 'whatsapp', 'provider', 'rate_limits', 'automation', 'database', 'sandbox', 'resources', 'self_test']);
+const VALID_DIAGNOSE_SCOPES = new Set(['recent_failures', 'task', 'system', 'logs', 'whatsapp', 'provider', 'rate_limits', 'context', 'automation', 'database', 'sandbox', 'resources', 'self_test']);
 const VALID_REPAIR_ACTIONS = new Set(['reconnect_whatsapp', 'dedupe_memory', 'close_stuck_tasks', 'recover_inbound_queue', 'rebuild_indexes', 'clear_gateway_caches', 'repair_sandbox', 'cleanup_resources']);
 const VALID_SANDBOX_ACTIONS = new Set(['status', 'discover', 'config_get', 'config_set', 'env_list', 'env_create', 'env_inspect', 'env_update', 'env_remove', 'exec', 'ps', 'logs', 'stop', 'files', 'install', 'diagnose', 'repair', 'audit']);
 const VALID_RESOURCES_ACTIONS = new Set(['status', 'discover', 'discover_skill_repos', 'inspect_repo', 'inspect', 'evaluate', 'list_skills', 'adopt_skill', 'install_skill', 'set_skill_active', 'check_updates', 'update_skill', 'rollback_skill', 'test_resource', 'remove_skill', 'acquire', 'security_check', 'project_deps', 'cleanup', 'diagnose']);
@@ -2709,12 +2711,12 @@ function rememberGroupNames(groups, value) {
   visit(value);
 }
 
-async function diagnose(args, { store, gateway, settings, env, logger = null, workspace = null, home = null, repoRoot = process.cwd(), capabilities = [], hardware = null, rateRegulator = null, sandbox = null, resources = null }) {
+async function diagnose(args, { store, gateway, settings, env, logger = null, workspace = null, home = null, repoRoot = process.cwd(), capabilities = [], hardware = null, rateRegulator = null, sandbox = null, resources = null, contextIntelligence = null }) {
   const scope = String(args.scope || '').trim();
   if (!VALID_DIAGNOSE_SCOPES.has(scope)) {
     throw new AgentError('DIAGNOSE_SCOPE_INVALID', `scope must be one of: ${[...VALID_DIAGNOSE_SCOPES].join(', ')}.`);
   }
-  const result = await runDiagnostics(args, { store, gateway, settings, env, logger, workspace, home, repoRoot, capabilities, hardware, rateRegulator, sandbox, resources });
+  const result = await runDiagnostics(args, { store, gateway, settings, env, logger, workspace, home, repoRoot, capabilities, hardware, rateRegulator, sandbox, resources, contextIntelligence });
   if (scope === 'task' && !result) {
     throw new AgentError('DIAGNOSE_REF_NOT_FOUND', 'No task matches that Reference. Use the 8-character Reference from the error message, or scope=recent_failures.');
   }
@@ -3221,7 +3223,7 @@ function describeOutboundWhatsAppEvent(operationArgs, result, fallbackChatId = n
 }
 
 export async function executeTool(name, args, options = {}) {
-  const { workspace, store, taskId, actorId, actorRole, conversationId, memoryLinkOwnerActorId = null, gateway, scheduler = null, updater = null, settings = null, logger = null, repoRoot = process.cwd(), home = null, env = process.env, activeChildren = null, triggerMessageId = null, quotedMessageId = null, quickActionStepRunner = null, launchTask = null, runtimeDepth = 0, capabilities = [], hardware = null, rateRegulator = null, sandbox = null, resources = null } = options;
+  const { workspace, store, taskId, actorId, actorRole, conversationId, memoryLinkOwnerActorId = null, gateway, scheduler = null, updater = null, settings = null, logger = null, repoRoot = process.cwd(), home = null, env = process.env, activeChildren = null, triggerMessageId = null, quotedMessageId = null, quickActionStepRunner = null, launchTask = null, runtimeDepth = 0, capabilities = [], hardware = null, rateRegulator = null, sandbox = null, resources = null, contextIntelligence = null } = options;
   const hasExplicitRepoRoot = Boolean(options && Object.prototype.hasOwnProperty.call(options, 'repoRoot') && options.repoRoot);
   const hw = hardware || getDefaultHardwareCoordinator();
   const customCapability = Array.isArray(capabilities) ? capabilities.find(tool => tool.name === name) : null;
@@ -3600,7 +3602,7 @@ export async function executeTool(name, args, options = {}) {
     return { saved: true, ...saved };
   }
   if (name === 'search_memory') return { memories: store.searchMemory(actorId || 'local-owner', validatedArgs.query || '', { kind: validatedArgs.kind || null, scope: validatedArgs.scope || null, conversationId, about: validatedArgs.about || null, linkOwnerActorId: memoryLinkOwnerActorId || actorId, touch: true }).map(({ key, content, kind, importance, pinned, scope, updatedAt }) => ({ key, content, kind, importance, pinned, scope, updatedAt })) };
-  if (name === 'diagnose') return diagnose(validatedArgs, { store, gateway, settings, env, logger, workspace, home, repoRoot, capabilities, hardware: hw, rateRegulator, sandbox, resources });
+  if (name === 'diagnose') return diagnose(validatedArgs, { store, gateway, settings, env, logger, workspace, home, repoRoot, capabilities, hardware: hw, rateRegulator, sandbox, resources, contextIntelligence });
   if (name === 'repair') return repair(validatedArgs, { store, gateway, actorId, workspace, sandbox, resources });
   if (name === 'search_episodes') return { episodes: store.searchEpisodes(actorId || 'local-owner', validatedArgs.query || '', 8, validatedArgs.scope === 'chat' ? conversationId : null) };
   if (name === 'manage_tasks') {
@@ -4663,7 +4665,7 @@ export class OpenAIProvider {
     return this.complete(messages, tools, { ...opts, stream: true });
   }
 
-  async complete(messages, tools, { stream = false, onToken = null, effort = null, jsonMode = false, strictJsonSchema = false, priority = 'normal', taskId = null, purpose = 'llm_request', signal = null, deadlineAt = null, maxRetries = null, cachePlan = null, checkContextOverflow = null } = {}) {
+  async complete(messages, tools, { stream = false, onToken = null, effort = null, jsonMode = false, strictJsonSchema = false, priority = 'normal', taskId = null, purpose = 'llm_request', signal = null, deadlineAt = null, maxRetries = null, cachePlan = null, checkContextOverflow = null, reasoningPlan = null } = {}) {
     this.lastUsage = null;
     this.lastRateLimitMetadata = null;
     this.lastResponseHeaders = null;
@@ -4682,12 +4684,13 @@ export class OpenAIProvider {
     if (provider === 'anthropic') { headers['x-api-key'] = key; headers['anthropic-version'] = '2023-06-01'; delete headers.authorization; }
     const caps = getModelCaps(provider, endpoint, this.settings.model);
     const modelCapacity = this.rateRegulator?.getModelCapacity?.({ provider, endpoint, model: this.settings.model }) || null;
+    const reasoningCaps = modelCapacity?.capabilities?.reasoning || null;
     const est = estimateRequestTokens(messages, tools, {
-      defaultOutputTokens: effort === 'low' ? 256 : 768,
+      defaultOutputTokens: effort === 'low' || effort === 'minimal' ? 256 : 768,
       provider,
       endpoint,
       model: this.settings.model,
-      effort: effort || 'medium',
+      effort: effort || reasoningPlan?.profile || 'medium',
       purpose
     });
     const accountScope = hashAccountFingerprint(key);
@@ -4741,9 +4744,15 @@ export class OpenAIProvider {
         if (provider === 'anthropic') {
           let includeTools = Boolean(tools?.length) && !caps.omitTools;
           let includeMedia = !caps.dropMedia && messages.some(m => Array.isArray(m.attachments) && m.attachments.length > 0);
-          let includeReasoning = !caps.omitReasoning;
-          let includeTemperature = !caps.omitTemperature;
-          const anthropicEffort = effort || (includeTools ? 'medium' : 'low');
+          const planMapping = reasoningPlan?.providerMapping || null;
+          const knownUnsupportedAnthropic = Boolean(
+            planMapping
+              ? (!planMapping.supported || Object.keys(planMapping.apiParams || {}).length === 0)
+              : (modelCapacity && modelCapacity.status !== 'UNKNOWN' && reasoningCaps && !reasoningCaps.supported)
+          );
+          let includeReasoning = !caps.omitReasoning && !knownUnsupportedAnthropic;
+          let includeTemperature = !caps.omitTemperature && !(includeReasoning && (planMapping?.omitTemperature || reasoningCaps?.omitTemperatureWhenReasoning));
+          const anthropicEffort = planMapping?.providerEffort || effort || (includeTools ? 'medium' : 'low');
           const buildAnthropicBody = (withTools, withMedia) => {
             const sysText = messages.filter(m => m.role === 'system').map(m => m.content).join('\n\n');
             const finalSysText = (withTools || strictJsonSchema)
@@ -4767,9 +4776,12 @@ export class OpenAIProvider {
                 : (finalSysText.length >= 2048
                   ? [{ type: 'text', text: finalSysText, cache_control: { type: 'ephemeral' } }]
                   : finalSysText);
+            const defaultMaxTokens = planMapping?.maxTokens
+              ? Math.max(includeTools ? 4096 : 2048, planMapping.maxTokens)
+              : (includeReasoning ? 8192 : (reasoningPlan?.budgetCoordination?.outputReserve || 4096));
             const body = {
               model: this.settings.model,
-              max_tokens: includeReasoning ? 8192 : 4096,
+              max_tokens: defaultMaxTokens,
               system: systemField,
               messages: messages
                 .filter(m => m.role === 'user' || m.role === 'assistant')
@@ -4777,8 +4789,17 @@ export class OpenAIProvider {
             };
             if (includeTemperature) body.temperature = 0.2;
             if (includeReasoning) {
-              body.thinking = { type: 'adaptive' };
-              body.output_config = { effort: anthropicEffort };
+              if (planMapping?.apiParams?.thinking) {
+                body.thinking = planMapping.apiParams.thinking;
+                if (planMapping.apiParams.output_config) body.output_config = planMapping.apiParams.output_config;
+              } else if (reasoningCaps?.mode === 'anthropic_thinking_budget') {
+                const bTok = Math.min(reasoningCaps.maxThinkingBudgetTokens || 32_000, 4096);
+                body.thinking = { type: 'enabled', budget_tokens: bTok };
+                body.max_tokens = Math.max(body.max_tokens, bTok + 1024);
+              } else {
+                body.thinking = { type: 'adaptive' };
+                body.output_config = { effort: anthropicEffort };
+              }
             }
             if (withTools) {
               const mappedTools = tools.map(tool => ({
@@ -4889,11 +4910,21 @@ export class OpenAIProvider {
 
         let includeTools = Boolean(tools?.length) && !caps.omitTools;
         let includeMedia = !caps.dropMedia && messages.some(m => Array.isArray(m.attachments) && m.attachments.length > 0);
-        let omitTemperature = caps.omitTemperature;
-        let omitReasoning = caps.omitReasoning;
+        const openAiPlanMapping = reasoningPlan?.providerMapping || null;
+        const knownUnsupportedOpenAi = Boolean(
+          openAiPlanMapping
+            ? (!openAiPlanMapping.supported || !openAiPlanMapping.apiParams?.reasoning_effort)
+            : (modelCapacity && modelCapacity.status !== 'UNKNOWN' && reasoningCaps && !reasoningCaps.supported)
+        );
+        let omitTemperature = caps.omitTemperature
+          || Boolean(openAiPlanMapping?.omitTemperature)
+          || Boolean(!knownUnsupportedOpenAi && reasoningCaps?.omitTemperatureWhenReasoning);
+        let omitReasoning = caps.omitReasoning || knownUnsupportedOpenAi;
         let includeJsonMode = Boolean(jsonMode);
         let inlineSystem = caps.inlineSystem;
-        const reasoningEffort = effort || (includeTools ? 'medium' : 'low');
+        const reasoningEffort = omitReasoning
+          ? null
+          : (openAiPlanMapping?.apiParams?.reasoning_effort || effort || (includeTools ? 'medium' : 'low'));
         const promptCacheKey = (provider === 'openai' && cachePlan?.bodyHints?.openai?.prompt_cache_key)
           ? cachePlan.bodyHints.openai.prompt_cache_key
           : null;
@@ -6311,13 +6342,14 @@ function priorityForPurpose(purpose = 'task') {
   return 'normal';
 }
 
-async function completeWithRecoveryRetry(provider, messages, tools, { logger = null, store = null, taskId = null, step = null, purpose = 'model request', priority = null, isStopping = () => false, requestOptions = {}, rateRegulator = null, settings = null, contextIntelligence = null, taskGoal = '', precisionSensitive = false } = {}) {
+async function completeWithRecoveryRetry(provider, messages, tools, { logger = null, store = null, taskId = null, step = null, purpose = 'model request', priority = null, isStopping = () => false, requestOptions = {}, rateRegulator = null, settings = null, contextIntelligence = null, taskGoal = '', precisionSensitive = false, reasoningContext = null } = {}) {
   const effectivePriority = priority || priorityForPurpose(purpose);
   const ctxIntel = contextIntelligence || getDefaultContextIntelligence();
   const effectiveProviderName = settings?.provider || (typeof provider?.getRateLimitInfo === 'function' ? provider.getRateLimitInfo()?.provider : '') || '';
   const effectiveEndpoint = settings?.endpoint || (typeof provider?.getRateLimitInfo === 'function' ? provider.getRateLimitInfo()?.endpoint : '') || '';
   const effectiveModel = settings?.model || (typeof provider?.getRateLimitInfo === 'function' ? provider.getRateLimitInfo()?.model : '') || '';
   const effectiveRegulator = provider?.rateRegulator || rateRegulator || null;
+  const reqStartMs = Date.now();
   const optimized = ctxIntel.optimizeRequest({
     messages,
     tools,
@@ -6330,12 +6362,31 @@ async function completeWithRecoveryRetry(provider, messages, tools, { logger = n
     effort: requestOptions?.effort || 'medium',
     precisionSensitive,
     rateRegulator: effectiveRegulator,
-    fallbackModel: settings?.fallbackModel || null
+    fallbackModel: settings?.fallbackModel || null,
+    reasoningContext: {
+      ...(reasoningContext || {}),
+      ...(requestOptions?.effort ? { overrideProfile: requestOptions.effort } : {}),
+      ...(step !== null ? { step } : {})
+    }
   });
-  const optMessages = optimized.messages;
+  let optMessages = optimized.messages;
   const optTools = optimized.tools;
   const cachePlan = optimized.cachePlan;
-  const recordCacheUsage = (result) => {
+  const reasoningPlan = optimized.reasoningPlan || null;
+  if (reasoningPlan?.providerMapping?.promptGuidance && optMessages.length > 0 && optMessages[0]?.role === 'system' && typeof optMessages[0].content === 'string') {
+    const marker = 'Decompose complex or uncertain steps carefully:';
+    if (!optMessages[0].content.includes(marker)) {
+      optMessages = [
+        { ...optMessages[0], content: `${optMessages[0].content}\n\n[Adaptive Reasoning Strategy (${reasoningPlan.profile})]: ${reasoningPlan.providerMapping.promptGuidance}` },
+        ...optMessages.slice(1)
+      ];
+    }
+  }
+  const effectiveEffort = requestOptions?.effort
+    || reasoningPlan?.providerMapping?.providerEffort
+    || reasoningPlan?.profile
+    || 'medium';
+  const recordUsageAndTelemetry = (result) => {
     try {
       const usageRaw = provider?.lastUsage || result?.usage || null;
       if (usageRaw) {
@@ -6347,21 +6398,41 @@ async function completeWithRecoveryRetry(provider, messages, tools, { logger = n
           cachePlan
         });
       }
+      ctxIntel.recordReasoningStepTelemetry?.({
+        taskId,
+        profile: reasoningPlan?.profile || effectiveEffort,
+        inputTokens: usageRaw?.inputTokens ?? usageRaw?.promptTokens ?? 0,
+        outputTokens: usageRaw?.outputTokens ?? usageRaw?.completionTokens ?? 0,
+        reasoningTokens: usageRaw?.reasoningTokens ?? 0,
+        totalTokens: usageRaw?.totalTokens ?? usageRaw?.total_tokens ?? 0,
+        latencyMs: Date.now() - reqStartMs
+      });
     } catch {}
+  };
+
+  const withNonEnumerablePlan = (optsObj) => {
+    if (reasoningPlan && optsObj && typeof optsObj === 'object') {
+      Object.defineProperty(optsObj, 'reasoningPlan', { value: reasoningPlan, enumerable: false, configurable: true });
+    }
+    return optsObj;
   };
 
   // If provider is natively regulated by ApiTrafficRegulator (e.g. OpenAIProvider), pass metadata straight through
   // so there is ONE single authority handling admission, reservation, headers, and retries.
   if (provider?.rateRegulator && typeof provider.getRateLimitInfo === 'function') {
-    const mergedOptions = {
+    const mergedOptions = withNonEnumerablePlan({
       ...requestOptions,
+      effort: effectiveEffort,
       priority: effectivePriority,
       taskId: taskId || null,
       purpose,
       ...(cachePlan ? { cachePlan } : {})
-    };
+    });
     const out = await provider.complete(optMessages, optTools, mergedOptions);
-    recordCacheUsage(out);
+    recordUsageAndTelemetry(out);
+    if (out && typeof out === 'object' && reasoningPlan) {
+      Object.defineProperty(out, '__reasoningPlan', { value: reasoningPlan, enumerable: false, configurable: true });
+    }
     return out;
   }
 
@@ -6372,7 +6443,7 @@ async function completeWithRecoveryRetry(provider, messages, tools, { logger = n
       provider: info.provider || settings?.provider || 'custom',
       endpoint: info.endpoint || settings?.endpoint || '',
       model: info.model || settings?.model || '',
-      effort: requestOptions?.effort || 'medium',
+      effort: effectiveEffort,
       purpose
     });
     const out = await rateRegulator.execute({
@@ -6383,11 +6454,11 @@ async function completeWithRecoveryRetry(provider, messages, tools, { logger = n
       priority: effectivePriority,
       estimatedInputTokens: est.inputTokens,
       estimatedOutputTokens: est.outputTokens,
-      reasoningReservation: est.reasoningTokens || 0,
+      reasoningReservation: reasoningPlan?.budgetCoordination?.allocatedReasoningTokens ?? est.reasoningTokens ?? 0,
       cachedInputTokens: cachePlan?.estimatedCachedTokens || 0,
       messages: optMessages,
       tools: optTools,
-      effort: requestOptions?.effort || 'medium',
+      effort: effectiveEffort,
       taskId: taskId || null,
       purpose,
       maxRetries: isStopping() ? 0 : 1,
@@ -6396,8 +6467,11 @@ async function completeWithRecoveryRetry(provider, messages, tools, { logger = n
         : null,
       run: async () => {
         // Preserve 2-arg call contract expected by existing mock providers when requestOptions is empty.
-        const hasOpts = requestOptions && Object.keys(requestOptions).length > 0;
-        const result = hasOpts ? await provider.complete(optMessages, optTools, requestOptions) : await provider.complete(optMessages, optTools);
+        const hasOpts = (requestOptions && Object.keys(requestOptions).length > 0);
+        const callOpts = hasOpts
+          ? withNonEnumerablePlan({ ...requestOptions, ...(requestOptions?.effort ? {} : { effort: effectiveEffort }) })
+          : null;
+        const result = callOpts ? await provider.complete(optMessages, optTools, callOpts) : await provider.complete(optMessages, optTools);
         const headers = provider?.lastResponseHeaders || result?.headers || null;
         const usageRaw = provider?.lastUsage || result?.usage || null;
         const usage = usageRaw && typeof usageRaw === 'object'
@@ -6413,15 +6487,24 @@ async function completeWithRecoveryRetry(provider, messages, tools, { logger = n
         return result;
       }
     });
-    recordCacheUsage(out);
+    recordUsageAndTelemetry(out);
+    if (out && typeof out === 'object' && reasoningPlan) {
+      Object.defineProperty(out, '__reasoningPlan', { value: reasoningPlan, enumerable: false, configurable: true });
+    }
     return out;
   }
 
   let retries = 0;
   while (true) {
     try {
-      const out = await provider.complete(optMessages, optTools, requestOptions);
-      recordCacheUsage(out);
+      const hasOpts = (requestOptions && Object.keys(requestOptions).length > 0);
+      const out = hasOpts
+        ? await provider.complete(optMessages, optTools, withNonEnumerablePlan({ ...requestOptions, ...(requestOptions?.effort ? {} : { effort: effectiveEffort }) }))
+        : await provider.complete(optMessages, optTools);
+      recordUsageAndTelemetry(out);
+      if (out && typeof out === 'object' && reasoningPlan) {
+        Object.defineProperty(out, '__reasoningPlan', { value: reasoningPlan, enumerable: false, configurable: true });
+      }
       return out;
     } catch (error) {
       const retryableCodes = new Set(['PROVIDER_TRANSIENT', 'PROVIDER_TIMEOUT', 'PROVIDER_UNREACHABLE']);
@@ -8175,6 +8258,16 @@ Return EXACTLY ONE JSON object:
     };
     enforceCurrentGroupPolicy();
     let appliedLessonIds = [];
+    const maxTaskTokens = Number(this.settings?.maxTaskTokens) || 0;
+    let taskTokensUsed = 0;
+    let taskReasoningTokensUsed = 0;
+    let totalToolFailures = 0;
+    const taskStartMs = Date.now();
+    const taskEffortHistory = [];
+    let taskLastPlan = null;
+    let taskVerificationPassed = false;
+    let taskFailureRecovered = false;
+    let lastFailureDiagnosis = null;
     const fail = (error, { result = null } = {}) => {
       const normalized = normalizeError(error);
       this.logger?.error?.('TASK', `Task ${taskId.slice(0, 8)} failed`, { code: normalized.code, message: normalized.message });
@@ -8185,28 +8278,96 @@ Return EXACTLY ONE JSON object:
       // Failures are remembered too, so a follow-up question about them has facts to work from.
       this.store.recordEpisode({ actorId: task.actorId, taskId, goal: task.goal, outcome: `Failed (${normalized.code}): ${normalized.message}`, status: 'failed', errorCode: normalized.code, conversationId: task.conversationId });
       try { this.store.learnFromTaskOutcome?.(taskId, { appliedLessonIds }); } catch {}
-      try { this.contextIntelligence?.recordTaskOutcome?.({ success: false, verified: false }); } catch {}
+      try {
+        evaluateReasoningEfficiency({
+          steps: Math.max(1, taskEffortHistory.length),
+          effortHistory: taskEffortHistory,
+          verified: false,
+          failed: true,
+          totalTokens: taskTokensUsed,
+          reasoningTokens: taskReasoningTokensUsed,
+          latencyMs: Date.now() - taskStartMs
+        });
+        this.contextIntelligence?.recordTaskOutcome?.({
+          taskId,
+          goal: task.goal,
+          purpose: 'task',
+          profile: taskLastPlan?.profile || taskEffortHistory[taskEffortHistory.length - 1] || null,
+          success: false,
+          verified: false,
+          decisionAccurate: false,
+          toolSelectedCorrectly: totalToolFailures === 0,
+          failureRecovered: taskFailureRecovered,
+          steps: Math.max(1, taskEffortHistory.length),
+          totalTokens: taskTokensUsed,
+          reasoningTokens: taskReasoningTokensUsed,
+          latencyMs: Date.now() - taskStartMs
+        });
+      } catch {}
       return normalized;
     };
-    const maxTaskTokens = Number(this.settings?.maxTaskTokens) || 0;
-    let taskTokensUsed = 0;
-    let totalToolFailures = 0;
     let failStuck = (code, message) => {
       const err = new AgentError(code, message);
       err.__deferredFailStuck = true;
       throw err;
     };
     const completeModelRequest = async (requestMessages, requestTools, { step, purpose = 'task', requestOptions = null } = {}) => {
-      const reasoningDecision = assessReasoningEffort({
+      const activeCtx = typeof context !== 'undefined' ? context : null;
+      const activeTodos = Array.isArray(activeCtx?.todoList) ? activeCtx.todoList : [];
+      const openTodoCount = activeTodos.filter(item => !['completed', 'done', 'skipped'].includes(String(item?.status || '').toLowerCase())).length;
+      const blockedTodos = activeTodos.filter(item => String(item?.status || '').toLowerCase() === 'blocked').length;
+      const activePlanList = Array.isArray(activeCtx?.activePlan) ? activeCtx.activePlan : [];
+      const toolResList = Array.isArray(activeCtx?.toolResults) ? activeCtx.toolResults : [];
+      const uncertainty = assessUncertainty({
+        goal: task.goal,
+        toolResults: toolResList
+      });
+      const planConsistency = activePlanList.length > 0
+        ? evaluatePlanConsistency({ goal: task.goal, activePlan: activePlanList, todoList: activeTodos, toolResults: toolResList })
+        : null;
+      const consecutiveFailures = Number(activeCtx?.guardrailState?.consecutiveToolFailures || 0);
+      const rethinkCount = Array.isArray(activeCtx?.rethinkHistory) ? activeCtx.rethinkHistory.length : 0;
+      const establishedPath = (Number(step) || 1) >= 3
+        && consecutiveFailures === 0
+        && toolResList.length >= 2
+        && rethinkCount === 0
+        && !uncertainty.hasContradictions;
+      const preliminaryAssessment = assessReasoningEffort({
         goal: task.goal,
         purpose,
         toolCount: Array.isArray(requestTools) ? requestTools.length : 0,
         step: Number(step) || 1,
-        priorErrors: totalToolFailures
+        priorErrors: totalToolFailures,
+        loopPressure: activeCtx?.guardrailState?.loopPressure || 'normal',
+        hasPlan: activePlanList.length > 0,
+        todoCount: activeTodos.length,
+        uncertainty,
+        hasContradictions: uncertainty.hasContradictions,
+        needsVerification: Boolean(activeCtx?.pendingRepairs?.size),
+        verificationPassed: taskVerificationPassed
       });
-      const effectiveRequestOptions = {
-        ...(requestOptions || {}),
-        ...(requestOptions?.effort ? {} : { effort: reasoningDecision.providerEffort })
+      const reasoningContext = {
+        goal: task.goal,
+        purpose,
+        step: Number(step) || 1,
+        toolCount: Array.isArray(requestTools) ? requestTools.length : 0,
+        hasPlan: activePlanList.length > 0,
+        planSteps: activePlanList.length,
+        planIssues: planConsistency?.issues?.length || 0,
+        todoCount: activeTodos.length,
+        openTodoCount,
+        blockedTodos,
+        priorErrors: totalToolFailures,
+        consecutiveFailures,
+        rethinkCount,
+        loopPressure: activeCtx?.guardrailState?.loopPressure || 'normal',
+        isGroupAction: Boolean(String(task.conversationId || '').toLowerCase().endsWith('@g.us')),
+        needsVerification: Boolean(activeCtx?.pendingRepairs?.size),
+        verificationPassed: taskVerificationPassed,
+        establishedPath,
+        uncertainty,
+        failureDiagnosis: lastFailureDiagnosis,
+        initialProfile: preliminaryAssessment.profile
       };
       const raw = await completeWithRecoveryRetry(this.provider, requestMessages, requestTools, {
         logger: this.logger,
@@ -8215,19 +8376,53 @@ Return EXACTLY ONE JSON object:
         step,
         purpose,
         isStopping: () => this.stopping,
-        requestOptions: effectiveRequestOptions,
+        requestOptions: requestOptions || {},
         rateRegulator: this.rateRegulator,
         settings: this.settings,
         contextIntelligence: this.contextIntelligence,
         taskGoal: task.goal,
-        precisionSensitive: reasoningDecision.precisionSensitive
+        precisionSensitive: preliminaryAssessment.precisionSensitive,
+        reasoningContext
       });
+      if (raw?.__reasoningPlan) {
+        taskLastPlan = raw.__reasoningPlan;
+        taskEffortHistory.push(raw.__reasoningPlan.profile);
+        if ((Number(step) || 1) === 1 || raw.__reasoningPlan.changed) {
+          try {
+            this.store.addTaskTrace({
+              taskId,
+              stepId: randomUUID(),
+              event: 'task.reasoning_allocated',
+              details: {
+                step: Number(step) || 1,
+                purpose,
+                profile: raw.__reasoningPlan.profile,
+                previousProfile: raw.__reasoningPlan.previousProfile,
+                changed: raw.__reasoningPlan.changed,
+                direction: raw.__reasoningPlan.changeDirection,
+                triggers: raw.__reasoningPlan.triggers,
+                mode: raw.__reasoningPlan.providerMapping?.mode,
+                supported: raw.__reasoningPlan.providerMapping?.supported,
+                reasoningTokensBudget: raw.__reasoningPlan.budgetCoordination?.allocatedReasoningTokens
+              }
+            });
+          } catch {}
+        }
+      }
       const reportedTokens = Number(
         this.provider?.lastUsage?.total_tokens
         ?? this.provider?.lastUsage?.totalTokens
         ?? raw?.usage?.total_tokens
         ?? raw?.usage?.totalTokens
       );
+      const reportedReasoningTokens = Number(
+        this.provider?.lastUsage?.reasoningTokens
+        ?? raw?.usage?.reasoningTokens
+        ?? 0
+      );
+      if (Number.isFinite(reportedReasoningTokens) && reportedReasoningTokens > 0) {
+        taskReasoningTokensUsed += reportedReasoningTokens;
+      }
       const stepTokens = Number.isFinite(reportedTokens) && reportedTokens > 0
         ? reportedTokens
         : Math.max(1, Math.ceil((estimateMessagesChars(requestMessages) + safeJson(raw).length) / 4));
@@ -8359,6 +8554,23 @@ Return EXACTLY ONE JSON object:
       this.store.addTaskTrace({ taskId, stepId: randomUUID(), event: 'agent.no_reply', details: { reason: String(reason || '').slice(0, 200) } });
       this.store.completeTask(taskId, '', 'no_reply');
       try { this.store.learnFromTaskOutcome?.(taskId, { appliedLessonIds }); } catch {}
+      try {
+        this.contextIntelligence?.recordTaskOutcome?.({
+          taskId,
+          goal: task.goal,
+          purpose: 'task',
+          profile: taskLastPlan?.profile || taskEffortHistory[taskEffortHistory.length - 1] || null,
+          success: true,
+          verified: true,
+          decisionAccurate: true,
+          toolSelectedCorrectly: totalToolFailures === 0,
+          failureRecovered: taskFailureRecovered,
+          steps: Math.max(1, taskEffortHistory.length),
+          totalTokens: taskTokensUsed,
+          reasoningTokens: taskReasoningTokensUsed,
+          latencyMs: Date.now() - taskStartMs
+        });
+      } catch {}
       return this.store.getTask(taskId);
     };
     const checkCooperativeControl = (phase = 'step', checkpointPatch = {}) => {
@@ -9020,6 +9232,7 @@ Return EXACTLY ONE JSON object:
         || (toolName === 'read_file' && result?.ok !== false && !result?.error)
       );
       if (isPassingCheck && context.pendingRepairs.size > 0) {
+        const hadPending = context.pendingRepairs.size > 0;
         const checkDetail = toolName === 'diagnose'
           ? `diagnose(${effectiveArgs?.scope || 'system'}) passed`
           : toolName === 'read_file'
@@ -9042,6 +9255,17 @@ Return EXACTLY ONE JSON object:
             context.pendingRepairs.delete(key);
           }
         }
+        if (hadPending && context.pendingRepairs.size === 0) {
+          taskVerificationPassed = true;
+          this.contextIntelligence?.markVerificationOutcome?.({ taskId, verified: true, hasMutation: true });
+        }
+      } else if (isPassingCheck && ['run_command', 'run_python', 'diagnose'].includes(toolName)) {
+        taskVerificationPassed = true;
+        this.contextIntelligence?.markVerificationOutcome?.({
+          taskId,
+          verified: true,
+          hasMutation: workspaceEditEpoch > 0
+        });
       }
     };
     const executeToolCall = async (call, step, stepId) => {
@@ -9189,6 +9413,7 @@ Return EXACTLY ONE JSON object:
         rateRegulator: this.rateRegulator,
         sandbox: this.sandbox,
         resources: this.resources,
+        contextIntelligence: this.contextIntelligence,
         home: this.home,
         capabilities: this.capabilities
       };
@@ -9277,6 +9502,20 @@ Return EXACTLY ONE JSON object:
         emitRepairNotificationsForTool(call.tool, effectiveArgs, null, { failed: true, error });
         consecutiveToolFailures += 1;
         totalToolFailures += 1;
+        lastFailureDiagnosis = diagnoseFailureAndAdapt({
+          errorCode: error.code,
+          errorMessage: error.message,
+          tool: call.tool,
+          retryCount: Math.max(0, consecutiveToolFailures - 1)
+        });
+        this.contextIntelligence?.requestReasoningEscalation?.(buildEscalationRequest({
+          taskId,
+          trigger: consecutiveToolFailures >= 2 ? ESCALATION_TRIGGERS.REPEATED_FAILURES : ESCALATION_TRIGGERS.UNEXPECTED_OUTCOME,
+          reason: `${call.tool}: ${error.message}`,
+          failureDiagnosis: lastFailureDiagnosis,
+          touchesProtectedPolicy: lastFailureDiagnosis.rootCause === 'permission',
+          step
+        }));
         const errKey = `${signature}\u0000${error.code}`;
         const sameErrCount = (identicalErrorCounts.get(errKey) || 0) + 1;
         identicalErrorCounts.set(errKey, sameErrCount);
@@ -9353,6 +9592,20 @@ Return EXACTLY ONE JSON object:
       if (softFailure.failed) {
         consecutiveToolFailures += 1;
         totalToolFailures += 1;
+        lastFailureDiagnosis = diagnoseFailureAndAdapt({
+          errorCode: softFailure.code,
+          errorMessage: softFailure.message,
+          tool: call.tool,
+          retryCount: Math.max(0, consecutiveToolFailures - 1)
+        });
+        this.contextIntelligence?.requestReasoningEscalation?.(buildEscalationRequest({
+          taskId,
+          trigger: consecutiveToolFailures >= 2 ? ESCALATION_TRIGGERS.REPEATED_FAILURES : ESCALATION_TRIGGERS.UNEXPECTED_OUTCOME,
+          reason: `${call.tool}: ${softFailure.message}`,
+          failureDiagnosis: lastFailureDiagnosis,
+          touchesProtectedPolicy: lastFailureDiagnosis.rootCause === 'permission',
+          step
+        }));
         const normCmd = normalizeCommandForLoopKey(call.tool, effectiveArgs);
         const errBaseKey = normCmd ? `${call.tool}:${normCmd}` : signature;
         const errKey = `${errBaseKey}\u0000${softFailure.code}`;
@@ -9392,6 +9645,7 @@ Return EXACTLY ONE JSON object:
           pushEarlyLoopWarning(`nz:${cmdKey}`, `Early loop warning: ${call.tool}(${callArgHint}) exited non-zero twice without a workspace edit in between. Inspect the error or edit/change strategy instead of re-running unchanged.`);
         }
       } else if (!isTodoCall) {
+        if (totalToolFailures > 0) taskFailureRecovered = true;
         consecutiveToolFailures = 0;
         syncGuardrailState();
       }
@@ -9684,6 +9938,7 @@ Return EXACTLY ONE JSON object:
         rateRegulator: this.rateRegulator,
         sandbox: this.sandbox,
         resources: this.resources,
+        contextIntelligence: this.contextIntelligence,
         home: this.home,
         capabilities: this.capabilities,
         hardware: this.hardware
@@ -9824,6 +10079,20 @@ Return EXACTLY ONE JSON object:
             batchHadFailure = true;
             consecutiveToolFailures += 1;
             totalToolFailures += 1;
+            lastFailureDiagnosis = diagnoseFailureAndAdapt({
+              errorCode: softFailure.code,
+              errorMessage: softFailure.message,
+              tool: call.tool,
+              retryCount: Math.max(0, consecutiveToolFailures - 1)
+            });
+            this.contextIntelligence?.requestReasoningEscalation?.(buildEscalationRequest({
+              taskId,
+              trigger: consecutiveToolFailures >= 2 ? ESCALATION_TRIGGERS.REPEATED_FAILURES : ESCALATION_TRIGGERS.UNEXPECTED_OUTCOME,
+              reason: `${call.tool}: ${softFailure.message}`,
+              failureDiagnosis: lastFailureDiagnosis,
+              touchesProtectedPolicy: lastFailureDiagnosis.rootCause === 'permission',
+              step
+            }));
             const normCmd = normalizeCommandForLoopKey(call.tool, effectiveArgs);
             const errBaseKey = normCmd ? `${call.tool}:${normCmd}` : signature;
             const errKey = `${errBaseKey}\u0000${softFailure.code}`;
@@ -9887,6 +10156,20 @@ Return EXACTLY ONE JSON object:
           emitRepairNotificationsForTool(call.tool, effectiveArgs, null, { failed: true, error });
           consecutiveToolFailures += 1;
           totalToolFailures += 1;
+          lastFailureDiagnosis = diagnoseFailureAndAdapt({
+            errorCode: error.code,
+            errorMessage: error.message,
+            tool: call.tool,
+            retryCount: Math.max(0, consecutiveToolFailures - 1)
+          });
+          this.contextIntelligence?.requestReasoningEscalation?.(buildEscalationRequest({
+            taskId,
+            trigger: consecutiveToolFailures >= 2 ? ESCALATION_TRIGGERS.REPEATED_FAILURES : ESCALATION_TRIGGERS.UNEXPECTED_OUTCOME,
+            reason: `${call.tool}: ${error.message}`,
+            failureDiagnosis: lastFailureDiagnosis,
+            touchesProtectedPolicy: lastFailureDiagnosis.rootCause === 'permission',
+            step
+          }));
           const errKey = `${signature}\u0000${error.code}`;
           const sameErrCount = (identicalErrorCounts.get(errKey) || 0) + 1;
           identicalErrorCounts.set(errKey, sameErrCount);
@@ -9925,6 +10208,7 @@ Return EXACTLY ONE JSON object:
       }
       this._setTaskActivityPhase(taskId, { step, phase: 'after_tool', inFlightTools: [] });
       if (!batchHadFailure && !batchHadNonZero && !batchIsTodoOnly) {
+        if (totalToolFailures > 0) taskFailureRecovered = true;
         consecutiveToolFailures = 0;
       }
       syncGuardrailState();
@@ -10183,6 +10467,14 @@ Return EXACTLY ONE JSON object:
             reason: taskConfirmation.hardBlockers[0].code,
             feedback: taskConfirmation.feedback
           });
+          taskVerificationPassed = false;
+          this.contextIntelligence?.markVerificationOutcome?.({ taskId, verified: false });
+          this.contextIntelligence?.requestReasoningEscalation?.(buildEscalationRequest({
+            taskId,
+            trigger: ESCALATION_TRIGGERS.FAILED_VERIFICATION,
+            reason: taskConfirmation.feedback,
+            step
+          }));
           syncGuardrailState();
           context.messages.push({
             role: 'system',
@@ -10243,6 +10535,14 @@ Return EXACTLY ONE JSON object:
               }
             });
             context.rethinkHistory.push({ step, tool: 'response_review', reason: 'response_review', feedback: decision.feedback });
+            taskVerificationPassed = false;
+            this.contextIntelligence?.markVerificationOutcome?.({ taskId, verified: false });
+            this.contextIntelligence?.requestReasoningEscalation?.(buildEscalationRequest({
+              taskId,
+              trigger: ESCALATION_TRIGGERS.FAILED_VERIFICATION,
+              reason: decision.feedback,
+              step
+            }));
             syncGuardrailState();
             context.messages.push({ role: 'system', content: `Rethink before replying: ${decision.feedback}. Check available tools, transcript, participants, or memories and revise.` });
             continue;
@@ -10335,9 +10635,30 @@ Return EXACTLY ONE JSON object:
           this.reflectCompletedTask({ taskId, task: completedTask, context, traces: completedTraces, confirmation: taskConfirmation, outcome: text });
         } catch {}
         try {
+          const verifiedFlag = Boolean(taskConfirmation?.confirmed);
+          evaluateReasoningEfficiency({
+            steps: Math.max(1, taskEffortHistory.length),
+            effortHistory: taskEffortHistory,
+            verified: verifiedFlag,
+            failed: false,
+            totalTokens: taskTokensUsed,
+            reasoningTokens: taskReasoningTokensUsed,
+            latencyMs: Date.now() - taskStartMs
+          });
           this.contextIntelligence?.recordTaskOutcome?.({
+            taskId,
+            goal: task.goal,
+            purpose: 'task',
+            profile: taskLastPlan?.profile || taskEffortHistory[taskEffortHistory.length - 1] || null,
             success: true,
-            verified: Boolean(taskConfirmation?.confirmed)
+            verified: verifiedFlag,
+            decisionAccurate: verifiedFlag && context.rethinkHistory.length === 0,
+            toolSelectedCorrectly: totalToolFailures === 0 || taskFailureRecovered,
+            failureRecovered: taskFailureRecovered,
+            steps: Math.max(1, taskEffortHistory.length),
+            totalTokens: taskTokensUsed,
+            reasoningTokens: taskReasoningTokensUsed,
+            latencyMs: Date.now() - taskStartMs
           });
         } catch {}
         return this.store.getTask(taskId);

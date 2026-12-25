@@ -99,10 +99,14 @@ export function reserveOutputTokens({ effort = 'medium', purpose = 'task', maxOu
     desired = 384;
   } else if (['response_review', 'pre_action_rethink', 'stuck_wrapup', 'loop_warning'].includes(purp)) {
     desired = 768;
-  } else if (eff === 'low' || eff === 'minimal') {
+  } else if (eff === 'minimal') {
+    desired = 512;
+  } else if (eff === 'low') {
     desired = 768;
-  } else if (eff === 'high' || eff === 'deep') {
+  } else if (eff === 'high') {
     desired = 4096;
+  } else if (eff === 'maximum' || eff === 'deep' || eff === 'max') {
+    desired = 6144;
   } else {
     desired = 1536;
   }

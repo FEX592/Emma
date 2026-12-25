@@ -120,7 +120,8 @@ export async function runDiagnostics(args = {}, {
   hardware = null,
   rateRegulator = null,
   sandbox = null,
-  resources = null
+  resources = null,
+  contextIntelligence = null
 } = {}) {
   const hw = hardware || getDefaultHardwareCoordinator();
   const scope = String(args.scope || '').trim();
@@ -320,7 +321,8 @@ export async function runDiagnostics(args = {}, {
       || null;
     return {
       activeModelCapacity: activeCap,
-      contextTelemetry: telemetry
+      contextTelemetry: telemetry,
+      reasoningController: contextIntelligence?.reasoningController?.getTelemetry?.() || null
     };
   }
 

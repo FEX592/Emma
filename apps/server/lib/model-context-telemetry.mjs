@@ -128,7 +128,7 @@ const DOCUMENTED_MODEL_SPECS = Object.freeze([
     requiresStreamIncludeUsage: true,
     promptCachingSupported: true,
     source: 'openai_model_docs',
-    providerRestrictions: { supportsDeveloperRole: true, supportsReasoningEffort: false }
+    providerRestrictions: { supportsDeveloperRole: true, supportsReasoningEffort: false, reasoningMode: 'none' }
   }),
   makeRegistryEntry({
     provider: 'openai',
@@ -139,7 +139,12 @@ const DOCUMENTED_MODEL_SPECS = Object.freeze([
     requiresStreamIncludeUsage: true,
     promptCachingSupported: true,
     source: 'openai_model_docs',
-    providerRestrictions: { supportsDeveloperRole: true, supportsReasoningEffort: true }
+    providerRestrictions: {
+      supportsDeveloperRole: true,
+      supportsReasoningEffort: true,
+      reasoningMode: 'openai_reasoning_effort',
+      supportedEfforts: ['minimal', 'low', 'medium', 'high']
+    }
   }),
   makeRegistryEntry({
     provider: 'openai',
@@ -150,7 +155,14 @@ const DOCUMENTED_MODEL_SPECS = Object.freeze([
     requiresStreamIncludeUsage: true,
     promptCachingSupported: true,
     source: 'openai_model_docs',
-    providerRestrictions: { supportsDeveloperRole: true, supportsReasoningEffort: true, omitTemperature: true }
+    providerRestrictions: {
+      supportsDeveloperRole: true,
+      supportsReasoningEffort: true,
+      reasoningMode: 'openai_reasoning_effort',
+      supportedEfforts: ['low', 'medium', 'high'],
+      omitTemperature: true,
+      omitTemperatureWhenReasoning: true
+    }
   }),
   makeRegistryEntry({
     provider: 'openai',
@@ -161,7 +173,7 @@ const DOCUMENTED_MODEL_SPECS = Object.freeze([
     requiresStreamIncludeUsage: true,
     promptCachingSupported: true,
     source: 'openai_model_docs',
-    providerRestrictions: { supportsDeveloperRole: true, supportsReasoningEffort: false }
+    providerRestrictions: { supportsDeveloperRole: true, supportsReasoningEffort: false, reasoningMode: 'none' }
   }),
   makeRegistryEntry({
     provider: 'openai',
@@ -171,7 +183,8 @@ const DOCUMENTED_MODEL_SPECS = Object.freeze([
     charsPerToken: 3.85,
     requiresStreamIncludeUsage: true,
     promptCachingSupported: false,
-    source: 'openai_model_docs'
+    source: 'openai_model_docs',
+    providerRestrictions: { supportsReasoningEffort: false, reasoningMode: 'none' }
   }),
   makeRegistryEntry({
     provider: 'openai',
@@ -181,7 +194,8 @@ const DOCUMENTED_MODEL_SPECS = Object.freeze([
     charsPerToken: 3.85,
     requiresStreamIncludeUsage: true,
     promptCachingSupported: false,
-    source: 'openai_model_docs'
+    source: 'openai_model_docs',
+    providerRestrictions: { supportsReasoningEffort: false, reasoningMode: 'none' }
   }),
   makeRegistryEntry({
     provider: 'openai',
@@ -191,7 +205,8 @@ const DOCUMENTED_MODEL_SPECS = Object.freeze([
     charsPerToken: 3.85,
     requiresStreamIncludeUsage: true,
     promptCachingSupported: false,
-    source: 'openai_model_docs'
+    source: 'openai_model_docs',
+    providerRestrictions: { supportsReasoningEffort: false, reasoningMode: 'none' }
   }),
   makeRegistryEntry({
     provider: 'openai',
@@ -201,7 +216,8 @@ const DOCUMENTED_MODEL_SPECS = Object.freeze([
     charsPerToken: 3.85,
     requiresStreamIncludeUsage: true,
     promptCachingSupported: false,
-    source: 'openai_model_docs'
+    source: 'openai_model_docs',
+    providerRestrictions: { supportsReasoningEffort: false, reasoningMode: 'none' }
   }),
   makeRegistryEntry({
     provider: 'openai',
@@ -211,7 +227,8 @@ const DOCUMENTED_MODEL_SPECS = Object.freeze([
     charsPerToken: 3.85,
     requiresStreamIncludeUsage: true,
     promptCachingSupported: false,
-    source: 'openai_model_docs'
+    source: 'openai_model_docs',
+    providerRestrictions: { supportsReasoningEffort: false, reasoningMode: 'none' }
   }),
 
   // ---------------- Anthropic ----------------
@@ -225,7 +242,17 @@ const DOCUMENTED_MODEL_SPECS = Object.freeze([
     tokenCountingEndpointSupported: true,
     promptCachingSupported: true,
     source: 'anthropic_model_docs',
-    providerRestrictions: { separateSystemField: true, minCacheableTokens: 1024, maxCacheBreakpoints: 4 }
+    providerRestrictions: {
+      separateSystemField: true,
+      minCacheableTokens: 1024,
+      maxCacheBreakpoints: 4,
+      supportsReasoningEffort: true,
+      supportsThinkingTokens: true,
+      reasoningMode: 'anthropic_adaptive_thinking',
+      supportedEfforts: ['low', 'medium', 'high', 'max'],
+      maxThinkingBudgetTokens: 32_000,
+      omitTemperatureWhenReasoning: true
+    }
   }),
   makeRegistryEntry({
     provider: 'anthropic',
@@ -237,7 +264,17 @@ const DOCUMENTED_MODEL_SPECS = Object.freeze([
     tokenCountingEndpointSupported: true,
     promptCachingSupported: true,
     source: 'anthropic_model_docs',
-    providerRestrictions: { separateSystemField: true, minCacheableTokens: 1024, maxCacheBreakpoints: 4 }
+    providerRestrictions: {
+      separateSystemField: true,
+      minCacheableTokens: 1024,
+      maxCacheBreakpoints: 4,
+      supportsReasoningEffort: true,
+      supportsThinkingTokens: true,
+      reasoningMode: 'anthropic_thinking_budget',
+      supportedEfforts: null,
+      maxThinkingBudgetTokens: 32_000,
+      omitTemperatureWhenReasoning: true
+    }
   }),
   makeRegistryEntry({
     provider: 'anthropic',
@@ -249,7 +286,14 @@ const DOCUMENTED_MODEL_SPECS = Object.freeze([
     tokenCountingEndpointSupported: true,
     promptCachingSupported: true,
     source: 'anthropic_model_docs',
-    providerRestrictions: { separateSystemField: true, minCacheableTokens: 1024, maxCacheBreakpoints: 4 }
+    providerRestrictions: {
+      separateSystemField: true,
+      minCacheableTokens: 1024,
+      maxCacheBreakpoints: 4,
+      supportsReasoningEffort: false,
+      supportsThinkingTokens: false,
+      reasoningMode: 'none'
+    }
   }),
   makeRegistryEntry({
     provider: 'anthropic',
@@ -261,7 +305,14 @@ const DOCUMENTED_MODEL_SPECS = Object.freeze([
     tokenCountingEndpointSupported: true,
     promptCachingSupported: true,
     source: 'anthropic_model_docs',
-    providerRestrictions: { separateSystemField: true, minCacheableTokens: 1024, maxCacheBreakpoints: 4 }
+    providerRestrictions: {
+      separateSystemField: true,
+      minCacheableTokens: 1024,
+      maxCacheBreakpoints: 4,
+      supportsReasoningEffort: false,
+      supportsThinkingTokens: false,
+      reasoningMode: 'none'
+    }
   }),
 
   // ---------------- Google Gemini ----------------
@@ -276,7 +327,12 @@ const DOCUMENTED_MODEL_SPECS = Object.freeze([
     tokenCountingEndpointSupported: true,
     promptCachingSupported: true,
     source: 'gemini_model_docs',
-    providerRestrictions: { supportsThinkingTokens: true }
+    providerRestrictions: {
+      supportsThinkingTokens: true,
+      supportsReasoningEffort: true,
+      reasoningMode: 'gemini_thinking_budget',
+      maxThinkingBudgetTokens: 24_576
+    }
   }),
   makeRegistryEntry({
     provider: 'gemini',
@@ -289,7 +345,12 @@ const DOCUMENTED_MODEL_SPECS = Object.freeze([
     tokenCountingEndpointSupported: true,
     promptCachingSupported: true,
     source: 'gemini_model_docs',
-    providerRestrictions: { supportsThinkingTokens: true }
+    providerRestrictions: {
+      supportsThinkingTokens: true,
+      supportsReasoningEffort: true,
+      reasoningMode: 'gemini_thinking_budget',
+      maxThinkingBudgetTokens: 32_768
+    }
   }),
   makeRegistryEntry({
     provider: 'gemini',
@@ -301,7 +362,8 @@ const DOCUMENTED_MODEL_SPECS = Object.freeze([
     requiresStreamIncludeUsage: false,
     tokenCountingEndpointSupported: true,
     promptCachingSupported: true,
-    source: 'gemini_model_docs'
+    source: 'gemini_model_docs',
+    providerRestrictions: { supportsThinkingTokens: false, supportsReasoningEffort: false, reasoningMode: 'none' }
   }),
   makeRegistryEntry({
     provider: 'gemini',
@@ -313,7 +375,8 @@ const DOCUMENTED_MODEL_SPECS = Object.freeze([
     requiresStreamIncludeUsage: false,
     tokenCountingEndpointSupported: true,
     promptCachingSupported: true,
-    source: 'gemini_model_docs'
+    source: 'gemini_model_docs',
+    providerRestrictions: { supportsThinkingTokens: false, supportsReasoningEffort: false, reasoningMode: 'none' }
   }),
   makeRegistryEntry({
     provider: 'gemini',
@@ -325,7 +388,8 @@ const DOCUMENTED_MODEL_SPECS = Object.freeze([
     requiresStreamIncludeUsage: false,
     tokenCountingEndpointSupported: true,
     promptCachingSupported: true,
-    source: 'gemini_model_docs'
+    source: 'gemini_model_docs',
+    providerRestrictions: { supportsThinkingTokens: false, supportsReasoningEffort: false, reasoningMode: 'none' }
   }),
 
   // ---------------- Groq ----------------
@@ -337,7 +401,8 @@ const DOCUMENTED_MODEL_SPECS = Object.freeze([
     charsPerToken: 3.85,
     requiresStreamIncludeUsage: true,
     promptCachingSupported: false,
-    source: 'groq_model_docs'
+    source: 'groq_model_docs',
+    providerRestrictions: { supportsReasoningEffort: false, reasoningMode: 'none' }
   }),
   makeRegistryEntry({
     provider: 'groq',
@@ -347,7 +412,8 @@ const DOCUMENTED_MODEL_SPECS = Object.freeze([
     charsPerToken: 3.85,
     requiresStreamIncludeUsage: true,
     promptCachingSupported: false,
-    source: 'groq_model_docs'
+    source: 'groq_model_docs',
+    providerRestrictions: { supportsReasoningEffort: false, reasoningMode: 'none' }
   }),
   makeRegistryEntry({
     provider: 'groq',
@@ -357,7 +423,8 @@ const DOCUMENTED_MODEL_SPECS = Object.freeze([
     charsPerToken: 3.85,
     requiresStreamIncludeUsage: true,
     promptCachingSupported: false,
-    source: 'groq_model_docs'
+    source: 'groq_model_docs',
+    providerRestrictions: { supportsReasoningEffort: false, reasoningMode: 'none' }
   }),
   makeRegistryEntry({
     provider: 'groq',
@@ -367,7 +434,8 @@ const DOCUMENTED_MODEL_SPECS = Object.freeze([
     charsPerToken: 3.7,
     requiresStreamIncludeUsage: true,
     promptCachingSupported: false,
-    source: 'groq_model_docs'
+    source: 'groq_model_docs',
+    providerRestrictions: { supportsReasoningEffort: true, reasoningMode: 'reasoning_effort', supportedEfforts: ['none', 'default'] }
   }),
   makeRegistryEntry({
     provider: 'groq',
@@ -377,7 +445,8 @@ const DOCUMENTED_MODEL_SPECS = Object.freeze([
     charsPerToken: 3.9,
     requiresStreamIncludeUsage: true,
     promptCachingSupported: false,
-    source: 'groq_model_docs'
+    source: 'groq_model_docs',
+    providerRestrictions: { supportsReasoningEffort: true, reasoningMode: 'openai_reasoning_effort', supportedEfforts: ['low', 'medium', 'high'] }
   }),
   makeRegistryEntry({
     provider: 'groq',
@@ -387,7 +456,8 @@ const DOCUMENTED_MODEL_SPECS = Object.freeze([
     charsPerToken: 3.8,
     requiresStreamIncludeUsage: true,
     promptCachingSupported: false,
-    source: 'groq_model_docs'
+    source: 'groq_model_docs',
+    providerRestrictions: { supportsReasoningEffort: false, reasoningMode: 'none' }
   }),
   makeRegistryEntry({
     provider: 'groq',
@@ -397,7 +467,8 @@ const DOCUMENTED_MODEL_SPECS = Object.freeze([
     charsPerToken: 3.85,
     requiresStreamIncludeUsage: true,
     promptCachingSupported: false,
-    source: 'groq_model_docs'
+    source: 'groq_model_docs',
+    providerRestrictions: { supportsReasoningEffort: false, reasoningMode: 'none' }
   }),
 
   // ---------------- NVIDIA NIM ----------------
@@ -409,7 +480,8 @@ const DOCUMENTED_MODEL_SPECS = Object.freeze([
     charsPerToken: 3.85,
     requiresStreamIncludeUsage: true,
     promptCachingSupported: false,
-    source: 'nvidia_nim_docs'
+    source: 'nvidia_nim_docs',
+    providerRestrictions: { supportsReasoningEffort: false, reasoningMode: 'none' }
   }),
   makeRegistryEntry({
     provider: 'nvidia',
@@ -419,7 +491,8 @@ const DOCUMENTED_MODEL_SPECS = Object.freeze([
     charsPerToken: 3.85,
     requiresStreamIncludeUsage: true,
     promptCachingSupported: false,
-    source: 'nvidia_nim_docs'
+    source: 'nvidia_nim_docs',
+    providerRestrictions: { supportsReasoningEffort: false, reasoningMode: 'none' }
   }),
   makeRegistryEntry({
     provider: 'nvidia',
@@ -429,7 +502,8 @@ const DOCUMENTED_MODEL_SPECS = Object.freeze([
     charsPerToken: 3.7,
     requiresStreamIncludeUsage: true,
     promptCachingSupported: false,
-    source: 'nvidia_nim_docs'
+    source: 'nvidia_nim_docs',
+    providerRestrictions: { supportsReasoningEffort: false, reasoningMode: 'none', fallbackStrategy: 'output_budget_only' }
   }),
   makeRegistryEntry({
     provider: 'nvidia',
@@ -439,7 +513,8 @@ const DOCUMENTED_MODEL_SPECS = Object.freeze([
     charsPerToken: 3.7,
     requiresStreamIncludeUsage: true,
     promptCachingSupported: false,
-    source: 'nvidia_nim_docs'
+    source: 'nvidia_nim_docs',
+    providerRestrictions: { supportsReasoningEffort: false, reasoningMode: 'none' }
   })
 ]);
 
@@ -587,19 +662,25 @@ export function estimateContextPayloadTokens({
     desiredOutput = 384;
   } else if (['response_review', 'pre_action_rethink', 'stuck_wrapup', 'loop_warning'].includes(purp)) {
     desiredOutput = 768;
-  } else if (eff === 'low' || eff === 'minimal') {
+  } else if (eff === 'minimal') {
+    desiredOutput = 512;
+  } else if (eff === 'low') {
     desiredOutput = 768;
-  } else if (eff === 'high' || eff === 'deep') {
+  } else if (eff === 'high') {
     desiredOutput = 4096;
+  } else if (eff === 'maximum' || eff === 'deep' || eff === 'max') {
+    desiredOutput = 6144;
   }
 
   const outCap = Number.isFinite(maxOutputTokens) && maxOutputTokens > 0 ? maxOutputTokens : 16_384;
   const outputReservation = Math.max(128, Math.min(outCap, desiredOutput));
-  const reasoningReservation = (eff === 'high' || eff === 'deep')
-    ? Math.min(outCap, 2048)
-    : (eff === 'medium' && (family === 'anthropic' || family === 'openai' || family === 'gemini'))
-      ? Math.min(outCap, 512)
-      : 0;
+  const reasoningReservation = (eff === 'maximum' || eff === 'deep' || eff === 'max')
+    ? Math.min(outCap, 4096)
+    : eff === 'high'
+      ? Math.min(outCap, 2048)
+      : (eff === 'medium' && (family === 'anthropic' || family === 'openai' || family === 'gemini'))
+        ? Math.min(outCap, 512)
+        : 0;
 
   return {
     providerFamily: family,
@@ -856,6 +937,11 @@ export class ModelContextTelemetry {
     requiresStreamIncludeUsage = null,
     tokenCountingEndpointSupported = null,
     promptCachingSupported = null,
+    reasoningSupported = null,
+    reasoningMode = null,
+    supportedEfforts = null,
+    maxThinkingBudgetTokens = null,
+    omitTemperatureWhenReasoning = null,
     updatedBy = 'admin',
     notes = ''
   } = {}) {
@@ -874,6 +960,11 @@ export class ModelContextTelemetry {
       requiresStreamIncludeUsage: typeof requiresStreamIncludeUsage === 'boolean' ? requiresStreamIncludeUsage : null,
       tokenCountingEndpointSupported: typeof tokenCountingEndpointSupported === 'boolean' ? tokenCountingEndpointSupported : null,
       promptCachingSupported: typeof promptCachingSupported === 'boolean' ? promptCachingSupported : null,
+      reasoningSupported: typeof reasoningSupported === 'boolean' ? reasoningSupported : null,
+      reasoningMode: typeof reasoningMode === 'string' && reasoningMode.trim() ? reasoningMode.trim() : null,
+      supportedEfforts: Array.isArray(supportedEfforts) ? [...supportedEfforts] : null,
+      maxThinkingBudgetTokens: Number.isFinite(maxThinkingBudgetTokens) && maxThinkingBudgetTokens > 0 ? Math.round(maxThinkingBudgetTokens) : null,
+      omitTemperatureWhenReasoning: typeof omitTemperatureWhenReasoning === 'boolean' ? omitTemperatureWhenReasoning : null,
       updatedBy: String(updatedBy || 'admin'),
       notes: String(notes || '').slice(0, 200),
       verifiedAt: nowMs
@@ -1204,6 +1295,20 @@ export class ModelContextTelemetry {
 
     const avgEstimationErrorPct = cal.samples > 0 ? Number(((cal.mapeSum / cal.samples) * 100).toFixed(2)) : null;
 
+    const restrictions = docSpec?.providerRestrictions || {};
+    const reasoningSupported = override?.reasoningSupported !== null && override?.reasoningSupported !== undefined
+      ? override.reasoningSupported
+      : Boolean(restrictions.supportsReasoningEffort || restrictions.supportsThinkingTokens);
+    const reasoningMode = override?.reasoningMode
+      || (reasoningSupported ? (restrictions.reasoningMode || (family === 'gemini' ? 'gemini_thinking_budget' : family === 'anthropic' ? 'anthropic_adaptive_thinking' : 'openai_reasoning_effort')) : 'none');
+    const supportedEfforts = override?.supportedEfforts
+      || (reasoningSupported ? (restrictions.supportedEfforts || (reasoningMode === 'openai_reasoning_effort' ? ['low', 'medium', 'high'] : null)) : null);
+    const maxThinkingBudgetTokens = override?.maxThinkingBudgetTokens
+      ?? (restrictions.maxThinkingBudgetTokens ?? null);
+    const omitTemperatureWhenReasoning = override?.omitTemperatureWhenReasoning !== null && override?.omitTemperatureWhenReasoning !== undefined
+      ? override.omitTemperatureWhenReasoning
+      : Boolean(restrictions.omitTemperatureWhenReasoning || restrictions.omitTemperature);
+
     return {
       provider: family,
       model: cleanModel,
@@ -1226,9 +1331,20 @@ export class ModelContextTelemetry {
         streamingUsageSupported: override?.streamingUsageSupported ?? discovered?.streamingUsageSupported ?? docSpec?.streamingUsageSupported ?? (family !== 'custom'),
         requiresStreamIncludeUsage: override?.requiresStreamIncludeUsage ?? docSpec?.requiresStreamIncludeUsage ?? (family === 'openai' || family === 'groq' || family === 'nvidia' || family === 'together' || family === 'fireworks' || family === 'custom'),
         tokenCountingEndpointSupported: override?.tokenCountingEndpointSupported ?? discovered?.tokenCountingEndpointSupported ?? docSpec?.tokenCountingEndpointSupported ?? (family === 'gemini' || family === 'anthropic'),
-        promptCachingSupported: override?.promptCachingSupported ?? discovered?.promptCachingSupported ?? docSpec?.promptCachingSupported ?? (family === 'openai' || family === 'anthropic' || family === 'gemini')
+        promptCachingSupported: override?.promptCachingSupported ?? discovered?.promptCachingSupported ?? docSpec?.promptCachingSupported ?? (family === 'openai' || family === 'anthropic' || family === 'gemini'),
+        reasoning: {
+          supported: reasoningSupported,
+          mode: reasoningMode,
+          supportedEfforts,
+          supportsThinkingBudget: Boolean(restrictions.supportsThinkingTokens || maxThinkingBudgetTokens),
+          maxThinkingBudgetTokens,
+          omitTemperatureWhenReasoning,
+          fallbackStrategy: reasoningSupported
+            ? 'none'
+            : (restrictions.fallbackStrategy || 'staged_decomposition')
+        }
       },
-      providerRestrictions: docSpec?.providerRestrictions || {},
+      providerRestrictions: restrictions,
       observed: observed ? { ...observed } : null
     };
   }

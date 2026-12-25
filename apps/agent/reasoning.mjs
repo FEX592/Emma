@@ -44,7 +44,8 @@ export const REASONING_TIERS = Object.freeze({
   LOW: 'low',
   MEDIUM: 'medium',
   HIGH: 'high',
-  DEEP: 'deep'
+  MAXIMUM: 'maximum',
+  DEEP: 'maximum' // Backward-compatible alias for MAXIMUM
 });
 
 const HIGH_COMPLEXITY_RE = /\b(?:architect|architecture|design\s+and\s+implement|refactor|migrate|security|vulnerab|audit|debug|root\s*cause|race\s+condition|deadlock|memory\s+leak|multi[- ]step|benchmark|optimize|end[- ]to[- ]end|compare|evaluate|trade[- ]?off|database\s+schema|distributed|encryption|authentication|oauth|deploy|production)\b/i;
@@ -71,7 +72,11 @@ export function assessReasoningEffort({
   hasPlan = false,
   todoCount = 0,
   precisionSensitive = false,
-  isGroupAction = false
+  isGroupAction = false,
+  uncertainty = null,
+  hasContradictions = false,
+  needsVerification = false,
+  verificationPassed = false
 } = {}) {
   const cleanGoal = stripGoalWrapper(goal);
   const factors = [];
@@ -80,6 +85,7 @@ export function assessReasoningEffort({
   if (['inbound_screening', 'task_acknowledgement', 'failure_explanation', 'system_notification', 'proposal_repair', 'stuck_wrapup', 'loop_warning'].includes(purpose)) {
     return {
       tier: REASONING_TIERS.LOW,
+      profile: REASONING_TIERS.LOW,
       providerEffort: 'low',
       score: 10,
       precisionSensitive: false,
@@ -89,9 +95,11 @@ export function assessReasoningEffort({
   }
 
   if (['response_review', 'pre_action_rethink'].includes(purpose)) {
-    const elevated = priorErrors > 0 || precisionSensitive || loopPressure !== 'normal';
+    const elevated = priorErrors > 0 || precisionSensitive || loopPressure !== 'normal' || hasContradictions;
+    const tier = elevated ? REASONING_TIERS.MEDIUM : REASONING_TIERS.LOW;
     return {
-      tier: elevated ? REASONING_TIERS.MEDIUM : REASONING_TIERS.LOW,
+      tier,
+      profile: tier,
       providerEffort: elevated ? 'medium' : 'low',
       score: elevated ? 45 : 22,
       precisionSensitive: Boolean(precisionSensitive),
@@ -100,9 +108,10 @@ export function assessReasoningEffort({
     };
   }
 
-  if (TRIVIAL_CHAT_RE.test(cleanGoal) && toolCount === 0 && priorErrors === 0) {
+  if (TRIVIAL_CHAT_RE.test(cleanGoal) && toolCount === 0 && priorErrors === 0 && !precisionSensitive) {
     return {
       tier: REASONING_TIERS.MINIMAL,
+      profile: REASONING_TIERS.MINIMAL,
       providerEffort: 'low',
       score: 5,
       precisionSensitive: false,
@@ -123,22 +132,55 @@ export function assessReasoningEffort({
   if (priorErrors > 0) { score += Math.min(24, priorErrors * 12); factors.push(`prior_errors:${priorErrors}`); }
   if (loopPressure !== 'normal') { score += 16; factors.push(`loop_pressure:${loopPressure}`); }
   if (step >= 5) { score += 8; factors.push('deep_execution_step'); }
+  if (hasContradictions || uncertainty?.hasContradictions) { score += 18; factors.push('contradictory_evidence'); }
+  if (uncertainty?.missingCriticalInfo?.length > 0 || uncertainty?.needsSourceDetail) { score += 12; factors.push('incomplete_context'); }
+  if (needsVerification && !verificationPassed) { score += 10; factors.push('verification_needed'); }
 
   let tier = REASONING_TIERS.LOW;
   let providerEffort = 'low';
-  if (score >= 78) { tier = REASONING_TIERS.DEEP; providerEffort = 'high'; }
-  else if (score >= 56) { tier = REASONING_TIERS.HIGH; providerEffort = 'high'; }
-  else if (score >= 30) { tier = REASONING_TIERS.MEDIUM; providerEffort = 'medium'; }
+  if (score >= 76) { tier = REASONING_TIERS.MAXIMUM; providerEffort = 'high'; }
+  else if (score >= 54) { tier = REASONING_TIERS.HIGH; providerEffort = 'high'; }
+  else if (score >= 28) { tier = REASONING_TIERS.MEDIUM; providerEffort = 'medium'; }
   else if (score >= 12) { tier = REASONING_TIERS.LOW; providerEffort = 'low'; }
   else { tier = REASONING_TIERS.MINIMAL; providerEffort = 'low'; }
 
   return {
     tier,
+    profile: tier,
     providerEffort,
     score: Math.min(100, score),
     precisionSensitive: isPrecision,
     factors,
     rationale: `Selected "${tier}" (provider effort="${providerEffort}", score=${Math.min(100, score)}) from ${factors.join(', ') || 'baseline'}.`
+  };
+}
+
+/**
+ * Authority bridge: builds a structured escalation request from Reasoning Intelligence
+ * to Context Intelligence's ReasoningEffortController.
+ */
+export function buildEscalationRequest({
+  taskId = null,
+  trigger = 'reasoning_request',
+  reason = '',
+  requestedProfile = REASONING_TIERS.HIGH,
+  uncertainty = null,
+  failureDiagnosis = null,
+  step = 1,
+  touchesProtectedPolicy = false
+} = {}) {
+  const recProfile = failureDiagnosis?.rootCause === 'permission' && touchesProtectedPolicy
+    ? REASONING_TIERS.LOW
+    : requestedProfile;
+  return {
+    taskId,
+    trigger,
+    reason: String(reason || '').slice(0, 200),
+    requestedProfile: recProfile,
+    uncertainty,
+    failureDiagnosis,
+    step,
+    touchesProtectedPolicy: Boolean(touchesProtectedPolicy)
   };
 }
 
@@ -591,10 +633,13 @@ export function evaluateReasoningEfficiency({
   effortHistory = [],
   verified = false,
   failed = false,
-  tokensSavedByContext = 0
+  tokensSavedByContext = 0,
+  totalTokens = 0,
+  reasoningTokens = 0,
+  latencyMs = 0
 } = {}) {
   const list = Array.isArray(effortHistory) ? effortHistory : [];
-  const highCount = list.filter(e => e === 'high' || e === 'deep').length;
+  const highCount = list.filter(e => e === 'high' || e === 'deep' || e === 'maximum' || e === 'max').length;
   const lowCount = list.filter(e => e === 'low' || e === 'minimal').length;
   const overThinking = Boolean(steps <= 1 && highCount >= 1 && !failed);
   const underThinking = Boolean(failed && highCount === 0 && steps >= 2);
@@ -607,6 +652,9 @@ export function evaluateReasoningEfficiency({
     overThinking,
     underThinking,
     tokensSavedByContext: Math.max(0, Number(tokensSavedByContext) || 0),
+    totalTokens: Math.max(0, Number(totalTokens) || 0),
+    reasoningTokens: Math.max(0, Number(reasoningTokens) || 0),
+    latencyMs: Math.max(0, Number(latencyMs) || 0),
     recommendation: underThinking
       ? 'Escalate reasoning effort earlier on recurring failures.'
       : overThinking

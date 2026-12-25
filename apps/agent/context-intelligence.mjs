@@ -19,6 +19,11 @@ import {
   estimateToolsTokens
 } from './context-budget.mjs';
 import { ContextCacheManager } from './context-cache.mjs';
+import {
+  REASONING_PROFILES,
+  ReasoningEffortController,
+  normalizeReasoningProfile
+} from './reasoning-effort-controller.mjs';
 
 /**
  * Unified Context Intelligence Orchestrator for EMMA.
@@ -47,6 +52,7 @@ export class ContextIntelligenceEngine {
     cacheManager = null,
     externalCompressor = null,
     rateRegulator = null,
+    reasoningController = null,
     enabled = true,
     maxTaskInputTarget = null
   } = {}) {
@@ -54,6 +60,7 @@ export class ContextIntelligenceEngine {
     this.cache = cacheManager || new ContextCacheManager();
     this.externalCompressor = externalCompressor; // optional async hook
     this.rateRegulator = rateRegulator || null;
+    this.reasoningController = reasoningController || new ReasoningEffortController({ rateRegulator: this.rateRegulator });
     this.enabled = enabled !== false;
     this.maxTaskInputTarget = maxTaskInputTarget;
     this.adaptiveBias = 0; // -1 = more conservative, 0 = default (never modifies protected policies!)
@@ -90,23 +97,48 @@ export class ContextIntelligenceEngine {
     reuseExpected = true,
     forceIntensity = null,
     rateRegulator = null,
-    fallbackModel = null
+    fallbackModel = null,
+    reasoningContext = null
   } = {}) {
     const startNs = process.hrtime.bigint();
     const origMessages = Array.isArray(messages) ? messages : [];
     const safeTools = Array.isArray(tools) ? tools : [];
+    const activeRegulator = rateRegulator || this.rateRegulator;
+    if (activeRegulator && !this.reasoningController.rateRegulator) {
+      this.reasoningController.rateRegulator = activeRegulator;
+    }
 
     const toolTokens = estimateToolsTokens(safeTools, provider);
     const inputTokensBefore = origMessages.reduce((sum, m) => sum + estimateMessageTokens(m, provider), 0) + toolTokens;
 
     if (!this.enabled || origMessages.length === 0) {
+      const fallbackPlan = this.reasoningController.allocateForRequest({
+        ...(reasoningContext || {}),
+        taskId,
+        goal: taskGoal || reasoningContext?.goal || '',
+        purpose,
+        provider,
+        endpoint,
+        model,
+        toolCount: reasoningContext?.toolCount ?? safeTools.length,
+        precisionSensitive,
+        inputTokens: inputTokensBefore,
+        protectedTokens: toolTokens,
+        toolTokens,
+        rateRegulator: activeRegulator,
+        overrideProfile: reasoningContext?.overrideProfile || (reasoningContext ? null : effort)
+      });
       return {
         messages: origMessages,
         tools: safeTools,
         cachePlan: null,
         budget: null,
+        reasoningPlan: fallbackPlan,
         report: {
           enabled: this.enabled,
+          reasoningProfile: fallbackPlan.profile,
+          reasoningMode: fallbackPlan.providerMapping.mode,
+          reasoningSupported: fallbackPlan.providerMapping.supported,
           inputTokensBefore,
           inputTokensAfter: inputTokensBefore,
           tokensSaved: 0,
@@ -147,13 +179,15 @@ export class ContextIntelligenceEngine {
     });
 
     // 2. Centralized budget evaluation via single authoritative registry/regulator.
-    const activeRegulator = rateRegulator || this.rateRegulator;
+    const initialEffortProfile = normalizeReasoningProfile(
+      reasoningContext?.initialProfile || effort || REASONING_PROFILES.MEDIUM
+    );
     const budget = computeBudgetPlan({
       provider,
       endpoint,
       model,
       purpose,
-      effort,
+      effort: initialEffortProfile,
       totalInputTokens: inputTokensBefore,
       protectedTokens,
       toolTokens,
@@ -264,9 +298,31 @@ export class ContextIntelligenceEngine {
 
     const inputTokensAfter = optimizedMessages.reduce((sum, m) => sum + estimateMessageTokens(m, provider), 0) + toolTokens;
     const tokensSaved = Math.max(0, inputTokensBefore - inputTokensAfter);
+
+    // 5. Adaptive Reasoning Effort allocation coordinated against compressed context & protected floor.
+    const reasoningPlan = this.reasoningController.allocateForRequest({
+      ...(reasoningContext || {}),
+      taskId,
+      goal: taskGoal || reasoningContext?.goal || queryText,
+      purpose,
+      provider,
+      endpoint,
+      model,
+      toolCount: reasoningContext?.toolCount ?? safeTools.length,
+      precisionSensitive: Boolean(precisionSensitive || reasoningContext?.precisionSensitive),
+      compressedSegmentsCount: segmentsCompressed,
+      sourceRefsCount: sourceRefs.length,
+      inputTokens: inputTokensAfter,
+      protectedTokens,
+      toolTokens,
+      budget,
+      rateRegulator: activeRegulator,
+      overrideProfile: reasoningContext?.overrideProfile || null
+    });
+
     const prepMs = Number(process.hrtime.bigint() - startNs) / 1e6;
 
-    // 5. Update telemetry
+    // 6. Update telemetry
     this.metrics.requestsOptimized += 1;
     this.metrics.tokensBeforeTotal += inputTokensBefore;
     this.metrics.tokensAfterTotal += inputTokensAfter;
@@ -287,9 +343,16 @@ export class ContextIntelligenceEngine {
       tools: safeTools,
       cachePlan,
       budget,
+      reasoningPlan,
       report: {
         enabled: true,
         purpose,
+        reasoningProfile: reasoningPlan.profile,
+        reasoningMode: reasoningPlan.providerMapping.mode,
+        reasoningSupported: reasoningPlan.providerMapping.supported,
+        reasoningChanged: reasoningPlan.changed,
+        reasoningChangeDirection: reasoningPlan.changeDirection,
+        reasoningTokensBudget: reasoningPlan.budgetCoordination.allocatedReasoningTokens,
         capacityStatus: budget.capacityStatus,
         contextWindow: budget.contextWindow,
         effectiveBudgetWindow: budget.effectiveBudgetWindow,
@@ -298,7 +361,7 @@ export class ContextIntelligenceEngine {
         inputTokensAfter,
         tokensSaved,
         remainingCapacityAfter: budget.contextWindow !== null
-          ? Math.max(0, budget.contextWindow - inputTokensAfter - budget.outputReserve)
+          ? Math.max(0, budget.contextWindow - inputTokensAfter - reasoningPlan.budgetCoordination.outputReserve - (budget.separateIoLimits ? 0 : reasoningPlan.budgetCoordination.allocatedReasoningTokens))
           : null,
         requiresStagedRetrieval: inputTokensAfter > budget.hardInputLimit,
         compressionRatio: inputTokensBefore > 0 ? Number((inputTokensAfter / inputTokensBefore).toFixed(3)) : 1,
@@ -323,6 +386,18 @@ export class ContextIntelligenceEngine {
     return this.hierarchy.search(options);
   }
 
+  requestReasoningEscalation(options = {}) {
+    return this.reasoningController.requestEscalation(options);
+  }
+
+  markVerificationOutcome(options = {}) {
+    return this.reasoningController.markVerificationOutcome(options);
+  }
+
+  recordReasoningStepTelemetry(options = {}) {
+    return this.reasoningController.recordStepTelemetry(options);
+  }
+
   recordProviderUsage(args = {}) {
     return this.cache.recordUsage(args);
   }
@@ -330,9 +405,24 @@ export class ContextIntelligenceEngine {
   /**
    * Adaptive outcome feedback: adjusts compression intensity conservatively
    * if tasks struggle, while NEVER modifying protected instructions, security
-   * policies, or permission boundaries.
+   * policies, or permission boundaries, and calibrates reasoning efficiency.
    */
-  recordTaskOutcome({ success = false, verified = false, hadIntegrityFallback = false } = {}) {
+  recordTaskOutcome({
+    success = false,
+    verified = false,
+    hadIntegrityFallback = false,
+    taskId = null,
+    goal = '',
+    purpose = 'task',
+    profile = null,
+    decisionAccurate = null,
+    toolSelectedCorrectly = null,
+    failureRecovered = false,
+    steps = 1,
+    totalTokens = 0,
+    reasoningTokens = 0,
+    latencyMs = 0
+  } = {}) {
     if (success && verified) {
       this.metrics.outcomes.verifiedSuccess += 1;
       if (this.adaptiveBias < 0 && this.metrics.outcomes.verifiedSuccess >= 3) {
@@ -341,6 +431,25 @@ export class ContextIntelligenceEngine {
     } else if (!success || hadIntegrityFallback) {
       this.metrics.outcomes.failed += 1;
       this.adaptiveBias = -1; // Become more conservative on compression
+    }
+    try {
+      return this.reasoningController.recordTaskOutcome({
+        taskId,
+        goal,
+        purpose,
+        profile,
+        decisionAccurate: decisionAccurate ?? (success && verified),
+        completed: Boolean(success),
+        toolSelectedCorrectly: toolSelectedCorrectly ?? Boolean(success),
+        verificationPassed: Boolean(verified),
+        failureRecovered: Boolean(failureRecovered),
+        steps,
+        totalTokens,
+        reasoningTokens,
+        latencyMs
+      });
+    } catch {
+      return null;
     }
   }
 
@@ -358,6 +467,7 @@ export class ContextIntelligenceEngine {
       adaptiveBias: this.adaptiveBias,
       hierarchy: this.hierarchy.getStats(),
       cache: this.cache.getMetrics(),
+      reasoningController: this.reasoningController.getTelemetry(),
       research: COMPRESSION_ENGINE_RESEARCH
     };
   }
