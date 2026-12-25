@@ -717,11 +717,11 @@ test('AgentRuntime tight TODO leash stops TODO-only churn, open-TODO stagnation,
     actorRole: 'owner',
     conversationId: '120363000000000001@g.us'
   });
-  await assert.rejects(
-    () => churnRuntime.run(churnTask.id),
-    err => err?.code === 'AGENT_LOOP_STUCK' && /consecutive TODO-only/i.test(err.message)
-  );
-  assert.equal(churnTurn, 4);
+  const churnPaused = await churnRuntime.run(churnTask.id);
+  assert.equal(churnPaused.status, 'paused');
+  assert.equal(churnPaused.checkpoint?.loopWarning?.code, 'AGENT_LOOP_STUCK');
+  assert.match(churnPaused.checkpoint?.loopWarning?.message || '', /consecutive TODO-only/i);
+  assert.equal(churnTurn, 8);
   const churnReloaded = store.getTask(churnTask.id);
   assert.equal(churnReloaded.checkpoint?.activeTodoFocus?.id, 'f1');
 
@@ -755,11 +755,11 @@ test('AgentRuntime tight TODO leash stops TODO-only churn, open-TODO stagnation,
     actorRole: 'owner',
     conversationId: '120363000000000001@g.us'
   });
-  await assert.rejects(
-    () => stagRuntime.run(stagTask.id),
-    err => err?.code === 'AGENT_LOOP_STUCK' && /No TODO item progressed/i.test(err.message)
-  );
-  assert.equal(stagTurn <= 14, true, `Expected stagnation break <= 14 steps, got ${stagTurn}`);
+  const stagPaused = await stagRuntime.run(stagTask.id);
+  assert.equal(stagPaused.status, 'paused');
+  assert.equal(stagPaused.checkpoint?.loopWarning?.code, 'AGENT_LOOP_STUCK');
+  assert.match(stagPaused.checkpoint?.loopWarning?.message || '', /No TODO item progressed/i);
+  assert.equal(stagTurn <= 28, true, `Expected stagnation pause <= 28 steps, got ${stagTurn}`);
 
   // 3) Flip-flopping a TODO item status (completed <-> in_progress) trips AGENT_LOOP_STUCK
   let flipTurn = 0;
@@ -799,9 +799,9 @@ test('AgentRuntime tight TODO leash stops TODO-only churn, open-TODO stagnation,
     actorRole: 'owner',
     conversationId: '120363000000000001@g.us'
   });
-  await assert.rejects(
-    () => flipRuntime.run(flipTask.id),
-    err => err?.code === 'AGENT_LOOP_STUCK' && /repeatedly flipped status/i.test(err.message)
-  );
+  const flipPaused = await flipRuntime.run(flipTask.id);
+  assert.equal(flipPaused.status, 'paused');
+  assert.equal(flipPaused.checkpoint?.loopWarning?.code, 'AGENT_LOOP_STUCK');
+  assert.match(flipPaused.checkpoint?.loopWarning?.message || '', /repeatedly flipped status/i);
 });
 

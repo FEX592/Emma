@@ -1202,6 +1202,24 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
             return;
           }
           if (current?.status === 'cancelled' || current?.status === 'paused') {
+            if (current.status === 'paused' && current.checkpoint?.pausedAtPhase === 'loop_guard') {
+              const warningNote = String(current.result || '').trim();
+              if (warningNote) {
+                const pausedRes = await sendSafeReply(message.chatId, warningNote, task.id, {
+                  quotedMessageId: message.messageId || null,
+                  dedupeKey: `${message.chatId}:${message.messageId}:paused`,
+                  inboundMessageId: message.messageId,
+                  taskId: task.id,
+                  kind: 'final',
+                  allowOwnerPolicyChange,
+                  allowAcceptedInbound
+                });
+                if (pausedRes?.ok) recordSentMessage(warningNote, pausedRes.messageId || null, pausedRes.outboundEvent || null);
+              }
+              selector.noteProcessedMessage(message.messageId);
+              updateInbound('needs_attention', task.id, `Task paused by loop guard (${current.checkpoint?.loopWarning?.code || 'AGENT_LOOP_STUCK'}).`);
+              return;
+            }
             selector.noteProcessedMessage(message.messageId);
             updateInbound('completed', task.id, current.status === 'cancelled' ? 'Task cancelled cooperatively.' : 'Task paused cooperatively.');
             return;

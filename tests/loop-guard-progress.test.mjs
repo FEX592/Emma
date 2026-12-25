@@ -39,32 +39,41 @@ test('polling with changing output is not treated as stuck', async t => {
   assert.equal(error, null);
 });
 
-test('cosmetic argument changes do not hide a repeat, and a report is written', async t => {
+test('cosmetic argument changes do not hide a repeat, and a pause warning report is written', async t => {
   const { error, seen, task } = await drive(t, n => run('echo same', { timeoutMs: 1000 + n }));
-  assert.equal(error?.code, 'AGENT_LOOP_STUCK');
-  assert.ok(seen.steps <= 10, `took ${seen.steps} steps`);
+  assert.equal(error, null);
+  assert.equal(task.status, 'paused');
+  assert.equal(task.checkpoint?.pausedAtPhase, 'loop_guard');
+  assert.equal(task.checkpoint?.loopWarning?.code, 'AGENT_LOOP_STUCK');
+  assert.ok(seen.steps <= 11, `took ${seen.steps} steps`);
   assert.equal(seen.wrapUps, 1);
   assert.match(task.result, /stuck on the last part/);
 });
 
-test('edit then failing test can continue, but not forever', async t => {
+test('edit then failing test can continue, but pauses with warning instead of looping forever', async t => {
   const cycle = n => n % 2
     ? { type: 'tool_call', tool: 'write_file', arguments: { path: 'a.txt', content: `fix ${n}` } }
     : run('exit 1');
   const short = await drive(t, n => n > 12 ? done : cycle(n));
-  assert.notEqual(short.error?.code, 'AGENT_LOOP_STUCK');
+  assert.equal(short.error, null);
+  assert.equal(short.task.status, 'completed');
   const endless = await drive(t, cycle);
-  assert.equal(endless.error?.code, 'AGENT_LOOP_STUCK');
-  assert.ok(endless.seen.steps < 30, `took ${endless.seen.steps} steps`);
+  assert.equal(endless.error, null);
+  assert.equal(endless.task.status, 'paused');
+  assert.equal(endless.task.checkpoint?.loopWarning?.code, 'AGENT_LOOP_STUCK');
+  assert.ok(endless.seen.steps < 45, `took ${endless.seen.steps} steps`);
 });
 
-test('a long TODO item survives distinct work but has a ceiling', async t => {
+test('a long TODO item survives distinct work but pauses with warning at its ceiling', async t => {
   const plan = { type: 'tool_call', tool: 'manage_tasks', arguments: { action: 'todo_set', items: [{ title: 'Audit all modules', status: 'in_progress' }] } };
   const short = await drive(t, n => n === 1 ? plan : n > 20 ? done : run(`echo module ${n}`));
-  assert.notEqual(short.error?.code, 'AGENT_LOOP_STUCK');
+  assert.equal(short.error, null);
+  assert.equal(short.task.status, 'completed');
   const endless = await drive(t, n => n === 1 ? plan : run(`echo module ${n}`));
-  assert.equal(endless.error?.code, 'AGENT_LOOP_STUCK');
-  assert.ok(endless.seen.steps <= 31);
+  assert.equal(endless.error, null);
+  assert.equal(endless.task.status, 'paused');
+  assert.equal(endless.task.checkpoint?.loopWarning?.code, 'AGENT_LOOP_STUCK');
+  assert.ok(endless.seen.steps <= 55, `took ${endless.seen.steps} steps`);
 });
 
 test('task stops at its token budget', async t => {
@@ -85,9 +94,11 @@ test('identical-byte writes do not reset the failing-command breaker', async t =
   const sameWriteThenFail = n => n % 2
     ? { type: 'tool_call', tool: 'write_file', arguments: { path: 'same.txt', content: 'unchanged content' } }
     : run('exit 1');
-  const { error, seen } = await drive(t, sameWriteThenFail);
-  assert.equal(error?.code, 'AGENT_LOOP_STUCK');
-  assert.ok(seen.steps <= 10, `expected early break <= 10 steps for unchanged writes, got ${seen.steps}`);
+  const { error, seen, task } = await drive(t, sameWriteThenFail);
+  assert.equal(error, null);
+  assert.equal(task.status, 'paused');
+  assert.equal(task.checkpoint?.loopWarning?.code, 'AGENT_LOOP_STUCK');
+  assert.ok(seen.steps <= 20, `expected early pause <= 20 steps for unchanged writes, got ${seen.steps}`);
 });
 
 test('server inbound pipeline pauses rapid replies via wired replyBreakerOptions and recovers later', async t => {

@@ -303,8 +303,10 @@ test('Scenario 3: Parallel batch partial soft-failure/non-zero exit resists sibl
     actorRole: 'owner',
     conversationId: 'local-dashboard'
   });
-  await assert.rejects(() => runtime.running.get(task.id), err => err.code === 'AGENT_LOOP_STUCK');
-  assert.ok(stepCalls <= 5, `expected bounded termination via identical failing command detection, took ${stepCalls} steps`);
+  const paused3 = await runtime.running.get(task.id);
+  assert.equal(paused3.status, 'paused');
+  assert.equal(paused3.checkpoint?.loopWarning?.code, 'AGENT_LOOP_STUCK');
+  assert.ok(stepCalls <= 11, `expected bounded pause via identical failing command detection, took ${stepCalls} steps`);
 });
 
 test('Scenario 4: Proposal-repair cap (MAX_PROPOSAL_REPAIRS_TOTAL) breaks repeated invalid->repaired loops cleanly', async t => {
@@ -338,8 +340,10 @@ test('Scenario 4: Proposal-repair cap (MAX_PROPOSAL_REPAIRS_TOTAL) breaks repeat
     actorRole: 'owner',
     conversationId: 'local-dashboard'
   });
-  await assert.rejects(() => runtime.running.get(task.id), err => err.code === 'AGENT_LOOP_STUCK');
-  assert.ok(repairedStep <= 7, `expected MAX_PROPOSAL_REPAIRS_TOTAL cap (6) to stop loop on 7th repair, saw ${repairedStep} repairs`);
+  const paused4 = await runtime.running.get(task.id);
+  assert.equal(paused4.status, 'paused');
+  assert.equal(paused4.checkpoint?.loopWarning?.code, 'AGENT_LOOP_STUCK');
+  assert.ok(repairedStep <= 16, `expected MAX_PROPOSAL_REPAIRS_TOTAL cap to pause loop cleanly, saw ${repairedStep} repairs`);
 });
 
 test('Scenario 5: TODO status flip-flop (blocked <-> in_progress) and todo_clear loophole are both blocked by loop leash', async t => {
@@ -374,8 +378,10 @@ test('Scenario 5: TODO status flip-flop (blocked <-> in_progress) and todo_clear
     }
   });
   const tFlip = await runtimeFlip.createTask({ goal: 'Flip TODO statuses', actorId: 'local-owner', actorRole: 'owner', conversationId: 'local-dashboard' });
-  await assert.rejects(() => runtimeFlip.running.get(tFlip.id), err => err.code === 'AGENT_LOOP_STUCK');
-  assert.ok(flipTurn <= 8, `expected fast flip-flop break, took ${flipTurn} turns`);
+  const pausedFlip = await runtimeFlip.running.get(tFlip.id);
+  assert.equal(pausedFlip.status, 'paused');
+  assert.equal(pausedFlip.checkpoint?.loopWarning?.code, 'AGENT_LOOP_STUCK');
+  assert.ok(flipTurn <= 16, `expected fast flip-flop pause, took ${flipTurn} turns`);
 
   // 5B: todo_clear / todo_add churn loop cannot dodge stagnation limit
   let clearTurn = 0;
@@ -397,8 +403,10 @@ test('Scenario 5: TODO status flip-flop (blocked <-> in_progress) and todo_clear
     }
   });
   const tClear = await runtimeClear.createTask({ goal: 'Clear and re-add TODOs forever', actorId: 'local-owner', actorRole: 'owner', conversationId: 'local-dashboard' });
-  await assert.rejects(() => runtimeClear.running.get(tClear.id), err => err.code === 'AGENT_LOOP_STUCK');
-  assert.ok(clearTurn <= 5, `expected todo_clear churn break <= 5 turns, took ${clearTurn}`);
+  const pausedClear = await runtimeClear.running.get(tClear.id);
+  assert.equal(pausedClear.status, 'paused');
+  assert.equal(pausedClear.checkpoint?.loopWarning?.code, 'AGENT_LOOP_STUCK');
+  assert.ok(clearTurn <= 12, `expected todo_clear churn pause <= 12 turns, took ${clearTurn}`);
 });
 
 test('Scenario 6: Substantive stagnation breaks discover-only loops while genuine multi-file 16-step work completes cleanly', async t => {
@@ -429,8 +437,10 @@ test('Scenario 6: Substantive stagnation breaks discover-only loops while genuin
     }
   });
   const tDisc = await runtimeDisc.createTask({ goal: 'Loop discover without progress', actorId: 'local-owner', actorRole: 'owner', conversationId: 'local-dashboard' });
-  await assert.rejects(() => runtimeDisc.running.get(tDisc.id), err => err.code === 'AGENT_LOOP_STUCK');
-  assert.ok(discStep <= 19, `expected stagnation loop break within 19 steps, took ${discStep}`);
+  const pausedDisc = await runtimeDisc.running.get(tDisc.id);
+  assert.equal(pausedDisc.status, 'paused');
+  assert.equal(pausedDisc.checkpoint?.loopWarning?.code, 'AGENT_LOOP_STUCK');
+  assert.ok(discStep <= 40, `expected stagnation loop pause within 40 steps, took ${discStep}`);
 
   // 6B: 16 distinct sequential real file writes + verification without open TODOs completes cleanly
   let realStep = 0;
@@ -542,8 +552,10 @@ test('Scenario 7: Model rethink recovery vs rethink-block cap across WhatsApp ch
     }
   });
   const tBlocked = await rtBlocked.createTask({ goal: 'Keep sending blocked WhatsApp text', actorId: 'local-owner', actorRole: 'owner', conversationId: 'local-dashboard' });
-  await assert.rejects(() => rtBlocked.running.get(tBlocked.id), err => err.code === 'ACTION_RETHINK_BLOCKED' || err.code === 'AGENT_LOOP_STUCK');
-  assert.ok(blockStep <= 6, `expected model rethink cap <= 6 steps, took ${blockStep}`);
+  const pausedBlocked = await rtBlocked.running.get(tBlocked.id);
+  assert.equal(pausedBlocked.status, 'paused');
+  assert.ok(['ACTION_RETHINK_BLOCKED', 'AGENT_LOOP_STUCK'].includes(pausedBlocked.checkpoint?.loopWarning?.code));
+  assert.ok(blockStep <= 14, `expected model rethink cap <= 14 steps, took ${blockStep}`);
 });
 
 test('Scenario 8: Parallel tool batch preserves AGENT_LOOP_STUCK thrown by inner step runner', async t => {
@@ -578,5 +590,7 @@ test('Scenario 8: Parallel tool batch preserves AGENT_LOOP_STUCK thrown by inner
   });
 
   const task = await rt.createTask({ goal: 'Run batch hitting AGENT_LOOP_STUCK', actorId: 'local-owner', actorRole: 'owner', conversationId: 'local-dashboard' });
-  await assert.rejects(() => rt.running.get(task.id), err => err.code === 'AGENT_LOOP_STUCK');
+  const pausedInner = await rt.running.get(task.id);
+  assert.equal(pausedInner.status, 'paused');
+  assert.equal(pausedInner.checkpoint?.loopWarning?.code, 'AGENT_LOOP_STUCK');
 });

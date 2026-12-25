@@ -172,7 +172,9 @@ test('the identical tool call repeated is stopped instead of looping forever', a
   const provider = { async complete() { return { type: 'tool_call', tool: 'search_memory', arguments: { query: 'x' } }; } };
   const agent = new AgentRuntime({ store, settings, workspace: join(home, 'w'), provider });
   const task = await finished(store, (await agent.createTask({ goal: 'loop' })).id);
-  assert.equal(task.errorCode, 'AGENT_LOOP_STUCK');
+  assert.equal(task.status, 'paused');
+  assert.equal(task.checkpoint?.pausedAtPhase, 'loop_guard');
+  assert.equal(task.checkpoint?.loopWarning?.code, 'AGENT_LOOP_STUCK');
 });
 
 test('an unexpected exception cannot leave a task running forever', async t => {
@@ -253,8 +255,8 @@ test('loop monitor stops oscillating, interleaved-failing, unbounded progress, d
     }
   });
   const oscTask = await finished(store, (await oscAgent.createTask({ goal: 'oscillate' })).id);
-  assert.equal(oscTask.status, 'failed');
-  assert.equal(oscTask.errorCode, 'AGENT_LOOP_STUCK');
+  assert.equal(oscTask.status, 'paused');
+  assert.equal(oscTask.checkpoint?.loopWarning?.code, 'AGENT_LOOP_STUCK');
   assert.equal(sawOscNudge, true);
 
   // 2. Interleaved identical failing call (fail -> list_files -> fail -> list_files -> ...) breaks at 4
@@ -273,9 +275,9 @@ test('loop monitor stops oscillating, interleaved-failing, unbounded progress, d
     }
   });
   const errTask = await finished(store, (await errAgent.createTask({ goal: 'interleaved-errors' })).id);
-  assert.equal(errTask.status, 'failed');
-  assert.equal(errTask.errorCode, 'AGENT_LOOP_STUCK');
-  assert.equal(errStep, 7);
+  assert.equal(errTask.status, 'paused');
+  assert.equal(errTask.checkpoint?.loopWarning?.code, 'AGENT_LOOP_STUCK');
+  assert.ok(errStep <= 16, `expected bounded pause, took ${errStep}`);
 
   // 3. Unbounded consecutive progress proposals stop cleanly
   const progAgent = new AgentRuntime({
@@ -285,8 +287,8 @@ test('loop monitor stops oscillating, interleaved-failing, unbounded progress, d
     provider: { async complete() { return { type: 'progress', text: 'Still checking...' }; } }
   });
   const progTask = await finished(store, (await progAgent.createTask({ goal: 'endless-progress' })).id);
-  assert.equal(progTask.status, 'failed');
-  assert.equal(progTask.errorCode, 'AGENT_LOOP_STUCK');
+  assert.equal(progTask.status, 'paused');
+  assert.equal(progTask.checkpoint?.loopWarning?.code, 'AGENT_LOOP_STUCK');
 
   // 4. Repeated identical plan_review proposals stop cleanly
   const planAgent = new AgentRuntime({
@@ -300,8 +302,8 @@ test('loop monitor stops oscillating, interleaved-failing, unbounded progress, d
     }
   });
   const planTask = await finished(store, (await planAgent.createTask({ goal: 'endless-plan' })).id);
-  assert.equal(planTask.status, 'failed');
-  assert.equal(planTask.errorCode, 'AGENT_LOOP_STUCK');
+  assert.equal(planTask.status, 'paused');
+  assert.equal(planTask.checkpoint?.loopWarning?.code, 'AGENT_LOOP_STUCK');
 
   // 5. Interleaved deterministic rethink blocks (self-reentry alternated with list_files) cannot reset block limit forever
   let blockStep = 0;
@@ -322,8 +324,8 @@ test('loop monitor stops oscillating, interleaved-failing, unbounded progress, d
   const createdSelf = await selfAgent.createTask({ goal: 'self-reentry', actorId: 'owner', actorRole: 'owner' });
   createdId = createdSelf.id;
   const selfDone = await finished(store, createdSelf.id);
-  assert.equal(selfDone.status, 'failed');
-  assert.equal(selfDone.errorCode, 'TASK_SELF_REENTRY');
+  assert.equal(selfDone.status, 'paused');
+  assert.equal(selfDone.checkpoint?.loopWarning?.code, 'TASK_SELF_REENTRY');
 });
 
 test('persistent task manager supports lifecycle control, subtasks, checkpoints, cooperative pause/cancel, and actor isolation', async t => {

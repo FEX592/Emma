@@ -195,11 +195,11 @@ test('AgentRuntime trips AGENT_LOOP_STUCK on repeated command timeouts instead o
   };
   const runtime = new AgentRuntime({ workspace, store, settings: BASE_SETTINGS, provider, rethinkActions: false });
   const task = makeTask(store, 'Run sleeping command');
-  await assert.rejects(
-    () => runtime.run(task.id),
-    err => err?.code === 'AGENT_LOOP_STUCK' && /timed out/i.test(err.message)
-  );
-  assert.equal(step <= 8, true, `Expected loop breaker within 8 steps, got ${step}`);
+  const pausedTimeout = await runtime.run(task.id);
+  assert.equal(pausedTimeout.status, 'paused');
+  assert.equal(pausedTimeout.checkpoint?.loopWarning?.code, 'AGENT_LOOP_STUCK');
+  assert.match(pausedTimeout.checkpoint?.loopWarning?.message || '', /timed out/i);
+  assert.equal(step <= 10, true, `Expected loop breaker pause within 10 steps, got ${step}`);
 });
 
 test('AgentRuntime batch execution does not reset failure counter when a sibling succeeds alongside a timeout', async t => {
@@ -219,11 +219,11 @@ test('AgentRuntime batch execution does not reset failure counter when a sibling
   };
   const runtime = new AgentRuntime({ workspace, store, settings: BASE_SETTINGS, provider, rethinkActions: false });
   const task = makeTask(store, 'Run batch with timeout');
-  await assert.rejects(
-    () => runtime.run(task.id),
-    err => err?.code === 'AGENT_LOOP_STUCK' && /timed out/i.test(err.message)
-  );
-  assert.equal(step <= 8, true, `Expected batch loop breaker within 8 steps, got ${step}`);
+  const pausedBatch = await runtime.run(task.id);
+  assert.equal(pausedBatch.status, 'paused');
+  assert.equal(pausedBatch.checkpoint?.loopWarning?.code, 'AGENT_LOOP_STUCK');
+  assert.match(pausedBatch.checkpoint?.loopWarning?.message || '', /timed out/i);
+  assert.equal(step <= 10, true, `Expected batch loop breaker pause within 10 steps, got ${step}`);
 });
 
 test('AgentRuntime breaks repeated identical model rethink blocks instead of looping forever', async t => {
@@ -247,11 +247,10 @@ test('AgentRuntime breaks repeated identical model rethink blocks instead of loo
     feedback: 'Stop: verify the recipient before sending.'
   });
   const task = makeTask(store, 'Send ping to other chat');
-  await assert.rejects(
-    () => runtime.run(task.id),
-    err => err?.code === 'ACTION_RETHINK_BLOCKED'
-  );
-  assert.equal(step, 3);
+  const pausedRethink = await runtime.run(task.id);
+  assert.equal(pausedRethink.status, 'paused');
+  assert.equal(pausedRethink.checkpoint?.loopWarning?.code, 'ACTION_RETHINK_BLOCKED');
+  assert.equal(step, 4);
 });
 
 test('WarmPythonPool recovers cleanly when a worker dies with queued waiters', async t => {
@@ -305,11 +304,10 @@ test('AgentRuntime catches soft-failures (ok=false), non-zero exit commands, and
     }
   });
   const softTask = makeTask(store, 'Soft failure test');
-  await assert.rejects(
-    () => softRuntime.run(softTask.id),
-    err => err?.code === 'AGENT_LOOP_STUCK'
-  );
-  assert.equal(softStep <= 4, true, `Expected soft failure break within 4 steps, got ${softStep}`);
+  const softPaused = await softRuntime.run(softTask.id);
+  assert.equal(softPaused.status, 'paused');
+  assert.equal(softPaused.checkpoint?.loopWarning?.code, 'AGENT_LOOP_STUCK');
+  assert.equal(softStep <= 5, true, `Expected soft failure pause within 5 steps, got ${softStep}`);
 
   // 2) Interleaved failing_tool -> todo_update -> failing_tool does NOT reset failure counter
   let interleaveStep = 0;
@@ -344,11 +342,10 @@ test('AgentRuntime catches soft-failures (ok=false), non-zero exit commands, and
     }
   });
   const interleaveTask = makeTask(store, 'Interleaved failure and todo');
-  await assert.rejects(
-    () => interleaveRuntime.run(interleaveTask.id),
-    err => err?.code === 'AGENT_LOOP_STUCK'
-  );
-  assert.equal(interleaveStep <= 12, true, `Expected interleaved failure break <= 12 steps, got ${interleaveStep}`);
+  const interleavePaused = await interleaveRuntime.run(interleaveTask.id);
+  assert.equal(interleavePaused.status, 'paused');
+  assert.equal(interleavePaused.checkpoint?.loopWarning?.code, 'AGENT_LOOP_STUCK');
+  assert.equal(interleaveStep <= 18, true, `Expected interleaved failure pause <= 18 steps, got ${interleaveStep}`);
 
   // 3) Reworded plan_review with identical titles trips hashPlanTitles breaker
   let planStep = 0;
@@ -371,10 +368,9 @@ test('AgentRuntime catches soft-failures (ok=false), non-zero exit commands, and
     }
   });
   const planTask = makeTask(store, 'Reworded plan loop');
-  await assert.rejects(
-    () => planRuntime.run(planTask.id),
-    err => err?.code === 'AGENT_LOOP_STUCK'
-  );
+  const planPaused = await planRuntime.run(planTask.id);
+  assert.equal(planPaused.status, 'paused');
+  assert.equal(planPaused.checkpoint?.loopWarning?.code, 'AGENT_LOOP_STUCK');
 
   // 4) Non-zero shell exit loop breaks quickly
   let nzStep = 0;
@@ -395,11 +391,10 @@ test('AgentRuntime catches soft-failures (ok=false), non-zero exit commands, and
     }
   });
   const nzTask = makeTask(store, 'Nonzero command loop');
-  await assert.rejects(
-    () => nzRuntime.run(nzTask.id),
-    err => err?.code === 'AGENT_LOOP_STUCK'
-  );
-  assert.equal(nzStep <= 4, true, `Expected non-zero command loop break <= 4 steps, got ${nzStep}`);
+  const nzPaused = await nzRuntime.run(nzTask.id);
+  assert.equal(nzPaused.status, 'paused');
+  assert.equal(nzPaused.checkpoint?.loopWarning?.code, 'AGENT_LOOP_STUCK');
+  assert.equal(nzStep <= 10, true, `Expected non-zero command loop pause <= 10 steps, got ${nzStep}`);
 });
 
 test('validateProposal rejects cyclic emit_proposal nesting safely and recovered tool-call leaks propagate loop breaks', async t => {

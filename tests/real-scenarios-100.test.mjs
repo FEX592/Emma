@@ -310,11 +310,11 @@ test('S014: Repeated command timeouts trip AGENT_LOOP_STUCK', async t => {
     }
   };
   const runtime = new AgentRuntime({ workspace, store, settings: BASE_SETTINGS, provider, rethinkActions: false });
-  await assert.rejects(
-    () => runtime.run(makeTask(store, 'Repeated timeout').id),
-    err => err?.code === 'AGENT_LOOP_STUCK' && /timed out/i.test(err.message)
-  );
-  assert.equal(step <= 8, true);
+  const pausedS14 = await runtime.run(makeTask(store, 'Repeated timeout').id);
+  assert.equal(pausedS14.status, 'paused');
+  assert.equal(pausedS14.checkpoint?.loopWarning?.code, 'AGENT_LOOP_STUCK');
+  assert.match(pausedS14.checkpoint?.loopWarning?.message || '', /timed out/i);
+  assert.equal(step <= 12, true);
 });
 
 test('S015: Detached descendant holding stdout open settles cleanly after timeout', async t => {
@@ -346,11 +346,10 @@ test('S016: Batch with 1 timeout and 1 succeeding sibling keeps failure counter 
     }
   };
   const runtime = new AgentRuntime({ workspace, store, settings: BASE_SETTINGS, provider, rethinkActions: false });
-  await assert.rejects(
-    () => runtime.run(makeTask(store, 'Batch timeout loop').id),
-    err => err?.code === 'AGENT_LOOP_STUCK'
-  );
-  assert.equal(step <= 8, true);
+  const pausedS16 = await runtime.run(makeTask(store, 'Batch timeout loop').id);
+  assert.equal(pausedS16.status, 'paused');
+  assert.equal(pausedS16.checkpoint?.loopWarning?.code, 'AGENT_LOOP_STUCK');
+  assert.equal(step <= 12, true);
 });
 
 test('S017: run_command rejects invalid timeoutMs above 600000 or non-positive', async t => {
@@ -631,8 +630,10 @@ test('S036: Identical tool call repeated continuously trips AGENT_LOOP_STUCK', a
     }
   };
   const runtime = new AgentRuntime({ workspace, store, settings: BASE_SETTINGS, provider, rethinkActions: false });
-  await assert.rejects(() => runtime.run(makeTask(store, 'Loop ls').id), { code: 'AGENT_LOOP_STUCK' });
-  assert.equal(calls <= 10, true);
+  const pausedS36 = await runtime.run(makeTask(store, 'Loop ls').id);
+  assert.equal(pausedS36.status, 'paused');
+  assert.equal(pausedS36.checkpoint?.loopWarning?.code, 'AGENT_LOOP_STUCK');
+  assert.equal(calls <= 12, true);
 });
 
 test('S037: Alternating A <-> B oscillation loop trips AGENT_LOOP_STUCK', async t => {
@@ -647,8 +648,10 @@ test('S037: Alternating A <-> B oscillation loop trips AGENT_LOOP_STUCK', async 
     }
   };
   const runtime = new AgentRuntime({ workspace, store, settings: BASE_SETTINGS, provider, rethinkActions: false });
-  await assert.rejects(() => runtime.run(makeTask(store, 'Oscillate').id), { code: 'AGENT_LOOP_STUCK' });
-  assert.equal(calls <= 16, true);
+  const pausedS37 = await runtime.run(makeTask(store, 'Oscillate').id);
+  assert.equal(pausedS37.status, 'paused');
+  assert.equal(pausedS37.checkpoint?.loopWarning?.code, 'AGENT_LOOP_STUCK');
+  assert.equal(calls <= 24, true);
 });
 
 test('S038: Repeated identical model rethink blocks trip ACTION_RETHINK_BLOCKED after 3 blocks', async t => {
@@ -662,8 +665,10 @@ test('S038: Repeated identical model rethink blocks trip ACTION_RETHINK_BLOCKED 
   };
   const runtime = new AgentRuntime({ workspace, store, settings: BASE_SETTINGS, provider, rethinkActions: true });
   runtime.rethinkAction = async () => ({ action: 'rethink', code: 'ACTION_RETHINK_BLOCKED', reason: 'dup', feedback: 'Blocked!' });
-  await assert.rejects(() => runtime.run(makeTask(store, 'Rethink loop').id), { code: 'ACTION_RETHINK_BLOCKED' });
-  assert.equal(calls, 3);
+  const pausedS38 = await runtime.run(makeTask(store, 'Rethink loop').id);
+  assert.equal(pausedS38.status, 'paused');
+  assert.equal(pausedS38.checkpoint?.loopWarning?.code, 'ACTION_RETHINK_BLOCKED');
+  assert.equal(calls, 4);
 });
 
 test('S039: Batch with 1 deterministic block does not reset block counter on sibling proceed', async t => {
@@ -685,8 +690,10 @@ test('S039: Batch with 1 deterministic block does not reset block counter on sib
   runtime.deterministicToolCheck = (tool) => tool === 'read_file'
     ? { action: 'rethink', code: 'ACTION_RETHINK_BLOCKED', reason: 'blocked_read', feedback: 'Blocked read.' }
     : { action: 'proceed' };
-  await assert.rejects(() => runtime.run(makeTask(store, 'Batch det block').id), { code: 'ACTION_RETHINK_BLOCKED' });
-  assert.equal(calls <= 8, true);
+  const pausedS39 = await runtime.run(makeTask(store, 'Batch det block').id);
+  assert.equal(pausedS39.status, 'paused');
+  assert.equal(pausedS39.checkpoint?.loopWarning?.code, 'ACTION_RETHINK_BLOCKED');
+  assert.equal(calls <= 18, true);
 });
 
 test('S040: Consecutive distinct tool errors trip failure breaker cleanly', async t => {
