@@ -22,6 +22,7 @@ import { createTriggerEngine } from './lib/trigger-engine.mjs';
 import { createQuickActionEngine } from './lib/quick-action-engine.mjs';
 import { evaluateStandaloneInboundPolicy, isReadModeOnlyFilter } from './lib/standalone-tools.mjs';
 import { createReplyBreaker } from './lib/reply-breaker.mjs';
+import { ApiTrafficRegulator } from './lib/api-rate-regulator.mjs';
 
 const TYPES = { '.html':'text/html; charset=utf-8','.css':'text/css; charset=utf-8','.js':'text/javascript; charset=utf-8','.json':'application/json; charset=utf-8','.svg':'image/svg+xml' };
 const MAX_BODY = 16 * 1024;
@@ -157,6 +158,7 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
   const store = providedStore || await new Store(resolve(actualHome, 'data', 'emma.sqlite')).open();
   const hardware = providedHardware || createHardwareCoordinator({ paths: [actualHome, actualAgentRoot, repoRoot], logger: appLogger });
   await hardware.snapshot().catch(() => null);
+  const rateRegulator = new ApiTrafficRegulator({ store, logger: appLogger });
   const selector = chatSelector || new ChatSelector({ appLogger, store });
   const replyBreaker = createReplyBreaker(replyBreakerOptions);
   const updater = providedUpdater || new SystemUpdater({
@@ -2079,7 +2081,7 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
       try { store.markSystemRepairNotificationDelivered?.(notifId, { user: deliveredUser, owner: deliveredOwner }); } catch {}
     }
   };
-  agent = new AgentRuntime({ store, settings, workspace: actualAgentRoot, provider: agentProvider, gateway: selectedAdapter, updater, hardware, repoRoot, home: actualHome, capabilities: capabilityActivation.tools, reviewResponses, logger: appLogger, onCapabilityNotification: deliverCapabilityNotification, onRepairNotification: deliverRepairNotification });
+  agent = new AgentRuntime({ store, settings, workspace: actualAgentRoot, provider: agentProvider, gateway: selectedAdapter, updater, hardware, rateRegulator, repoRoot, home: actualHome, capabilities: capabilityActivation.tools, reviewResponses, logger: appLogger, onCapabilityNotification: deliverCapabilityNotification, onRepairNotification: deliverRepairNotification });
   agent.recordGatewayConnectionState?.(selectedAdapter.state?.().state);
   scheduler = new ScheduledTaskService({
     store,
@@ -2435,7 +2437,7 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
         store.audit({ action: 'environment.secret.remove', correlationId, details: { name, value: '[REDACTED]' } });
         return send(res, 200, { name, configured: false, removed: true });
       }
-      if (isApi && req.method === 'GET' && url.pathname === '/api/diagnostics') return send(res, 200, { events: store.listDiagnostics(), audit: store.db.prepare('SELECT created_at AS createdAt,action,outcome,correlation_id AS correlationId,details_json AS detailsJson FROM audit_events ORDER BY created_at DESC LIMIT 100').all().map(row => ({ ...row, details: JSON.parse(row.detailsJson), detailsJson: undefined })) });
+      if (isApi && req.method === 'GET' && url.pathname === '/api/diagnostics') return send(res, 200, { events: store.listDiagnostics(), rateRegulator: rateRegulator.diagnostics(), audit: store.db.prepare('SELECT created_at AS createdAt,action,outcome,correlation_id AS correlationId,details_json AS detailsJson FROM audit_events ORDER BY created_at DESC LIMIT 100').all().map(row => ({ ...row, details: JSON.parse(row.detailsJson), detailsJson: undefined })) });
       if (isApi && req.method === 'GET' && url.pathname === '/api/system/update') {
         const status = await updater.getStatus();
         return send(res, 200, { ...status, lastCompletedRestart: store.getSetting('system.lastCompletedRestart') || null });
@@ -2548,11 +2550,12 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
         if (queueTimer) clearTimeout(queueTimer);
       }
       await selectedAdapter.shutdown?.();
+      rateRegulator.close?.();
       hardware.close?.();
       store.close();
     })();
     return closingPromise;
   };
 
-  return { server, store, pairing, agent, scheduler, triggerEngine, quickActionEngine, updater, hardware, chatSelector: selector, host, port, remote, agentRoot: actualAgentRoot, close };
+  return { server, store, pairing, agent, scheduler, triggerEngine, quickActionEngine, updater, hardware, rateRegulator, chatSelector: selector, host, port, remote, agentRoot: actualAgentRoot, close };
 }

@@ -248,6 +248,46 @@ export class Store {
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS api_rate_profiles (
+        pool_key TEXT PRIMARY KEY,
+        provider TEXT NOT NULL,
+        account_scope TEXT NOT NULL DEFAULT 'default',
+        model_scope TEXT NOT NULL DEFAULT '*',
+        share_pool_across_models INTEGER NOT NULL DEFAULT 1,
+        mode TEXT NOT NULL DEFAULT 'adaptive',
+        confirmed_limits_json TEXT NOT NULL DEFAULT '{}',
+        local_usage_json TEXT NOT NULL DEFAULT '{}',
+        adaptive_state_json TEXT NOT NULL DEFAULT '{}',
+        cooldown_until_ms INTEGER NOT NULL DEFAULT 0,
+        cooldown_source TEXT NOT NULL DEFAULT 'unknown',
+        last_throttle_json TEXT,
+        health TEXT NOT NULL DEFAULT 'healthy',
+        last_observed_at_ms INTEGER NOT NULL DEFAULT 0,
+        updated_at_ms INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS api_rate_reservations (
+        id TEXT PRIMARY KEY,
+        pool_key TEXT NOT NULL,
+        owner_pid INTEGER NOT NULL,
+        owner_instance TEXT,
+        task_id TEXT,
+        priority TEXT NOT NULL DEFAULT 'normal',
+        est_input_tokens INTEGER NOT NULL DEFAULT 0,
+        est_output_tokens INTEGER NOT NULL DEFAULT 0,
+        created_at_ms INTEGER NOT NULL,
+        expires_at_ms INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS api_rate_reservations_pool_exp ON api_rate_reservations(pool_key, expires_at_ms);
+      CREATE TABLE IF NOT EXISTS api_rate_events (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        pool_key TEXT NOT NULL,
+        provider TEXT NOT NULL,
+        action TEXT NOT NULL,
+        reason TEXT NOT NULL,
+        details_json TEXT NOT NULL DEFAULT '{}',
+        created_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS api_rate_events_pool_created ON api_rate_events(pool_key, id DESC);
       CREATE INDEX IF NOT EXISTS scheduled_tasks_due ON scheduled_tasks(status, next_run_at);
       CREATE INDEX IF NOT EXISTS memory_person_links_owner_chat ON memory_person_links(owner_actor_id, conversation_id);
       CREATE INDEX IF NOT EXISTS agent_episodes_actor_completed ON agent_episodes(actor_id, completed_at DESC);
@@ -258,6 +298,7 @@ export class Store {
       VALUES (1,'unpaired','baileys',datetime('now'),'No WhatsApp session is paired.',NULL);
     `);
     this.migrate();
+    try { this.recoverStaleApiReservations(Date.now()); } catch {}
     await chmod(this.dbPath, 0o600).catch(() => {});
     return this;
   }
@@ -299,6 +340,8 @@ export class Store {
       todo_json: "TEXT NOT NULL DEFAULT '[]'"
     });
     this.ensureColumns('agent_episodes', { status: "TEXT NOT NULL DEFAULT 'completed'", error_code: 'TEXT', conversation_id: 'TEXT' });
+    this.ensureColumns('api_rate_profiles', { cooldown_source: "TEXT NOT NULL DEFAULT 'unknown'" });
+    this.ensureColumns('api_rate_reservations', { owner_instance: 'TEXT' });
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS chat_reading_priorities (
         chat_id TEXT PRIMARY KEY,
@@ -3087,6 +3130,285 @@ export class Store {
     return { id: row.id, ownerActorId: row.owner_actor_id, scope: row.conversation_id === '*' ? 'global' : 'chat', conversationId: row.conversation_id, name: row.name,
       description: row.description || '', eventType: row.event_type || '*', conditions: parse(row.conditions_json, []), actions: parse(row.actions_json, []),
       enabled: Boolean(row.enabled), bypassAgent: Boolean(row.bypass_agent), bypassReadMode: Boolean(row.bypass_read_mode), createdAt: row.created_at, updatedAt: row.updated_at };
+  }
+
+  // --- Centralized API Traffic & Rate Regulation persistence ---
+  saveApiRateProfile(profile) {
+    if (!this.db || !profile?.poolKey) return false;
+    const nowMs = Number.isFinite(profile.updatedAtMs) ? Math.floor(profile.updatedAtMs) : Date.now();
+    this.stmt(`
+      INSERT INTO api_rate_profiles(
+        pool_key, provider, account_scope, model_scope, share_pool_across_models, mode,
+        confirmed_limits_json, local_usage_json, adaptive_state_json,
+        cooldown_until_ms, cooldown_source, last_throttle_json, health, last_observed_at_ms, updated_at_ms
+      ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+      ON CONFLICT(pool_key) DO UPDATE SET
+        provider=excluded.provider,
+        account_scope=excluded.account_scope,
+        model_scope=excluded.model_scope,
+        share_pool_across_models=excluded.share_pool_across_models,
+        mode=excluded.mode,
+        confirmed_limits_json=excluded.confirmed_limits_json,
+        local_usage_json=excluded.local_usage_json,
+        adaptive_state_json=excluded.adaptive_state_json,
+        cooldown_until_ms=excluded.cooldown_until_ms,
+        cooldown_source=excluded.cooldown_source,
+        last_throttle_json=excluded.last_throttle_json,
+        health=excluded.health,
+        last_observed_at_ms=excluded.last_observed_at_ms,
+        updated_at_ms=excluded.updated_at_ms
+    `).run(
+      String(profile.poolKey).slice(0, 200),
+      String(profile.provider || 'unknown').slice(0, 60),
+      String(profile.accountScope || 'default').slice(0, 60),
+      String(profile.modelScope || '*').slice(0, 160),
+      profile.sharePoolAcrossModels === false ? 0 : 1,
+      String(profile.mode || 'adaptive').slice(0, 40),
+      JSON.stringify(profile.confirmedLimits || {}).slice(0, 16_000),
+      JSON.stringify(profile.localUsage || {}).slice(0, 4_000),
+      JSON.stringify(profile.adaptiveState || {}).slice(0, 4_000),
+      Number.isFinite(profile.cooldownUntilMs) ? Math.floor(profile.cooldownUntilMs) : 0,
+      String(profile.cooldownSource || 'unknown').slice(0, 24),
+      profile.lastThrottle ? JSON.stringify(profile.lastThrottle).slice(0, 2_000) : null,
+      String(profile.health || 'healthy').slice(0, 40),
+      Number.isFinite(profile.lastObservedAtMs) ? Math.floor(profile.lastObservedAtMs) : 0,
+      nowMs
+    );
+    return true;
+  }
+
+  listApiRateProfiles() {
+    if (!this.db) return [];
+    const parse = (value, fallback) => { try { return JSON.parse(value || ''); } catch { return fallback; } };
+    return this.stmt('SELECT * FROM api_rate_profiles ORDER BY updated_at_ms DESC LIMIT 100').all().map(row => ({
+      poolKey: row.pool_key,
+      provider: row.provider,
+      accountScope: row.account_scope,
+      modelScope: row.model_scope,
+      sharePoolAcrossModels: Boolean(row.share_pool_across_models),
+      mode: row.mode,
+      confirmedLimits: parse(row.confirmed_limits_json, {}),
+      localUsage: parse(row.local_usage_json, {}),
+      adaptiveState: parse(row.adaptive_state_json, {}),
+      cooldownUntilMs: Number(row.cooldown_until_ms || 0),
+      cooldownSource: row.cooldown_source || 'unknown',
+      lastThrottle: row.last_throttle_json ? parse(row.last_throttle_json, null) : null,
+      health: row.health,
+      lastObservedAtMs: Number(row.last_observed_at_ms || 0),
+      updatedAtMs: Number(row.updated_at_ms || 0)
+    }));
+  }
+
+  createApiReservation({ id, poolKey, ownerPid, ownerInstance = null, taskId = null, priority = 'normal', estInputTokens = 0, estOutputTokens = 0, createdAtMs = Date.now(), expiresAtMs = Date.now() + 120_000 }) {
+    if (!this.db || !id || !poolKey) return false;
+    this.stmt(`
+      INSERT OR REPLACE INTO api_rate_reservations(
+        id, pool_key, owner_pid, owner_instance, task_id, priority, est_input_tokens, est_output_tokens, created_at_ms, expires_at_ms
+      ) VALUES(?,?,?,?,?,?,?,?,?,?)
+    `).run(
+      String(id),
+      String(poolKey).slice(0, 200),
+      Math.floor(Number(ownerPid) || process.pid),
+      ownerInstance ? String(ownerInstance).slice(0, 64) : null,
+      taskId ? String(taskId).slice(0, 120) : null,
+      String(priority || 'normal').slice(0, 24),
+      Math.max(0, Math.floor(Number(estInputTokens) || 0)),
+      Math.max(0, Math.floor(Number(estOutputTokens) || 0)),
+      Math.floor(createdAtMs),
+      Math.floor(expiresAtMs)
+    );
+    return true;
+  }
+
+  /**
+   * Atomically check remaining capacity across one or more hierarchical pools and
+   * insert all reservations inside a single SQLite BEGIN IMMEDIATE transaction.
+   * Guarantees concurrent EMMA processes/instances cannot double-reserve the same slot.
+   */
+  tryAcquireApiReservationsAtomically({
+    checks = [],
+    ownerPid = process.pid,
+    ownerInstance = null,
+    taskId = null,
+    priority = 'normal',
+    nowMs = Date.now(),
+    expiresAtMs = Date.now() + 120_000
+  } = {}) {
+    if (!this.db || !Array.isArray(checks) || checks.length === 0) {
+      return { acquired: true, reservationIds: [] };
+    }
+    const ts = Math.floor(nowMs);
+    const exp = Math.floor(expiresAtMs);
+    const pidVal = Math.floor(Number(ownerPid) || process.pid);
+    const instVal = ownerInstance ? String(ownerInstance).slice(0, 64) : null;
+    const sortedChecks = [...checks].sort((a, b) => String(a.poolKey).localeCompare(String(b.poolKey)));
+
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      this.stmt('DELETE FROM api_rate_reservations WHERE expires_at_ms<=?').run(ts);
+      const countAllStmt = this.stmt(
+        'SELECT COUNT(*) AS cnt, COALESCE(SUM(est_input_tokens), 0) AS in_tok, COALESCE(SUM(est_output_tokens), 0) AS out_tok FROM api_rate_reservations WHERE pool_key=? AND expires_at_ms>?'
+      );
+      const countOtherStmt = instVal
+        ? this.stmt(
+            'SELECT COUNT(*) AS cnt, COALESCE(SUM(est_input_tokens), 0) AS in_tok, COALESCE(SUM(est_output_tokens), 0) AS out_tok FROM api_rate_reservations WHERE pool_key=? AND expires_at_ms>? AND (owner_instance IS NULL OR owner_instance!=?)'
+          )
+        : this.stmt(
+            'SELECT COUNT(*) AS cnt, COALESCE(SUM(est_input_tokens), 0) AS in_tok, COALESCE(SUM(est_output_tokens), 0) AS out_tok FROM api_rate_reservations WHERE pool_key=? AND expires_at_ms>? AND owner_pid!=?'
+          );
+
+      for (const chk of sortedChecks) {
+        const key = String(chk.poolKey).slice(0, 200);
+        const totalRow = countAllStmt.get(key, ts);
+        const totalActive = Number(totalRow?.cnt || 0);
+        const totalIn = Number(totalRow?.in_tok || 0);
+        const totalOut = Number(totalRow?.out_tok || 0);
+        const estIn = Math.max(0, Math.floor(Number(chk.estInputTokens) || 0));
+        const estOut = Math.max(0, Math.floor(Number(chk.estOutputTokens) || 0));
+        const estTotal = estIn + estOut;
+
+        if (Number.isFinite(chk.effectiveConcurrency) && chk.effectiveConcurrency > 0 && totalActive >= chk.effectiveConcurrency) {
+          const otherRow = instVal ? countOtherStmt.get(key, ts, instVal) : countOtherStmt.get(key, ts, pidVal);
+          this.db.exec('ROLLBACK');
+          return {
+            acquired: false,
+            blockedByPoolKey: key,
+            reason: chk.concurrencyReason || 'concurrency_limit',
+            waitMs: 50,
+            otherActive: Number(otherRow?.cnt || 0)
+          };
+        }
+        if (Number.isFinite(chk.remainingRpm) && (chk.remainingRpm - totalActive) <= 0) {
+          this.db.exec('ROLLBACK');
+          return {
+            acquired: false,
+            blockedByPoolKey: key,
+            reason: chk.rpmReason || 'confirmed_rpm_exhausted',
+            waitMs: Math.max(10, Math.floor(Number(chk.rpmWaitMs) || 1000))
+          };
+        }
+        if (Number.isFinite(chk.remainingTpm) && (chk.remainingTpm - (totalIn + totalOut)) < estTotal) {
+          this.db.exec('ROLLBACK');
+          return {
+            acquired: false,
+            blockedByPoolKey: key,
+            reason: chk.tpmReason || 'confirmed_tpm_exhausted',
+            waitMs: Math.max(10, Math.floor(Number(chk.tpmWaitMs) || 1000))
+          };
+        }
+      }
+
+      const insertStmt = this.stmt(`
+        INSERT INTO api_rate_reservations(
+          id, pool_key, owner_pid, owner_instance, task_id, priority, est_input_tokens, est_output_tokens, created_at_ms, expires_at_ms
+        ) VALUES(?,?,?,?,?,?,?,?,?,?)
+      `);
+      const reservationIds = [];
+      for (const chk of sortedChecks) {
+        const resId = String(chk.id);
+        insertStmt.run(
+          resId,
+          String(chk.poolKey).slice(0, 200),
+          pidVal,
+          instVal,
+          taskId ? String(taskId).slice(0, 120) : null,
+          String(priority || 'normal').slice(0, 24),
+          Math.max(0, Math.floor(Number(chk.estInputTokens) || 0)),
+          Math.max(0, Math.floor(Number(chk.estOutputTokens) || 0)),
+          ts,
+          exp
+        );
+        reservationIds.push(resId);
+      }
+      this.db.exec('COMMIT');
+      return { acquired: true, reservationIds };
+    } catch (err) {
+      try { this.db.exec('ROLLBACK'); } catch {}
+      throw err;
+    }
+  }
+
+  releaseApiReservation(id) {
+    if (!this.db || !id) return false;
+    return Boolean(this.stmt('DELETE FROM api_rate_reservations WHERE id=?').run(String(id)).changes);
+  }
+
+  releaseApiReservations(ids = []) {
+    if (!this.db || !Array.isArray(ids) || ids.length === 0) return 0;
+    const delStmt = this.stmt('DELETE FROM api_rate_reservations WHERE id=?');
+    let count = 0;
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      for (const id of ids) {
+        if (id) count += Number(delStmt.run(String(id)).changes || 0);
+      }
+      this.db.exec('COMMIT');
+    } catch (err) {
+      try { this.db.exec('ROLLBACK'); } catch {}
+      throw err;
+    }
+    return count;
+  }
+
+  countActiveApiReservations(poolKey, { excludePid = null, excludeInstance = null, nowMs = Date.now() } = {}) {
+    if (!this.db || !poolKey) return { activeCount: 0, reservedInputTokens: 0, reservedOutputTokens: 0 };
+    const ts = Math.floor(nowMs);
+    let row;
+    if (excludeInstance) {
+      row = this.stmt(`SELECT COUNT(*) AS cnt, COALESCE(SUM(est_input_tokens), 0) AS in_tok, COALESCE(SUM(est_output_tokens), 0) AS out_tok FROM api_rate_reservations WHERE pool_key=? AND expires_at_ms>? AND (owner_instance IS NULL OR owner_instance!=?)`).get(String(poolKey), ts, String(excludeInstance));
+    } else if (excludePid != null) {
+      row = this.stmt(`SELECT COUNT(*) AS cnt, COALESCE(SUM(est_input_tokens), 0) AS in_tok, COALESCE(SUM(est_output_tokens), 0) AS out_tok FROM api_rate_reservations WHERE pool_key=? AND expires_at_ms>? AND owner_pid!=?`).get(String(poolKey), ts, Math.floor(Number(excludePid)));
+    } else {
+      row = this.stmt(`SELECT COUNT(*) AS cnt, COALESCE(SUM(est_input_tokens), 0) AS in_tok, COALESCE(SUM(est_output_tokens), 0) AS out_tok FROM api_rate_reservations WHERE pool_key=? AND expires_at_ms>?`).get(String(poolKey), ts);
+    }
+    return {
+      activeCount: Number(row?.cnt || 0),
+      reservedInputTokens: Number(row?.in_tok || 0),
+      reservedOutputTokens: Number(row?.out_tok || 0)
+    };
+  }
+
+  recoverStaleApiReservations(nowMs = Date.now()) {
+    if (!this.db) return 0;
+    const deleted = this.stmt('DELETE FROM api_rate_reservations WHERE expires_at_ms<=?').run(Math.floor(nowMs)).changes;
+    return Number(deleted || 0);
+  }
+
+  recordApiRateEvent(entry = {}) {
+    if (!this.db || !entry?.poolKey) return false;
+    const { poolKey, provider = 'unknown', action = 'event', reason = '', at = new Date().toISOString(), ...rest } = entry;
+    this.stmt(`
+      INSERT INTO api_rate_events(pool_key, provider, action, reason, details_json, created_at)
+      VALUES(?,?,?,?,?,?)
+    `).run(
+      String(poolKey).slice(0, 200),
+      String(provider).slice(0, 60),
+      String(action).slice(0, 40),
+      String(reason).slice(0, 120),
+      JSON.stringify(rest).slice(0, 2_000),
+      String(at)
+    );
+    // Keep table bounded (latest 500 events)
+    this.stmt('DELETE FROM api_rate_events WHERE id NOT IN (SELECT id FROM api_rate_events ORDER BY id DESC LIMIT 500)').run();
+    return true;
+  }
+
+  listApiRateEvents({ poolKey = null, limit = 30 } = {}) {
+    if (!this.db) return [];
+    const cap = Math.max(1, Math.min(200, Math.floor(Number(limit) || 30)));
+    const parse = (value, fallback) => { try { return JSON.parse(value || ''); } catch { return fallback; } };
+    const rows = poolKey
+      ? this.stmt('SELECT * FROM api_rate_events WHERE pool_key=? ORDER BY id DESC LIMIT ?').all(String(poolKey), cap)
+      : this.stmt('SELECT * FROM api_rate_events ORDER BY id DESC LIMIT ?').all(cap);
+    return rows.map(row => ({
+      id: row.id,
+      poolKey: row.pool_key,
+      provider: row.provider,
+      action: row.action,
+      reason: row.reason,
+      details: parse(row.details_json, {}),
+      createdAt: row.created_at
+    }));
   }
 
   close() {

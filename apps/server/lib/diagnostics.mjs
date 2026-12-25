@@ -102,7 +102,8 @@ export async function runDiagnostics(args = {}, {
   home = null,
   repoRoot = process.cwd(),
   capabilities = [],
-  hardware = null
+  hardware = null,
+  rateRegulator = null
 } = {}) {
   const hw = hardware || getDefaultHardwareCoordinator();
   const scope = String(args.scope || '').trim();
@@ -246,10 +247,41 @@ export async function runDiagnostics(args = {}, {
         keySource: ttsStatus.sourceVar
       },
       secretsConfigured: secretStatuses(env),
+      rateRegulation: rateRegulator?.diagnostics?.() || null,
+      recentRateEvents: (store?.listApiRateEvents?.({ limit: 15 }) || []).map(ev => ({
+        ...ev,
+        reason: redact(String(ev.reason || '')).slice(0, 160),
+        details: JSON.parse(redact(JSON.stringify(ev.details || {})))
+      })),
       ...(probeResult ? { probe: probeResult } : {}),
       recentProviderDiagnostics: recentDiags,
       recentModelLogs: providerLogs,
       recentTtsLogs: ttsLogs
+    };
+  }
+
+  if (scope === 'rate_limits') {
+    const snap = rateRegulator?.diagnostics?.() || { enabled: false, poolCount: 0, pools: [], recentDecisions: [] };
+    return {
+      ...snap,
+      provenanceLegend: {
+        confirmed: 'Directly reported by provider HTTP response headers or 429 body.',
+        local: 'Measured locally inside EMMA from admitted/reconciled requests.',
+        estimated: 'Inferred adaptively by EMMA when provider omits explicit limits.',
+        unknown: 'Not yet reported or observed; never treated as confirmed.'
+      },
+      persistedProfiles: (store?.listApiRateProfiles?.() || []).map(p => ({
+        ...p,
+        lastThrottle: p.lastThrottle ? {
+          ...p.lastThrottle,
+          reason: redact(String(p.lastThrottle.reason || '')).slice(0, 200)
+        } : null
+      })),
+      recentEvents: (store?.listApiRateEvents?.({ limit: Math.min(limit, 50) }) || []).map(ev => ({
+        ...ev,
+        reason: redact(String(ev.reason || '')).slice(0, 160),
+        details: JSON.parse(redact(JSON.stringify(ev.details || {})))
+      }))
     };
   }
 
@@ -340,7 +372,8 @@ export async function runDiagnostics(args = {}, {
         provider,
         model: settings?.model || null,
         endpointConfigured: Boolean(settings?.endpoint),
-        keyConfigured: Boolean(env?.[keyName])
+        keyConfigured: Boolean(env?.[keyName]),
+        rateRegulation: rateRegulator?.diagnostics?.() || null
       },
       tts: {
         enabled: Boolean(settings?.voiceEnabled),
