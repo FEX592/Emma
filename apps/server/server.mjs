@@ -21,6 +21,7 @@ import { createHardwareCoordinator } from './lib/hardware-parallel.mjs';
 import { createTriggerEngine } from './lib/trigger-engine.mjs';
 import { createQuickActionEngine } from './lib/quick-action-engine.mjs';
 import { evaluateStandaloneInboundPolicy, isReadModeOnlyFilter } from './lib/standalone-tools.mjs';
+import { createReplyBreaker } from './lib/reply-breaker.mjs';
 
 const TYPES = { '.html':'text/html; charset=utf-8','.css':'text/css; charset=utf-8','.js':'text/javascript; charset=utf-8','.json':'application/json; charset=utf-8','.svg':'image/svg+xml' };
 const MAX_BODY = 16 * 1024;
@@ -112,7 +113,8 @@ function agentFailureReply(errorCode, taskId, failureDetails = {}, failureMessag
     WHATSAPP_NOT_AUTHORIZED: 'WhatsApp refused the operation; the account probably lacks permission (for example, it is not an admin of that group).',
     GATEWAY_UNAVAILABLE: 'The WhatsApp gateway is not available.',
     TASK_INTERRUPTED: 'EMMA restarted before this request finished. Please send it again.',
-    AGENT_LOOP_STUCK: 'EMMA kept repeating the same action without progress and stopped.'
+    AGENT_LOOP_STUCK: 'EMMA kept repeating the same action without progress and stopped.',
+    AGENT_BUDGET_EXCEEDED: 'EMMA hit the configured task budget limit before finishing.'
   }[errorCode] || `EMMA hit an error it has no friendly explanation for (${errorCode || 'UNKNOWN_ERROR'})${failureMessage ? `: ${String(failureMessage).slice(0, 240)}` : ''}.`;
   const facts = formatFailureDetails(failureDetails);
   return `I couldn't finish that. ${details}${facts ? ` Details: ${facts}.` : ''} Reference: ${String(taskId).slice(0, 8)}.`;
@@ -145,7 +147,7 @@ function getRequestOrigin(req) {
   return `${proto}://${host}`;
 }
 
-export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'), publicDir = resolve('public'), host = '127.0.0.1', port = 3000, allowRemote = false, trustedHosts = [], dashboardToken = null, authRequired = true, adapter, agentProvider = null, reviewResponses = agentProvider ? false : 'smart', store: providedStore, chatSelector = null, updater: providedUpdater = null, hardware: providedHardware = null, onRestartRequested = null, logger = null, autoTaskAck = undefined, typingOptions = undefined } = {}) {
+export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'), publicDir = resolve('public'), host = '127.0.0.1', port = 3000, allowRemote = false, trustedHosts = [], dashboardToken = null, authRequired = true, adapter, agentProvider = null, reviewResponses = agentProvider ? false : 'smart', store: providedStore, chatSelector = null, updater: providedUpdater = null, hardware: providedHardware = null, onRestartRequested = null, logger = null, autoTaskAck = undefined, typingOptions = undefined, replyBreakerOptions = undefined } = {}) {
   const remote = !['127.0.0.1', '::1', 'localhost'].includes(host);
   if (remote && !allowRemote) throw new Error('Non-loopback bind refused. Set EMMA_ALLOW_REMOTE=1 only behind trusted authentication and TLS.');
   const actualHome = home || process.env.EMMA_HOME || resolve(process.env.HOME || '.', '.emma');
@@ -156,6 +158,7 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
   const hardware = providedHardware || createHardwareCoordinator({ paths: [actualHome, actualAgentRoot, repoRoot], logger: appLogger });
   await hardware.snapshot().catch(() => null);
   const selector = chatSelector || new ChatSelector({ appLogger, store });
+  const replyBreaker = createReplyBreaker(replyBreakerOptions);
   const updater = providedUpdater || new SystemUpdater({
     repoRoot,
     home: actualHome,
@@ -853,6 +856,19 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
 
     const quietAction = Boolean(selection.actionIntent?.quietAction);
     const allowOwnerPolicyChange = Boolean(auth.isOwner && selection.actionIntent?.reason === 'owner_chat_policy_instruction');
+    if (!quietAction && !allowOwnerPolicyChange && !replyBreaker.allow(message.chatId, actorId)) {
+      appLogger.route('Paused replies to rapid sender via reply breaker', { chat: message.chatId, sender: actorId, messageId: message?.messageId || undefined });
+      store.diagnostic({
+        level: 'warn',
+        code: 'WHATSAPP_REPLY_BREAKER_TRIPPED',
+        summary: 'Paused rapid replies to this sender in this chat to avoid a reply loop.',
+        correlationId: message?.messageId || undefined,
+        details: { chat: message.chatId, sender: actorId }
+      });
+      selector.noteProcessedMessage(message.messageId);
+      updateInbound('ignored', null, 'Reply breaker paused rapid replies.');
+      return;
+    }
     // The inbound selector has already admitted this message under the
     // authoritative policy snapshot. Keep a lease for this task's replies in
     // the same chat so a later settings write cannot strand an accepted task
@@ -1195,7 +1211,7 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
             appLogger.error('TASK', 'WhatsApp agent task failed before reply', { taskId: task.id.slice(0, 8), code: current.errorCode, error: failure?.message });
             store.diagnostic({ level: 'error', code: current.errorCode || 'WHATSAPP_AGENT_FAILED', summary: `Agent task failed before a WhatsApp reply could be sent${failure?.message ? `: ${failure.message}` : '.'}`, correlationId: task.id, details: failure?.details || {} });
             const diagnostic = agentFailureReply(current.errorCode, task.id, failure?.details, failure?.message);
-            const safeFallback = 'Ugh, I hit a snag and could not finish that. Please try again in a moment.';
+            const safeFallback = current.result || 'Ugh, I hit a snag and could not finish that. Please try again in a moment.';
             const failureRes = typeof agent?.composeSystemNotification === 'function'
               ? await deliverModelSystemNotification({
                   kind: 'task_failure',
@@ -1203,7 +1219,8 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
                   event: {
                     goal: limitText(bodyText, 240),
                     diagnostic,
-                    errorCode: current.errorCode || ''
+                    errorCode: current.errorCode || '',
+                    ...(current.result ? { wrapUpReport: limitText(current.result, 700) } : {})
                   },
                   quoteMessageId: message.messageId || null,
                   dedupeKey: `${message.chatId}:${message.messageId}:failure`,

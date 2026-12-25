@@ -504,6 +504,73 @@ function normalizeCommandForLoopKey(toolName, args) {
     .trim()
     .slice(0, 240);
 }
+const COSMETIC_LOOP_ARG_KEYS = new Set([
+  'timeoutMs', 'timeout', 'notes', 'note', 'reason', 'purpose',
+  'description', 'label', 'hint', 'attempt', 'retry', 'progressPct'
+]);
+function stripCosmeticLoopArgs(toolName, args) {
+  if (!args || typeof args !== 'object' || Array.isArray(args)) return args;
+  const cleaned = {};
+  for (const [key, value] of Object.entries(args)) {
+    if (COSMETIC_LOOP_ARG_KEYS.has(key)) continue;
+    cleaned[key] = value;
+  }
+  if (toolName === 'run_command') {
+    cleaned.command = normalizeCommandForLoopKey(toolName, args);
+  } else if (toolName === 'run_python') {
+    cleaned.code = normalizeCommandForLoopKey(toolName, args);
+  }
+  return cleaned;
+}
+function semanticSignatureForCall(toolName, args) {
+  return `${toolName}:${canonicalJson(stripCosmeticLoopArgs(toolName, args))}`;
+}
+function hashToolObservation(toolName, result, error = null) {
+  if (error) {
+    const cleanMsg = String(error.message || '').replace(/\b\d{10,}\b/g, '#').slice(0, 160);
+    return createHash('sha256').update(`err:${error.code || 'TOOL_ERROR'}:${cleanMsg}`).digest('hex');
+  }
+  if (toolName === 'read_file' && result && typeof result === 'object') {
+    const readSig = canonicalJson({
+      path: result.path ?? null,
+      totalLines: result.totalLines ?? null,
+      content: result.content ?? '',
+      ok: result.ok,
+      error: result.error
+    });
+    return createHash('sha256').update(readSig).digest('hex');
+  }
+  if (['run_command', 'run_python'].includes(toolName) && result && typeof result === 'object') {
+    const cmdSig = canonicalJson({
+      exitCode: result.exitCode ?? null,
+      signal: result.signal ?? null,
+      timedOut: Boolean(result.timedOut),
+      stdout: result.stdout ?? '',
+      stderr: result.stderr ?? '',
+      ok: result.ok,
+      error: result.error
+    });
+    return createHash('sha256').update(cmdSig).digest('hex');
+  }
+  if (result && typeof result === 'object' && !Array.isArray(result)) {
+    const normalized = {};
+    for (const [key, value] of Object.entries(result)) {
+      if (['durationMs', 'elapsedMs', 'latencyMs', 'timestamp', 'checkedAt'].includes(key)) continue;
+      normalized[key] = value;
+    }
+    return createHash('sha256').update(canonicalJson(normalized)).digest('hex');
+  }
+  return createHash('sha256').update(String(result ?? '')).digest('hex');
+}
+function estimateMessagesChars(messages) {
+  if (!Array.isArray(messages)) return 0;
+  let total = 0;
+  for (const msg of messages) {
+    if (!msg) continue;
+    total += typeof msg.content === 'string' ? msg.content.length : safeJson(msg.content).length;
+  }
+  return total;
+}
 function classifyToolExecutionFailure(toolName, result) {
   if (!result || typeof result !== 'object') {
     return { failed: false, nonZeroExit: false, code: null, message: '' };
@@ -1545,6 +1612,9 @@ const MAX_CONSECUTIVE_TOOL_FAILURES = 8;
 const MAX_TOTAL_TOOL_FAILURES = 16;
 const MAX_IDENTICAL_ERROR_FAILURES = 4;
 const MAX_REPEATED_ACTIONS = 10;
+const MAX_STATIC_REPEATED_OUTCOMES = 8;
+const MAX_POLLING_REPEATS = 24;
+const MAX_EDIT_TEST_FAIL_CYCLES = 9;
 const MAX_OSCILLATION_CYCLES = 3;
 const MAX_TASK_STEPS = 60;
 const MAX_PLAN_REVIEWS_TOTAL = 6;
@@ -1553,8 +1623,9 @@ const MAX_MODEL_RETHINK_BLOCKS_TOTAL = 6;
 const MAX_DETERMINISTIC_RETHINK_BLOCKS_TOTAL = 8;
 const MAX_CONSECUTIVE_TODO_ONLY_TURNS = 4;
 const MAX_CONSECUTIVE_META_ONLY_TURNS = 5;
-const MAX_STEPS_WITHOUT_TODO_PROGRESS = 12;
-const TODO_STAGNATION_NUDGE_STEPS = 6;
+const MAX_IDLE_STEPS_WITHOUT_TODO_PROGRESS = 12;
+const MAX_STEPS_WITHOUT_TODO_PROGRESS = 26;
+const TODO_STAGNATION_NUDGE_STEPS = 12;
 const MAX_STEPS_WITHOUT_SUBSTANTIVE_PROGRESS = 18;
 const MAX_TODO_ITEM_FLIPS = 3;
 const PROMPT_RESULT_LIMIT = 6000;
@@ -3404,6 +3475,7 @@ export class OpenAIProvider {
     return this.complete(messages, tools, { stream: true, onToken, effort });
   }
   async complete(messages, tools, { stream = false, onToken = null, effort = null, jsonMode = false } = {}) {
+    this.lastUsage = null;
     const provider = this.settings.provider; const keyName = provider === 'anthropic' ? 'ANTHROPIC_API_KEY' : provider === 'custom' ? 'CUSTOM_API_KEY' : 'OPENAI_API_KEY';
     if (!['openai', 'anthropic', 'custom'].includes(provider)) throw new AgentError('PROVIDER_UNSUPPORTED', `The ${provider} adapter is not implemented yet.`);
     const key = this.env[keyName]; if (!key) throw new AgentError('PROVIDER_NOT_CONFIGURED', `No ${keyName} is configured.`, false);
@@ -3480,6 +3552,11 @@ export class OpenAIProvider {
             }
           }
           if (!response.ok || payload?.error) throw buildProviderHttpError(response, payload, target, base);
+          if (payload?.usage && typeof payload.usage === 'object') {
+            const promptTokens = Number(payload.usage.input_tokens || 0);
+            const completionTokens = Number(payload.usage.output_tokens || 0);
+            this.lastUsage = { promptTokens, completionTokens, total_tokens: promptTokens + completionTokens };
+          }
           const contentBlocks = Array.isArray(payload.content) ? payload.content : [];
           const toolUses = contentBlocks.filter(x => x?.type === 'tool_use' && x.name);
           const inlineText = contentBlocks.filter(x => x?.type === 'text' && typeof x.text === 'string').map(x => x.text).join('\n').trim() || '';
@@ -3546,6 +3623,12 @@ export class OpenAIProvider {
         }
 
         if (!response.ok || payload?.error) throw buildProviderHttpError(response, payload, target, base);
+        if (payload?.usage && typeof payload.usage === 'object') {
+          const promptTokens = Number(payload.usage.prompt_tokens || 0);
+          const completionTokens = Number(payload.usage.completion_tokens || 0);
+          const totalTokens = Number(payload.usage.total_tokens || (promptTokens + completionTokens));
+          this.lastUsage = { promptTokens, completionTokens, total_tokens: totalTokens };
+        }
         return parseOpenAIProposal(payload);
       } catch (error) {
         if (error.name === 'AbortError') throw new AgentError('PROVIDER_TIMEOUT', `The ${target} did not respond within ${this.settings.requestTimeoutMs} ms.`, true, failureDetails({ ...base, timeoutMs: this.settings.requestTimeoutMs }));
@@ -5857,17 +5940,41 @@ Return EXACTLY ONE JSON object:
     };
     enforceCurrentGroupPolicy();
     let appliedLessonIds = [];
-    const fail = error => {
+    const fail = (error, { result = null } = {}) => {
       const normalized = normalizeError(error);
       this.logger?.error?.('TASK', `Task ${taskId.slice(0, 8)} failed`, { code: normalized.code, message: normalized.message });
-      this.store.failTask(taskId, normalized);
+      if (typeof result === 'string' && result.trim()) {
+        try { this.store.addTaskMessage({ taskId, role: 'assistant', content: result.trim() }); } catch {}
+      }
+      this.store.failTask(taskId, normalized, { result });
       // Failures are remembered too, so a follow-up question about them has facts to work from.
       this.store.recordEpisode({ actorId: task.actorId, taskId, goal: task.goal, outcome: `Failed (${normalized.code}): ${normalized.message}`, status: 'failed', errorCode: normalized.code, conversationId: task.conversationId });
       try { this.store.learnFromTaskOutcome?.(taskId, { appliedLessonIds }); } catch {}
       return normalized;
     };
+    const maxTaskTokens = Number(this.settings?.maxTaskTokens) || 0;
+    let taskTokensUsed = 0;
+    let failStuck = (code, message) => {
+      const err = new AgentError(code, message);
+      err.__deferredFailStuck = true;
+      throw err;
+    };
     const completeModelRequest = async (requestMessages, requestTools, { step, purpose = 'task' } = {}) => {
-      return completeWithRecoveryRetry(this.provider, requestMessages, requestTools, { logger: this.logger, store: this.store, taskId, step, purpose, isStopping: () => this.stopping });
+      const raw = await completeWithRecoveryRetry(this.provider, requestMessages, requestTools, { logger: this.logger, store: this.store, taskId, step, purpose, isStopping: () => this.stopping });
+      const reportedTokens = Number(
+        this.provider?.lastUsage?.total_tokens
+        ?? this.provider?.lastUsage?.totalTokens
+        ?? raw?.usage?.total_tokens
+        ?? raw?.usage?.totalTokens
+      );
+      const stepTokens = Number.isFinite(reportedTokens) && reportedTokens > 0
+        ? reportedTokens
+        : Math.max(1, Math.ceil((estimateMessagesChars(requestMessages) + safeJson(raw).length) / 4));
+      taskTokensUsed += stepTokens;
+      if (maxTaskTokens > 0 && taskTokensUsed >= maxTaskTokens && purpose !== 'stuck_wrapup') {
+        failStuck('AGENT_BUDGET_EXCEEDED', `Task reached its token budget (${taskTokensUsed}/${maxTaskTokens} tokens).`);
+      }
+      return raw;
     };
     this.store.updateTask(taskId, { status: 'running', controlSignal: 'none' });
     const initialParticipants = Array.isArray(participants) && participants.length
@@ -5939,9 +6046,11 @@ Return EXACTLY ONE JSON object:
         consecutiveToolFailures: 0,
         totalToolFailures: 0,
         stepsSinceTodoProgress: 0,
+        stepsSinceTodoIdleProgress: 0,
         stepsSinceSubstantiveProgress: 0,
         consecutiveTodoOnlyTurns: 0,
         consecutiveMetaOnlyTurns: 0,
+        tokensUsed: 0,
         activeTodoFocus: getActiveTodoFocus(Array.isArray(task.todoList) ? task.todoList : []),
         runtimeDepth,
         taskRef: task.ref || taskId.slice(0, 8)
@@ -6159,6 +6268,7 @@ Return EXACTLY ONE JSON object:
     let consecutiveTodoOnlyTurns = 0;
     let consecutiveMetaOnlyTurns = 0;
     let stepsSinceTodoProgress = 0;
+    let stepsSinceTodoIdleProgress = 0;
     let stepsSinceSubstantiveProgress = 0;
     let nudgedTodoStagnation = false;
     let nudgedTodoChurn = false;
@@ -6173,7 +6283,13 @@ Return EXACTLY ONE JSON object:
     const recentSignatures = [];
     const nudgedOscillations = new Set();
     const identicalErrorCounts = new Map();
-    const nonZeroCommandCounts = new Map();
+    const nonZeroSinceEditCounts = new Map();
+    const outcomeCounts = new Map();
+    const seenOutcomeHashes = new Set();
+    const workspaceFileHashes = new Map();
+    let workspaceEditEpoch = 0;
+    let lastFailEditEpoch = -1;
+    let totalEditTestFailCycles = 0;
     const blockedSigCounts = new Map();
     const seenPlanHashes = new Map();
     const seenPlanTitleHashes = new Map();
@@ -6188,7 +6304,7 @@ Return EXACTLY ONE JSON object:
         || consecutivePlanReviews >= 2
         || consecutiveTodoOnlyTurns >= 2
         || consecutiveMetaOnlyTurns >= 3
-        || (todoSummary.open > 0 && stepsSinceTodoProgress >= TODO_STAGNATION_NUDGE_STEPS)
+        || (todoSummary.open > 0 && (stepsSinceTodoProgress >= TODO_STAGNATION_NUDGE_STEPS || stepsSinceTodoIdleProgress >= TODO_STAGNATION_NUDGE_STEPS - 2))
         || stepsSinceSubstantiveProgress >= 10
         || totalToolFailures >= 10;
       const criticalPressure = consecutiveToolFailures >= 6
@@ -6196,23 +6312,25 @@ Return EXACTLY ONE JSON object:
         || modelRethinkBlocksTotal >= 5
         || repeated >= 6
         || totalDeterministicRethinkBlocks >= 6
-        || (todoSummary.open > 0 && stepsSinceTodoProgress >= MAX_STEPS_WITHOUT_TODO_PROGRESS - 2);
+        || (todoSummary.open > 0 && (stepsSinceTodoProgress >= MAX_STEPS_WITHOUT_TODO_PROGRESS - 2 || stepsSinceTodoIdleProgress >= MAX_IDLE_STEPS_WITHOUT_TODO_PROGRESS - 2));
       context.guardrailState = {
         loopPressure: criticalPressure ? 'critical' : (highPressure ? 'elevated' : 'normal'),
         recentRethinkCount: context.rethinkHistory.length,
         consecutiveToolFailures,
         totalToolFailures,
         stepsSinceTodoProgress,
+        stepsSinceTodoIdleProgress,
         stepsSinceSubstantiveProgress,
         consecutiveTodoOnlyTurns,
         consecutiveMetaOnlyTurns,
+        tokensUsed: taskTokensUsed,
         todoOpenCount: todoSummary.open,
         ...(activeTodoFocus ? { activeTodoFocus } : {}),
         runtimeDepth,
         taskRef: task.ref || taskId.slice(0, 8)
       };
     };
-    const failStuck = (code, message, extraCheckpoint = {}) => {
+    failStuck = (code, message, extraCheckpoint = {}) => {
       try {
         const focus = getActiveTodoFocus(context.todoList);
         this.store.checkpointTask?.(taskId, {
@@ -6220,10 +6338,13 @@ Return EXACTLY ONE JSON object:
           todoSummary: summarizeTodoList(context.todoList),
           ...(focus ? { activeTodoFocus: focus } : {}),
           stagnationReason: message.slice(0, 240),
+          tokensUsed: taskTokensUsed,
           ...extraCheckpoint
         });
       } catch {}
-      throw fail(new AgentError(code, message));
+      const err = new AgentError(code, message);
+      err.__deferredFailStuck = true;
+      throw err;
     };
     const trackTodoTransitions = (prevList) => {
       const nextList = Array.isArray(context.todoList) ? context.todoList : [];
@@ -6255,12 +6376,13 @@ Return EXACTLY ONE JSON object:
       }
       if (nextHash !== lastTodoStateHash && advancedItem) {
         stepsSinceTodoProgress = 0;
+        stepsSinceTodoIdleProgress = 0;
         nudgedTodoStagnation = false;
       }
       lastTodoStateHash = nextHash;
       return advancedItem;
     };
-    const checkLeashAfterStep = ({ isTodoOnly = false, isMetaOnly = false, hadSubstantiveProgress = false, step = 0 } = {}) => {
+    const checkLeashAfterStep = ({ isTodoOnly = false, isMetaOnly = false, hadSubstantiveProgress = false, isNovelOutcome = false, step = 0 } = {}) => {
       const todoSummary = summarizeTodoList(context.todoList);
       const activeFocus = getActiveTodoFocus(context.todoList);
       if (isTodoOnly) {
@@ -6280,14 +6402,15 @@ Return EXACTLY ONE JSON object:
         stepsSinceSubstantiveProgress += 1;
       }
       if (todoSummary.open > 0) {
-        if (!hadSubstantiveProgress || isTodoOnly || isMetaOnly) {
-          stepsSinceTodoProgress += 1;
+        stepsSinceTodoProgress += 1;
+        if (hadSubstantiveProgress && isNovelOutcome && !isTodoOnly && !isMetaOnly) {
+          stepsSinceTodoIdleProgress = 0;
         } else {
-          // Real substantive tool call still counts toward the tight leash unless a TODO item actually advances.
-          stepsSinceTodoProgress += 1;
+          stepsSinceTodoIdleProgress += 1;
         }
       } else {
         stepsSinceTodoProgress = 0;
+        stepsSinceTodoIdleProgress = 0;
         nudgedTodoStagnation = false;
       }
       syncGuardrailState();
@@ -6296,6 +6419,10 @@ Return EXACTLY ONE JSON object:
       }
       if (consecutiveMetaOnlyTurns >= MAX_CONSECUTIVE_META_ONLY_TURNS) {
         failStuck('AGENT_LOOP_STUCK', `Model spent ${consecutiveMetaOnlyTurns} consecutive turns on planning, progress, or TODO management without executing a real action.`);
+      }
+      if (todoSummary.open > 0 && stepsSinceTodoIdleProgress >= MAX_IDLE_STEPS_WITHOUT_TODO_PROGRESS) {
+        const focusLabel = activeFocus ? ` [${activeFocus.id}] "${activeFocus.title}"` : '';
+        failStuck('AGENT_LOOP_STUCK', `No TODO item progressed after ${stepsSinceTodoIdleProgress} stagnant steps${focusLabel ? ` (stuck on${focusLabel})` : ''}.`);
       }
       if (todoSummary.open > 0 && stepsSinceTodoProgress >= MAX_STEPS_WITHOUT_TODO_PROGRESS) {
         const focusLabel = activeFocus ? ` [${activeFocus.id}] "${activeFocus.title}"` : '';
@@ -6555,13 +6682,13 @@ Return EXACTLY ONE JSON object:
     };
     const executeToolCall = async (call, step, stepId) => {
       enforceCurrentGroupPolicy();
-      const signature = `${call.tool}:${canonicalJson(call.arguments)}`;
+      const signature = semanticSignatureForCall(call.tool, call.arguments);
       const isTodoCall = isTodoManageTaskCall(call.tool, call.arguments);
       repeated = signature === lastSignature ? repeated + 1 : 1; lastSignature = signature;
       const totalForSig = (signatureCounts.get(signature) || 0) + 1;
       signatureCounts.set(signature, totalForSig);
-      if (repeated >= MAX_REPEATED_ACTIONS || totalForSig >= MAX_REPEATED_ACTIONS) {
-        failStuck('AGENT_LOOP_STUCK', `The same ${call.tool} call was repeated ${Math.max(repeated, totalForSig)} times without progress.`);
+      if (repeated >= MAX_POLLING_REPEATS || totalForSig >= MAX_POLLING_REPEATS) {
+        failStuck('AGENT_LOOP_STUCK', `The same ${call.tool} call was repeated ${Math.max(repeated, totalForSig)} times without finishing.`);
       }
       const osc = recordAndCheckOscillation(signature);
       if (osc.status === 'break') {
@@ -6584,6 +6711,8 @@ Return EXACTLY ONE JSON object:
           effectiveArgs.quotedMessageId = context.triggerMessageId;
         }
       }
+      const isDiscoverOp = call.tool === 'whatsapp_operation' && String(effectiveArgs?.operation || '').toLowerCase() === 'discover';
+      const isMetaCall = isTodoCall || isDiscoverOp;
       const rethink = await this.rethinkAction({
         task,
         context,
@@ -6631,7 +6760,7 @@ Return EXACTLY ONE JSON object:
           args: compactArgs(effectiveArgs),
           result: { ok: false, blockedByRethink: true, code: rethink.code || 'ACTION_RETHINK_BLOCKED', reason: rethink.reason, message: rethink.feedback }
         });
-        checkLeashAfterStep({ isTodoOnly: isTodoCall, isMetaOnly: isTodoCall, hadSubstantiveProgress: false, step });
+        checkLeashAfterStep({ isTodoOnly: isTodoCall, isMetaOnly: isMetaCall, hadSubstantiveProgress: false, isNovelOutcome: false, step });
         return { executed: false, rethought: true };
       }
       if (!isTodoCall) {
@@ -6694,6 +6823,7 @@ Return EXACTLY ONE JSON object:
         });
       } catch (rawError) {
         const error = normalizeError(rawError);
+        if (rawError?.__deferredFailStuck) throw rawError;
         if (error.code === 'AGENT_LOOP_STUCK') throw fail(error);
         emitRepairNotificationsForTool(call.tool, effectiveArgs, null, { failed: true, error });
         consecutiveToolFailures += 1;
@@ -6729,14 +6859,35 @@ Return EXACTLY ONE JSON object:
           ? `Known recovery from prior tasks: ${recoveryLessons[0].resolution}`
           : 'Fix the arguments or try a different approach; use diagnose scope=system if the cause is unclear.';
         context.toolResults.push({ step, tool: call.tool, args: compactArgs(call.arguments), result: { ok: false, error: error.code, message: error.message, retryable: error.retryable, hint } });
-        checkLeashAfterStep({ isTodoOnly: isTodoCall, isMetaOnly: isTodoCall, hadSubstantiveProgress: false, step });
+        checkLeashAfterStep({ isTodoOnly: isTodoCall, isMetaOnly: isMetaCall, hadSubstantiveProgress: false, isNovelOutcome: false, step });
         return { executed: false, rethought: false };
       }
       context.toolResults.push({ step, tool: call.tool, args: compactArgs(effectiveArgs), result });
       const softFailure = classifyToolExecutionFailure(call.tool, result);
+      const outcomeHash = hashToolObservation(call.tool, result);
+      const toolOutcomeHashKey = `${call.tool}\u0000${outcomeHash}`;
+      const isNovelOutcome = !seenOutcomeHashes.has(toolOutcomeHashKey);
+      seenOutcomeHashes.add(toolOutcomeHashKey);
+      const outcomeKey = `${signature}\u0000${outcomeHash}`;
+      const outcomeRepeatCount = (outcomeCounts.get(outcomeKey) || 0) + 1;
+      outcomeCounts.set(outcomeKey, outcomeRepeatCount);
+      if (!softFailure.nonZeroExit && outcomeRepeatCount >= MAX_STATIC_REPEATED_OUTCOMES) {
+        failStuck('AGENT_LOOP_STUCK', `The same ${call.tool} call produced the exact same output ${outcomeRepeatCount} times without progress.`);
+      }
       let hadSubstantiveProgress = !isTodoCall && !softFailure.failed && !softFailure.nonZeroExit;
-      if (call.tool === 'whatsapp_operation' && String(effectiveArgs?.operation || '').toLowerCase() === 'discover') {
+      if (isDiscoverOp) {
         hadSubstantiveProgress = false;
+      }
+      if (!softFailure.failed && !softFailure.nonZeroExit && call.tool === 'write_file' && result?.ok !== false) {
+        const targetPath = String(result?.path || effectiveArgs?.path || '').trim();
+        if (targetPath && typeof effectiveArgs?.content === 'string') {
+          const contentHash = createHash('sha256').update(effectiveArgs.content).digest('hex');
+          if (workspaceFileHashes.get(targetPath) !== contentHash) {
+            workspaceFileHashes.set(targetPath, contentHash);
+            workspaceEditEpoch += 1;
+            nonZeroSinceEditCounts.clear();
+          }
+        }
       }
       if (softFailure.failed) {
         consecutiveToolFailures += 1;
@@ -6760,18 +6911,25 @@ Return EXACTLY ONE JSON object:
         }
       } else if (softFailure.nonZeroExit) {
         const normCmd = normalizeCommandForLoopKey(call.tool, effectiveArgs);
-        const cmdKey = `${call.tool}:${normCmd}\u0000NONZERO_EXIT`;
-        const nzCount = (nonZeroCommandCounts.get(cmdKey) || 0) + 1;
-        nonZeroCommandCounts.set(cmdKey, nzCount);
+        const cmdKey = `${call.tool}:${normCmd}\u0000epoch:${workspaceEditEpoch}\u0000NONZERO_EXIT`;
+        const nzCount = (nonZeroSinceEditCounts.get(cmdKey) || 0) + 1;
+        nonZeroSinceEditCounts.set(cmdKey, nzCount);
+        if (workspaceEditEpoch > lastFailEditEpoch) {
+          lastFailEditEpoch = workspaceEditEpoch;
+          totalEditTestFailCycles += 1;
+        }
         if (nzCount >= MAX_IDENTICAL_ERROR_FAILURES) {
           failStuck('AGENT_LOOP_STUCK', `The same failing ${call.tool} command returned a non-zero exit code ${nzCount} times without progress.`);
+        }
+        if (totalEditTestFailCycles >= MAX_EDIT_TEST_FAIL_CYCLES) {
+          failStuck('AGENT_LOOP_STUCK', `Repeated edit-then-test failure cycle (${totalEditTestFailCycles} cycles) did not fix the failing ${call.tool} command.`);
         }
       } else if (!isTodoCall) {
         consecutiveToolFailures = 0;
         syncGuardrailState();
       }
       applyToolSideEffects(call.tool, effectiveArgs, result);
-      checkLeashAfterStep({ isTodoOnly: isTodoCall, isMetaOnly: isTodoCall, hadSubstantiveProgress, step });
+      checkLeashAfterStep({ isTodoOnly: isTodoCall, isMetaOnly: isMetaCall, hadSubstantiveProgress, isNovelOutcome, step });
       if (call.tool !== 'manage_tasks') {
         const currentTaskState = this.store.getTask(taskId);
         if (currentTaskState && currentTaskState.status === 'running') {
@@ -6800,7 +6958,7 @@ Return EXACTLY ONE JSON object:
       const seenBatch = new Set();
       const uniqueCalls = [];
       for (const call of calls) {
-        const sig = `${call.tool}:${canonicalJson(call.arguments)}`;
+        const sig = semanticSignatureForCall(call.tool, call.arguments);
         if (seenBatch.has(sig)) {
           if (dedupeDuplicateEntries) {
             context.toolResults.push({ step, tool: call.tool, args: compactArgs(call.arguments), result: { ok: false, skippedDuplicate: true, message: 'Duplicate identical call skipped within the same tool batch.' } });
@@ -6817,30 +6975,39 @@ Return EXACTLY ONE JSON object:
       }
 
       enforceCurrentGroupPolicy();
+      const isMetaCallItem = (toolName, args) => isTodoManageTaskCall(toolName, args)
+        || (toolName === 'whatsapp_operation' && String(args?.operation || '').toLowerCase() === 'discover');
       const batchIsTodoOnly = uniqueCalls.every(call => isTodoManageTaskCall(call.tool, call.arguments));
+      const batchIsMetaOnly = uniqueCalls.every(call => isMetaCallItem(call.tool, call.arguments));
       const liveCaps = liveWhatsappCaps();
       const candidates = [];
       const blockedCalls = [];
+      const batchStepSig = uniqueCalls.map(c => semanticSignatureForCall(c.tool, c.arguments)).sort().join(' | ');
+      repeated = batchStepSig === lastSignature ? repeated + 1 : 1; lastSignature = batchStepSig;
+      const batchTotalForSig = (signatureCounts.get(batchStepSig) || 0) + 1;
+      signatureCounts.set(batchStepSig, batchTotalForSig);
+      if (repeated >= MAX_POLLING_REPEATS || batchTotalForSig >= MAX_POLLING_REPEATS) {
+        failStuck('AGENT_LOOP_STUCK', `The same tool batch was repeated ${Math.max(repeated, batchTotalForSig)} times without finishing.`);
+      }
+      const batchOsc = recordAndCheckOscillation(batchStepSig);
+      if (batchOsc.status === 'break') {
+        failStuck('AGENT_LOOP_STUCK', `Detected a repeating ${batchOsc.period}-step tool oscillation loop (${batchOsc.cycle.map(s => s.split(':')[0]).join(' <-> ')}) without progress.`);
+      }
+      if (batchOsc.status === 'nudge' && !nudgedOscillations.has(batchOsc.key)) {
+        nudgedOscillations.add(batchOsc.key);
+        context.messages.push({ role: 'system', content: 'You appear to be alternating between identical tool calls without making progress. Change your approach, inspect the failure with diagnose, or summarize the outcome clearly.' });
+      }
+      if (repeated === 3 || (batchTotalForSig === 4 && repeated < 3)) {
+        context.messages.push({ role: 'system', content: 'You have made this identical tool call batch multiple times. Change your approach, use diagnose, or report the blocker in a final answer.' });
+      }
+      syncGuardrailState();
       for (const call of uniqueCalls) {
-        const signature = `${call.tool}:${canonicalJson(call.arguments)}`;
-        repeated = signature === lastSignature ? repeated + 1 : 1; lastSignature = signature;
+        const signature = semanticSignatureForCall(call.tool, call.arguments);
         const totalForSig = (signatureCounts.get(signature) || 0) + 1;
         signatureCounts.set(signature, totalForSig);
-        if (repeated >= MAX_REPEATED_ACTIONS || totalForSig >= MAX_REPEATED_ACTIONS) {
-          failStuck('AGENT_LOOP_STUCK', `The same ${call.tool} call was repeated ${Math.max(repeated, totalForSig)} times without progress.`);
+        if (totalForSig >= MAX_POLLING_REPEATS) {
+          failStuck('AGENT_LOOP_STUCK', `The same ${call.tool} call was repeated ${totalForSig} times without finishing.`);
         }
-        const osc = recordAndCheckOscillation(signature);
-        if (osc.status === 'break') {
-          failStuck('AGENT_LOOP_STUCK', `Detected a repeating ${osc.period}-step tool oscillation loop (${osc.cycle.map(s => s.split(':')[0]).join(' <-> ')}) without progress.`);
-        }
-        if (osc.status === 'nudge' && !nudgedOscillations.has(osc.key)) {
-          nudgedOscillations.add(osc.key);
-          context.messages.push({ role: 'system', content: 'You appear to be alternating between identical tool calls without making progress. Change your approach, inspect the failure with diagnose, or summarize the outcome clearly.' });
-        }
-        if (repeated === 3 || (totalForSig === 4 && repeated < 3)) {
-          context.messages.push({ role: 'system', content: 'You have made this identical tool call multiple times. Change your approach, use diagnose, or report the blocker in a final answer.' });
-        }
-        syncGuardrailState();
         const effectiveArgs = call.tool === 'whatsapp_operation' ? { ...call.arguments } : call.arguments;
         if (call.tool === 'whatsapp_operation' && typeof effectiveArgs.quotedMessageId === 'string') {
           const qAlias = effectiveArgs.quotedMessageId.trim().toLowerCase();
@@ -6937,7 +7104,7 @@ Return EXACTLY ONE JSON object:
         }
       }
       if (!prepared.length) {
-        checkLeashAfterStep({ isTodoOnly: batchIsTodoOnly, isMetaOnly: batchIsTodoOnly, hadSubstantiveProgress: false, step });
+        checkLeashAfterStep({ isTodoOnly: batchIsTodoOnly, isMetaOnly: batchIsMetaOnly, hadSubstantiveProgress: false, isNovelOutcome: false, step });
         return blockedCalls.length > 0
           ? checkCooperativeControl('after_tool', { step, lastTool: blockedCalls[blockedCalls.length - 1].tool })
           : null;
@@ -7010,15 +7177,40 @@ Return EXACTLY ONE JSON object:
       let batchHadFailure = false;
       let batchHadNonZero = false;
       let batchHadSubstantiveSuccess = false;
+      let batchHadNovelOutcome = false;
       for (let i = 0; i < prepared.length; i += 1) {
         const { call, effectiveArgs, signature } = prepared[i];
         const callIsTodo = isTodoManageTaskCall(call.tool, effectiveArgs);
+        const callIsMeta = isMetaCallItem(call.tool, effectiveArgs);
         lastExecutedTool = call.tool;
         const entry = settled[i];
         if (entry.status === 'fulfilled') {
           const result = entry.value;
           context.toolResults.push({ step, tool: call.tool, args: compactArgs(effectiveArgs), result });
           const softFailure = classifyToolExecutionFailure(call.tool, result);
+          const outcomeHash = hashToolObservation(call.tool, result);
+          const toolOutcomeHashKey = `${call.tool}\u0000${outcomeHash}`;
+          if (!seenOutcomeHashes.has(toolOutcomeHashKey)) {
+            if (!callIsMeta && !softFailure.failed && !softFailure.nonZeroExit) batchHadNovelOutcome = true;
+            seenOutcomeHashes.add(toolOutcomeHashKey);
+          }
+          const outcomeKey = `${signature}\u0000${outcomeHash}`;
+          const outcomeRepeatCount = (outcomeCounts.get(outcomeKey) || 0) + 1;
+          outcomeCounts.set(outcomeKey, outcomeRepeatCount);
+          if (!softFailure.nonZeroExit && outcomeRepeatCount >= MAX_STATIC_REPEATED_OUTCOMES) {
+            failStuck('AGENT_LOOP_STUCK', `The same ${call.tool} call produced the exact same output ${outcomeRepeatCount} times without progress.`);
+          }
+          if (!softFailure.failed && !softFailure.nonZeroExit && call.tool === 'write_file' && result?.ok !== false) {
+            const targetPath = String(result?.path || effectiveArgs?.path || '').trim();
+            if (targetPath && typeof effectiveArgs?.content === 'string') {
+              const contentHash = createHash('sha256').update(effectiveArgs.content).digest('hex');
+              if (workspaceFileHashes.get(targetPath) !== contentHash) {
+                workspaceFileHashes.set(targetPath, contentHash);
+                workspaceEditEpoch += 1;
+                nonZeroSinceEditCounts.clear();
+              }
+            }
+          }
           if (softFailure.failed) {
             batchHadFailure = true;
             consecutiveToolFailures += 1;
@@ -7043,13 +7235,20 @@ Return EXACTLY ONE JSON object:
           } else if (softFailure.nonZeroExit) {
             batchHadNonZero = true;
             const normCmd = normalizeCommandForLoopKey(call.tool, effectiveArgs);
-            const cmdKey = `${call.tool}:${normCmd}\u0000NONZERO_EXIT`;
-            const nzCount = (nonZeroCommandCounts.get(cmdKey) || 0) + 1;
-            nonZeroCommandCounts.set(cmdKey, nzCount);
+            const cmdKey = `${call.tool}:${normCmd}\u0000epoch:${workspaceEditEpoch}\u0000NONZERO_EXIT`;
+            const nzCount = (nonZeroSinceEditCounts.get(cmdKey) || 0) + 1;
+            nonZeroSinceEditCounts.set(cmdKey, nzCount);
+            if (workspaceEditEpoch > lastFailEditEpoch) {
+              lastFailEditEpoch = workspaceEditEpoch;
+              totalEditTestFailCycles += 1;
+            }
             if (nzCount >= MAX_IDENTICAL_ERROR_FAILURES) {
               failStuck('AGENT_LOOP_STUCK', `The same failing ${call.tool} command returned a non-zero exit code ${nzCount} times without progress.`);
             }
-          } else if (!callIsTodo && !(call.tool === 'whatsapp_operation' && String(effectiveArgs?.operation || '').toLowerCase() === 'discover')) {
+            if (totalEditTestFailCycles >= MAX_EDIT_TEST_FAIL_CYCLES) {
+              failStuck('AGENT_LOOP_STUCK', `Repeated edit-then-test failure cycle (${totalEditTestFailCycles} cycles) did not fix the failing ${call.tool} command.`);
+            }
+          } else if (!callIsMeta) {
             batchHadSubstantiveSuccess = true;
           }
           applyToolSideEffects(call.tool, effectiveArgs, result);
@@ -7065,6 +7264,7 @@ Return EXACTLY ONE JSON object:
         } else {
           batchHadFailure = true;
           const error = normalizeError(entry.reason);
+          if (entry.reason?.__deferredFailStuck) throw entry.reason;
           if (error.code === 'AGENT_LOOP_STUCK') throw fail(error);
           emitRepairNotificationsForTool(call.tool, effectiveArgs, null, { failed: true, error });
           consecutiveToolFailures += 1;
@@ -7108,8 +7308,9 @@ Return EXACTLY ONE JSON object:
       syncGuardrailState();
       checkLeashAfterStep({
         isTodoOnly: batchIsTodoOnly,
-        isMetaOnly: batchIsTodoOnly,
+        isMetaOnly: batchIsMetaOnly,
         hadSubstantiveProgress: batchHadSubstantiveSuccess,
+        isNovelOutcome: batchHadNovelOutcome,
         step
       });
       if (prepared.some(p => p.call.tool !== 'manage_tasks')) {
@@ -7127,101 +7328,104 @@ Return EXACTLY ONE JSON object:
       }
       return checkCooperativeControl('after_tool', { step, lastTool: lastExecutedTool });
     };
-    for (let step = 1; ; step += 1) {
-      if (this.stopping) {
-        throw fail(new AgentError('TASK_INTERRUPTED', 'EMMA is shutting down cleanly.'));
-      }
-      const haltedBeforeStep = checkCooperativeControl('step_start', { step });
-      if (haltedBeforeStep) return haltedBeforeStep;
-      if (step > MAX_TASK_STEPS) {
-        failStuck('AGENT_LOOP_STUCK', `EMMA exceeded ${MAX_TASK_STEPS} steps without finishing the task.`);
-      }
-      if (step === Math.floor(MAX_TASK_STEPS * 0.8)) {
-        context.messages.push({ role: 'system', content: 'You are nearing the maximum step limit for this task. Synthesize what you have observed and provide a clear final answer.' });
-      }
-      const stepId = randomUUID(); this.store.addTaskTrace({ taskId, stepId, event: 'model.request', details: { step } });
-      const directQuickAction = context.screeningContext?.directQuickAction;
-      if (directQuickAction && !context.directQuickActionResult) {
-        const command = String(directQuickAction.command || '').trim();
-        if (!command.startsWith('/')) throw fail(new AgentError('QUICK_ACTION_COMMAND_INVALID', 'The configured quick-action command is invalid.'));
-        const outcome = await executeToolCall({
-          tool: 'quick_action',
-          arguments: { action: 'run', command, params: directQuickAction.params || {} }
-        }, step, stepId);
-        if (outcome?.rethought) {
-          context.directQuickActionResult = { ok: false, message: 'The action was blocked by a safety or chat policy.' };
-        } else {
-          context.directQuickActionResult = context.toolResults.at(-1)?.result || { ok: false, message: 'No action result was recorded.' };
+    try {
+      for (let step = 1; ; step += 1) {
+        if (this.stopping) {
+          throw fail(new AgentError('TASK_INTERRUPTED', 'EMMA is shutting down cleanly.'));
         }
-        continue;
-      }
-      this.logger?.model?.(`Requesting model step ${step}`, { taskId: taskId.slice(0, 8), provider: this.settings?.provider, model: this.settings?.model, attachments: context.attachments.length || undefined });
-      const userPromptMsg = { role: 'user', content: promptForTask(task, context, tools, this.workspace) };
-      if (context.attachments.length > 0) userPromptMsg.attachments = context.attachments;
-      const messages = [{ role: 'system', content: `${runtimeSystemPrompt(this.workspace, tools, this.hardware)}\n\n${this.gatewayConnectionPrompt()}` }, userPromptMsg];
-      messages[0].content += `\n\n## Voice reply mode (built into your reply system; not a callable tool)\nYou have the full, unconditional right to choose either text or a voice note whenever you want—do NOT treat your voice as an idle background feature that is merely sitting there. Actively use and try your real speaking voice ("delivery": "voice") regularly whenever a reply sounds great spoken aloud: casual DMs, greetings, witty comebacks, teasing banter, dramatic reactions, storytelling, or wrapping up tool work naturally in conversation, without waiting for anyone to ask. Speak the way a real woman talks in a quick voice note—short, natural, conversational, zero scripted rambling (still no fixed cap when real explanation is needed). Prefer plain "delivery": "text" mainly for copy-pasteable code, shell commands, URLs, structured lists, or exact multi-line technical details (or right after an observed voice failure). Any user message related to voice, audio, speech, speaking, talking, singing, or saying/reading something aloud must be answered as a voice note. Whether you choose voice on your own OR the user asks you to use your voice, your output format is IDENTICAL: never call whatsapp_operation(send_media, ptt: true), send_presence(recording), run_command, run_python, or any tool to create or send a voice note. For purely voice-oriented requests, tools are disabled—answer just as naturally as when you decide to speak spontaneously. If the request also requires reading source material or performing another non-voice action, use the appropriate available tools only for that work, then deliver the final answer as a voice note. ${voiceReplyForced ? 'Answer this voice-related request directly as a voice reply now with {"type":"final","delivery":"voice","text":"...","speechText":"..."}.' : 'Choosing voice asks the server to synthesize and deliver your final reply directly; never call tools to create or send the voice note.'} If synthesis fails or no TTS service is configured yet, the runtime automatically falls back cleanly to text without calling tools. Do not claim the audio was delivered merely because you chose voice. To speak out loud, return JSON fields {"type":"final","delivery":"voice","text":"clean user-facing WhatsApp text","speechText":"natural spoken phrasing without emojis or markdown","voice":{"emotion":"Neutral|Calm|Happy|Sad|Angry|Fearful|PleasantSurprised"}}. Keep text and speechText fully free of speech markup, style names, and emotion tags. speechText is sent ONLY to the TTS provider, never displayed or sent as WhatsApp text.`;
-      if (context.voiceDeliveryFailure) {
-        messages[0].content += `\n\n## Observed voice delivery result for this chat\nThe last attempted voice note failed (${context.voiceDeliveryFailure}); the server switched the reply to the clean text fallback. This is an observed delivery result, not a preflight check and not proof that voice will fail permanently. Do not claim the voice note was delivered. You can fall back to text or retry voice if TTS settings were updated or speaking still makes sense.`;
-      }
-      let raw; let repairCause = null;
-      if (directQuickAction && context.directQuickActionResult) {
-        raw = {
-          type: 'final',
-          delivery: 'text',
-          text: formatQuickActionSummary(directQuickAction.command, context.directQuickActionResult)
-        };
-      } else try { raw = await completeModelRequest(messages, tools, { step }); }
-      catch (error) {
-        const haltedOnError = checkCooperativeControl('after_model', { step });
-        if (haltedOnError) return haltedOnError;
-        if (error.code === 'MODEL_RESPONSE_INVALID') repairCause = error;
-        else throw fail(error);
-      }
-      const haltedAfterRaw = checkCooperativeControl('after_model', { step });
-      if (haltedAfterRaw) return haltedAfterRaw;
-      const proposalOptions = { liveWhatsappCapabilities: liveWhatsappCaps() };
-      let proposal;
-      if (!repairCause) {
-        try { proposal = validateProposal(raw, taskId, stepId, tools, proposalOptions); }
+        const haltedBeforeStep = checkCooperativeControl('step_start', { step });
+        if (haltedBeforeStep) return haltedBeforeStep;
+        if (step > MAX_TASK_STEPS) {
+          failStuck('AGENT_LOOP_STUCK', `EMMA exceeded ${MAX_TASK_STEPS} steps without finishing the task.`);
+        }
+        if (step === Math.floor(MAX_TASK_STEPS * 0.8)) {
+          context.messages.push({ role: 'system', content: 'You are nearing the maximum step limit for this task. Synthesize what you have observed and provide a clear final answer.' });
+        }
+        const stepId = randomUUID(); this.store.addTaskTrace({ taskId, stepId, event: 'model.request', details: { step } });
+        const directQuickAction = context.screeningContext?.directQuickAction;
+        if (directQuickAction && !context.directQuickActionResult) {
+          const command = String(directQuickAction.command || '').trim();
+          if (!command.startsWith('/')) throw fail(new AgentError('QUICK_ACTION_COMMAND_INVALID', 'The configured quick-action command is invalid.'));
+          const outcome = await executeToolCall({
+            tool: 'quick_action',
+            arguments: { action: 'run', command, params: directQuickAction.params || {} }
+          }, step, stepId);
+          if (outcome?.rethought) {
+            context.directQuickActionResult = { ok: false, message: 'The action was blocked by a safety or chat policy.' };
+          } else {
+            context.directQuickActionResult = context.toolResults.at(-1)?.result || { ok: false, message: 'No action result was recorded.' };
+          }
+          continue;
+        }
+        this.logger?.model?.(`Requesting model step ${step}`, { taskId: taskId.slice(0, 8), provider: this.settings?.provider, model: this.settings?.model, attachments: context.attachments.length || undefined });
+        const userPromptMsg = { role: 'user', content: promptForTask(task, context, tools, this.workspace) };
+        if (context.attachments.length > 0) userPromptMsg.attachments = context.attachments;
+        const messages = [{ role: 'system', content: `${runtimeSystemPrompt(this.workspace, tools, this.hardware)}\n\n${this.gatewayConnectionPrompt()}` }, userPromptMsg];
+        messages[0].content += `\n\n## Voice reply mode (built into your reply system; not a callable tool)\nYou have the full, unconditional right to choose either text or a voice note whenever you want—do NOT treat your voice as an idle background feature that is merely sitting there. Actively use and try your real speaking voice ("delivery": "voice") regularly whenever a reply sounds great spoken aloud: casual DMs, greetings, witty comebacks, teasing banter, dramatic reactions, storytelling, or wrapping up tool work naturally in conversation, without waiting for anyone to ask. Speak the way a real woman talks in a quick voice note—short, natural, conversational, zero scripted rambling (still no fixed cap when real explanation is needed). Prefer plain "delivery": "text" mainly for copy-pasteable code, shell commands, URLs, structured lists, or exact multi-line technical details (or right after an observed voice failure). Any user message related to voice, audio, speech, speaking, talking, singing, or saying/reading something aloud must be answered as a voice note. Whether you choose voice on your own OR the user asks you to use your voice, your output format is IDENTICAL: never call whatsapp_operation(send_media, ptt: true), send_presence(recording), run_command, run_python, or any tool to create or send a voice note. For purely voice-oriented requests, tools are disabled—answer just as naturally as when you decide to speak spontaneously. If the request also requires reading source material or performing another non-voice action, use the appropriate available tools only for that work, then deliver the final answer as a voice note. ${voiceReplyForced ? 'Answer this voice-related request directly as a voice reply now with {"type":"final","delivery":"voice","text":"...","speechText":"..."}.' : 'Choosing voice asks the server to synthesize and deliver your final reply directly; never call tools to create or send the voice note.'} If synthesis fails or no TTS service is configured yet, the runtime automatically falls back cleanly to text without calling tools. Do not claim the audio was delivered merely because you chose voice. To speak out loud, return JSON fields {"type":"final","delivery":"voice","text":"clean user-facing WhatsApp text","speechText":"natural spoken phrasing without emojis or markdown","voice":{"emotion":"Neutral|Calm|Happy|Sad|Angry|Fearful|PleasantSurprised"}}. Keep text and speechText fully free of speech markup, style names, and emotion tags. speechText is sent ONLY to the TTS provider, never displayed or sent as WhatsApp text.`;
+        if (context.voiceDeliveryFailure) {
+          messages[0].content += `\n\n## Observed voice delivery result for this chat\nThe last attempted voice note failed (${context.voiceDeliveryFailure}); the server switched the reply to the clean text fallback. This is an observed delivery result, not a preflight check and not proof that voice will fail permanently. Do not claim the voice note was delivered. You can fall back to text or retry voice if TTS settings were updated or speaking still makes sense.`;
+        }
+        let raw; let repairCause = null;
+        if (directQuickAction && context.directQuickActionResult) {
+          raw = {
+            type: 'final',
+            delivery: 'text',
+            text: formatQuickActionSummary(directQuickAction.command, context.directQuickActionResult)
+          };
+        } else try { raw = await completeModelRequest(messages, tools, { step }); }
         catch (error) {
-          if (['MODEL_PROPOSAL_INVALID', 'CAPABILITY_UNSUPPORTED'].includes(error.code)) repairCause = error;
+          if (error?.__deferredFailStuck) throw error;
+          const haltedOnError = checkCooperativeControl('after_model', { step });
+          if (haltedOnError) return haltedOnError;
+          if (error.code === 'MODEL_RESPONSE_INVALID') repairCause = error;
           else throw fail(error);
         }
-      }
-      if (repairCause) {
-        totalProposalRepairs += 1;
-        if (totalProposalRepairs > MAX_PROPOSAL_REPAIRS_TOTAL) {
-          failStuck('AGENT_LOOP_STUCK', `Model returned invalid or unsupported proposals ${totalProposalRepairs} times in this task without converging.`);
-        }
-        if (repairCause.code === 'CAPABILITY_UNSUPPORTED') unsupportedCapabilityCount += 1;
-        this.store.addTaskTrace({ taskId, stepId, event: 'proposal.repair', details: { code: repairCause.code, reason: repairCause.message, tool: repairCause.details?.tool } });
-        this.logger?.warn?.('MODEL', 'Repairing invalid model proposal', { taskId: taskId.slice(0, 8), code: repairCause.code, reason: repairCause.message });
-        const allowedList = tools.map(t => t.name).join(', ');
-        const correction = tools.length === 0
-          ? `${messages[1].content}\n\nYour previous response was unusable (${repairCause.code}: ${repairCause.message}). No tools are enabled or needed for speaking with your voice. Do NOT call any tools (including whatsapp_operation, run_command, run_python, "final", or "no_reply"). Simply reply normally with {"type":"final","delivery":"voice","text":"...","speechText":"..."}.`
-          : `${messages[1].content}\n\nYour previous response was unusable (${repairCause.code}: ${repairCause.message}). Try once more. Final/clarification/progress responses MUST include a non-empty string in text. If you are done and want to reply to the user, respond directly with plain text (or JSON text {"type":"final","text":"..."}) — do NOT call "final" or "no_reply" as a tool name. If invoking a tool, call ONLY exact top-level tool names from [${allowedList}] and ONLY exact supported whatsapp_operation names.`;
-        try {
-          const retryUserMsg = { role: 'user', content: correction, ...(context.attachments.length > 0 ? { attachments: context.attachments } : {}) };
-          raw = await completeModelRequest([messages[0], retryUserMsg], tools, { step, purpose: 'proposal_repair' });
-          proposal = validateProposal(raw, taskId, stepId, tools, proposalOptions);
-        } catch (error) {
-          const normalized = normalizeError(error);
-          if (normalized.code === 'CAPABILITY_UNSUPPORTED'
-            && unsupportedCapabilityCount < 2
-            && context.toolResults.length > 0
-            && consecutiveToolFailures + 1 < MAX_CONSECUTIVE_TOOL_FAILURES
-            && totalToolFailures + 1 < MAX_TOTAL_TOOL_FAILURES) {
-            consecutiveToolFailures += 1;
-            totalToolFailures += 1;
-            syncGuardrailState();
-            checkLeashAfterStep({ isTodoOnly: false, isMetaOnly: false, hadSubstantiveProgress: false, step });
-            this.store.addTaskTrace({ taskId, stepId, event: 'tool.error', details: { tool: normalized.details?.tool || 'unknown', code: normalized.code, message: normalized.message, recoverable: true } });
-            context.toolResults.push({ step, tool: normalized.details?.tool || 'unknown', args: {}, result: { ok: false, error: normalized.code, message: normalized.message, hint: `Use ONLY one of [${allowedList}] and ONLY verified supported whatsapp_operation values; never retry unsupported tools or operations.` } });
-            continue;
+        const haltedAfterRaw = checkCooperativeControl('after_model', { step });
+        if (haltedAfterRaw) return haltedAfterRaw;
+        const proposalOptions = { liveWhatsappCapabilities: liveWhatsappCaps() };
+        let proposal;
+        if (!repairCause) {
+          try { proposal = validateProposal(raw, taskId, stepId, tools, proposalOptions); }
+          catch (error) {
+            if (['MODEL_PROPOSAL_INVALID', 'CAPABILITY_UNSUPPORTED'].includes(error.code)) repairCause = error;
+            else throw fail(error);
           }
-          throw fail(error);
         }
-      }
+        if (repairCause) {
+          totalProposalRepairs += 1;
+          if (totalProposalRepairs > MAX_PROPOSAL_REPAIRS_TOTAL) {
+            failStuck('AGENT_LOOP_STUCK', `Model returned invalid or unsupported proposals ${totalProposalRepairs} times in this task without converging.`);
+          }
+          if (repairCause.code === 'CAPABILITY_UNSUPPORTED') unsupportedCapabilityCount += 1;
+          this.store.addTaskTrace({ taskId, stepId, event: 'proposal.repair', details: { code: repairCause.code, reason: repairCause.message, tool: repairCause.details?.tool } });
+          this.logger?.warn?.('MODEL', 'Repairing invalid model proposal', { taskId: taskId.slice(0, 8), code: repairCause.code, reason: repairCause.message });
+          const allowedList = tools.map(t => t.name).join(', ');
+          const correction = tools.length === 0
+            ? `${messages[1].content}\n\nYour previous response was unusable (${repairCause.code}: ${repairCause.message}). No tools are enabled or needed for speaking with your voice. Do NOT call any tools (including whatsapp_operation, run_command, run_python, "final", or "no_reply"). Simply reply normally with {"type":"final","delivery":"voice","text":"...","speechText":"..."}.`
+            : `${messages[1].content}\n\nYour previous response was unusable (${repairCause.code}: ${repairCause.message}). Try once more. Final/clarification/progress responses MUST include a non-empty string in text. If you are done and want to reply to the user, respond directly with plain text (or JSON text {"type":"final","text":"..."}) — do NOT call "final" or "no_reply" as a tool name. If invoking a tool, call ONLY exact top-level tool names from [${allowedList}] and ONLY exact supported whatsapp_operation names.`;
+          try {
+            const retryUserMsg = { role: 'user', content: correction, ...(context.attachments.length > 0 ? { attachments: context.attachments } : {}) };
+            raw = await completeModelRequest([messages[0], retryUserMsg], tools, { step, purpose: 'proposal_repair' });
+            proposal = validateProposal(raw, taskId, stepId, tools, proposalOptions);
+          } catch (error) {
+            if (error?.__deferredFailStuck) throw error;
+            const normalized = normalizeError(error);
+            if (normalized.code === 'CAPABILITY_UNSUPPORTED'
+              && unsupportedCapabilityCount < 2
+              && context.toolResults.length > 0
+              && consecutiveToolFailures + 1 < MAX_CONSECUTIVE_TOOL_FAILURES
+              && totalToolFailures + 1 < MAX_TOTAL_TOOL_FAILURES) {
+              consecutiveToolFailures += 1;
+              totalToolFailures += 1;
+              syncGuardrailState();
+              checkLeashAfterStep({ isTodoOnly: false, isMetaOnly: false, hadSubstantiveProgress: false, isNovelOutcome: false, step });
+              this.store.addTaskTrace({ taskId, stepId, event: 'tool.error', details: { tool: normalized.details?.tool || 'unknown', code: normalized.code, message: normalized.message, recoverable: true } });
+              context.toolResults.push({ step, tool: normalized.details?.tool || 'unknown', args: {}, result: { ok: false, error: normalized.code, message: normalized.message, hint: `Use ONLY one of [${allowedList}] and ONLY verified supported whatsapp_operation values; never retry unsupported tools or operations.` } });
+              continue;
+            }
+            throw fail(error);
+          }
+        }
       const haltedAfterModel = checkCooperativeControl('after_model', { step });
       if (haltedAfterModel) return haltedAfterModel;
       this.store.addTaskTrace({
@@ -7573,9 +7777,55 @@ Return EXACTLY ONE JSON object:
         if (haltedAfterBatch) return haltedAfterBatch;
         continue;
       }
-      await executeToolCall(proposal, step, stepId);
-      const haltedAfterCall = checkCooperativeControl('after_tool', { step, lastTool: proposal.tool });
-      if (haltedAfterCall) return haltedAfterCall;
+        await executeToolCall(proposal, step, stepId);
+        const haltedAfterCall = checkCooperativeControl('after_tool', { step, lastTool: proposal.tool });
+        if (haltedAfterCall) return haltedAfterCall;
+      }
+    } catch (loopError) {
+      if (!loopError?.__deferredFailStuck) {
+        throw loopError;
+      }
+      let wrapUpResult = null;
+      const shouldGenerateWrapUp = ['AGENT_LOOP_STUCK', 'AGENT_BUDGET_EXCEEDED'].includes(loopError.code)
+        && !this.stopping
+        && typeof this.provider?.complete === 'function'
+        && this.provider.complete.length >= 2;
+      if (shouldGenerateWrapUp) {
+        try {
+          const todoSummary = summarizeTodoList(context.todoList);
+          const recentEvidence = context.toolResults
+            .slice(-6)
+            .map(item => `- ${item.tool}(${limitText(safeJson(item.args), 120)}): ${limitText(compactResult(item.result), 240)}`)
+            .join('\n');
+          const wrapUpPrompt = [
+            `Task goal: ${limitText(String(task.goal || ''), 400)}`,
+            `Stop reason (${loopError.code}): ${loopError.message}`,
+            todoSummary.total > 0
+              ? `TODO progress: ${todoSummary.completed}/${todoSummary.total} completed, ${todoSummary.open} open (${JSON.stringify(context.todoList.map(i => ({ title: i.title, status: i.status })))})`
+              : 'No TODO items set.',
+            recentEvidence ? `Recent verified observations:\n${recentEvidence}` : 'No tool observations were recorded.',
+            'Write a brief, honest final report for the user summarizing what you completed or observed, where execution stopped, and what the user can try or clarify next. Reply with plain user-facing text or JSON {"type":"final","text":"..."} (no tools are available).'
+          ].join('\n\n');
+          const wrapRaw = await this.provider.complete([
+            { role: 'system', content: 'You are wrapping up a task that reached its loop or budget safety limit. Summarize only verified facts from this run concisely and honestly without inventing results.' },
+            { role: 'user', content: wrapUpPrompt }
+          ], [], { purpose: 'stuck_wrapup' });
+          let candidate = '';
+          if (typeof wrapRaw === 'string') {
+            candidate = wrapRaw.trim();
+          } else if (wrapRaw && typeof wrapRaw === 'object') {
+            candidate = String(wrapRaw.text || wrapRaw.content || wrapRaw.message || '').trim();
+          }
+          if (candidate) {
+            const guarded = guardOutboundText(candidate);
+            const cleaned = publicText(guarded.ok ? guarded.text : candidate).trim();
+            if (cleaned) wrapUpResult = cleaned;
+          }
+        } catch (wrapErr) {
+          this.logger?.warn?.('AGENT', 'Loop wrap-up report generation skipped', { taskId: taskId.slice(0, 8), error: wrapErr?.message });
+        }
+      }
+      throw fail(loopError, { result: wrapUpResult });
     }
   }
 

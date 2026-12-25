@@ -6,6 +6,8 @@ import { join } from 'node:path';
 import { Store } from '../apps/server/lib/store.mjs';
 import { AgentRuntime } from '../apps/agent/engine.mjs';
 import { createReplyBreaker } from '../apps/server/lib/reply-breaker.mjs';
+import { createApp } from '../apps/server/server.mjs';
+import { ChatSelector } from '../apps/agent/chat-selector.mjs';
 
 const settings = { provider: 'custom', model: 'm', endpoint: 'https://example.invalid/v1', requestTimeoutMs: 5000, maxRetries: 0 };
 
@@ -77,4 +79,83 @@ test('reply breaker pauses a rapid sender and recovers later', () => {
   assert.equal(breaker.allow('chat', 'someone-else'), true);
   clock = 1500;
   assert.equal(breaker.allow('chat', 'bot'), true);
+});
+
+test('identical-byte writes do not reset the failing-command breaker', async t => {
+  const sameWriteThenFail = n => n % 2
+    ? { type: 'tool_call', tool: 'write_file', arguments: { path: 'same.txt', content: 'unchanged content' } }
+    : run('exit 1');
+  const { error, seen } = await drive(t, sameWriteThenFail);
+  assert.equal(error?.code, 'AGENT_LOOP_STUCK');
+  assert.ok(seen.steps <= 10, `expected early break <= 10 steps for unchanged writes, got ${seen.steps}`);
+});
+
+test('server inbound pipeline pauses rapid replies via wired replyBreakerOptions and recovers later', async t => {
+  const home = await mkdtemp(join(tmpdir(), 'emma-server-breaker-'));
+  let clock = 0;
+  const sent = [];
+  const adapter = {
+    kind: 'baileys',
+    liveIntegration: true,
+    onMessage: null,
+    onEvent: null,
+    onState: null,
+    state: () => ({ state: 'paired', adapter: 'baileys', liveIntegration: true }),
+    async initialize() { return { state: 'paired' }; },
+    async shutdown() {},
+    selfIdentity: () => ({ botJid: '15559990001@s.whatsapp.net', botNumber: '15559990001', botLid: null, botName: 'EMMA' }),
+    isSelfMessage: msg => Boolean(msg?.senderJid?.startsWith('15559990001')),
+    getChatParticipants: () => [
+      { id: '15551234567@s.whatsapp.net', phoneNumber: '15551234567', name: 'Owner' },
+      { id: '15552223333@s.whatsapp.net', phoneNumber: '15552223333', name: 'Peer' }
+    ],
+    async sendTyping() {},
+    async sendText(chatId, text) {
+      sent.push({ chatId, text });
+      return { ok: true, messageId: `BOT-${sent.length}` };
+    },
+    async receive(message) {
+      return adapter.onMessage?.(message);
+    }
+  };
+  const agentProvider = {
+    async complete(messages) {
+      const sys = String(messages?.[0]?.content || '');
+      if (sys.includes('## Inbound WhatsApp message screening')) {
+        return { shouldReply: true, decision: 'engage', isTask: false, reply: 'Got it.' };
+      }
+      return { type: 'final', text: 'Got it.' };
+    }
+  };
+  const app = await createApp({
+    home,
+    host: '127.0.0.1',
+    port: 0,
+    adapter,
+    agentProvider,
+    chatSelector: new ChatSelector(),
+    replyBreakerOptions: { maxReplies: 2, windowMs: 1000, now: () => clock }
+  });
+  t.after(async () => {
+    await app.close();
+    await rm(home, { recursive: true, force: true });
+  });
+  app.store.setSetting('whatsapp.allowedNumbers', ['15551234567']);
+  app.store.setSetting('whatsapp.chatAccess', { dmPolicy: 'owners_only', groupPolicy: 'all', groupTagging: { mode: 'anyone', numbers: [] }, nonOwnerTools: 'chat', blockedGroupJids: [], allowedGroupJids: [] });
+
+  const groupJid = '120363000000000777@g.us';
+  await adapter.receive({ messageId: 'm1', chatId: groupJid, senderJid: '15552223333@s.whatsapp.net', text: 'EMMA ping 1' });
+  await adapter.receive({ messageId: 'm2', chatId: groupJid, senderJid: '15552223333@s.whatsapp.net', text: 'EMMA ping 2' });
+  await adapter.receive({ messageId: 'm3', chatId: groupJid, senderJid: '15552223333@s.whatsapp.net', text: 'EMMA ping 3' });
+  assert.equal(sent.length, 2, 'third rapid message from same sender should be paused');
+  assert.ok(app.store.listDiagnostics(10).some(d => d.code === 'WHATSAPP_REPLY_BREAKER_TRIPPED'));
+
+  // Different sender in the same chat still gets a reply
+  await adapter.receive({ messageId: 'm4', chatId: groupJid, senderJid: '15551234567@s.whatsapp.net', text: 'EMMA owner check' });
+  assert.equal(sent.length, 3);
+
+  // After window expires, the original sender recovers
+  clock = 1500;
+  await adapter.receive({ messageId: 'm5', chatId: groupJid, senderJid: '15552223333@s.whatsapp.net', text: 'EMMA ping after cooldown' });
+  assert.equal(sent.length, 4);
 });

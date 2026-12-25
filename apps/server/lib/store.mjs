@@ -1204,11 +1204,12 @@ export class Store {
     });
   }
 
-  failTask(id, error) {
+  failTask(id, error, { result = null } = {}) {
+    const cleanResult = typeof result === 'string' && result.trim() ? result.trim() : null;
     const task = this.updateTask(id, {
       status: 'failed',
       errorCode: error.code || 'TASK_FAILED',
-      result: null,
+      result: cleanResult,
       controlSignal: 'none'
     });
     // Keep the human-readable cause and structured facts (status, endpoint, model...) for diagnostics; values are redacted by addTaskTrace.
