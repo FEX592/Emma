@@ -216,8 +216,11 @@ emma/
 ├── apps/
 │   ├── agent/       Agent runtime, outbound guard, chat selector, task review
 │   ├── gateway/     Live gitplog (Baileys) adapter, pairing, anti-ban
+│   ├── resources/   Universal skills, docs, package & security resource intelligence
+│   ├── sandbox/     Portable, self-configurable multi-backend execution sandbox
 │   └── server/      HTTP control plane, SQLite store, trigger/quick-action engines
 ├── config/          System prompt & accepted library behaviors
+├── docs/            Subsystem guides (`sandbox.md`, `resources.md`)
 ├── public/          Local dashboard UI
 ├── scripts/         Install, cross-Linux discovery, doctor, health, QA, updater
 ├── skills/          Reusable agent task skills
@@ -225,6 +228,19 @@ emma/
 ├── tests/           Automated node:test suite
 └── run.sh           One-command startup script
 ```
+
+## Subsystems
+
+- **Portable Sandbox (`apps/sandbox/`)**: Host-detected isolated execution workspaces (`vm`, `podman`, `docker`, `bwrap`, `namespaces`, `proot`, `host-limited`) with honest isolation reporting, standalone CLI/HTTP server, and dashboard view. See [`docs/sandbox.md`](docs/sandbox.md).
+  ```sh
+  npm run sandbox -- status
+  npm run sandbox -- discover
+  ```
+- **Universal Resource Intelligence (`apps/resources/`)**: Discovery-first catalog & live adapters for skills, `llms.txt`/docs, packages (`npm`, `PyPI`, `crates.io`, `pub.dev`, Go, Maven), GitHub repositories, sandbox-isolated acquisition with rollback, and defensive security checks. See [`docs/resources.md`](docs/resources.md).
+  ```sh
+  npm run resources -- status
+  npm run resources -- discover react
+  ```
 
 ## Contributing & Rules
 

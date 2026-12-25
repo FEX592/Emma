@@ -96,6 +96,8 @@ const VALID_DIAGNOSE_SCOPES = new Set([
   'automation',
   'provider',
   'database',
+  'sandbox',
+  'resources',
   'self_test',
   'logs',
   'task'
@@ -107,7 +109,9 @@ const VALID_REPAIR_ACTIONS = new Set([
   'recover_inbound_queue',
   'rebuild_indexes',
   'clear_gateway_caches',
-  'reconnect_whatsapp'
+  'reconnect_whatsapp',
+  'repair_sandbox',
+  'cleanup_resources'
 ]);
 
 const VALID_MEMORY_SCOPES = new Set(['actor', 'chat', 'global', 'all', 'chats']);
@@ -1225,6 +1229,8 @@ export async function executeStandaloneBotTool(name, rawArgs = {}, ctx = {}) {
     quotedMessageId = null,
     capabilities = [],
     hardware = null,
+    sandbox = null,
+    resources = null,
     triggerMode = false
   } = ctx;
 
@@ -1384,7 +1390,7 @@ export async function executeStandaloneBotTool(name, rawArgs = {}, ctx = {}) {
     if (!VALID_DIAGNOSE_SCOPES.has(scope)) {
       throw makeStandaloneError('DIAGNOSE_SCOPE_INVALID', `scope must be one of: ${[...VALID_DIAGNOSE_SCOPES].join(', ')}.`);
     }
-    const result = await runDiagnostics({ ...args, scope }, { store, gateway, settings, env, logger, workspace, home, repoRoot, capabilities, hardware: hw });
+    const result = await runDiagnostics({ ...args, scope }, { store, gateway, settings, env, logger, workspace, home, repoRoot, capabilities, hardware: hw, sandbox, resources });
     if (scope === 'task' && !result) {
       throw makeStandaloneError('DIAGNOSE_REF_NOT_FOUND', 'No task matches that Reference.');
     }
@@ -1419,6 +1425,14 @@ export async function executeStandaloneBotTool(name, rawArgs = {}, ctx = {}) {
       if (!state.registered) throw makeStandaloneError('WHATSAPP_NOT_PAIRED', 'No WhatsApp session is paired.');
       await gateway.reconnect();
       return { action: act, changed: true, state: gateway.state() };
+    }
+    if (act === 'repair_sandbox') {
+      if (!sandbox?.repair) throw makeStandaloneError('SANDBOX_UNAVAILABLE', 'The sandbox subsystem is not attached in this runtime.');
+      return { action: act, ...(await sandbox.repair(args.envId || null)) };
+    }
+    if (act === 'cleanup_resources') {
+      if (!resources?.cleanupCache) throw makeStandaloneError('RESOURCES_UNAVAILABLE', 'The resource intelligence subsystem is not attached in this runtime.');
+      return { action: act, ...(await resources.cleanupCache()) };
     }
   }
 

@@ -115,6 +115,7 @@ export const STORE_WHATSAPP_OPERATIONS = new Set([
 
 export const GATEWAY_CONVENIENCE_OPERATIONS = new Set([
   'discover',
+  'mention_capabilities',
   'send_text',
   'send_media',
   'send_file',

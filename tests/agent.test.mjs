@@ -642,7 +642,7 @@ test('owners receive full runtime tools while non-owners receive memory and skil
   const created = await agent.createTask({ goal: 'Create notes.txt', actorId, actorRole: 'owner' });
   for (let i = 0; i < 20 && store.getTask(created.id).status !== 'completed'; i += 1) await new Promise(resolve => setTimeout(resolve, 10));
   assert.equal(store.getTask(created.id).status, 'completed');
-  assert.deepEqual(offered.sort(), ['delete_memory', 'diagnose', 'list_files', 'load_skill', 'manage_capabilities', 'manage_chat_access', 'manage_memory_links', 'manage_scheduled_task', 'manage_sticker_packs', 'manage_system_update', 'manage_tasks', 'manage_whatsapp_triggers', 'quick_action', 'read_file', 'repair', 'run_command', 'run_python', 'save_memory', 'search_episodes', 'search_memory', 'whatsapp_operation', 'write_file']);
+  assert.deepEqual(offered.sort(), ['delete_memory', 'diagnose', 'list_files', 'load_skill', 'manage_capabilities', 'manage_chat_access', 'manage_memory_links', 'manage_resources', 'manage_sandbox', 'manage_scheduled_task', 'manage_sticker_packs', 'manage_system_update', 'manage_tasks', 'manage_whatsapp_triggers', 'quick_action', 'read_file', 'repair', 'run_command', 'run_python', 'save_memory', 'search_episodes', 'search_memory', 'whatsapp_operation', 'write_file']);
   assert.match(prompt, /Use tools iteratively/);
   assert.match(prompt, /Authoritative saved chat settings for this task/);
   assert.match(systemPrompt, new RegExp(join(home, 'workspace').replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));

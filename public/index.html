@@ -23,6 +23,8 @@
         <a class="nav-item" href="#gateway" data-route="gateway">Gateway</a>
         <a class="nav-item" href="#sessions" data-route="sessions">Sessions</a>
         <a class="nav-item" href="#access" data-route="access">Agent owners</a>
+        <a class="nav-item" href="#sandbox" data-route="sandbox">Sandbox</a>
+        <a class="nav-item" href="#resources" data-route="resources">Resources</a>
         <a class="nav-item" href="#settings" data-route="settings">Settings</a>
         <a class="nav-item" href="#activity" data-route="activity">Activity</a>
       </nav>
@@ -566,6 +568,247 @@
               <span id="event-count" class="tabular">0 events</span>
             </div>
           </article>
+        </section>
+
+        <!-- PAGE: SANDBOX -->
+        <section class="page-view" id="page-sandbox" data-page="sandbox" aria-labelledby="sandbox-page-heading" hidden>
+          <div class="page-head">
+            <div>
+              <div class="eyebrow">Portable execution</div>
+              <h1 id="sandbox-page-heading">Sandbox</h1>
+              <p class="lede">Host-detected execution backends with honest isolation levels, concurrent workspaces, health diagnostics, and redacted audit logs.</p>
+            </div>
+            <div class="action-row">
+              <button class="button secondary small" id="sandbox-discover-btn" type="button">↻ Re-detect host</button>
+              <button class="button secondary small" id="sandbox-repair-btn" type="button">Repair</button>
+            </div>
+          </div>
+
+          <section class="status-strip" aria-label="Sandbox status">
+            <div class="status-item">
+              <span class="status-label">Detected host</span>
+              <strong id="sandbox-host-os">—</strong>
+              <small id="sandbox-host-flags">Probing capabilities…</small>
+            </div>
+            <div class="status-item">
+              <span class="status-label">Active backend</span>
+              <strong id="sandbox-backend-name">—</strong>
+              <small id="sandbox-isolation-level">Auto-selected</small>
+            </div>
+            <div class="status-item">
+              <span class="status-label">Workspaces</span>
+              <strong id="sandbox-env-count" class="tabular">0</strong>
+              <small>Concurrent environments</small>
+            </div>
+            <div class="status-item">
+              <span class="status-label">Background procs</span>
+              <strong id="sandbox-proc-count" class="tabular">0</strong>
+              <small>Running in sandbox</small>
+            </div>
+          </section>
+
+          <section class="overview-grid" aria-label="Sandbox details">
+            <article class="panel summary-panel wide">
+              <div class="panel-top">
+                <div>
+                  <div class="eyebrow">Capability matrix</div>
+                  <h2>Backends &amp; isolation levels</h2>
+                </div>
+                <span class="state-pill" id="sandbox-health-pill">Checking…</span>
+              </div>
+              <div id="sandbox-backend-list" class="event-list">
+                <div class="empty-state compact">Loading detected sandbox backends…</div>
+              </div>
+            </article>
+
+            <article class="panel summary-panel">
+              <div class="panel-top">
+                <div>
+                  <div class="eyebrow">Workspaces</div>
+                  <h2>Environments</h2>
+                </div>
+              </div>
+              <form id="sandbox-create-form" class="settings-form">
+                <label>Environment ID
+                  <input id="sandbox-new-id" name="id" maxlength="64" placeholder="e.g. dev-node">
+                </label>
+                <label>Backend
+                  <select id="sandbox-new-backend" name="backend">
+                    <option value="auto">Auto (strongest available)</option>
+                    <option value="namespaces">namespaces</option>
+                    <option value="bwrap">bwrap</option>
+                    <option value="docker">docker</option>
+                    <option value="podman">podman</option>
+                    <option value="proot">proot</option>
+                    <option value="vm">vm</option>
+                    <option value="host-limited">host-limited</option>
+                  </select>
+                </label>
+                <div class="form-footer wide">
+                  <span id="sandbox-message" role="status"></span>
+                  <button class="button primary small" type="submit">Create workspace</button>
+                </div>
+              </form>
+              <div id="sandbox-env-list" class="mini-event-list">
+                <div class="empty-state compact">No sandbox workspaces yet</div>
+              </div>
+            </article>
+
+            <article class="panel summary-panel">
+              <div class="panel-top">
+                <div>
+                  <div class="eyebrow">Redacted log</div>
+                  <h2>Recent sandbox audit</h2>
+                </div>
+                <span class="section-index tabular" id="sandbox-audit-count">0 entries</span>
+              </div>
+              <div id="sandbox-audit-list" class="mini-event-list">
+                <div class="empty-state compact">No sandbox audit events yet</div>
+              </div>
+            </article>
+          </section>
+        </section>
+
+        <!-- PAGE: RESOURCES -->
+        <section class="page-view" id="page-resources" data-page="resources" aria-labelledby="resources-page-heading" hidden>
+          <div class="page-head">
+            <div>
+              <div class="eyebrow">Knowledge &amp; ecosystem</div>
+              <h1 id="resources-page-heading">Resource intelligence</h1>
+              <p class="lede">Discover skills, docs, packages, frameworks, and defensive security tools across ecosystems without polluting EMMA's core runtime.</p>
+            </div>
+            <div class="action-row">
+              <button class="button secondary small" id="resources-security-btn" type="button">Security check</button>
+              <button class="button secondary small" id="resources-cleanup-btn" type="button">Clean cache</button>
+            </div>
+          </div>
+
+          <section class="status-strip" aria-label="Resource intelligence status">
+            <div class="status-item">
+              <span class="status-label">Indexed records</span>
+              <strong id="resources-total-count" class="tabular">0</strong>
+              <small>Metadata &amp; verified refs</small>
+            </div>
+            <div class="status-item">
+              <span class="status-label">Adopted skills</span>
+              <strong id="resources-skill-count" class="tabular">0</strong>
+              <small>Separate from tools &amp; sockets</small>
+            </div>
+            <div class="status-item">
+              <span class="status-label">Live sources</span>
+              <strong id="resources-source-count" class="tabular">0</strong>
+              <small>npm, PyPI, crates, Go, Maven, GitHub</small>
+            </div>
+            <div class="status-item">
+              <span class="status-label">Sandbox link</span>
+              <strong id="resources-sandbox-link">—</strong>
+              <small>Isolated acquisition &amp; rollback</small>
+            </div>
+          </section>
+
+          <section class="overview-grid" aria-label="Resource discovery">
+            <article class="panel summary-panel wide">
+              <div class="panel-top">
+                <div>
+                  <div class="eyebrow">Discovery-first catalog</div>
+                  <h2>Search resources</h2>
+                </div>
+                <span class="state-pill" id="resources-search-count">0 matches</span>
+              </div>
+              <form id="resources-search-form" class="settings-form">
+                <label>Query
+                  <input id="resources-query-input" name="query" maxlength="200" placeholder="e.g. react, tailwind, three, playwright, security">
+                </label>
+                <label>Category
+                  <select id="resources-category-select" name="category">
+                    <option value="">All categories</option>
+                    <option value="skill">Skills</option>
+                    <option value="skill_repository">Skill repositories</option>
+                    <option value="skill_directory">Skill directories</option>
+                    <option value="documentation">Documentation</option>
+                    <option value="package">Packages</option>
+                    <option value="package_repository">Package repositories</option>
+                    <option value="component_library">Component libraries</option>
+                    <option value="framework">Frameworks</option>
+                    <option value="sdk">SDKs</option>
+                    <option value="tool">Tools</option>
+                    <option value="security_tool">Security tools</option>
+                    <option value="repository">Repositories</option>
+                    <option value="template">Templates</option>
+                    <option value="reference">References</option>
+                  </select>
+                </label>
+                <div class="form-footer wide">
+                  <span id="resources-message" role="status">Directory pointers only until live inspection.</span>
+                  <button class="button primary small" type="submit">Discover</button>
+                </div>
+              </form>
+              <div id="resources-results-list" class="event-list">
+                <div class="empty-state compact">Search to browse ecosystem resources</div>
+              </div>
+            </article>
+
+            <article class="panel summary-panel wide">
+              <div class="panel-top">
+                <div>
+                  <div class="eyebrow">Dynamic GitHub discovery</div>
+                  <h2>Skill repositories &amp; directories</h2>
+                </div>
+                <span class="state-pill" id="resources-repos-count">0 repos</span>
+              </div>
+              <form id="resources-repos-form" class="settings-form">
+                <label>Search GitHub skill repos
+                  <input id="resources-repos-query" name="query" maxlength="200" placeholder="e.g. frontend, security, mobile, typescript">
+                </label>
+                <label>Domain
+                  <select id="resources-repos-domain" name="domain">
+                    <option value="">All domains</option>
+                    <option value="general">General</option>
+                    <option value="frontend">Frontend</option>
+                    <option value="styling">UI / UX &amp; Styling</option>
+                    <option value="backend">Backend</option>
+                    <option value="cross_platform">Mobile</option>
+                    <option value="security">Defensive security</option>
+                    <option value="performance">Performance</option>
+                    <option value="accessibility">Accessibility</option>
+                    <option value="ai_agents">AI &amp; Agents</option>
+                  </select>
+                </label>
+                <div class="form-footer wide">
+                  <span id="resources-repos-message" role="status">Directories link to original repos; inspect before installing individual SKILL.md files.</span>
+                  <button class="button secondary small" type="submit">Search repos</button>
+                </div>
+              </form>
+              <div id="resources-repos-list" class="event-list">
+                <div class="empty-state compact">Loading curated &amp; discovered skill repositories…</div>
+              </div>
+            </article>
+
+            <article class="panel summary-panel">
+              <div class="panel-top">
+                <div>
+                  <div class="eyebrow">Agent instructions</div>
+                  <h2>Adopted skills</h2>
+                </div>
+                <button class="button secondary small" id="resources-check-updates-btn" type="button">Check updates</button>
+              </div>
+              <div id="resources-skills-list" class="mini-event-list">
+                <div class="empty-state compact">No external skills adopted yet</div>
+              </div>
+            </article>
+
+            <article class="panel summary-panel">
+              <div class="panel-top">
+                <div>
+                  <div class="eyebrow">Authorized defense</div>
+                  <h2>Security scanner readiness</h2>
+                </div>
+              </div>
+              <div id="resources-security-list" class="mini-event-list">
+                <div class="empty-state compact">Run Security check to probe available defensive scanners</div>
+              </div>
+            </article>
+          </section>
         </section>
 
         <footer>

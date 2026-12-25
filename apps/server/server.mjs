@@ -23,6 +23,8 @@ import { createQuickActionEngine } from './lib/quick-action-engine.mjs';
 import { evaluateStandaloneInboundPolicy, isReadModeOnlyFilter } from './lib/standalone-tools.mjs';
 import { createReplyBreaker } from './lib/reply-breaker.mjs';
 import { ApiTrafficRegulator } from './lib/api-rate-regulator.mjs';
+import { createSandboxManager } from '../sandbox/manager.mjs';
+import { createResourceManager } from '../resources/manager.mjs';
 
 const TYPES = { '.html':'text/html; charset=utf-8','.css':'text/css; charset=utf-8','.js':'text/javascript; charset=utf-8','.json':'application/json; charset=utf-8','.svg':'image/svg+xml' };
 const MAX_BODY = 16 * 1024;
@@ -148,7 +150,7 @@ function getRequestOrigin(req) {
   return `${proto}://${host}`;
 }
 
-export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'), publicDir = resolve('public'), host = '127.0.0.1', port = 3000, allowRemote = false, trustedHosts = [], dashboardToken = null, authRequired = true, adapter, agentProvider = null, reviewResponses = agentProvider ? false : 'smart', store: providedStore, chatSelector = null, updater: providedUpdater = null, hardware: providedHardware = null, onRestartRequested = null, logger = null, autoTaskAck = undefined, typingOptions = undefined, replyBreakerOptions = undefined } = {}) {
+export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'), publicDir = resolve('public'), host = '127.0.0.1', port = 3000, allowRemote = false, trustedHosts = [], dashboardToken = null, authRequired = true, adapter, agentProvider = null, reviewResponses = agentProvider ? false : 'smart', store: providedStore, chatSelector = null, updater: providedUpdater = null, hardware: providedHardware = null, sandbox: providedSandbox = null, resources: providedResources = null, onRestartRequested = null, logger = null, autoTaskAck = undefined, typingOptions = undefined, replyBreakerOptions = undefined } = {}) {
   const remote = !['127.0.0.1', '::1', 'localhost'].includes(host);
   if (remote && !allowRemote) throw new Error('Non-loopback bind refused. Set EMMA_ALLOW_REMOTE=1 only behind trusted authentication and TLS.');
   const actualHome = home || process.env.EMMA_HOME || resolve(process.env.HOME || '.', '.emma');
@@ -158,6 +160,11 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
   const store = providedStore || await new Store(resolve(actualHome, 'data', 'emma.sqlite')).open();
   const hardware = providedHardware || createHardwareCoordinator({ paths: [actualHome, actualAgentRoot, repoRoot], logger: appLogger });
   await hardware.snapshot().catch(() => null);
+  const sandbox = providedSandbox || createSandboxManager({ home: join(actualHome, 'sandbox'), repoRoot, logger: appLogger, hardware });
+  await sandbox.init({ skipLiveProbes: process.env.EMMA_SANDBOX_SKIP_PROBES === '1' }).catch(err => {
+    appLogger.warn('SANDBOX', 'Sandbox initialization degraded', { error: err?.message || String(err) });
+  });
+  let resources;
   const rateRegulator = new ApiTrafficRegulator({ store, logger: appLogger });
   const selector = chatSelector || new ChatSelector({ appLogger, store });
   const replyBreaker = createReplyBreaker(replyBreakerOptions);
@@ -212,9 +219,11 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
         return { ok: false, messageId: null, text: '', quotedMessageId: null };
       }
       let cleanText = guarded.text;
-      let mentions = Array.isArray(opts.mentions) ? opts.mentions : [];
+      const allowNoMention = Boolean(opts.noMention || opts.allowNoMention);
+      const mentionAll = !allowNoMention && Boolean(opts.mentionAll);
+      let mentions = allowNoMention ? [] : (Array.isArray(opts.mentions) ? opts.mentions : []);
       const quotedMessageId = typeof opts.quotedMessageId === 'string' && opts.quotedMessageId.trim() ? opts.quotedMessageId.trim() : null;
-      if (quotedMessageId && !opts.fromMe) {
+      if (!mentionAll && !allowNoMention && quotedMessageId && !opts.fromMe) {
         const quotedRecord = (opts.quotedSenderName || opts.quotedSenderId)
           ? { senderName: opts.quotedSenderName || '', senderId: opts.quotedSenderId || '' }
           : store.getConversationMessageById?.(chatId, quotedMessageId);
@@ -242,6 +251,8 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
       }
       const sendOpts = {
         ...(mentions.length > 0 ? { mentions } : {}),
+        ...(mentionAll ? { mentionAll: true } : {}),
+        ...(allowNoMention ? { allowNoMention: true } : {}),
         ...(quotedMessageId ? { quotedMessageId } : {}),
         ...(opts.fromMe ? { fromMe: true } : {})
       };
@@ -269,10 +280,12 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
         direction: 'outbound',
         event: 'outbound.message',
         socketEvent: 'messages.upsert',
-        protocolType: mentions.length > 0 || quotedMessageId ? 'extendedTextMessage' : 'conversation',
+        protocolType: mentions.length > 0 || mentionAll || quotedMessageId ? 'extendedTextMessage' : 'conversation',
         operation: 'send_text',
         action: opts.kind || 'reply',
         chatId,
+        ...(sendRes?.mentionAllUsed ? { mentionAll: true } : {}),
+        ...(sendRes?.mentionOutcome ? { mentionOutcome: sendRes.mentionOutcome } : {}),
         ...(sendRes?.messageId ? { messageId: sendRes.messageId } : {})
       };
       if (!selectedAdapter?.emitOutboundEvent) {
@@ -1167,7 +1180,9 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
               }
               if (!voiceSent && (replyOpts.delivery !== 'voice' || voiceFallback)) {
                 const primaryRes = await sendSafeReply(message.chatId, current.result, task.id, {
-                  mentions: replyOpts.mentions || [],
+                  mentions: replyOpts.noMention ? [] : (replyOpts.mentions || []),
+                  ...(replyOpts.mentionAll ? { mentionAll: true } : {}),
+                  ...(replyOpts.noMention ? { noMention: true } : {}),
                   quotedMessageId: primaryQuote.quotedMessageId,
                   fromMe: primaryQuote.fromMe,
                   dedupeKey: `${message.chatId}:${message.messageId}:final`,
@@ -1184,7 +1199,8 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
             for (const [followUpIndex, extra] of followUps.entries()) {
               const extraQuote = resolveQuoteTarget(extra.quotedMessageId, true);
               const extraRes = await sendSafeReply(message.chatId, extra.text, task.id, {
-                mentions: extra.mentions || replyOpts.mentions || [],
+                mentions: replyOpts.noMention ? [] : (extra.mentions || replyOpts.mentions || []),
+                ...(replyOpts.noMention ? { noMention: true } : {}),
                 quotedMessageId: extraQuote.quotedMessageId,
                 fromMe: extraQuote.fromMe,
                 dedupeKey: `${message.chatId}:${message.messageId}:followup:${followUpIndex}`,
@@ -1691,11 +1707,13 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
       }
       const replyOpts = agent.getTaskReplyOptions?.(task.id) || { mentions: agent.getTaskMentions?.(task.id) || [], quotedMessageId: null };
       const followUps = agent.getTaskFollowUps?.(task.id) || [];
-      const defaultMentions = isGroup
-        ? (Array.isArray(replyOpts.mentions) && replyOpts.mentions.length > 0
-            ? replyOpts.mentions
-            : (event.participants || []).filter(p => !p.isSelf).map(p => p.name || p.jid).filter(Boolean))
-        : (replyOpts.mentions || []);
+      const defaultMentions = (replyOpts.noMention || replyOpts.mentionAll)
+        ? []
+        : (isGroup
+          ? (Array.isArray(replyOpts.mentions) && replyOpts.mentions.length > 0
+              ? replyOpts.mentions
+              : (event.participants || []).filter(p => !p.isSelf).map(p => p.name || p.jid).filter(Boolean))
+          : (replyOpts.mentions || []));
       const alreadyNorm = sentTextsForEvent.map(t => String(t || '').trim().toLowerCase().replace(/\s+/g, ' ')).filter(Boolean);
       const currentNorm = String(current.result || '').trim().toLowerCase().replace(/\s+/g, ' ');
       if (currentNorm && !alreadyNorm.includes(currentNorm)) {
@@ -1715,6 +1733,8 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
         if (!voiceSent && (replyOpts.delivery !== 'voice' || voiceFallback)) {
           const primaryRes = await sendSafeReply(event.chatId, current.result, task.id, {
             mentions: defaultMentions,
+            ...(replyOpts.mentionAll ? { mentionAll: true } : {}),
+            ...(replyOpts.noMention ? { noMention: true } : {}),
             dedupeKey: `${event.chatId}:event:${event.eventId}:final`,
             taskId: task.id,
             kind: 'event_reply',
@@ -2081,7 +2101,27 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
       try { store.markSystemRepairNotificationDelivered?.(notifId, { user: deliveredUser, owner: deliveredOwner }); } catch {}
     }
   };
-  agent = new AgentRuntime({ store, settings, workspace: actualAgentRoot, provider: agentProvider, gateway: selectedAdapter, updater, hardware, rateRegulator, repoRoot, home: actualHome, capabilities: capabilityActivation.tools, reviewResponses, logger: appLogger, onCapabilityNotification: deliverCapabilityNotification, onRepairNotification: deliverRepairNotification });
+  resources = providedResources || createResourceManager({
+    home: join(actualHome, 'resources'),
+    repoRoot,
+    sandbox,
+    logger: appLogger,
+    onNotify: (notif) => deliverCapabilityNotification({
+      validated: true,
+      saved: true,
+      action: notif.kind || 'resource_updated',
+      kind: notif.kind || 'resource_updated',
+      title: notif.title || 'Resource update',
+      message: `${notif.title || 'Resource updated'}: ${notif.reason || ''}${notif.source ? ` (source: ${notif.source})` : ''}`.trim(),
+      taskId: notif.taskId || null,
+      conversationId: notif.conversationId || 'local-dashboard',
+      dedupeKey: `resource:${notif.kind || 'update'}:${notif.title || 'item'}:${Date.now()}`
+    })
+  });
+  await resources.init().catch(err => {
+    appLogger.warn('RESOURCES', 'Resource intelligence initialization degraded', { error: err?.message || String(err) });
+  });
+  agent = new AgentRuntime({ store, settings, workspace: actualAgentRoot, provider: agentProvider, gateway: selectedAdapter, updater, hardware, rateRegulator, sandbox, resources, repoRoot, home: actualHome, capabilities: capabilityActivation.tools, reviewResponses, logger: appLogger, onCapabilityNotification: deliverCapabilityNotification, onRepairNotification: deliverRepairNotification });
   agent.recordGatewayConnectionState?.(selectedAdapter.state?.().state);
   scheduler = new ScheduledTaskService({
     store,
@@ -2239,7 +2279,20 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
       if (isApi && req.method === 'GET' && url.pathname === '/api/status') {
         const ownerNumberCount = (store.getSetting('whatsapp.allowedNumbers') || []).length;
         const hwSnapshot = hardware.snapshotSync();
-        return send(res, 200, { service: 'healthy', pairing: pairing.state(), settingsUpdatedAt: store.getSetting('runtimeUpdatedAt') || null, ownerNumberCount, allowedNumberCount: ownerNumberCount, hardware: { cpu: hwSnapshot.cpu, gpu: hwSnapshot.gpu, memory: hwSnapshot.memory, disk: hwSnapshot.disk, parallel: hwSnapshot.profile, workerPools: hardware.workerPoolStats?.() || null }, capabilities: [{ id: 'whatsapp.pair', availability: 'live', effects: ['whatsapp-account-link', 'whatsapp-messaging'] }, { id: 'whatsapp.agent', availability: 'owner-controlled', effects: ['autonomous-replies-under-owner-control'] }, { id: 'provider.configure', availability: 'settings-only' }], warnings: ['With zero owner numbers configured, WhatsApp access is locked. Once an owner is set, EMMA manages conversations under owner control.', 'WhatsApp auth state stays on this machine and is never returned by the API.', remote ? 'Remote bind is enabled; do not expose this server publicly.' : null].filter(Boolean) });
+        const sbStatus = sandbox?.status?.() || null;
+        const resStatus = resources?.status?.() || null;
+        return send(res, 200, {
+          service: 'healthy',
+          pairing: pairing.state(),
+          settingsUpdatedAt: store.getSetting('runtimeUpdatedAt') || null,
+          ownerNumberCount,
+          allowedNumberCount: ownerNumberCount,
+          hardware: { cpu: hwSnapshot.cpu, gpu: hwSnapshot.gpu, memory: hwSnapshot.memory, disk: hwSnapshot.disk, parallel: hwSnapshot.profile, workerPools: hardware.workerPoolStats?.() || null },
+          sandbox: sbStatus ? { initialized: sbStatus.initialized, recommendedBackend: sbStatus.recommended?.backend || null, recommendedIsolation: sbStatus.recommended?.isolationLevel || null, environmentsCount: Array.isArray(sbStatus.environments) ? sbStatus.environments.length : 0, runningProcesses: Number(sbStatus.activeProcesses || 0) } : null,
+          resources: resStatus ? { initialized: resStatus.initialized, stats: resStatus.stats, sources: resStatus.sources } : null,
+          capabilities: [{ id: 'whatsapp.pair', availability: 'live', effects: ['whatsapp-account-link', 'whatsapp-messaging'] }, { id: 'whatsapp.agent', availability: 'owner-controlled', effects: ['autonomous-replies-under-owner-control'] }, { id: 'provider.configure', availability: 'settings-only' }],
+          warnings: ['With zero owner numbers configured, WhatsApp access is locked. Once an owner is set, EMMA manages conversations under owner control.', 'WhatsApp auth state stays on this machine and is never returned by the API.', remote ? 'Remote bind is enabled; do not expose this server publicly.' : null].filter(Boolean)
+        });
       }
       if (isApi && req.method === 'GET' && url.pathname === '/api/whatsapp/allowlist') return send(res, 200, { numbers: store.getSetting('whatsapp.allowedNumbers') || [], maxNumbers: MAX_ALLOWED_NUMBERS });
       if (isApi && req.method === 'PUT' && url.pathname === '/api/whatsapp/allowlist') {
@@ -2468,6 +2521,177 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
         });
         return send(res, 200, result);
       }
+      // Sandbox subsystem routes (protected by dashboard auth/Host/Origin middleware above)
+      if (isApi && req.method === 'GET' && url.pathname === '/api/sandbox') {
+        return send(res, 200, sandbox.status());
+      }
+      if (isApi && req.method === 'POST' && url.pathname === '/api/sandbox/discover') {
+        return send(res, 200, await sandbox.discover({ force: true }));
+      }
+      if (isApi && req.method === 'GET' && url.pathname === '/api/sandbox/config') {
+        return send(res, 200, sandbox.getConfig());
+      }
+      if (isApi && req.method === 'PUT' && url.pathname === '/api/sandbox/config') {
+        const body = await bodyJson(req);
+        const updated = await sandbox.updateConfig(body);
+        store.audit({ action: 'sandbox.config.update', correlationId, details: { defaultBackend: updated.defaultBackend } });
+        return send(res, 200, updated);
+      }
+      if (isApi && req.method === 'GET' && url.pathname === '/api/sandbox/audit') {
+        const limit = Number(url.searchParams.get('limit') || 50);
+        return send(res, 200, { entries: await sandbox.audit({ limit }) });
+      }
+      if (isApi && req.method === 'GET' && url.pathname === '/api/sandbox/environments') {
+        return send(res, 200, { environments: sandbox.listEnvironments() });
+      }
+      if (isApi && req.method === 'POST' && url.pathname === '/api/sandbox/environments') {
+        const body = await bodyJson(req);
+        const created = await sandbox.createEnvironment(body);
+        store.audit({ action: 'sandbox.env.create', correlationId, details: { id: created.id, backend: created.backend } });
+        return send(res, 201, created);
+      }
+      if (isApi && url.pathname.startsWith('/api/sandbox/environments/')) {
+        const parts = url.pathname.slice('/api/sandbox/environments/'.length).split('/').filter(Boolean).map(p => decodeURIComponent(p));
+        const envId = parts[0];
+        const sub = parts[1] || '';
+        const arg = parts[2] || '';
+        if (!envId) return send(res, 400, { error: { code: 'SANDBOX_ENV_ID_INVALID', summary: 'Environment ID is required.' } });
+        if (!sub && req.method === 'GET') {
+          const found = sandbox.getEnvironment(envId);
+          return found ? send(res, 200, found) : send(res, 404, { error: { code: 'SANDBOX_ENV_NOT_FOUND', summary: 'Sandbox environment not found.' } });
+        }
+        if (!sub && req.method === 'PUT') {
+          const body = await bodyJson(req);
+          return send(res, 200, await sandbox.updateEnvironment(envId, body));
+        }
+        if (!sub && req.method === 'DELETE') {
+          const preserve = url.searchParams.get('preserveWorkspace') !== 'false';
+          const out = await sandbox.removeEnvironment(envId, { preserveWorkspace: preserve });
+          store.audit({ action: 'sandbox.env.remove', correlationId, details: { id: envId, preserveWorkspace: preserve } });
+          return send(res, 200, out);
+        }
+        if (sub === 'exec' && req.method === 'POST') {
+          const body = await bodyJson(req);
+          return send(res, 200, await sandbox.exec(envId, body));
+        }
+        if (sub === 'files' && req.method === 'POST') {
+          const body = await bodyJson(req);
+          return send(res, 200, await sandbox.files(envId, body));
+        }
+        if (sub === 'files' && req.method === 'GET') {
+          return send(res, 200, await sandbox.files(envId, { op: url.searchParams.get('op') || 'list', path: url.searchParams.get('path') || '.' }));
+        }
+        if (sub === 'processes' && !arg && req.method === 'GET') {
+          return send(res, 200, { processes: await sandbox.processes(envId) });
+        }
+        if (sub === 'processes' && arg && req.method === 'GET') {
+          return send(res, 200, await sandbox.readProcessLogs(envId, arg));
+        }
+        if (sub === 'processes' && arg && req.method === 'DELETE') {
+          return send(res, 200, await sandbox.stopProcess(envId, arg));
+        }
+        if (sub === 'diagnose' && (req.method === 'GET' || req.method === 'POST')) {
+          return send(res, 200, await sandbox.diagnose(envId));
+        }
+        if (sub === 'repair' && req.method === 'POST') {
+          const body = await bodyJson(req).catch(() => ({}));
+          return send(res, 200, await sandbox.repair(envId, { dryRun: Boolean(body.dryRun) }));
+        }
+      }
+      // Resource intelligence subsystem routes
+      if (isApi && req.method === 'GET' && url.pathname === '/api/resources') {
+        return send(res, 200, resources.status());
+      }
+      if (isApi && (req.method === 'GET' || req.method === 'POST') && url.pathname === '/api/resources/discover') {
+        const body = req.method === 'POST' ? await bodyJson(req).catch(() => ({})) : {};
+        return send(res, 200, await resources.discover({
+          query: body.query ?? url.searchParams.get('q') ?? url.searchParams.get('query') ?? '',
+          category: body.category ?? url.searchParams.get('category') ?? null,
+          domain: body.domain ?? url.searchParams.get('domain') ?? null,
+          ecosystem: body.ecosystem ?? url.searchParams.get('ecosystem') ?? null,
+          live: body.live !== undefined ? Boolean(body.live) : ['1', 'true'].includes(String(url.searchParams.get('live') || '').toLowerCase()),
+          limit: Number(body.limit ?? url.searchParams.get('limit') ?? 30)
+        }));
+      }
+      if (isApi && req.method === 'POST' && url.pathname === '/api/resources/inspect') {
+        const body = await bodyJson(req);
+        return send(res, 200, await resources.inspect({
+          id: body.id || null,
+          ecosystem: body.ecosystem || null,
+          name: body.name || null,
+          url: body.url || null,
+          query: body.query || '',
+          projectRoot: repoRoot
+        }));
+      }
+      if (isApi && req.method === 'GET' && url.pathname === '/api/resources/repos') {
+        const q = url.searchParams.get('q') || url.searchParams.get('query') || '';
+        const domain = url.searchParams.get('domain') || null;
+        const live = ['1', 'true'].includes(String(url.searchParams.get('live') || '').toLowerCase());
+        if (q || live || domain) {
+          return send(res, 200, await resources.discoverSkillRepos({ query: q, domain, live, limit: Number(url.searchParams.get('limit') || 20) }));
+        }
+        return send(res, 200, resources.listSkillRepos());
+      }
+      if (isApi && req.method === 'POST' && url.pathname === '/api/resources/repos/inspect') {
+        const body = await bodyJson(req);
+        return send(res, 200, await resources.inspectRepo({ repo: body.repo || body.url, ref: body.ref || null, followDirectories: body.followDirectories !== false }));
+      }
+      if (isApi && req.method === 'GET' && url.pathname === '/api/resources/skills') {
+        const activeOnly = ['1', 'true'].includes(String(url.searchParams.get('activeOnly') || '').toLowerCase());
+        return send(res, 200, { skills: await resources.listSkills({ activeOnly }) });
+      }
+      if (isApi && req.method === 'POST' && url.pathname === '/api/resources/skills/adopt') {
+        const body = await bodyJson(req);
+        const adopted = await resources.adoptSkill({ ...body, conversationId: 'local-dashboard' });
+        store.audit({ action: 'resources.skill.adopt', correlationId, details: { slug: adopted.skill?.id || body.slug } });
+        return send(res, 201, adopted);
+      }
+      if (isApi && req.method === 'POST' && url.pathname === '/api/resources/skills/install') {
+        const body = await bodyJson(req);
+        const installed = await resources.installSkill({ ...body, conversationId: 'local-dashboard' });
+        store.audit({ action: 'resources.skill.install', correlationId, details: { repo: body.repo, slug: installed.skill?.id, method: installed.method } });
+        return send(res, 201, installed);
+      }
+      if (isApi && req.method === 'POST' && url.pathname === '/api/resources/skills/check-updates') {
+        const body = await bodyJson(req).catch(() => ({}));
+        return send(res, 200, await resources.checkSkillUpdates(body.slug || null));
+      }
+      if (isApi && req.method === 'POST' && /^\/api\/resources\/skills\/[^/]+\/(active|update|rollback)$/.test(url.pathname)) {
+        const parts = url.pathname.split('/');
+        const slug = decodeURIComponent(parts[4]);
+        const op = parts[5];
+        const body = await bodyJson(req).catch(() => ({}));
+        if (op === 'active') return send(res, 200, await resources.setSkillActive(slug, body.active !== false));
+        if (op === 'update') return send(res, 200, await resources.updateSkill(slug, { allowMediumRisk: body.allowMediumRisk !== false }));
+        if (op === 'rollback') return send(res, 200, await resources.rollbackSkill(slug));
+      }
+      if (isApi && req.method === 'POST' && url.pathname === '/api/resources/test') {
+        const body = await bodyJson(req);
+        return send(res, 200, await resources.testResource(body));
+      }
+      if (isApi && req.method === 'DELETE' && url.pathname.startsWith('/api/resources/skills/')) {
+        const slug = decodeURIComponent(url.pathname.slice('/api/resources/skills/'.length));
+        const removed = await resources.removeSkill(slug);
+        store.audit({ action: 'resources.skill.remove', correlationId, details: { slug } });
+        return send(res, 200, removed);
+      }
+      if (isApi && req.method === 'POST' && url.pathname === '/api/resources/acquire') {
+        const body = await bodyJson(req);
+        const acquired = await resources.acquire({ ...body, projectRoot: repoRoot, conversationId: 'local-dashboard' });
+        store.audit({ action: 'resources.acquire', correlationId, details: { ecosystem: body.ecosystem, name: body.name, ok: acquired.ok } });
+        return send(res, 200, acquired);
+      }
+      if (isApi && req.method === 'POST' && url.pathname === '/api/resources/security') {
+        const body = await bodyJson(req).catch(() => ({}));
+        return send(res, 200, await resources.securityCheck({ envId: body.envId || null, targetDir: repoRoot }));
+      }
+      if (isApi && req.method === 'GET' && url.pathname === '/api/resources/diagnose') {
+        return send(res, 200, await resources.diagnose());
+      }
+      if (isApi && req.method === 'POST' && url.pathname === '/api/resources/cleanup') {
+        return send(res, 200, await resources.cleanupCache());
+      }
       if (isApi) return send(res, 404, { error: { code: 'NOT_FOUND', summary: 'API route not found.' } });
 
       const pathname = url.pathname === '/' ? '/index.html' : decodeURIComponent(url.pathname);
@@ -2482,7 +2706,7 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
       return res.end(data);
     } catch (error) {
       const normalized = safeError(error);
-      const statusByCode = { PAIRING_STATE_CONFLICT: 409, SESSION_NOT_PAIRED: 409, INVALID_STATE_TRANSITION: 409, PAIRING_EXPIRED: 410, PAIRING_CODE_INVALID: 400, UNSUPPORTED_OPERATION: 400, ENV_KEY_NOT_ALLOWED: 400, ENV_VALUE_INVALID: 400, TASK_INVALID: 400, TASK_NOT_FOUND: 404, PROVIDER_NOT_CONFIGURED: 503, NOT_GIT_REPO: 400, GIT_REMOTE_INVALID: 400, GIT_BRANCH_INVALID: 400, GIT_DIRTY_WORKING_TREE: 409, UPDATE_IN_PROGRESS: 409, GIT_NOT_FOUND: 503, PNPM_NOT_FOUND: 503, RESTART_UNAVAILABLE: 503, RUN_SCRIPT_NOT_FOUND: 500, GIT_CHECK_FAILED: 502, GIT_PULL_FAILED: 502, PNPM_INSTALL_FAILED: 502, RESTART_SPAWN_FAILED: 500 };
+      const statusByCode = { PAIRING_STATE_CONFLICT: 409, SESSION_NOT_PAIRED: 409, INVALID_STATE_TRANSITION: 409, PAIRING_EXPIRED: 410, PAIRING_CODE_INVALID: 400, UNSUPPORTED_OPERATION: 400, ENV_KEY_NOT_ALLOWED: 400, ENV_VALUE_INVALID: 400, TASK_INVALID: 400, TASK_NOT_FOUND: 404, PROVIDER_NOT_CONFIGURED: 503, NOT_GIT_REPO: 400, GIT_REMOTE_INVALID: 400, GIT_BRANCH_INVALID: 400, GIT_DIRTY_WORKING_TREE: 409, UPDATE_IN_PROGRESS: 409, GIT_NOT_FOUND: 503, PNPM_NOT_FOUND: 503, RESTART_UNAVAILABLE: 503, RUN_SCRIPT_NOT_FOUND: 500, GIT_CHECK_FAILED: 502, GIT_PULL_FAILED: 502, PNPM_INSTALL_FAILED: 502, RESTART_SPAWN_FAILED: 500, SANDBOX_ENV_NOT_FOUND: 404, SANDBOX_PROC_NOT_FOUND: 404, SANDBOX_ENV_ID_INVALID: 400, SANDBOX_ENV_EXISTS: 409, SANDBOX_PATH_DENIED: 403, SANDBOX_MOUNT_DENIED: 403, SANDBOX_BACKEND_UNAVAILABLE: 503, SANDBOX_ISOLATION_INSUFFICIENT: 400, SANDBOX_INVALID_PACKAGE: 400, RESOURCE_URL_BLOCKED: 400, RESOURCE_URL_INVALID: 400, RESOURCE_PACKAGE_INVALID: 400, RESOURCE_POLICY_BLOCKED: 403, RESOURCE_SKILL_INVALID: 400, RESOURCE_NOT_FOUND: 404, RESOURCE_PATH_ESCAPE: 403, GITHUB_REPO_INVALID: 400, GITHUB_REPO_NOT_FOUND: 404, GITHUB_RATE_LIMITED: 429, SKILL_NOT_FOUND: 404, SKILL_NOT_FOUND_IN_REPO: 404, SKILL_SELECTION_REQUIRED: 409, SKILL_SECURITY_BLOCKED: 403, SKILL_REVIEW_REQUIRED: 409, SKILL_BACKUP_NOT_FOUND: 404, SKILL_UPDATE_UNAVAILABLE: 400 };
       const status = error.status || (error instanceof TypeError ? 400 : statusByCode[error.code] || 500);
       const safeSummary = ({ PAIRING_STATE_CONFLICT: 'A session is already active. Reconnect or reset it explicitly first.', SESSION_NOT_PAIRED: 'There is no connected WhatsApp session to reconnect.', INVALID_STATE_TRANSITION: 'That pairing state change is not allowed.' })[error.code] || normalized.summary;
       store.diagnostic({ level: status >= 500 ? 'error' : 'warn', code: normalized.code, summary: normalized.summary, correlationId, details: { diagnostic: normalized.diagnostic } });
@@ -2550,6 +2774,7 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
         if (queueTimer) clearTimeout(queueTimer);
       }
       await selectedAdapter.shutdown?.();
+      await sandbox?.close?.();
       rateRegulator.close?.();
       hardware.close?.();
       store.close();
@@ -2557,5 +2782,5 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
     return closingPromise;
   };
 
-  return { server, store, pairing, agent, scheduler, triggerEngine, quickActionEngine, updater, hardware, rateRegulator, chatSelector: selector, host, port, remote, agentRoot: actualAgentRoot, close };
+  return { server, store, pairing, agent, scheduler, triggerEngine, quickActionEngine, updater, hardware, rateRegulator, sandbox, resources, chatSelector: selector, host, port, remote, agentRoot: actualAgentRoot, close };
 }

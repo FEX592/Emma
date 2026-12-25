@@ -563,6 +563,15 @@ test('gateway resolves inbound/outbound group @mentions cleanly and records medi
   await fixture.events.emit('contacts.upsert', [
     { id: '15551112222@s.whatsapp.net', lid: '120495928283239@lid', notify: 'crysnova' }
   ]);
+  fixture.adapter.rememberGroupMetadata({
+    id: groupJid,
+    subject: 'Mention Test Group',
+    size: 2,
+    participants: [
+      { id: '120495928283239@lid', lid: '120495928283239@lid', phoneNumber: '15551112222@s.whatsapp.net', notify: 'crysnova' },
+      { id: '15553334444@s.whatsapp.net', notify: 'Lily' }
+    ]
+  });
   await fixture.adapter.handleMessages({
     type: 'notify',
     messages: [{
@@ -1227,17 +1236,18 @@ test('gateway executes CODY internal WhatsApp operations cleanly (tags, profile/
   // Populate recent message cache so 'quoted'/'latest' lookups work
   adapter.rememberMessageKey({ remoteJid: groupJid, id: 'MSG-LATEST-1', fromMe: false }, { key: { remoteJid: groupJid, id: 'MSG-LATEST-1', fromMe: false }, message: { conversation: 'hi' }, messageTimestamp: 1700000000 }, groupJid);
 
-  // @all visible + @all hidetag + @admins
+  // @all visible + @all hidetag (native mentionAll, no mass enumeration) + @admins
   await adapter.executeOperation({ operation: 'send_text', jid: groupJid, text: 'Standup', mentions: ['@all'], hidetag: 'false' });
   const visAll = calls.at(-1);
-  assert.deepEqual(visAll.content.mentions.sort(), [adminJid, memberJid].sort());
-  assert.match(visAll.content.text, /@15551112222/);
-  assert.match(visAll.content.text, /Standup$/);
+  assert.equal(visAll.content.mentionAll, true);
+  assert.equal(visAll.content.mentions, undefined);
+  assert.equal(visAll.content.text, '@all Standup');
 
   await adapter.executeOperation({ operation: 'send_text', jid: groupJid, text: 'Silent ping', mentions: ['@all'], hidetag: true });
   const silentAll = calls.at(-1);
   assert.equal(silentAll.content.text, 'Silent ping');
-  assert.deepEqual(silentAll.content.mentions.sort(), [adminJid, memberJid].sort());
+  assert.equal(silentAll.content.mentionAll, true);
+  assert.equal(silentAll.content.mentions, undefined);
 
   await adapter.executeOperation({ operation: 'send_text', jid: groupJid, text: 'Admins check', mentions: ['@admins'] });
   assert.deepEqual(calls.at(-1).content.mentions, [adminJid]);

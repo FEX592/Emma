@@ -17,9 +17,21 @@ import {
   extractProviderRateLimitMetadata,
   hashAccountFingerprint,
   normalizeHeaders,
+  normalizeProviderUsage,
   parseRetryAfterHeader
 } from '../server/lib/api-rate-regulator.mjs';
 import { evaluateTaskConfirmation } from './task-review.mjs';
+import { getDefaultContextIntelligence } from './context-intelligence.mjs';
+import {
+  assessReasoningEffort,
+  assessUncertainty,
+  buildContextRetrievalHints,
+  classifyOutcomeEvidence,
+  diagnoseFailureAndAdapt,
+  evaluatePlanConsistency,
+  evaluateReasoningEfficiency,
+  validateLessonCandidate
+} from './reasoning.mjs';
 import {
   buildPostTaskReflection,
   buildNotificationFromReflection,
@@ -302,7 +314,7 @@ const FILE_TOOL_DEFINITIONS = [
   { name: 'run_command', description: 'Run any shell command directly as EMMA inside its existing dedicated Linux/proot environment. Use it to explore and operate that environment, manage packages/processes/services, run programs, and create or use scripts. No nested sandbox or command allowlist is applied. timeoutMs is optional (default 120000 ms, max 600000 ms).', arguments: { type: 'object', required: ['command'], properties: { command: { type: 'string', minLength: 1 }, timeoutMs: { type: 'integer', minimum: 1 } } } },
   { name: 'run_python', description: 'Execute Python 3 code directly with the same EMMA environment, working directory, timeout, and output handling as run_command. Use for calculations, data processing, APIs, files, and automation scripts. The code runs with EMMA process permissions.', arguments: { type: 'object', required: ['code'], properties: { code: { type: 'string', minLength: 1, maxLength: 100000 }, timeoutMs: { type: 'integer', minimum: 1 } } } }
 ];
-const WHATSAPP_TOOL = { name: 'whatsapp_operation', description: 'Live WhatsApp gateway + raw Baileys/gitplog socket access (only pairing/lifecycle methods like requestPairingCode, fetchQRCode, logout, end, connect, reconnect, disconnect, shutdown, ws, ev, authState, saveCreds are blocked). Pass operation="discover" to list live socket methods, or pass any raw method name with socketArgs=[...]. Common ops: raw_send, raw_relay, raw_query, raw_node, list_events, list_media, pull_media, interact_message, inspect_message, vote_poll, poll_results, send_interactive, send_text, send_media/send_file, react, edit_message, delete_message, forward_message, detect_device, mark_read, read_chat_history, set_reading_priority, get_reading_priorities, send_poll, send_location, send_presence, send_vcard, send_event, send_link_preview, send_call_button, chat_customize, sticker_react, find_group, list_groups, group_metadata, group_online, group_update, group_create, group_join, group_invite_info, group_requests, contact_lookup, contact_action, profile_picture, set_profile_picture, remove_profile_picture, update_profile, resolve_jid, fetch_status, privacy_settings, blocklist, favorites, pin_message, star_message, chat_modify, status_post, group_status, status_action, call_link, newsletter_action, community_action, ai_group, business_action, account_action, report_whatsapp, group_participants, block_contact, unblock_contact. Use load_skill("index_tools.md") or sockets/ docs for details. Refer to people/groups by name unless raw IDs requested.', arguments: { type: 'object', required: ['operation'], properties: { operation: { type: 'string', description: 'Store/gateway op or raw Baileys/gitplog method name.' }, event: { type: 'string' }, direction: { type: 'string', enum: ['inbound', 'outbound'] }, actionableOnly: { type: 'boolean' }, query: { type: 'string' }, limit: { type: 'integer', minimum: 1, maximum: 50 }, jid: { type: 'string' }, target: { type: 'string' }, targetJid: { type: 'string' }, sourceJid: { type: 'string' }, text: { type: 'string' }, mediaId: { type: 'string' }, kind: { type: 'string', enum: ['image', 'video', 'audio', 'document', 'sticker'] }, messageId: { type: 'string' }, messageIds: { type: 'array', items: { type: 'string' } }, quotedMessageId: { type: 'string' }, priority: { type: 'string', enum: ['high', 'normal', 'low', 'muted'] }, reason: { type: 'string' }, emoji: { type: 'string' }, fromMe: { type: 'boolean' }, participant: { type: 'string' }, mediaType: { type: 'string', enum: ['image', 'video', 'audio', 'document', 'sticker'] }, path: { type: 'string' }, url: { type: 'string' }, title: { type: 'string' }, caption: { type: 'string' }, filename: { type: 'string' }, mimetype: { type: 'string' }, ptt: { type: 'boolean' }, gifPlayback: { type: 'boolean' }, asDocument: { type: 'boolean' }, asIcs: { type: 'boolean' }, exportGroup: { type: 'boolean' }, viewOnce: { type: 'boolean' }, hidetag: { type: 'boolean' }, hd: { type: 'boolean' }, download: { type: 'boolean' }, unpin: { type: 'boolean' }, star: { type: 'boolean' }, enabled: { type: 'boolean' }, action: { type: 'string' }, interactionAction: { type: 'string' }, chatAction: { type: 'string' }, feature: { type: 'string' }, value: { type: 'string' }, values: { type: 'array', items: { type: 'string' } }, inviteCode: { type: 'string' }, code: { type: 'string' }, link: { type: 'string' }, groupJid: { type: 'string' }, serverId: { type: 'string' }, publish: { type: 'boolean' }, newOwnerJid: { type: 'string' }, userJid: { type: 'string' }, after: { type: 'number' }, before: { type: 'number' }, updates: { type: 'object' }, content: { type: 'object' }, payload: { type: 'object' }, message: { type: 'object' }, options: { type: 'object' }, node: { type: 'object' }, stanza: { type: 'object' }, timeoutMs: { type: 'number' }, bypassAntiBan: { type: 'boolean' }, bypassGuard: { type: 'boolean' }, typing: { type: 'boolean' }, backgroundColor: { type: 'string' }, bubble: { type: 'string' }, theme: { type: 'string' }, dimLevel: { type: 'number' }, mode: { type: 'string' }, count: { type: 'integer', minimum: 1 }, privateName: { type: 'string' }, privateEmoji: { type: 'string' }, status: { type: 'string' }, bio: { type: 'string' }, label: { type: 'string' }, labelId: { type: 'string' }, shortcut: { type: 'string' }, phoneNumber: { type: 'string' }, email: { type: 'string' }, org: { type: 'string' }, username: { type: 'string' }, fullName: { type: 'string' }, notify: { type: 'string' }, botUser: { type: 'string' }, websites: { type: 'array', items: { type: 'string' } }, collections: { type: 'array', items: { type: 'string' } }, orderId: { type: 'string' }, token: { type: 'string' }, productId: { type: 'string' }, price: { type: 'number' }, currency: { type: 'string' }, chatBlocking: { type: 'boolean' }, allow: { type: 'boolean' }, allowNonContacts: { type: 'boolean' }, noticeId: { type: 'string' }, noticeVersion: { type: 'string' }, callId: { type: 'string' }, deviceJid: { type: 'string' }, startDate: { type: 'string' }, endDate: { type: 'string' }, callType: { type: 'string' }, isScheduleCall: { type: 'boolean' }, extraGuestsAllowed: { type: 'boolean' }, isCancelled: { type: 'boolean' }, hideVoter: { type: 'boolean' }, canAddOption: { type: 'boolean' }, toAnnouncementGroup: { type: 'boolean' }, pollType: { type: 'string' }, correctAnswer: { type: 'string' }, selectedOptions: { type: 'array', items: { type: 'string' } }, option: { type: 'string' }, buttons: { type: 'array', items: { type: 'object' } }, nativeFlow: { type: 'array', items: { type: 'object' } }, cards: { type: 'array', items: { type: 'object' } }, sections: { type: 'array', items: { type: 'object' } }, album: { type: 'array', items: { type: 'object' } }, buttonText: { type: 'string' }, footer: { type: 'string' }, subtitle: { type: 'string' }, mentions: { type: 'array', items: { type: 'string' } }, jids: { type: 'array', items: { type: 'string' } }, socketArgs: { type: 'array' }, numbers: { type: 'array', items: { type: 'string' } }, participants: { type: 'array', items: { type: 'string' } }, participantAction: { type: 'string', enum: ['add', 'remove', 'promote', 'demote'] }, groupAction: { type: 'string', enum: ['subject', 'description', 'setting', 'lock_all', 'unlock_all', 'invite_code', 'revoke_invite', 'leave', 'ephemeral', 'approval_mode', 'member_add_mode', 'history', 'member_label'] }, subject: { type: 'string' }, description: { type: 'string' }, setting: { type: 'string' }, duration: { type: 'string' }, question: { type: 'string' }, options: { type: 'array' }, selectableCount: { type: 'integer', minimum: 1 }, latitude: { type: 'number' }, longitude: { type: 'number' }, name: { type: 'string' }, address: { type: 'string' }, state: { type: 'string', enum: ['available', 'unavailable', 'composing', 'recording', 'paused'] } } } };
+const WHATSAPP_TOOL = { name: 'whatsapp_operation', description: 'Live WhatsApp gateway + raw Baileys/gitplog socket access (only pairing/lifecycle methods like requestPairingCode, fetchQRCode, logout, end, connect, reconnect, disconnect, shutdown, ws, ev, authState, saveCreds are blocked). Pass operation="discover" to list live socket methods, or pass any raw method name with socketArgs=[...]. Common ops: raw_send, raw_relay, raw_query, raw_node, list_events, list_media, pull_media, interact_message, inspect_message, vote_poll, poll_results, send_interactive, send_text, send_media/send_file, react, edit_message, delete_message, forward_message, detect_device, mark_read, read_chat_history, set_reading_priority, get_reading_priorities, send_poll, send_location, send_presence, send_vcard, send_event, send_link_preview, send_call_button, chat_customize, sticker_react, find_group, list_groups, group_metadata, group_online, group_update, group_create, group_join, group_invite_info, group_requests, contact_lookup, contact_action, profile_picture, set_profile_picture, remove_profile_picture, update_profile, resolve_jid, fetch_status, privacy_settings, blocklist, favorites, pin_message, star_message, chat_modify, status_post, group_status, status_action, call_link, newsletter_action, community_action, ai_group, business_action, account_action, report_whatsapp, group_participants, block_contact, unblock_contact, mention_capabilities. Use load_skill("index_tools.md") or sockets/ docs for details. Refer to people/groups by name unless raw IDs requested.', arguments: { type: 'object', required: ['operation'], properties: { operation: { type: 'string', description: 'Store/gateway op or raw Baileys/gitplog method name.' }, event: { type: 'string' }, direction: { type: 'string', enum: ['inbound', 'outbound'] }, actionableOnly: { type: 'boolean' }, query: { type: 'string' }, limit: { type: 'integer', minimum: 1, maximum: 50 }, jid: { type: 'string' }, target: { type: 'string' }, targetJid: { type: 'string' }, sourceJid: { type: 'string' }, text: { type: 'string' }, mediaId: { type: 'string' }, kind: { type: 'string', enum: ['image', 'video', 'audio', 'document', 'sticker'] }, messageId: { type: 'string' }, messageIds: { type: 'array', items: { type: 'string' } }, quotedMessageId: { type: 'string' }, priority: { type: 'string', enum: ['high', 'normal', 'low', 'muted'] }, reason: { type: 'string' }, emoji: { type: 'string' }, fromMe: { type: 'boolean' }, participant: { type: 'string' }, mediaType: { type: 'string', enum: ['image', 'video', 'audio', 'document', 'sticker'] }, path: { type: 'string' }, url: { type: 'string' }, title: { type: 'string' }, caption: { type: 'string' }, filename: { type: 'string' }, mimetype: { type: 'string' }, ptt: { type: 'boolean' }, gifPlayback: { type: 'boolean' }, asDocument: { type: 'boolean' }, asIcs: { type: 'boolean' }, exportGroup: { type: 'boolean' }, viewOnce: { type: 'boolean' }, hidetag: { type: 'boolean' }, mentionAll: { type: 'boolean' }, allowNoMention: { type: 'boolean' }, allowMassIndividualFallback: { type: 'boolean' }, hd: { type: 'boolean' }, download: { type: 'boolean' }, unpin: { type: 'boolean' }, star: { type: 'boolean' }, enabled: { type: 'boolean' }, action: { type: 'string' }, interactionAction: { type: 'string' }, chatAction: { type: 'string' }, feature: { type: 'string' }, value: { type: 'string' }, values: { type: 'array', items: { type: 'string' } }, inviteCode: { type: 'string' }, code: { type: 'string' }, link: { type: 'string' }, groupJid: { type: 'string' }, serverId: { type: 'string' }, publish: { type: 'boolean' }, newOwnerJid: { type: 'string' }, userJid: { type: 'string' }, after: { type: 'number' }, before: { type: 'number' }, updates: { type: 'object' }, content: { type: 'object' }, payload: { type: 'object' }, message: { type: 'object' }, options: { type: 'object' }, node: { type: 'object' }, stanza: { type: 'object' }, timeoutMs: { type: 'number' }, bypassAntiBan: { type: 'boolean' }, bypassGuard: { type: 'boolean' }, typing: { type: 'boolean' }, backgroundColor: { type: 'string' }, bubble: { type: 'string' }, theme: { type: 'string' }, dimLevel: { type: 'number' }, mode: { type: 'string' }, count: { type: 'integer', minimum: 1 }, privateName: { type: 'string' }, privateEmoji: { type: 'string' }, status: { type: 'string' }, bio: { type: 'string' }, label: { type: 'string' }, labelId: { type: 'string' }, shortcut: { type: 'string' }, phoneNumber: { type: 'string' }, email: { type: 'string' }, org: { type: 'string' }, username: { type: 'string' }, fullName: { type: 'string' }, notify: { type: 'string' }, botUser: { type: 'string' }, websites: { type: 'array', items: { type: 'string' } }, collections: { type: 'array', items: { type: 'string' } }, orderId: { type: 'string' }, token: { type: 'string' }, productId: { type: 'string' }, price: { type: 'number' }, currency: { type: 'string' }, chatBlocking: { type: 'boolean' }, allow: { type: 'boolean' }, allowNonContacts: { type: 'boolean' }, noticeId: { type: 'string' }, noticeVersion: { type: 'string' }, callId: { type: 'string' }, deviceJid: { type: 'string' }, startDate: { type: 'string' }, endDate: { type: 'string' }, callType: { type: 'string' }, isScheduleCall: { type: 'boolean' }, extraGuestsAllowed: { type: 'boolean' }, isCancelled: { type: 'boolean' }, hideVoter: { type: 'boolean' }, canAddOption: { type: 'boolean' }, toAnnouncementGroup: { type: 'boolean' }, pollType: { type: 'string' }, correctAnswer: { type: 'string' }, selectedOptions: { type: 'array', items: { type: 'string' } }, option: { type: 'string' }, buttons: { type: 'array', items: { type: 'object' } }, nativeFlow: { type: 'array', items: { type: 'object' } }, cards: { type: 'array', items: { type: 'object' } }, sections: { type: 'array', items: { type: 'object' } }, album: { type: 'array', items: { type: 'object' } }, buttonText: { type: 'string' }, footer: { type: 'string' }, subtitle: { type: 'string' }, mentions: { type: 'array', items: { type: 'string' } }, jids: { type: 'array', items: { type: 'string' } }, socketArgs: { type: 'array' }, numbers: { type: 'array', items: { type: 'string' } }, participants: { type: 'array', items: { type: 'string' } }, participantAction: { type: 'string', enum: ['add', 'remove', 'promote', 'demote'] }, groupAction: { type: 'string', enum: ['subject', 'description', 'setting', 'lock_all', 'unlock_all', 'invite_code', 'revoke_invite', 'leave', 'ephemeral', 'approval_mode', 'member_add_mode', 'history', 'member_label'] }, subject: { type: 'string' }, description: { type: 'string' }, setting: { type: 'string' }, duration: { type: 'string' }, question: { type: 'string' }, options: { type: 'array' }, selectableCount: { type: 'integer', minimum: 1 }, latitude: { type: 'number' }, longitude: { type: 'number' }, name: { type: 'string' }, address: { type: 'string' }, state: { type: 'string', enum: ['available', 'unavailable', 'composing', 'recording', 'paused'] } } } };
 const MEMORY_TOOLS = [
   { name: 'save_memory', description: 'Remember a durable, non-secret fact across future tasks. Use a short stable key in the form topic.detail (reuse the key to correct it). scope: actor (this person), chat (shared within this group or DM conversation), or global (shared across all chats; owners only). kind: preference (how they want things done), rule (a standing instruction), fact, person, project, lesson (something learned from a mistake). Set importance 1-5 (5 = must never forget) and pinned=true for standing preferences/rules. Avoid temporary details and credentials.', arguments: { type: 'object', required: ['key', 'content'], properties: { key: { type: 'string', minLength: 1, maxLength: 80 }, content: { type: 'string', minLength: 1, maxLength: 2000 }, scope: { type: 'string', enum: ['actor', 'chat', 'global', 'all', 'chats'] }, kind: { type: 'string', enum: ['preference', 'rule', 'fact', 'person', 'project', 'lesson'] }, importance: { type: 'integer', minimum: 1, maximum: 5 }, pinned: { type: 'boolean' } } } },
   { name: 'search_memory', description: "Search only this person's and global memories by default; never dump another person's or group memory. Use scope=chat or scope=all for shared memory across chats/groups, or about=<exact owner-linked person label> plus a specific query to fetch only relevant actor memories for that linked person. Empty queries never retrieve linked-person memories.", arguments: { type: 'object', properties: { query: { type: 'string', maxLength: 200 }, kind: { type: 'string', enum: ['preference', 'rule', 'fact', 'person', 'project', 'lesson'] }, scope: { type: 'string', enum: ['actor', 'chat', 'global', 'all', 'chats'] }, about: { type: 'string', maxLength: 80, description: 'Exact label of a person explicitly linked by the owner in this chat; requires a specific non-empty query and returns only relevant memories for that person.' } } } },
@@ -462,7 +474,72 @@ const SCHEDULE_TOOL = { name: 'manage_scheduled_task', description: 'Owner-only 
 const WHATSAPP_TRIGGER_TOOL = { name: 'manage_whatsapp_triggers', description: 'Owner-only standalone WhatsApp event triggers (scope="chat"|"global"; always run outside agent loop, log trigger.executed). Match eventType (exact/wildcard/*) + conditions. Actions: send_text, send_media, operation (non-pairing), quick_action, safe tool. bypassAgent/bypassReadMode auto-set on preset="antilink".', arguments: { type: 'object', required: ['action'], properties: { action: { type: 'string', enum: ['list', 'get', 'create', 'update', 'enable', 'disable', 'delete'] }, id: { type: 'string' }, name: { type: 'string' }, scope: { type: 'string', enum: ['chat', 'global', 'all'] }, description: { type: 'string' }, eventType: { type: 'string' }, conditions: { type: 'array', items: { type: 'object' } }, actions: { type: 'array', items: { type: 'object' } }, preset: { type: 'string', enum: ['antilink'] }, bypassAgent: { type: 'boolean' }, bypassReadMode: { type: 'boolean' }, enabled: { type: 'boolean' } } } };
 const SYSTEM_UPDATE_TOOL = { name: 'manage_system_update', description: 'Owner-only self-update & restart manager (status, check, update via git pull --ff-only + clean detached ./run.sh restart, restart).', arguments: { type: 'object', required: ['action'], properties: { action: { type: 'string', enum: ['status', 'check', 'update', 'restart'] }, remote: { type: 'string', maxLength: 64 }, branch: { type: 'string', maxLength: 128 }, allowDirty: { type: 'boolean' }, restart: { type: 'boolean' } } } };
 const CAPABILITY_TOOL = { name: 'manage_capabilities', description: 'Owner-only capability overlay manager (status, stage_tool on emma-capabilities branch).', arguments: { type: 'object', required: ['action'], properties: { action: { type: 'string', enum: ['status', 'stage_tool'] }, manifest: { type: 'object' } } } };
-const TOOL_DEFINITIONS = [...STANDARD_AGENT_TOOLS, ACCESS_CONTROL_TOOL, MEMORY_LINK_TOOL, SCHEDULE_TOOL, WHATSAPP_TRIGGER_TOOL, SYSTEM_UPDATE_TOOL, CAPABILITY_TOOL];
+const SANDBOX_TOOL = {
+  name: 'manage_sandbox',
+  description: 'Owner-only portable sandbox manager (status, discover, config_get, config_set, env_list, env_create, env_inspect, env_update, env_remove, exec, ps, logs, stop, files, install, diagnose, repair, audit). Expands execution safely with honest backend isolation levels.',
+  arguments: {
+    type: 'object',
+    required: ['action'],
+    properties: {
+      action: { type: 'string', enum: ['status', 'discover', 'config_get', 'config_set', 'env_list', 'env_create', 'env_inspect', 'env_update', 'env_remove', 'exec', 'ps', 'logs', 'stop', 'files', 'install', 'diagnose', 'repair', 'audit'] },
+      envId: { type: 'string', maxLength: 80 },
+      procId: { type: 'string', maxLength: 80 },
+      spec: { type: 'object' },
+      patch: { type: 'object' },
+      command: { type: 'string', maxLength: 16000 },
+      script: { type: 'string', maxLength: 32000 },
+      runtime: { type: 'string', maxLength: 32 },
+      background: { type: 'boolean' },
+      timeoutMs: { type: 'integer', minimum: 100, maximum: 600000 },
+      networkMode: { type: 'string', maxLength: 24 },
+      cwd: { type: 'string', maxLength: 512 },
+      env: { type: 'object' },
+      op: { type: 'string', maxLength: 24 },
+      path: { type: 'string', maxLength: 512 },
+      content: { type: 'string' },
+      manager: { type: 'string', maxLength: 24 },
+      packages: { type: 'array', items: { type: 'string' } },
+      preserveWorkspace: { type: 'boolean' },
+      dryRun: { type: 'boolean' },
+      limit: { type: 'integer', minimum: 1, maximum: 200 }
+    }
+  }
+};
+const RESOURCES_TOOL = {
+  name: 'manage_resources',
+  description: 'Owner-only universal resource & skill intelligence manager (status, discover, discover_skill_repos, inspect_repo, inspect, evaluate, list_skills, adopt_skill, install_skill, set_skill_active, check_updates, update_skill, rollback_skill, test_resource, remove_skill, acquire, security_check, project_deps, cleanup, diagnose). Treats third-party skills as untrusted reference input.',
+  arguments: {
+    type: 'object',
+    required: ['action'],
+    properties: {
+      action: { type: 'string', enum: ['status', 'discover', 'discover_skill_repos', 'inspect_repo', 'inspect', 'evaluate', 'list_skills', 'adopt_skill', 'install_skill', 'set_skill_active', 'check_updates', 'update_skill', 'rollback_skill', 'test_resource', 'remove_skill', 'acquire', 'security_check', 'project_deps', 'cleanup', 'diagnose'] },
+      id: { type: 'string', maxLength: 200 },
+      query: { type: 'string', maxLength: 300 },
+      repo: { type: 'string', maxLength: 300 },
+      ref: { type: 'string', maxLength: 100 },
+      skillPath: { type: 'string', maxLength: 300 },
+      method: { type: 'string', enum: ['auto', 'github', 'git', 'vercel-cli'] },
+      active: { type: 'boolean' },
+      activeOnly: { type: 'boolean' },
+      allowMediumRisk: { type: 'boolean' },
+      command: { type: 'string', maxLength: 500 },
+      category: { type: 'string', maxLength: 40 },
+      domain: { type: 'string', maxLength: 40 },
+      ecosystem: { type: 'string', maxLength: 32 },
+      name: { type: 'string', maxLength: 160 },
+      version: { type: 'string', maxLength: 80 },
+      url: { type: 'string', maxLength: 1000 },
+      live: { type: 'boolean' },
+      limit: { type: 'integer', minimum: 1, maximum: 100 },
+      slug: { type: 'string', maxLength: 80 },
+      markdown: { type: 'string', maxLength: 64000 },
+      tags: { type: 'array', items: { type: 'string' } },
+      candidate: { type: 'object' },
+      envId: { type: 'string', maxLength: 80 }
+    }
+  }
+};
+const TOOL_DEFINITIONS = [...STANDARD_AGENT_TOOLS, ACCESS_CONTROL_TOOL, MEMORY_LINK_TOOL, SCHEDULE_TOOL, WHATSAPP_TRIGGER_TOOL, SYSTEM_UPDATE_TOOL, CAPABILITY_TOOL, SANDBOX_TOOL, RESOURCES_TOOL];
 
 export class AgentError extends Error {
   constructor(code, message, retryable = false, details = {}) { super(message); this.name = 'AgentError'; this.code = code; this.retryable = retryable; this.details = details; }
@@ -1210,8 +1287,10 @@ const VALID_PARTICIPANT_ACTIONS = new Set(['add', 'remove', 'promote', 'demote']
 const VALID_GROUP_UPDATE_ACTIONS = new Set(['subject', 'description', 'setting', 'lock_all', 'unlock_all', 'invite_code', 'revoke_invite', 'leave', 'ephemeral', 'approval_mode', 'member_add_mode', 'history', 'member_label']);
 const VALID_GROUP_SETTINGS = new Set(['announcement', 'not_announcement', 'locked', 'unlocked']);
 const VALID_PRESENCE_STATES = new Set(['available', 'unavailable', 'composing', 'recording', 'paused']);
-const VALID_DIAGNOSE_SCOPES = new Set(['recent_failures', 'task', 'system', 'logs', 'whatsapp', 'provider', 'rate_limits', 'automation', 'database', 'self_test']);
-const VALID_REPAIR_ACTIONS = new Set(['reconnect_whatsapp', 'dedupe_memory', 'close_stuck_tasks', 'recover_inbound_queue', 'rebuild_indexes', 'clear_gateway_caches']);
+const VALID_DIAGNOSE_SCOPES = new Set(['recent_failures', 'task', 'system', 'logs', 'whatsapp', 'provider', 'rate_limits', 'automation', 'database', 'sandbox', 'resources', 'self_test']);
+const VALID_REPAIR_ACTIONS = new Set(['reconnect_whatsapp', 'dedupe_memory', 'close_stuck_tasks', 'recover_inbound_queue', 'rebuild_indexes', 'clear_gateway_caches', 'repair_sandbox', 'cleanup_resources']);
+const VALID_SANDBOX_ACTIONS = new Set(['status', 'discover', 'config_get', 'config_set', 'env_list', 'env_create', 'env_inspect', 'env_update', 'env_remove', 'exec', 'ps', 'logs', 'stop', 'files', 'install', 'diagnose', 'repair', 'audit']);
+const VALID_RESOURCES_ACTIONS = new Set(['status', 'discover', 'discover_skill_repos', 'inspect_repo', 'inspect', 'evaluate', 'list_skills', 'adopt_skill', 'install_skill', 'set_skill_active', 'check_updates', 'update_skill', 'rollback_skill', 'test_resource', 'remove_skill', 'acquire', 'security_check', 'project_deps', 'cleanup', 'diagnose']);
 const VALID_CHAT_ACCESS_ACTIONS = new Set([
   'get', 'set_policy', 'set_chat_policy', 'clear_chat_policy', 'set_custom_policy', 'clear_custom_policy',
   'allow_contact', 'block_contact', 'unblock_contact',
@@ -1434,6 +1513,22 @@ function validateStrictToolArguments(toolName, rawArgs, { liveWhatsappCapabiliti
     if (action === 'stage_tool' && (!args.manifest || typeof args.manifest !== 'object' || Array.isArray(args.manifest))) {
       throw new AgentError('CAPABILITY_INVALID', 'Provide a capability manifest object to stage.');
     }
+    return args;
+  }
+  if (toolName === 'manage_sandbox') {
+    const action = String(args.action || 'status').trim().toLowerCase();
+    if (!VALID_SANDBOX_ACTIONS.has(action)) {
+      throw new AgentError('SANDBOX_ACTION_INVALID', `Unsupported manage_sandbox action "${action}".`);
+    }
+    args.action = action;
+    return args;
+  }
+  if (toolName === 'manage_resources') {
+    const action = String(args.action || 'status').trim().toLowerCase();
+    if (!VALID_RESOURCES_ACTIONS.has(action)) {
+      throw new AgentError('RESOURCES_ACTION_INVALID', `Unsupported manage_resources action "${action}".`);
+    }
+    args.action = action;
     return args;
   }
   if (toolName === 'read_file') {
@@ -1732,6 +1827,8 @@ export function validateProposal(rawValue, taskId, stepId, availableTools = TOOL
     if (Array.isArray(value.mentions) && value.mentions.length) {
       proposal.mentions = value.mentions.filter(item => typeof item === 'string' && item.trim()).map(item => item.trim()).slice(0, 20);
     }
+    if (value.mentionAll === true) proposal.mentionAll = true;
+    if (value.noMention === true || value.allowNoMention === true) proposal.noMention = true;
     const rawQuote = value.quotedMessageId ?? value.replyToMessageId ?? value.replyTo ?? value.quoteMessageId;
     if (typeof rawQuote === 'string' && rawQuote.trim()) {
       proposal.quotedMessageId = rawQuote.trim().slice(0, 160);
@@ -2612,19 +2709,19 @@ function rememberGroupNames(groups, value) {
   visit(value);
 }
 
-async function diagnose(args, { store, gateway, settings, env, logger = null, workspace = null, home = null, repoRoot = process.cwd(), capabilities = [], hardware = null, rateRegulator = null }) {
+async function diagnose(args, { store, gateway, settings, env, logger = null, workspace = null, home = null, repoRoot = process.cwd(), capabilities = [], hardware = null, rateRegulator = null, sandbox = null, resources = null }) {
   const scope = String(args.scope || '').trim();
   if (!VALID_DIAGNOSE_SCOPES.has(scope)) {
     throw new AgentError('DIAGNOSE_SCOPE_INVALID', `scope must be one of: ${[...VALID_DIAGNOSE_SCOPES].join(', ')}.`);
   }
-  const result = await runDiagnostics(args, { store, gateway, settings, env, logger, workspace, home, repoRoot, capabilities, hardware, rateRegulator });
+  const result = await runDiagnostics(args, { store, gateway, settings, env, logger, workspace, home, repoRoot, capabilities, hardware, rateRegulator, sandbox, resources });
   if (scope === 'task' && !result) {
     throw new AgentError('DIAGNOSE_REF_NOT_FOUND', 'No task matches that Reference. Use the 8-character Reference from the error message, or scope=recent_failures.');
   }
   return result;
 }
 
-async function repair(args, { store, gateway, actorId, workspace = null, taskId = null } = {}) {
+async function repair(args, { store, gateway, actorId, workspace = null, taskId = null, sandbox = null, resources = null } = {}) {
   const needsSnapshot = ['dedupe_memory', 'close_stuck_tasks', 'recover_inbound_queue'].includes(args.action);
   let backupPath = null;
   if (needsSnapshot && typeof store?.createDatabaseSafetySnapshot === 'function') {
@@ -2718,6 +2815,26 @@ async function repair(args, { store, gateway, actorId, workspace = null, taskId 
           ? 'WhatsApp gateway reconnected cleanly and triggered lightweight history sync'
           : `Reconnect finished in state "${afterState?.state || 'unknown'}" instead of paired`
       }
+    };
+  }
+  if (args.action === 'repair_sandbox') {
+    if (!sandbox?.repair) throw new AgentError('SANDBOX_UNAVAILABLE', 'The sandbox subsystem is not attached in this runtime.');
+    const out = await sandbox.repair(args.envId || null);
+    return {
+      action: args.action,
+      ...out,
+      verified: Boolean(out?.ok),
+      verification: { verified: Boolean(out?.ok), detail: out?.ok ? 'Sandbox subsystem repaired and verified' : 'Sandbox repair finished with remaining issues' }
+    };
+  }
+  if (args.action === 'cleanup_resources') {
+    if (!resources?.cleanupCache) throw new AgentError('RESOURCES_UNAVAILABLE', 'The resource intelligence subsystem is not attached in this runtime.');
+    const out = await resources.cleanupCache();
+    return {
+      action: args.action,
+      ...out,
+      verified: true,
+      verification: { verified: true, detail: `Cleaned ${Number(out?.removed || 0)} expired resource cache entries` }
     };
   }
   throw new AgentError('REPAIR_ACTION_INVALID', `action must be one of: ${[...VALID_REPAIR_ACTIONS].join(', ')}.`);
@@ -3104,7 +3221,7 @@ function describeOutboundWhatsAppEvent(operationArgs, result, fallbackChatId = n
 }
 
 export async function executeTool(name, args, options = {}) {
-  const { workspace, store, taskId, actorId, actorRole, conversationId, memoryLinkOwnerActorId = null, gateway, scheduler = null, updater = null, settings = null, logger = null, repoRoot = process.cwd(), home = null, env = process.env, activeChildren = null, triggerMessageId = null, quotedMessageId = null, quickActionStepRunner = null, launchTask = null, runtimeDepth = 0, capabilities = [], hardware = null, rateRegulator = null } = options;
+  const { workspace, store, taskId, actorId, actorRole, conversationId, memoryLinkOwnerActorId = null, gateway, scheduler = null, updater = null, settings = null, logger = null, repoRoot = process.cwd(), home = null, env = process.env, activeChildren = null, triggerMessageId = null, quotedMessageId = null, quickActionStepRunner = null, launchTask = null, runtimeDepth = 0, capabilities = [], hardware = null, rateRegulator = null, sandbox = null, resources = null } = options;
   const hasExplicitRepoRoot = Boolean(options && Object.prototype.hasOwnProperty.call(options, 'repoRoot') && options.repoRoot);
   const hw = hardware || getDefaultHardwareCoordinator();
   const customCapability = Array.isArray(capabilities) ? capabilities.find(tool => tool.name === name) : null;
@@ -3169,6 +3286,148 @@ export async function executeTool(name, args, options = {}) {
       return stageCapabilityTool({ repoRoot, home: home || resolve(process.env.HOME || '.', '.emma'), manifest: capArgs.manifest });
     }
     throw new AgentError('CAPABILITY_INVALID', 'Use action=status or action=stage_tool.');
+  }
+  if (name === 'manage_sandbox') {
+    if (!['owner', 'local-owner'].includes(actorRole)) {
+      throw new AgentError('ACCESS_DENIED', 'Only configured owners can manage or execute in the sandbox subsystem.');
+    }
+    if (!sandbox) throw new AgentError('SANDBOX_UNAVAILABLE', 'The sandbox subsystem is not attached in this runtime.');
+    const sbArgs = validateStrictToolArguments('manage_sandbox', normalizeToolArguments('manage_sandbox', args), { fromExecute: true });
+    const act = sbArgs.action;
+    if (act === 'status') return sandbox.status();
+    if (act === 'discover') return sandbox.discover({ force: true });
+    if (act === 'config_get') return sandbox.getConfig();
+    if (act === 'config_set') return sandbox.updateConfig(sbArgs.patch || {});
+    if (act === 'env_list') return { environments: sandbox.listEnvironments() };
+    if (act === 'env_create') return sandbox.createEnvironment({ ...(sbArgs.spec || {}), ...(sbArgs.envId ? { id: sbArgs.envId } : {}) });
+    if (act === 'env_inspect') {
+      const found = sandbox.getEnvironment(sbArgs.envId);
+      if (!found) throw new AgentError('SANDBOX_ENV_NOT_FOUND', `Sandbox environment "${sbArgs.envId}" was not found.`);
+      return found;
+    }
+    if (act === 'env_update') return sandbox.updateEnvironment(sbArgs.envId, sbArgs.patch || {});
+    if (act === 'env_remove') return sandbox.removeEnvironment(sbArgs.envId, { preserveWorkspace: sbArgs.preserveWorkspace !== false });
+    if (act === 'exec') {
+      return sandbox.exec(sbArgs.envId, {
+        command: sbArgs.command,
+        script: sbArgs.script,
+        runtime: sbArgs.runtime,
+        background: Boolean(sbArgs.background),
+        timeoutMs: sbArgs.timeoutMs,
+        networkMode: sbArgs.networkMode,
+        cwd: sbArgs.cwd,
+        env: sbArgs.env
+      });
+    }
+    if (act === 'ps') return { processes: await sandbox.processes(sbArgs.envId || null) };
+    if (act === 'logs') return sandbox.readProcessLogs(sbArgs.envId, sbArgs.procId);
+    if (act === 'stop') return sandbox.stopProcess(sbArgs.envId, sbArgs.procId);
+    if (act === 'files') return sandbox.files(sbArgs.envId, { op: sbArgs.op || 'list', path: sbArgs.path || '.', content: sbArgs.content });
+    if (act === 'install') return sandbox.installRuntime(sbArgs.envId, { manager: sbArgs.manager || 'auto', packages: sbArgs.packages || [], timeoutMs: sbArgs.timeoutMs, networkMode: sbArgs.networkMode || 'host' });
+    if (act === 'diagnose') return sandbox.diagnose(sbArgs.envId || null);
+    if (act === 'repair') return sandbox.repair(sbArgs.envId || null, { dryRun: Boolean(sbArgs.dryRun) });
+    if (act === 'audit') return { entries: await sandbox.audit({ limit: sbArgs.limit || 40 }) };
+    throw new AgentError('SANDBOX_ACTION_INVALID', `Unsupported manage_sandbox action "${act}".`);
+  }
+  if (name === 'manage_resources') {
+    if (!['owner', 'local-owner'].includes(actorRole)) {
+      throw new AgentError('ACCESS_DENIED', 'Only configured owners can manage developer resources and skills.');
+    }
+    if (!resources) throw new AgentError('RESOURCES_UNAVAILABLE', 'The resource intelligence subsystem is not attached in this runtime.');
+    const resArgs = validateStrictToolArguments('manage_resources', normalizeToolArguments('manage_resources', args), { fromExecute: true });
+    const act = resArgs.action;
+    if (act === 'status') return resources.status();
+    if (act === 'discover') {
+      return resources.discover({
+        query: resArgs.query || '',
+        category: resArgs.category || null,
+        domain: resArgs.domain || null,
+        ecosystem: resArgs.ecosystem || null,
+        live: Boolean(resArgs.live),
+        limit: resArgs.limit || 25
+      });
+    }
+    if (act === 'inspect') {
+      return resources.inspect({
+        id: resArgs.id || null,
+        ecosystem: resArgs.ecosystem || null,
+        name: resArgs.name || null,
+        url: resArgs.url || null,
+        query: resArgs.query || '',
+        projectRoot: workspace || repoRoot
+      });
+    }
+    if (act === 'discover_skill_repos') {
+      return resources.discoverSkillRepos({
+        query: resArgs.query || '',
+        domain: resArgs.domain || null,
+        limit: resArgs.limit || 12,
+        live: resArgs.live !== false
+      });
+    }
+    if (act === 'inspect_repo') {
+      return resources.inspectRepo({
+        repo: resArgs.repo || resArgs.url || resArgs.name,
+        ref: resArgs.ref || null
+      });
+    }
+    if (act === 'install_skill') {
+      return resources.installSkill({
+        repo: resArgs.repo || resArgs.url,
+        skillPath: resArgs.skillPath || null,
+        slug: resArgs.slug || null,
+        ref: resArgs.ref || null,
+        domain: resArgs.domain || 'general',
+        method: resArgs.method || 'auto',
+        activate: resArgs.active !== false,
+        allowMediumRisk: resArgs.allowMediumRisk !== false,
+        taskId,
+        conversationId
+      });
+    }
+    if (act === 'set_skill_active') return resources.setSkillActive(resArgs.slug, resArgs.active !== false);
+    if (act === 'check_updates') return resources.checkSkillUpdates(resArgs.slug || null);
+    if (act === 'update_skill') return resources.updateSkill(resArgs.slug, { allowMediumRisk: resArgs.allowMediumRisk !== false });
+    if (act === 'rollback_skill') return resources.rollbackSkill(resArgs.slug);
+    if (act === 'test_resource') {
+      return resources.testResource({
+        slug: resArgs.slug || null,
+        id: resArgs.id || null,
+        envId: resArgs.envId || null,
+        command: resArgs.command || null
+      });
+    }
+    if (act === 'evaluate') return resources.evaluate(resArgs.candidate || {}, workspace || repoRoot);
+    if (act === 'list_skills') return { skills: await resources.listSkills({ activeOnly: Boolean(resArgs.activeOnly) }) };
+    if (act === 'adopt_skill') {
+      return resources.adoptSkill({
+        slug: resArgs.slug,
+        name: resArgs.name || resArgs.slug,
+        markdown: resArgs.markdown || '',
+        sourceUrl: resArgs.url || null,
+        domain: resArgs.domain || 'general',
+        tags: resArgs.tags || [],
+        taskId,
+        conversationId
+      });
+    }
+    if (act === 'remove_skill') return resources.removeSkill(resArgs.slug);
+    if (act === 'acquire') {
+      return resources.acquire({
+        ecosystem: resArgs.ecosystem,
+        name: resArgs.name,
+        version: resArgs.version || null,
+        envId: resArgs.envId || null,
+        projectRoot: workspace || repoRoot,
+        taskId,
+        conversationId
+      });
+    }
+    if (act === 'security_check') return resources.securityCheck({ envId: resArgs.envId || null, targetDir: workspace || repoRoot });
+    if (act === 'project_deps') return resources.detectProjectDeps(workspace || repoRoot);
+    if (act === 'cleanup') return resources.cleanupCache();
+    if (act === 'diagnose') return resources.diagnose();
+    throw new AgentError('RESOURCES_ACTION_INVALID', `Unsupported manage_resources action "${act}".`);
   }
   if (customCapability) {
     if (!['owner', 'local-owner'].includes(actorRole)) throw new AgentError('ACCESS_DENIED', `Capability tool "${name}" is owner-only.`);
@@ -3341,8 +3600,8 @@ export async function executeTool(name, args, options = {}) {
     return { saved: true, ...saved };
   }
   if (name === 'search_memory') return { memories: store.searchMemory(actorId || 'local-owner', validatedArgs.query || '', { kind: validatedArgs.kind || null, scope: validatedArgs.scope || null, conversationId, about: validatedArgs.about || null, linkOwnerActorId: memoryLinkOwnerActorId || actorId, touch: true }).map(({ key, content, kind, importance, pinned, scope, updatedAt }) => ({ key, content, kind, importance, pinned, scope, updatedAt })) };
-  if (name === 'diagnose') return diagnose(validatedArgs, { store, gateway, settings, env, logger, workspace, home, repoRoot, capabilities, hardware: hw, rateRegulator });
-  if (name === 'repair') return repair(validatedArgs, { store, gateway, actorId, workspace });
+  if (name === 'diagnose') return diagnose(validatedArgs, { store, gateway, settings, env, logger, workspace, home, repoRoot, capabilities, hardware: hw, rateRegulator, sandbox, resources });
+  if (name === 'repair') return repair(validatedArgs, { store, gateway, actorId, workspace, sandbox, resources });
   if (name === 'search_episodes') return { episodes: store.searchEpisodes(actorId || 'local-owner', validatedArgs.query || '', 8, validatedArgs.scope === 'chat' ? conversationId : null) };
   if (name === 'manage_tasks') {
     if (!store) throw new AgentError('STORE_UNAVAILABLE', 'Task store is not available.');
@@ -4351,7 +4610,8 @@ function getModelCaps(provider, endpoint, model) {
       omitReasoning: false,
       omitTools: false,
       inlineSystem: false,
-      dropMedia: false
+      dropMedia: false,
+      omitStreamOptions: false
     });
   }
   return MODEL_CAPABILITY_CACHE.get(key);
@@ -4403,7 +4663,7 @@ export class OpenAIProvider {
     return this.complete(messages, tools, { ...opts, stream: true });
   }
 
-  async complete(messages, tools, { stream = false, onToken = null, effort = null, jsonMode = false, strictJsonSchema = false, priority = 'normal', taskId = null, purpose = 'llm_request', signal = null, deadlineAt = null, maxRetries = null } = {}) {
+  async complete(messages, tools, { stream = false, onToken = null, effort = null, jsonMode = false, strictJsonSchema = false, priority = 'normal', taskId = null, purpose = 'llm_request', signal = null, deadlineAt = null, maxRetries = null, cachePlan = null, checkContextOverflow = null } = {}) {
     this.lastUsage = null;
     this.lastRateLimitMetadata = null;
     this.lastResponseHeaders = null;
@@ -4421,8 +4681,19 @@ export class OpenAIProvider {
     const headers = { 'content-type': 'application/json', connection: 'keep-alive', authorization: `Bearer ${key}` };
     if (provider === 'anthropic') { headers['x-api-key'] = key; headers['anthropic-version'] = '2023-06-01'; delete headers.authorization; }
     const caps = getModelCaps(provider, endpoint, this.settings.model);
-    const est = estimateRequestTokens(messages, tools, { defaultOutputTokens: effort === 'low' ? 256 : 768 });
+    const modelCapacity = this.rateRegulator?.getModelCapacity?.({ provider, endpoint, model: this.settings.model }) || null;
+    const est = estimateRequestTokens(messages, tools, {
+      defaultOutputTokens: effort === 'low' ? 256 : 768,
+      provider,
+      endpoint,
+      model: this.settings.model,
+      effort: effort || 'medium',
+      purpose
+    });
     const accountScope = hashAccountFingerprint(key);
+    const shouldCheckOverflow = typeof checkContextOverflow === 'boolean'
+      ? checkContextOverflow
+      : Boolean(this.settings?.preventContextOverflow ?? true);
 
     const runHttpAttempt = async (regCtx) => {
       const controller = new AbortController();
@@ -4435,9 +4706,21 @@ export class OpenAIProvider {
       const timer = setTimeout(() => controller.abort(), this.settings.requestTimeoutMs);
       let streamHeld = false;
       let releaseStream = null;
+      let lastStreamMeta = { streamStatus: stream ? 'incomplete' : 'none', partialText: '' };
       try {
-        const sendOnce = async body => {
-          const payloadBody = stream && body && typeof body === 'object' ? { ...body, stream: true } : body;
+        const sendOnce = async (body, { allowStreamIncludeUsage = true } = {}) => {
+          const wantsStreamIncludeUsage = stream
+            && provider !== 'anthropic'
+            && allowStreamIncludeUsage
+            && !caps.omitStreamOptions
+            && modelCapacity?.capabilities?.requiresStreamIncludeUsage !== false;
+          const payloadBody = stream && body && typeof body === 'object'
+            ? {
+                ...body,
+                stream: true,
+                ...(wantsStreamIncludeUsage ? { stream_options: { include_usage: true } } : {})
+              }
+            : body;
           const response = await this.fetch(endpoint, { method: 'POST', headers, body: JSON.stringify(payloadBody), signal: controller.signal });
           if (stream && response.ok && regCtx?.holdStream && !streamHeld) {
             releaseStream = regCtx.holdStream();
@@ -4447,7 +4730,11 @@ export class OpenAIProvider {
             ? (tok) => { regCtx?.markStreamStarted?.(); return onToken(tok); }
             : (stream ? () => { regCtx?.markStreamStarted?.(); } : null);
           const onStreamEvent = stream ? () => { regCtx?.markStreamStarted?.(); } : null;
-          const payload = await readProviderPayload(response, { onToken: wrappedOnToken, onStreamEvent });
+          const payload = await readProviderPayload(response, {
+            onToken: wrappedOnToken,
+            onStreamEvent,
+            onStreamMeta: (meta) => { if (meta) lastStreamMeta = meta; }
+          });
           return { response, payload };
         };
 
@@ -4462,10 +4749,24 @@ export class OpenAIProvider {
             const finalSysText = (withTools || strictJsonSchema)
               ? sysText
               : `${sysText}\nReturn exactly one JSON proposal object. Do not use markdown fences or citations outside the JSON.`;
-            // Use ephemeral prompt caching on Anthropic when the static system prefix is sizable.
-            const systemField = finalSysText.length >= 2048
-              ? [{ type: 'text', text: finalSysText, cache_control: { type: 'ephemeral' } }]
+            // Use provider-aware Anthropic prompt caching with stable prefix separated from volatile runtime suffix.
+            const stablePrefix = cachePlan?.family === 'anthropic' && cachePlan?.stablePrefix
+              ? cachePlan.stablePrefix
               : finalSysText;
+            const volatileSuffix = cachePlan?.family === 'anthropic' && cachePlan?.stablePrefix
+              ? `${cachePlan.volatileSuffix || ''}${(!withTools && !strictJsonSchema) ? '\nReturn exactly one JSON proposal object. Do not use markdown fences or citations outside the JSON.' : ''}`
+              : '';
+            const anthropicCacheControl = cachePlan?.bodyHints?.anthropic?.cacheControl || { type: 'ephemeral' };
+            const systemField = (cachePlan?.mode === 'bypassed_sensitive')
+              ? finalSysText
+              : (cachePlan?.family === 'anthropic' && cachePlan?.cacheKey && stablePrefix.length >= 1024)
+                ? [
+                    { type: 'text', text: stablePrefix, cache_control: anthropicCacheControl },
+                    ...(volatileSuffix.trim() ? [{ type: 'text', text: volatileSuffix }] : [])
+                  ]
+                : (finalSysText.length >= 2048
+                  ? [{ type: 'text', text: finalSysText, cache_control: { type: 'ephemeral' } }]
+                  : finalSysText);
             const body = {
               model: this.settings.model,
               max_tokens: includeReasoning ? 8192 : 4096,
@@ -4480,11 +4781,16 @@ export class OpenAIProvider {
               body.output_config = { effort: anthropicEffort };
             }
             if (withTools) {
-              body.tools = tools.map(tool => ({
+              const mappedTools = tools.map(tool => ({
                 name: tool.name,
                 description: tool.description,
                 input_schema: tool.arguments || { type: 'object', properties: {} }
               }));
+              // Attach explicit breakpoint on the last tool schema when caching is enabled & eligible.
+              if (mappedTools.length > 0 && cachePlan?.family === 'anthropic' && cachePlan?.cacheKey && cachePlan?.mode !== 'bypassed_sensitive') {
+                mappedTools[mappedTools.length - 1].cache_control = anthropicCacheControl;
+              }
+              body.tools = mappedTools;
             }
             return body;
           };
@@ -4516,12 +4822,35 @@ export class OpenAIProvider {
             err.providerPayload = payload;
             throw err;
           }
+          const normalizedUsage = normalizeProviderUsage(payload, {
+            provider,
+            endpoint,
+            model: this.settings.model,
+            streamStatus: stream ? lastStreamMeta.streamStatus : 'none',
+            partialStreamText: lastStreamMeta.partialText,
+            estimatedInputTokens: est.inputTokens
+          });
           let usage = null;
-          if (payload?.usage && typeof payload.usage === 'object') {
-            const promptTokens = Number(payload.usage.input_tokens || 0);
-            const completionTokens = Number(payload.usage.output_tokens || 0);
-            this.lastUsage = { promptTokens, completionTokens, total_tokens: promptTokens + completionTokens };
-            usage = { inputTokens: promptTokens, outputTokens: completionTokens, totalTokens: promptTokens + completionTokens };
+          if (normalizedUsage) {
+            const rawU = payload?.usage && typeof payload.usage === 'object' ? payload.usage : {};
+            this.lastUsage = {
+              promptTokens: normalizedUsage.inputTokens,
+              completionTokens: normalizedUsage.outputTokens,
+              total_tokens: normalizedUsage.totalTokens,
+              inputTokens: normalizedUsage.inputTokens,
+              uncachedInputTokens: normalizedUsage.uncachedInputTokens,
+              cachedInputTokens: normalizedUsage.cachedInputTokens,
+              outputTokens: normalizedUsage.outputTokens,
+              reasoningTokens: normalizedUsage.reasoningTokens,
+              totalTokens: normalizedUsage.totalTokens,
+              source: normalizedUsage.source,
+              measurementConfidence: normalizedUsage.measurementConfidence,
+              incompleteStream: normalizedUsage.incompleteStream,
+              ...(normalizedUsage.cachedInputTokens > 0 ? { cache_read_input_tokens: normalizedUsage.cachedInputTokens } : {}),
+              ...(normalizedUsage.cacheWriteTokens > 0 ? { cache_creation_input_tokens: normalizedUsage.cacheWriteTokens } : {}),
+              ...(rawU.cache_creation_input_tokens ? { cache_creation_input_tokens: Number(rawU.cache_creation_input_tokens) } : {})
+            };
+            usage = normalizedUsage;
           }
           const contentBlocks = Array.isArray(payload.content) ? payload.content : [];
           const toolUses = contentBlocks.filter(x => x?.type === 'tool_use' && x.name);
@@ -4546,7 +4875,16 @@ export class OpenAIProvider {
             parsedResult = parseProposalText(inlineText);
           }
           this.lastRateLimitMetadata = this.extractRateLimitMetadata({ headers: respHeaders, payload, status: response.status, endpoint, model: this.settings.model });
-          return { __regulatedEnvelope: true, result: parsedResult, headers: respHeaders, payload, status: response.status, usage };
+          return {
+            __regulatedEnvelope: true,
+            result: parsedResult,
+            headers: respHeaders,
+            payload,
+            status: response.status,
+            usage,
+            streamStatus: stream ? lastStreamMeta.streamStatus : 'none',
+            partialStreamText: lastStreamMeta.partialText
+          };
         }
 
         let includeTools = Boolean(tools?.length) && !caps.omitTools;
@@ -4556,7 +4894,10 @@ export class OpenAIProvider {
         let includeJsonMode = Boolean(jsonMode);
         let inlineSystem = caps.inlineSystem;
         const reasoningEffort = effort || (includeTools ? 'medium' : 'low');
-        let { response, payload } = await sendOnce(openAIRequestBody(this.settings.model, messages, tools, { includeTools, includeMedia, omitTemperature, inlineSystem, reasoningEffort, omitReasoning, jsonMode: includeJsonMode, strictJsonSchema }));
+        const promptCacheKey = (provider === 'openai' && cachePlan?.bodyHints?.openai?.prompt_cache_key)
+          ? cachePlan.bodyHints.openai.prompt_cache_key
+          : null;
+        let { response, payload } = await sendOnce(openAIRequestBody(this.settings.model, messages, tools, { includeTools, includeMedia, omitTemperature, inlineSystem, reasoningEffort, omitReasoning, jsonMode: includeJsonMode, strictJsonSchema, promptCacheKey }));
 
         for (let compatPass = 0; compatPass < 3; compatPass += 1) {
           const errStatus = Number(payload?.error?.code) || response.status;
@@ -4572,7 +4913,9 @@ export class OpenAIProvider {
           const canRetryWithoutTools = includeTools && !isContextError && !shouldOmitTemp && !shouldOmitReasoning && !shouldInlineSystem && !shouldDropMedia && explicitlyRejectsTools;
           const rejectsJsonMode = includeJsonMode && !isContextError && /response_format|json[_ -]?mode|json_object/i.test(detail)
             && /unsupported|not support|unknown|invalid|not allowed|not implemented/i.test(detail);
-          if (!(shouldOmitTemp || shouldOmitReasoning || shouldInlineSystem || shouldDropMedia || canRetryWithoutTools || rejectsJsonMode)) break;
+          const rejectsCacheKey = Boolean(promptCacheKey) && /prompt_cache_key/i.test(detail);
+          const rejectsStreamOptions = stream && !caps.omitStreamOptions && /stream_options|include_usage/i.test(detail);
+          if (!(shouldOmitTemp || shouldOmitReasoning || shouldInlineSystem || shouldDropMedia || canRetryWithoutTools || rejectsJsonMode || rejectsCacheKey || rejectsStreamOptions)) break;
           if (shouldOmitTemp) { omitTemperature = true; caps.omitTemperature = true; }
           if (shouldOmitReasoning) { omitReasoning = true; caps.omitReasoning = true; }
           if (shouldInlineSystem) { inlineSystem = true; caps.inlineSystem = true; }
@@ -4583,7 +4926,9 @@ export class OpenAIProvider {
             console.warn(`[EMMA provider] Model ${base.model} rejected tools (${detail.slice(0, 160)}); continuing without tools.`);
           }
           if (rejectsJsonMode) includeJsonMode = false;
-          ({ response, payload } = await sendOnce(openAIRequestBody(this.settings.model, messages, tools, { includeTools, includeMedia, omitTemperature, inlineSystem, reasoningEffort, omitReasoning, jsonMode: includeJsonMode, strictJsonSchema })));
+          if (rejectsStreamOptions) caps.omitStreamOptions = true;
+          const nextCacheKey = rejectsCacheKey ? null : promptCacheKey;
+          ({ response, payload } = await sendOnce(openAIRequestBody(this.settings.model, messages, tools, { includeTools, includeMedia, omitTemperature, inlineSystem, reasoningEffort, omitReasoning, jsonMode: includeJsonMode, strictJsonSchema, promptCacheKey: nextCacheKey }), { allowStreamIncludeUsage: !caps.omitStreamOptions }));
         }
 
         const respHeaders = normalizeHeaders(response.headers);
@@ -4592,33 +4937,86 @@ export class OpenAIProvider {
           const err = buildProviderHttpError(response, payload, target, base);
           err.rateLimitHeaders = respHeaders;
           err.providerPayload = payload;
+          err.streamStatus = stream ? lastStreamMeta.streamStatus : 'none';
+          err.partialStreamText = lastStreamMeta.partialText;
           throw err;
         }
+        const normalizedUsage = normalizeProviderUsage(payload, {
+          provider,
+          endpoint,
+          model: this.settings.model,
+          streamStatus: stream ? lastStreamMeta.streamStatus : 'none',
+          partialStreamText: lastStreamMeta.partialText,
+          estimatedInputTokens: est.inputTokens
+        });
         let usage = null;
-        if (payload?.usage && typeof payload.usage === 'object') {
-          const promptTokens = Number(payload.usage.prompt_tokens || 0);
-          const completionTokens = Number(payload.usage.completion_tokens || 0);
-          const totalTokens = Number(payload.usage.total_tokens || (promptTokens + completionTokens));
-          this.lastUsage = { promptTokens, completionTokens, total_tokens: totalTokens };
-          usage = { inputTokens: promptTokens, outputTokens: completionTokens, totalTokens };
+        if (normalizedUsage) {
+          const rawU = (payload?.usage && typeof payload.usage === 'object') ? payload.usage : {};
+          this.lastUsage = {
+            promptTokens: normalizedUsage.inputTokens,
+            completionTokens: normalizedUsage.outputTokens,
+            total_tokens: normalizedUsage.totalTokens,
+            inputTokens: normalizedUsage.inputTokens,
+            uncachedInputTokens: normalizedUsage.uncachedInputTokens,
+            cachedInputTokens: normalizedUsage.cachedInputTokens,
+            outputTokens: normalizedUsage.outputTokens,
+            reasoningTokens: normalizedUsage.reasoningTokens,
+            totalTokens: normalizedUsage.totalTokens,
+            source: normalizedUsage.source,
+            measurementConfidence: normalizedUsage.measurementConfidence,
+            incompleteStream: normalizedUsage.incompleteStream,
+            ...(rawU.prompt_tokens_details ? { prompt_tokens_details: rawU.prompt_tokens_details } : {}),
+            ...(normalizedUsage.cachedInputTokens > 0 ? { cached_tokens: normalizedUsage.cachedInputTokens } : {}),
+            ...(normalizedUsage.reasoningTokens > 0 ? { reasoning_tokens: normalizedUsage.reasoningTokens } : {})
+          };
+          usage = normalizedUsage;
         }
         const parsedResult = parseOpenAIProposal(payload);
         this.lastRateLimitMetadata = this.extractRateLimitMetadata({ headers: respHeaders, payload, status: response.status, endpoint, model: this.settings.model });
-        return { __regulatedEnvelope: true, result: parsedResult, headers: respHeaders, payload, status: response.status, usage };
+        return {
+          __regulatedEnvelope: true,
+          result: parsedResult,
+          headers: respHeaders,
+          payload,
+          status: response.status,
+          usage,
+          streamStatus: stream ? lastStreamMeta.streamStatus : 'none',
+          partialStreamText: lastStreamMeta.partialText
+        };
       } catch (error) {
         if (callerAborted) {
           const abortErr = new AgentError('PROVIDER_ABORTED', `The ${target} request was cancelled.`, false, failureDetails(base));
           abortErr.name = 'AbortError';
+          abortErr.streamStatus = stream ? 'incomplete' : 'none';
+          abortErr.partialStreamText = lastStreamMeta.partialText;
           throw abortErr;
         }
-        if (error.name === 'AbortError') throw new AgentError('PROVIDER_TIMEOUT', `The ${target} did not respond within ${this.settings.requestTimeoutMs} ms.`, true, failureDetails({ ...base, timeoutMs: this.settings.requestTimeoutMs }));
-        if (error instanceof AgentError) { if (!error.details || !Object.keys(error.details).length) error.details = failureDetails(base); throw error; }
+        if (error.name === 'AbortError') {
+          const tErr = new AgentError('PROVIDER_TIMEOUT', `The ${target} did not respond within ${this.settings.requestTimeoutMs} ms.`, true, failureDetails({ ...base, timeoutMs: this.settings.requestTimeoutMs }));
+          tErr.streamStatus = stream ? 'incomplete' : 'none';
+          tErr.partialStreamText = lastStreamMeta.partialText;
+          throw tErr;
+        }
+        if (error instanceof AgentError) {
+          if (!error.details || !Object.keys(error.details).length) error.details = failureDetails(base);
+          if (stream && !error.streamStatus) {
+            error.streamStatus = lastStreamMeta.streamStatus;
+            error.partialStreamText = lastStreamMeta.partialText;
+          }
+          throw error;
+        }
         const networkCode = error?.cause?.code || error?.code;
         const networkCodes = new Set(['ECONNRESET', 'ECONNREFUSED', 'ETIMEDOUT', 'EHOSTUNREACH', 'ENETUNREACH', 'EAI_AGAIN', 'ENOTFOUND', 'UND_ERR_CONNECT_TIMEOUT', 'UND_ERR_HEADERS_TIMEOUT']);
         if ((error instanceof TypeError && (networkCode || /fetch failed/i.test(error.message))) || networkCodes.has(networkCode)) {
-          throw new AgentError('PROVIDER_UNREACHABLE', `Could not connect to the ${target} (${networkCode || 'fetch failed'}).`, true, failureDetails({ ...base, networkError: networkCode || 'fetch failed' }));
+          const netErr = new AgentError('PROVIDER_UNREACHABLE', `Could not connect to the ${target} (${networkCode || 'fetch failed'}).`, true, failureDetails({ ...base, networkError: networkCode || 'fetch failed' }));
+          netErr.streamStatus = stream ? 'incomplete' : 'none';
+          netErr.partialStreamText = lastStreamMeta.partialText;
+          throw netErr;
         }
-        throw new AgentError('PROVIDER_RESPONSE_INVALID', `The response from the ${target} could not be used.`, false, failureDetails({ ...base, reason: String(error?.message || error).slice(0, 200) }));
+        const invalidErr = new AgentError('PROVIDER_RESPONSE_INVALID', `The response from the ${target} could not be used.`, false, failureDetails({ ...base, reason: String(error?.message || error).slice(0, 200) }));
+        invalidErr.streamStatus = stream ? 'incomplete' : 'none';
+        invalidErr.partialStreamText = lastStreamMeta.partialText;
+        throw invalidErr;
       } finally {
         clearTimeout(timer);
         if (signal) signal.removeEventListener('abort', onCallerAbort);
@@ -4635,6 +5033,12 @@ export class OpenAIProvider {
         priority,
         estimatedInputTokens: est.inputTokens,
         estimatedOutputTokens: est.outputTokens,
+        reasoningReservation: est.reasoningTokens || 0,
+        cachedInputTokens: cachePlan?.estimatedCachedTokens || 0,
+        messages,
+        tools,
+        effort: effort || 'medium',
+        checkContextOverflow: shouldCheckOverflow,
         isStream: Boolean(stream),
         signal,
         taskId,
@@ -4647,6 +5051,16 @@ export class OpenAIProvider {
         run: runHttpAttempt
       });
     } catch (error) {
+      if (error?.code === 'CONTEXT_OVERFLOW_PREVENTED') {
+        throw new AgentError('CONTEXT_OVERFLOW_PREVENTED', error.message, false, failureDetails({
+          ...base,
+          estimatedTotalContext: error.telemetry?.estimatedTotalContext,
+          maxContextTokens: error.telemetry?.maxContextTokens,
+          excessTokens: error.telemetry?.excessTokens,
+          capacityStatus: error.telemetry?.capacityStatus,
+          regulated: true
+        }));
+      }
       if (error && typeof error === 'object') {
         error.details = { ...(error.details || {}), regulated: true };
       }
@@ -4687,14 +5101,17 @@ function buildProviderHttpError(response, payload, target, base) {
   return err;
 }
 
-function createSSEAccumulator({ onToken = null, onStreamEvent = null } = {}) {
+function createSSEAccumulator({ onToken = null, onStreamEvent = null, onStreamMeta = null } = {}) {
   const contentParts = [];
   const toolMap = new Map();
   let lastError = null;
   let lastUsage = null;
+  let lastUsageMetadata = null;
   let sawEvent = false;
   let sawDone = false;
   let sawAnthropic = false;
+  let sawGemini = false;
+  let finishReason = null;
 
   const consumeLine = (rawLine) => {
     const trimmed = String(rawLine || '').trim();
@@ -4714,6 +5131,32 @@ function createSSEAccumulator({ onToken = null, onStreamEvent = null } = {}) {
     if (chunk?.error) lastError = chunk.error;
     if (chunk?.usage && typeof chunk.usage === 'object') {
       lastUsage = { ...(lastUsage || {}), ...chunk.usage };
+    }
+    if (chunk?.x_groq?.usage && typeof chunk.x_groq.usage === 'object') {
+      lastUsage = { ...(lastUsage || {}), ...chunk.x_groq.usage };
+    }
+    if (chunk?.usageMetadata && typeof chunk.usageMetadata === 'object') {
+      lastUsageMetadata = { ...(lastUsageMetadata || {}), ...chunk.usageMetadata };
+    }
+
+    // Gemini native generateContent SSE chunk
+    if (Array.isArray(chunk?.candidates)) {
+      sawGemini = true;
+      const cand = chunk.candidates[0];
+      if (cand?.finishReason) {
+        finishReason = cand.finishReason;
+        if (cand.finishReason === 'STOP' || cand.finishReason === 'MAX_TOKENS') sawDone = true;
+      }
+      const parts = Array.isArray(cand?.content?.parts) ? cand.content.parts : [];
+      for (const part of parts) {
+        if (typeof part?.text === 'string' && !part.thought) {
+          contentParts.push(part.text);
+          if (part.text && typeof onToken === 'function') {
+            try { onToken(part.text); } catch {}
+          }
+        }
+      }
+      return;
     }
 
     // Anthropic native SSE events
@@ -4750,6 +5193,7 @@ function createSSEAccumulator({ onToken = null, onStreamEvent = null } = {}) {
     }
     if (chunk?.type === 'message_delta') {
       sawAnthropic = true;
+      if (chunk.delta?.stop_reason) finishReason = chunk.delta.stop_reason;
       if (chunk.usage && typeof chunk.usage === 'object') lastUsage = { ...(lastUsage || {}), ...chunk.usage };
       return;
     }
@@ -4761,6 +5205,7 @@ function createSSEAccumulator({ onToken = null, onStreamEvent = null } = {}) {
 
     // OpenAI-compatible SSE events
     const choice = chunk?.choices?.[0];
+    if (choice?.finish_reason) finishReason = choice.finish_reason;
     const delta = choice?.delta || choice?.message;
     if (typeof delta?.content === 'string') {
       contentParts.push(delta.content);
@@ -4790,9 +5235,32 @@ function createSSEAccumulator({ onToken = null, onStreamEvent = null } = {}) {
     }
   };
 
+  const emitMeta = () => {
+    const partialText = contentParts.join('');
+    const isComplete = sawDone || Boolean(finishReason);
+    const meta = {
+      sawEvent,
+      sawDone,
+      finishReason,
+      partialText,
+      streamStatus: !sawEvent ? 'none' : (isComplete && !lastError ? 'complete' : 'incomplete')
+    };
+    if (typeof onStreamMeta === 'function') {
+      try { onStreamMeta(meta); } catch {}
+    }
+    return meta;
+  };
+
   const finalize = () => {
+    emitMeta();
     if (!sawEvent) return null;
-    if (lastError) return { error: lastError };
+    if (lastError) return { error: lastError, ...(lastUsage ? { usage: lastUsage } : {}), ...(lastUsageMetadata ? { usageMetadata: lastUsageMetadata } : {}) };
+    if (sawGemini) {
+      return {
+        candidates: [{ content: { role: 'model', parts: [{ text: contentParts.join('') }] }, ...(finishReason ? { finishReason } : {}) }],
+        ...(lastUsageMetadata ? { usageMetadata: lastUsageMetadata } : {})
+      };
+    }
     if (sawAnthropic) {
       const blocks = [];
       const text = contentParts.join('');
@@ -4808,18 +5276,18 @@ function createSSEAccumulator({ onToken = null, onStreamEvent = null } = {}) {
     }
     const message = { role: 'assistant', content: contentParts.join('') };
     if (toolMap.size > 0) message.tool_calls = [...toolMap.entries()].sort((a, b) => a[0] - b[0]).map(([, entry]) => entry);
-    return { choices: [{ message }], ...(lastUsage ? { usage: lastUsage } : {}) };
+    return { choices: [{ message }], ...(lastUsage ? { usage: lastUsage } : {}), ...(lastUsageMetadata ? { usageMetadata: lastUsageMetadata } : {}) };
   };
 
-  return { consumeLine, finalize, isDone: () => sawDone };
+  return { consumeLine, finalize, emitMeta, isDone: () => sawDone };
 }
 
-export async function readProviderPayload(response, { onToken = null, onStreamEvent = null } = {}) {
+export async function readProviderPayload(response, { onToken = null, onStreamEvent = null, onStreamMeta = null } = {}) {
   const contentType = String(response?.headers?.get?.('content-type') || '').toLowerCase();
   if (contentType.includes('text/event-stream') && response?.body && typeof response.body.getReader === 'function') {
     const reader = response.body.getReader();
     const decoder = new TextDecoder('utf-8');
-    const acc = createSSEAccumulator({ onToken, onStreamEvent });
+    const acc = createSSEAccumulator({ onToken, onStreamEvent, onStreamMeta });
     let buffer = '';
     const rawChunks = [];
     try {
@@ -4850,6 +5318,9 @@ export async function readProviderPayload(response, { onToken = null, onStreamEv
       try { return JSON.parse(fallbackRaw); } catch {
         return response.ok ? { choices: [{ message: { role: 'assistant', content: fallbackRaw } }] } : { message: fallbackRaw.slice(0, 240) };
       }
+    } catch (streamErr) {
+      acc.emitMeta();
+      throw streamErr;
     } finally {
       try { reader.releaseLock?.(); } catch {}
     }
@@ -4864,7 +5335,7 @@ export async function readProviderPayload(response, { onToken = null, onStreamEv
   const trimmed = String(rawText || '').replace(/^\uFEFF/, '').trim();
   if (!trimmed) return {};
   if (contentType.includes('text/event-stream') || /^data:\s*/m.test(trimmed)) {
-    const sse = parseSSEPayload(trimmed, { onToken });
+    const sse = parseSSEPayload(trimmed, { onToken, onStreamMeta });
     if (sse) return sse;
   }
   try {
@@ -4878,8 +5349,8 @@ export async function readProviderPayload(response, { onToken = null, onStreamEv
   }
 }
 
-function parseSSEPayload(rawText, { onToken = null } = {}) {
-  const acc = createSSEAccumulator({ onToken });
+function parseSSEPayload(rawText, { onToken = null, onStreamMeta = null } = {}) {
+  const acc = createSSEAccumulator({ onToken, onStreamMeta });
   for (const line of String(rawText || '').split(/\r?\n/)) {
     acc.consumeLine(line);
   }
@@ -4965,7 +5436,7 @@ function formatAnthropicMessageContent(message, { includeMedia = true } = {}) {
 }
 
 function openAIRequestBody(model, messages, tools, options = true) {
-  const { includeTools = true, includeMedia = true, omitTemperature = false, inlineSystem = false, reasoningEffort = 'low', omitReasoning = false, jsonMode = false, strictJsonSchema = false } = typeof options === 'boolean'
+  const { includeTools = true, includeMedia = true, omitTemperature = false, inlineSystem = false, reasoningEffort = 'low', omitReasoning = false, jsonMode = false, strictJsonSchema = false, promptCacheKey = null } = typeof options === 'boolean'
     ? { includeTools: options }
     : options;
   let preparedMessages = messages.map(m => {
@@ -4989,6 +5460,7 @@ function openAIRequestBody(model, messages, tools, options = true) {
   if (!omitTemperature) body.temperature = 0.2;
   if (jsonMode && !(includeTools && tools?.length)) body.response_format = { type: 'json_object' };
   if (!omitReasoning && reasoningEffort) body.reasoning_effort = reasoningEffort;
+  if (promptCacheKey && typeof promptCacheKey === 'string') body.prompt_cache_key = promptCacheKey.slice(0, 64);
   if (includeTools && tools?.length) {
     body.tools = tools.map(tool => ({ type: 'function', function: { name: tool.name, description: tool.description, parameters: tool.arguments } }));
     body.tool_choice = 'auto';
@@ -5050,6 +5522,20 @@ function extractOpenAIMessage(payload) {
     }
     const msgItem = root.output.find(item => item?.type === 'message' || Array.isArray(item?.content));
     if (msgItem) return { message: { content: msgItem.content } };
+  }
+  if (Array.isArray(root?.candidates)) {
+    const cand = root.candidates[0];
+    const parts = Array.isArray(cand?.content?.parts) ? cand.content.parts : [];
+    const fnPart = parts.find(p => p?.functionCall);
+    if (fnPart?.functionCall?.name) {
+      return {
+        message: {
+          tool_calls: [{ function: { name: fnPart.functionCall.name, arguments: fnPart.functionCall.args || {} } }]
+        }
+      };
+    }
+    const text = parts.filter(p => typeof p?.text === 'string' && !p.thought).map(p => p.text).join('').trim();
+    if (text) return { message: { content: text } };
   }
   if (typeof root?.response === 'string') return { message: { content: root.response } };
   return { message: {}, fallbackText: undefined };
@@ -5721,7 +6207,7 @@ function compactQuickActionIndex(root = null) {
 }
 
 const RUNTIME_SYS_PROMPT_CACHE = new Map();
-function runtimeSystemPrompt(root, tools = null, hardware = null) {
+function runtimeSystemPrompt(root, tools = null, hardware = null, sandbox = null, resources = null) {
   const hw = hardware || getDefaultHardwareCoordinator();
   const sysPromptPath = new URL('../../config/emma-system-prompt.md', import.meta.url).pathname;
   const sysPrompt = readCachedFileSync(sysPromptPath) || EMMA_SYSTEM_PROMPT;
@@ -5743,7 +6229,12 @@ function runtimeSystemPrompt(root, tools = null, hardware = null) {
     }
     RUNTIME_SYS_PROMPT_CACHE.set(cacheKey, staticPrefix);
   }
-  return `${staticPrefix}\n\n## Host hardware\n${hw.formatPromptSummary()}\n\nRuntime-resolved proot root: ${root}`;
+  const sbStatus = sandbox?.status?.();
+  const resStatus = resources?.status?.();
+  const subsystemLine = (sbStatus || resStatus)
+    ? `\nSubsystems:${sbStatus ? ` sandbox=${sbStatus.recommended?.backend || 'uninitialized'} (${sbStatus.recommended?.isolationLevel || 'unknown'}, ${Array.isArray(sbStatus.environments) ? sbStatus.environments.length : 0} env)` : ''}${resStatus ? ` resources=${resStatus.stats?.total || 0} indexed (${resStatus.stats?.byCategory?.skill || 0} skills)` : ''}`
+    : '';
+  return `${staticPrefix}\n\n## Host hardware\n${hw.formatPromptSummary()}${subsystemLine}\n\nRuntime-resolved proot root: ${root}`;
 }
 
 export function runtimeTriageSystemPrompt(root, hardware = null) {
@@ -5820,8 +6311,45 @@ function priorityForPurpose(purpose = 'task') {
   return 'normal';
 }
 
-async function completeWithRecoveryRetry(provider, messages, tools, { logger = null, store = null, taskId = null, step = null, purpose = 'model request', priority = null, isStopping = () => false, requestOptions = {}, rateRegulator = null, settings = null } = {}) {
+async function completeWithRecoveryRetry(provider, messages, tools, { logger = null, store = null, taskId = null, step = null, purpose = 'model request', priority = null, isStopping = () => false, requestOptions = {}, rateRegulator = null, settings = null, contextIntelligence = null, taskGoal = '', precisionSensitive = false } = {}) {
   const effectivePriority = priority || priorityForPurpose(purpose);
+  const ctxIntel = contextIntelligence || getDefaultContextIntelligence();
+  const effectiveProviderName = settings?.provider || (typeof provider?.getRateLimitInfo === 'function' ? provider.getRateLimitInfo()?.provider : '') || '';
+  const effectiveEndpoint = settings?.endpoint || (typeof provider?.getRateLimitInfo === 'function' ? provider.getRateLimitInfo()?.endpoint : '') || '';
+  const effectiveModel = settings?.model || (typeof provider?.getRateLimitInfo === 'function' ? provider.getRateLimitInfo()?.model : '') || '';
+  const effectiveRegulator = provider?.rateRegulator || rateRegulator || null;
+  const optimized = ctxIntel.optimizeRequest({
+    messages,
+    tools,
+    provider: effectiveProviderName,
+    endpoint: effectiveEndpoint,
+    model: effectiveModel,
+    purpose,
+    taskId,
+    taskGoal,
+    effort: requestOptions?.effort || 'medium',
+    precisionSensitive,
+    rateRegulator: effectiveRegulator,
+    fallbackModel: settings?.fallbackModel || null
+  });
+  const optMessages = optimized.messages;
+  const optTools = optimized.tools;
+  const cachePlan = optimized.cachePlan;
+  const recordCacheUsage = (result) => {
+    try {
+      const usageRaw = provider?.lastUsage || result?.usage || null;
+      if (usageRaw) {
+        ctxIntel.recordProviderUsage({
+          provider: effectiveProviderName,
+          endpoint: effectiveEndpoint,
+          model: effectiveModel,
+          usage: usageRaw,
+          cachePlan
+        });
+      }
+    } catch {}
+  };
+
   // If provider is natively regulated by ApiTrafficRegulator (e.g. OpenAIProvider), pass metadata straight through
   // so there is ONE single authority handling admission, reservation, headers, and retries.
   if (provider?.rateRegulator && typeof provider.getRateLimitInfo === 'function') {
@@ -5829,16 +6357,25 @@ async function completeWithRecoveryRetry(provider, messages, tools, { logger = n
       ...requestOptions,
       priority: effectivePriority,
       taskId: taskId || null,
-      purpose
+      purpose,
+      ...(cachePlan ? { cachePlan } : {})
     };
-    return await provider.complete(messages, tools, mergedOptions);
+    const out = await provider.complete(optMessages, optTools, mergedOptions);
+    recordCacheUsage(out);
+    return out;
   }
 
   // For custom/mock adapters that do not own a regulator, wrap execution centrally in rateRegulator.
   if (rateRegulator) {
     const info = typeof provider?.getRateLimitInfo === 'function' ? provider.getRateLimitInfo() : {};
-    const est = estimateRequestTokens(messages, tools);
-    return await rateRegulator.execute({
+    const est = estimateRequestTokens(optMessages, optTools, {
+      provider: info.provider || settings?.provider || 'custom',
+      endpoint: info.endpoint || settings?.endpoint || '',
+      model: info.model || settings?.model || '',
+      effort: requestOptions?.effort || 'medium',
+      purpose
+    });
+    const out = await rateRegulator.execute({
       provider: info.provider || settings?.provider || 'custom',
       endpoint: info.endpoint || settings?.endpoint || '',
       accountScope: info.accountScope || 'default',
@@ -5846,6 +6383,11 @@ async function completeWithRecoveryRetry(provider, messages, tools, { logger = n
       priority: effectivePriority,
       estimatedInputTokens: est.inputTokens,
       estimatedOutputTokens: est.outputTokens,
+      reasoningReservation: est.reasoningTokens || 0,
+      cachedInputTokens: cachePlan?.estimatedCachedTokens || 0,
+      messages: optMessages,
+      tools: optTools,
+      effort: requestOptions?.effort || 'medium',
       taskId: taskId || null,
       purpose,
       maxRetries: isStopping() ? 0 : 1,
@@ -5855,15 +6397,15 @@ async function completeWithRecoveryRetry(provider, messages, tools, { logger = n
       run: async () => {
         // Preserve 2-arg call contract expected by existing mock providers when requestOptions is empty.
         const hasOpts = requestOptions && Object.keys(requestOptions).length > 0;
-        const result = hasOpts ? await provider.complete(messages, tools, requestOptions) : await provider.complete(messages, tools);
+        const result = hasOpts ? await provider.complete(optMessages, optTools, requestOptions) : await provider.complete(optMessages, optTools);
         const headers = provider?.lastResponseHeaders || result?.headers || null;
         const usageRaw = provider?.lastUsage || result?.usage || null;
         const usage = usageRaw && typeof usageRaw === 'object'
-          ? {
-              inputTokens: Number(usageRaw.inputTokens ?? usageRaw.promptTokens ?? usageRaw.prompt_tokens ?? usageRaw.input_tokens ?? 0),
-              outputTokens: Number(usageRaw.outputTokens ?? usageRaw.completionTokens ?? usageRaw.completion_tokens ?? usageRaw.output_tokens ?? 0),
-              totalTokens: Number(usageRaw.totalTokens ?? usageRaw.total_tokens ?? 0)
-            }
+          ? normalizeProviderUsage(usageRaw, {
+              provider: info.provider || settings?.provider || 'custom',
+              endpoint: info.endpoint || settings?.endpoint || '',
+              model: info.model || settings?.model || ''
+            })
           : null;
         if (headers || usage) {
           return { __regulatedEnvelope: true, result, headers, status: 200, usage };
@@ -5871,12 +6413,16 @@ async function completeWithRecoveryRetry(provider, messages, tools, { logger = n
         return result;
       }
     });
+    recordCacheUsage(out);
+    return out;
   }
 
   let retries = 0;
   while (true) {
     try {
-      return await provider.complete(messages, tools, requestOptions);
+      const out = await provider.complete(optMessages, optTools, requestOptions);
+      recordCacheUsage(out);
+      return out;
     } catch (error) {
       const retryableCodes = new Set(['PROVIDER_TRANSIENT', 'PROVIDER_TIMEOUT', 'PROVIDER_UNREACHABLE']);
       const alreadyRetriedInProvider = Number(error?.details?.attemptsMade) > 1 || error?.details?.regulated === true;
@@ -5891,11 +6437,15 @@ async function completeWithRecoveryRetry(provider, messages, tools, { logger = n
 }
 
 export class AgentRuntime {
-  constructor({ store, settings, workspace, provider = null, gateway = null, scheduler = null, updater = null, hardware = null, rateRegulator = null, repoRoot = process.cwd(), home = null, capabilities = [], reviewResponses = false, rethinkActions = !provider, logger = null, onCapabilityNotification = null, onRepairNotification = null } = {}) {
+  constructor({ store, settings, workspace, provider = null, gateway = null, scheduler = null, updater = null, hardware = null, rateRegulator = null, sandbox = null, resources = null, contextIntelligence = null, repoRoot = process.cwd(), home = null, capabilities = [], reviewResponses = false, rethinkActions = !provider, logger = null, onCapabilityNotification = null, onRepairNotification = null } = {}) {
     this.store = store;
     this.settings = settings;
     this.workspace = resolve(workspace);
     this.rateRegulator = rateRegulator || new ApiTrafficRegulator({ store, logger });
+    this.contextIntelligence = contextIntelligence || getDefaultContextIntelligence();
+    if (!this.contextIntelligence.rateRegulator) {
+      this.contextIntelligence.rateRegulator = this.rateRegulator;
+    }
     this.provider = provider || new OpenAIProvider({ settings, rateRegulator: this.rateRegulator });
     if (provider && 'rateRegulator' in provider && !provider.rateRegulator) {
       provider.rateRegulator = this.rateRegulator;
@@ -5904,6 +6454,8 @@ export class AgentRuntime {
     this.scheduler = scheduler;
     this.updater = updater;
     this.hardware = hardware || getDefaultHardwareCoordinator();
+    this.sandbox = sandbox;
+    this.resources = resources;
     this.repoRoot = resolve(repoRoot);
     this.home = home ? resolve(home) : resolve(process.env.HOME || '.', '.emma');
     this.capabilities = Array.isArray(capabilities) ? capabilities : [];
@@ -5925,6 +6477,9 @@ export class AgentRuntime {
     this.recentOutboundByChat = new Map();
     this.inflightOutboundKeys = new Set();
     this.stopping = false;
+  }
+  getContextMetrics() {
+    return this.contextIntelligence?.getMetrics?.() || null;
   }
   _pruneRecentTaskStates(now = Date.now()) {
     const ttlMs = 5 * 60 * 1000;
@@ -6528,7 +7083,7 @@ Return STRICTLY ONE JSON object in this triage shape:
     };
 
     const runScreenCall = async extraMsgs => parseScreeningResult(
-      await completeWithRecoveryRetry(this.provider, [{ role: 'system', content: triageSystemPrompt }, userMessage, ...extraMsgs], [], { logger: this.logger, purpose: 'inbound_screening', isStopping: () => this.stopping, requestOptions: { jsonMode: true, effort: 'low', strictJsonSchema: true }, rateRegulator: this.rateRegulator, settings: this.settings })
+      await completeWithRecoveryRetry(this.provider, [{ role: 'system', content: triageSystemPrompt }, userMessage, ...extraMsgs], [], { logger: this.logger, purpose: 'inbound_screening', isStopping: () => this.stopping, requestOptions: { jsonMode: true, effort: 'low', strictJsonSchema: true }, rateRegulator: this.rateRegulator, settings: this.settings, contextIntelligence: this.contextIntelligence })
     );
 
     this.logger?.info?.('MODEL', 'Screening inbound message', {
@@ -6655,12 +7210,12 @@ Check every one of these:
 2. SHOULD EMMA EVEN REPLY? Independently weigh whether the draft adds useful information in context. A direct message, tag, question, ack, or completed tool action does not automatically require another message. Choose {"action":"silent","reason":"better_to_watch"} when no useful reply is needed (for example, casual banter, a greeting, an already clear answer, or an unnecessary follow-up). Do not silence a substantive result the person needs, a promised update that is genuinely outstanding, or a clear owner policy change that has not yet been applied. If content was already delivered, choose silent with reason "already_sent".
 3. MULTI-MESSAGE COHESION ("let them relate"): If sentToCurrentChat is non-empty (e.g. an ack, progress update, or send_file just went out), make sure this draft naturally connects to what EMMA already sent instead of sounding repetitive or disconnected. When replying to the user's request, use triggerMessageId when a quote is helpful; NEVER target EMMA's own earlier message/file with "previous" or its message ID.
 4. MISSING INFO / ACCURACY / EMPTY PROMISES: If EMMA needs to inspect tools, files, command output, logs/diagnostics (\`diagnose\`), memories, episodes, or group members instead of guessing—or run a small dynamic verification script/command when built-in read checks aren't enough—if the draft contradicts observed toolResults or makes an unverified claim, or if the draft only says "Let me check..." / "I will run..." without running a tool, choose {"action":"rethink","feedback":"specific guidance on what to check or verify"}.
-5. HUMAN EDITORIAL PASS — LENGTH, REALNESS & SMART MENTIONS: Read the draft as a real person receiving a WhatsApp text from EMMA—a feminine autonomous agent (she/her) with a sharp, witty, playful English-dub anime heroine personality—and rewrite anything that feels long, padded, or AI-written. Keep her authentic personality and banter while cutting ruthlessly to what the moment actually needs: a quick check-in or simple yes/no should usually be a few words or one short line; trim a bloated 3-sentence reply down to 1 crisp sentence whenever the rest is just throat-clearing, repeating the question, narrating routine checks, polite openers ("Sure!", "Of course!", "Great question!"), bulleting a 1-line answer, recaps, or filler closers ("Let me know if you need anything else!", "Hope that helps!"). There is NO fixed word or character limit—keep every real detail when genuine explanation, steps, or troubleshooting is needed or requested. Make it sound completely human: natural contractions, effortless flow, playful when relaxed, calm and plain for errors or serious topics. Never include stage directions, roleplay asterisks, parenthesized reactions, bracketed emotion tags, <emotion> tags, or TTS reaction markup. Never imitate the sender's dialect, accent, or slang. Do not sound like a third-party bot/gateway/support assistant. Never include raw numeric @digits or WhatsApp JIDs. When quoting someone's message (quotedMessageId), do NOT reflexively tag @Sender just to answer them—drop the @ and use their plain name naturally (e.g. "FEX, I'm done" instead of "@FEX, I'm done"). Only keep @Sender tagged alongside another person when the sentence connects multiple people (e.g. relating @Jed and @FEX), or tag someone who isn't the quoted sender. Keep voice only when it suits the content; use text for copyable code/URLs/dense structured data.
+5. HUMAN EDITORIAL PASS — LENGTH, REALNESS & SMART MENTIONS: Read the draft as a real person receiving a WhatsApp text from EMMA—a feminine autonomous agent (she/her) with a sharp, witty, playful English-dub anime heroine personality—and rewrite anything that feels long, padded, or AI-written. Keep her authentic personality and banter while cutting ruthlessly to what the moment actually needs: a quick check-in or simple yes/no should usually be a few words or one short line; trim a bloated 3-sentence reply down to 1 crisp sentence whenever the rest is just throat-clearing, repeating the question, narrating routine checks, polite openers ("Sure!", "Of course!", "Great question!"), bulleting a 1-line answer, recaps, or filler closers ("Let me know if you need anything else!", "Hope that helps!"). There is NO fixed word or character limit—keep every real detail when genuine explanation, steps, or troubleshooting is needed or requested. Make it sound completely human: natural contractions, effortless flow, playful when relaxed, calm and plain for errors or serious topics. Never include stage directions, roleplay asterisks, parenthesized reactions, bracketed emotion tags, <emotion> tags, or TTS reaction markup. Never imitate the sender's dialect, accent, or slang. Do not sound like a third-party bot/gateway/support assistant. Never include raw numeric @digits or WhatsApp JIDs. MENTIONS INTELLIGENCE: Distinguish NONE (normal message, greeting, joke, casual banter, or prose mentioning a name without addressing them), INDIVIDUAL (direct question/task/reminder to one specific person), MULTIPLE (selected people—never escalate to @all just because several people are involved), ALL (set "mentionAll":true only when explicitly asked to tag everyone OR for urgent/time-sensitive group-wide announcements; never use @all for ordinary chatter, "tell everyone" without tagging intent, or when unsupported/non-admin in >32-member groups—never fake @all with plain text), CLARIFY (ambiguous duplicate names), and explicit no-mention instructions (set "noMention":true). When quoting someone's message (quotedMessageId), do NOT reflexively tag @Sender just to answer them—drop the @ and use their plain name naturally (e.g. "FEX, I'm done" instead of "@FEX, I'm done"). Only keep @Sender tagged alongside another person when the sentence connects multiple people (e.g. relating @Jed and @FEX), or tag someone who isn't the quoted sender. Keep voice only when it suits the content; use text for copyable code/URLs/dense structured data.
 6. SELF-MESSAGE AWARENESS (KNOW IF & WHY YOU ARE REPLYING TO YOUR OWN MESSAGE): Inspect selfReplyContext! Transcript items with role="assistant"/isSelf=true or [Replying to EMMA (your own earlier message)] are EMMA's OWN messages—never mistake them for a third party. Never reply to or quote EMMA’s own earlier bubble as the target. If a proposed quote is one of EMMA’s messages (including "previous"), redirect it to triggerMessageId when available or remove the quote; preserve a useful response to the human. Explicit whatsapp_operation sends that quote an EMMA bubble are blocked deterministically before execution.
 7. NO BOUNCE LOOPS (FIX INLINE OR SILENCE): Fix wording, length, tone, missing @mentions, delivery choice, or minor formatting directly by returning {"action":"send","text":"..."} instead of bouncing back to "rethink". Only choose "rethink" when verification/tool execution is genuinely missing or contradicted by \`toolResults\`—NEVER choose "rethink" when the draft already reports an honest observed limitation/failure or when \`reviewRounds.used >= reviewRounds.max\`.
 
 Return strictly one JSON object:
-- {"action":"send","text":"final polished reply","mentions":["Name"],"quotedMessageId":"optional messageId","delivery":"voice|text","confirmation":{"confirmed":true,"verified":["brief verified facts"],"missing":[]}}
+- {"action":"send","text":"final polished reply","mentions":["Name"],"mentionAll":false,"noMention":false,"quotedMessageId":"optional messageId","delivery":"voice|text","confirmation":{"confirmed":true,"verified":["brief verified facts"],"missing":[]}}
 - {"action":"silent","reason":"why staying quiet is better"}
 - {"action":"rethink","feedback":"what EMMA should check or redo before replying","confirmation":{"confirmed":false,"verified":["..."],"missing":["..."]}}`
       },
@@ -6699,7 +7254,7 @@ Return strictly one JSON object:
       return { action: 'silent', reason: hasAlreadyDeliveredContent ? 'already_sent' : 'duplicate_reply' };
     }
     try {
-      const raw = await completeWithRecoveryRetry(this.provider, reviewMessages, [], { logger: this.logger, taskId: task?.id || null, purpose: 'response_review', isStopping: () => this.stopping, requestOptions: { jsonMode: true, effort: 'low', strictJsonSchema: true }, rateRegulator: this.rateRegulator, settings: this.settings });
+      const raw = await completeWithRecoveryRetry(this.provider, reviewMessages, [], { logger: this.logger, taskId: task?.id || null, purpose: 'response_review', isStopping: () => this.stopping, requestOptions: { jsonMode: true, effort: 'low', strictJsonSchema: true }, rateRegulator: this.rateRegulator, settings: this.settings, contextIntelligence: this.contextIntelligence, taskGoal: task?.goal || '' });
       const parsed = raw && typeof raw === 'object' ? raw : tryParseJsonObject(String(raw || ''));
       const action = typeof parsed?.action === 'string' ? parsed.action.trim().toLowerCase() : '';
       const confirmation = parsed?.confirmation && typeof parsed.confirmation === 'object'
@@ -6752,10 +7307,14 @@ Return strictly one JSON object:
       const nextSpeechText = typeof parsed?.speechText === 'string' && parsed.speechText.trim()
         ? parsed.speechText.trim().slice(0, 2000)
         : (nextGuard.text !== proposal.text ? nextGuard.text : proposal.speechText);
+      const nextNoMention = parsed?.noMention === true ? true : Boolean(proposal.noMention);
+      const nextMentionAll = !nextNoMention && (typeof parsed?.mentionAll === 'boolean' ? parsed.mentionAll : Boolean(proposal.mentionAll));
       return {
         action: 'send',
         text: nextGuard.text,
-        mentions: nextMentions,
+        mentions: nextNoMention ? [] : nextMentions,
+        ...(nextMentionAll ? { mentionAll: true } : {}),
+        ...(nextNoMention ? { noMention: true } : {}),
         quotedMessageId: nextQuoted,
         delivery: nextDelivery,
         confirmation,
@@ -7272,7 +7831,7 @@ Return strictly ONE JSON object:
     ];
 
     try {
-      const raw = await completeWithRecoveryRetry(this.provider, rethinkMessages, [], { logger: this.logger, taskId: task?.id || null, purpose: 'pre_action_rethink', isStopping: () => this.stopping, requestOptions: { jsonMode: true, effort: 'low', strictJsonSchema: true }, rateRegulator: this.rateRegulator, settings: this.settings });
+      const raw = await completeWithRecoveryRetry(this.provider, rethinkMessages, [], { logger: this.logger, taskId: task?.id || null, purpose: 'pre_action_rethink', isStopping: () => this.stopping, requestOptions: { jsonMode: true, effort: 'low', strictJsonSchema: true }, rateRegulator: this.rateRegulator, settings: this.settings, contextIntelligence: this.contextIntelligence, taskGoal: task?.goal || '', precisionSensitive: true });
       const parsed = raw && typeof raw === 'object' ? raw : tryParseJsonObject(String(raw || ''));
       const decision = typeof parsed?.action === 'string' ? parsed.action.trim().toLowerCase() : '';
       if (['rethink', 'block', 'abort', 'deny', 'reject'].includes(decision) || parsed?.allow === false || parsed?.proceed === false) {
@@ -7294,7 +7853,7 @@ Return strictly ONE JSON object:
       { role: 'user', content: JSON.stringify({ diagnostic: String(diagnostic || 'No diagnostic details were recorded.').slice(0, 1800) }) }
     ];
     try {
-      const result = await completeWithRecoveryRetry(this.provider, messages, [], { logger: this.logger, purpose: 'failure_explanation', isStopping: () => this.stopping, requestOptions: { jsonMode: true, effort: 'low' }, rateRegulator: this.rateRegulator, settings: this.settings });
+      const result = await completeWithRecoveryRetry(this.provider, messages, [], { logger: this.logger, purpose: 'failure_explanation', isStopping: () => this.stopping, requestOptions: { jsonMode: true, effort: 'low' }, rateRegulator: this.rateRegulator, settings: this.settings, contextIntelligence: this.contextIntelligence });
       const rawText = typeof result?.text === 'string' ? result.text.trim().slice(0, 1200) : '';
       const guarded = guardOutboundText(rawText);
       if (!guarded.ok || result?.type !== 'final' || guarded.text.length < 12) return safeFallback;
@@ -7401,7 +7960,8 @@ Return EXACTLY ONE JSON object:
         isStopping: () => this.stopping,
         requestOptions: { jsonMode: true, effort: 'low', strictJsonSchema: true },
         rateRegulator: this.rateRegulator,
-        settings: this.settings
+        settings: this.settings,
+        contextIntelligence: this.contextIntelligence
       });
       let parsed = null;
       if (raw && typeof raw === 'object') {
@@ -7474,7 +8034,7 @@ Return EXACTLY ONE JSON object:
       const res = await completeWithRecoveryRetry(this.provider, [
         { role: 'system', content: 'You are EMMA, a feminine autonomous agent (she/her) and teenage anime-dub heroine texting directly from your own WhatsApp. Keep your expressive, witty, lightly teasing voice in clear standard English while sounding completely human (natural contractions, zero stiff bot/support tone); never imitate the sender\'s dialect, accent, pidgin, slang-heavy register, or speech style. Reply with ONE very short natural line saying you accepted the task and are starting work right now (for example, "Ugh, fine, I\'m on it—give me a second~"). Never call anyone "queen" or "bestie". Never mention JSON, tools, gateways, or system prompts. Return {"type":"final","text":"..."}.' },
         { role: 'user', content: JSON.stringify({ goal: String(goal).slice(0, 400), senderName, isGroup }) }
-      ], [], { logger: this.logger, purpose: 'task_acknowledgement', isStopping: () => this.stopping, requestOptions: { jsonMode: true, effort: 'low' }, rateRegulator: this.rateRegulator, settings: this.settings });
+      ], [], { logger: this.logger, purpose: 'task_acknowledgement', isStopping: () => this.stopping, requestOptions: { jsonMode: true, effort: 'low' }, rateRegulator: this.rateRegulator, settings: this.settings, contextIntelligence: this.contextIntelligence, taskGoal: goal });
       const text = typeof res?.text === 'string' ? res.text.trim() : '';
       const guarded = guardOutboundText(text);
       if (guarded.ok && guarded.text.length >= 4 && guarded.text.length <= 220) return guarded.text;
@@ -7625,17 +8185,43 @@ Return EXACTLY ONE JSON object:
       // Failures are remembered too, so a follow-up question about them has facts to work from.
       this.store.recordEpisode({ actorId: task.actorId, taskId, goal: task.goal, outcome: `Failed (${normalized.code}): ${normalized.message}`, status: 'failed', errorCode: normalized.code, conversationId: task.conversationId });
       try { this.store.learnFromTaskOutcome?.(taskId, { appliedLessonIds }); } catch {}
+      try { this.contextIntelligence?.recordTaskOutcome?.({ success: false, verified: false }); } catch {}
       return normalized;
     };
     const maxTaskTokens = Number(this.settings?.maxTaskTokens) || 0;
     let taskTokensUsed = 0;
+    let totalToolFailures = 0;
     let failStuck = (code, message) => {
       const err = new AgentError(code, message);
       err.__deferredFailStuck = true;
       throw err;
     };
     const completeModelRequest = async (requestMessages, requestTools, { step, purpose = 'task', requestOptions = null } = {}) => {
-      const raw = await completeWithRecoveryRetry(this.provider, requestMessages, requestTools, { logger: this.logger, store: this.store, taskId, step, purpose, isStopping: () => this.stopping, ...(requestOptions ? { requestOptions } : {}), rateRegulator: this.rateRegulator, settings: this.settings });
+      const reasoningDecision = assessReasoningEffort({
+        goal: task.goal,
+        purpose,
+        toolCount: Array.isArray(requestTools) ? requestTools.length : 0,
+        step: Number(step) || 1,
+        priorErrors: totalToolFailures
+      });
+      const effectiveRequestOptions = {
+        ...(requestOptions || {}),
+        ...(requestOptions?.effort ? {} : { effort: reasoningDecision.providerEffort })
+      };
+      const raw = await completeWithRecoveryRetry(this.provider, requestMessages, requestTools, {
+        logger: this.logger,
+        store: this.store,
+        taskId,
+        step,
+        purpose,
+        isStopping: () => this.stopping,
+        requestOptions: effectiveRequestOptions,
+        rateRegulator: this.rateRegulator,
+        settings: this.settings,
+        contextIntelligence: this.contextIntelligence,
+        taskGoal: task.goal,
+        precisionSensitive: reasoningDecision.precisionSensitive
+      });
       const reportedTokens = Number(
         this.provider?.lastUsage?.total_tokens
         ?? this.provider?.lastUsage?.totalTokens
@@ -7946,7 +8532,6 @@ Return EXACTLY ONE JSON object:
       } catch {}
     };
     let consecutiveToolFailures = 0;
-    let totalToolFailures = 0;
     let deterministicRethinkBlocks = 0;
     let totalDeterministicRethinkBlocks = 0;
     let modelRethinkBlocksTotal = 0;
@@ -8602,6 +9187,8 @@ Return EXACTLY ONE JSON object:
         runtimeDepth,
         repoRoot: this.repoRoot,
         rateRegulator: this.rateRegulator,
+        sandbox: this.sandbox,
+        resources: this.resources,
         home: this.home,
         capabilities: this.capabilities
       };
@@ -9095,6 +9682,8 @@ Return EXACTLY ONE JSON object:
         runtimeDepth,
         repoRoot: this.repoRoot,
         rateRegulator: this.rateRegulator,
+        sandbox: this.sandbox,
+        resources: this.resources,
         home: this.home,
         capabilities: this.capabilities,
         hardware: this.hardware
@@ -9414,7 +10003,7 @@ Return EXACTLY ONE JSON object:
           this.logger?.model?.(`Requesting model step ${step}`, { taskId: taskId.slice(0, 8), provider: this.settings?.provider, model: this.settings?.model, attachments: context.attachments.length || undefined });
           const userPromptMsg = { role: 'user', content: promptForTask(task, context, tools, this.workspace) };
           if (context.attachments.length > 0) userPromptMsg.attachments = context.attachments;
-          messages = [{ role: 'system', content: `${runtimeSystemPrompt(this.workspace, tools, this.hardware)}\n\n${this.gatewayConnectionPrompt()}` }, userPromptMsg];
+          messages = [{ role: 'system', content: `${runtimeSystemPrompt(this.workspace, tools, this.hardware, this.sandbox, this.resources)}\n\n${this.gatewayConnectionPrompt()}` }, userPromptMsg];
           messages[0].content += voiceReplyForced
             ? '\n\n## Voice reply mode\nYou always have the full, unconditional right to choose either text or a voice note whenever you want (built into your reply system; not a callable tool); do NOT treat your voice as an idle background feature. Answer this voice-related request as a voice note with {"type":"final","delivery":"voice","text":"clean WhatsApp text","speechText":"natural spoken phrasing without emojis/markdown/tags","voice":{"emotion":"Neutral|Calm|Happy|Sad|Angry|Fearful|PleasantSurprised"}}. Never call synthesis/media tools or send_presence(recording) for your voice; server handles TTS, recording indicator, and text fallback.'
             : '\n\n## Voice reply mode\nYou always have the full, unconditional right to choose either text or a voice note whenever you want (built into your reply system; not a callable tool); do NOT treat your voice as an idle background feature. Use {"type":"final","delivery":"voice","text":"...","speechText":"..."} for conversational/spoken replies, or plain text for code/URLs/lists. Never call media/shell tools or send_presence(recording) to synthesize your voice.';
@@ -9552,6 +10141,8 @@ Return EXACTLY ONE JSON object:
         }
         let candidateText = initialGuard.text;
         let candidateMentions = proposal.mentions || [];
+        let candidateMentionAll = Boolean(proposal.mentionAll);
+        let candidateNoMention = Boolean(proposal.noMention);
         let candidateQuoted = proposal.quotedMessageId || null;
         let candidateDelivery = proposal.delivery || (voiceReplyForced && !context.voiceDeliveryFailure ? 'voice' : null);
         let candidateSpeechText = typeof proposal.speechText === 'string' && proposal.speechText.trim()
@@ -9666,6 +10257,13 @@ Return EXACTLY ONE JSON object:
           }
           candidateText = decision.text || candidateText;
           candidateMentions = decision.mentions || candidateMentions;
+          if (decision.noMention === true) {
+            candidateNoMention = true;
+            candidateMentionAll = false;
+            candidateMentions = [];
+          } else if (typeof decision.mentionAll === 'boolean') {
+            candidateMentionAll = decision.mentionAll;
+          }
           if (decision.quotedMessageId !== undefined) candidateQuoted = decision.quotedMessageId;
           if (decision.delivery) candidateDelivery = decision.delivery;
           if (candidateDelivery !== 'voice') candidateSpeechText = null;
@@ -9693,10 +10291,12 @@ Return EXACTLY ONE JSON object:
         }
         const text = publicText(finalGuard.text);
         if (!text.trim()) return completeSilently('empty_after_scrub');
-        if (candidateMentions.length) this.taskMentions.set(taskId, candidateMentions);
+        if (!candidateNoMention && candidateMentions.length) this.taskMentions.set(taskId, candidateMentions);
         else this.taskMentions.delete(taskId);
         this.taskReplyOptions.set(taskId, {
-          mentions: candidateMentions,
+          mentions: candidateNoMention ? [] : candidateMentions,
+          ...(candidateMentionAll ? { mentionAll: true } : {}),
+          ...(candidateNoMention ? { noMention: true } : {}),
           quotedMessageId: candidateQuoted,
           ...(candidateDelivery === 'voice' ? {
             delivery: 'voice',
@@ -9733,6 +10333,12 @@ Return EXACTLY ONE JSON object:
         try {
           const completedTask = this.store.getTask(taskId) || { ...task, status: 'completed' };
           this.reflectCompletedTask({ taskId, task: completedTask, context, traces: completedTraces, confirmation: taskConfirmation, outcome: text });
+        } catch {}
+        try {
+          this.contextIntelligence?.recordTaskOutcome?.({
+            success: true,
+            verified: Boolean(taskConfirmation?.confirmed)
+          });
         } catch {}
         return this.store.getTask(taskId);
       }
@@ -9875,7 +10481,7 @@ Return EXACTLY ONE JSON object:
             const wrapRaw = await completeWithRecoveryRetry(this.provider, [
               { role: 'system', content: 'You are wrapping up a task that reached its loop or budget safety limit. Summarize only verified facts from this run concisely and honestly without inventing results.' },
               { role: 'user', content: wrapUpPrompt }
-            ], [], { logger: this.logger, store: this.store, taskId, purpose: 'stuck_wrapup', isStopping: () => this.stopping, requestOptions: { effort: 'low' }, rateRegulator: this.rateRegulator, settings: this.settings });
+            ], [], { logger: this.logger, store: this.store, taskId, purpose: 'stuck_wrapup', isStopping: () => this.stopping, requestOptions: { effort: 'low' }, rateRegulator: this.rateRegulator, settings: this.settings, contextIntelligence: this.contextIntelligence, taskGoal: task.goal });
             let candidate = '';
             if (typeof wrapRaw === 'string') {
               candidate = wrapRaw.trim();
@@ -10046,7 +10652,7 @@ Return EXACTLY ONE JSON object:
           const warnRaw = await completeWithRecoveryRetry(this.provider, [
             { role: 'system', content: 'A task was paused by the loop safety guard (it is paused, not failed). Summarize only verified facts concisely and honestly and note what should happen next.' },
             { role: 'user', content: warnPrompt }
-          ], [], { logger: this.logger, store: this.store, taskId, purpose: 'loop_warning', isStopping: () => this.stopping, requestOptions: { effort: 'low' }, rateRegulator: this.rateRegulator, settings: this.settings });
+          ], [], { logger: this.logger, store: this.store, taskId, purpose: 'loop_warning', isStopping: () => this.stopping, requestOptions: { effort: 'low' }, rateRegulator: this.rateRegulator, settings: this.settings, contextIntelligence: this.contextIntelligence, taskGoal: task.goal });
           let candidate = '';
           if (typeof warnRaw === 'string') {
             candidate = warnRaw.trim();

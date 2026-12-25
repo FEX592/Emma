@@ -53,7 +53,7 @@ function canAccessPath(targetPath, mode = fsConstants.R_OK) {
   }
 }
 
-function collectSubsystemIssues({ store, gateway, settings, env, workspace, repoRoot }) {
+function collectSubsystemIssues({ store, gateway, settings, env, workspace, repoRoot, sandbox = null, resources = null }) {
   const issues = [];
   const suggestedRepairs = [];
   const stats = store?.systemStats?.();
@@ -89,6 +89,21 @@ function collectSubsystemIssues({ store, gateway, settings, env, workspace, repo
   if (qaInspect.errors.length > 0) {
     issues.push({ subsystem: 'quick_actions', severity: 'medium', code: 'QUICK_ACTION_INVALID_FILES', summary: `${qaInspect.errors.length} quick action file(s) failed validation.` });
   }
+  if (sandbox && typeof sandbox.status === 'function') {
+    const sbStatus = sandbox.status();
+    if (!sbStatus.initialized) {
+      issues.push({ subsystem: 'sandbox', severity: 'low', code: 'SANDBOX_NOT_INITIALIZED', summary: 'Sandbox subsystem has not been initialized yet.' });
+      suggestedRepairs.push('repair_sandbox');
+    } else if (!sbStatus.recommended?.backend) {
+      issues.push({ subsystem: 'sandbox', severity: 'medium', code: 'SANDBOX_NO_BACKEND', summary: 'No usable sandbox backend was discovered on this host.' });
+    }
+  }
+  if (resources && typeof resources.status === 'function') {
+    const resStatus = resources.status();
+    if (!resStatus.initialized) {
+      issues.push({ subsystem: 'resources', severity: 'low', code: 'RESOURCES_NOT_INITIALIZED', summary: 'Resource intelligence registry has not been initialized yet.' });
+    }
+  }
   return { issues, suggestedRepairs: [...new Set(suggestedRepairs)] };
 }
 
@@ -103,7 +118,9 @@ export async function runDiagnostics(args = {}, {
   repoRoot = process.cwd(),
   capabilities = [],
   hardware = null,
-  rateRegulator = null
+  rateRegulator = null,
+  sandbox = null,
+  resources = null
 } = {}) {
   const hw = hardware || getDefaultHardwareCoordinator();
   const scope = String(args.scope || '').trim();
@@ -261,7 +278,7 @@ export async function runDiagnostics(args = {}, {
   }
 
   if (scope === 'rate_limits') {
-    const snap = rateRegulator?.diagnostics?.() || { enabled: false, poolCount: 0, pools: [], recentDecisions: [] };
+    const snap = rateRegulator?.diagnostics?.() || { enabled: false, poolCount: 0, pools: [], recentDecisions: [], contextTelemetry: null };
     return {
       ...snap,
       provenanceLegend: {
@@ -269,6 +286,13 @@ export async function runDiagnostics(args = {}, {
         local: 'Measured locally inside EMMA from admitted/reconciled requests.',
         estimated: 'Inferred adaptively by EMMA when provider omits explicit limits.',
         unknown: 'Not yet reported or observed; never treated as confirmed.'
+      },
+      contextCapacityLegend: {
+        VERIFIED: 'Confirmed via live provider model metadata endpoint.',
+        DOCUMENTED: 'From verified provider documentation/specs registry.',
+        CONFIGURED: 'Explicitly configured by owner/administrator override.',
+        ESTIMATED: 'Conservatively estimated from observed operational boundaries.',
+        UNKNOWN: 'No verified or configured context limit; conservative budget applied.'
       },
       persistedProfiles: (store?.listApiRateProfiles?.() || []).map(p => ({
         ...p,
@@ -282,6 +306,21 @@ export async function runDiagnostics(args = {}, {
         reason: redact(String(ev.reason || '')).slice(0, 160),
         details: JSON.parse(redact(JSON.stringify(ev.details || {})))
       }))
+    };
+  }
+
+  if (scope === 'context') {
+    const activeCap = rateRegulator?.getModelCapacity?.({
+      provider: settings?.provider || '',
+      endpoint: settings?.endpoint || '',
+      model: settings?.model || ''
+    }) || null;
+    const telemetry = rateRegulator?.contextDiagnostics?.()
+      || rateRegulator?.diagnostics?.()?.contextTelemetry
+      || null;
+    return {
+      activeModelCapacity: activeCap,
+      contextTelemetry: telemetry
     };
   }
 
@@ -359,13 +398,35 @@ export async function runDiagnostics(args = {}, {
     return runSystemSelfTest({ repoRoot, workspace, store, gateway, settings, env, capabilities, logger, hardware: hw });
   }
 
+  if (scope === 'sandbox') {
+    if (!sandbox) return { available: false, note: 'Sandbox subsystem is not attached in this runtime context.' };
+    const diag = await sandbox.diagnose(args.ref || null);
+    const auditEntries = typeof sandbox.audit === 'function' ? await sandbox.audit({ limit: Math.min(limit, 30) }).catch(() => []) : [];
+    return {
+      available: true,
+      ...diag,
+      recentAudit: auditEntries
+    };
+  }
+
+  if (scope === 'resources') {
+    if (!resources) return { available: false, note: 'Resource intelligence subsystem is not attached in this runtime context.' };
+    const diag = await resources.diagnose();
+    return {
+      available: true,
+      ...diag
+    };
+  }
+
   if (scope === 'system') {
     const provider = settings?.provider || 'unknown';
     const keyName = resolveProviderSecretKey(provider, settings, env);
     const ttsStatus = resolveTtsSecretStatus(settings, env);
     const memUsage = process.memoryUsage();
-    const healthSummary = collectSubsystemIssues({ store, gateway, settings, env, workspace, repoRoot });
+    const healthSummary = collectSubsystemIssues({ store, gateway, settings, env, workspace, repoRoot, sandbox, resources });
     const hwSnapshot = await hw.snapshot().catch(() => hw.snapshotSync());
+    const sbStatus = sandbox?.status?.() || null;
+    const resStatus = resources?.status?.() || null;
     return {
       whatsapp: gateway?.diagnosticSnapshot?.() || gateway?.state?.() || { state: 'no gateway' },
       provider: {
@@ -391,6 +452,20 @@ export async function runDiagnostics(args = {}, {
         activeWorkers: hwSnapshot.active,
         workerPools: hw.workerPoolStats?.() || null
       },
+      sandbox: sbStatus ? {
+        initialized: sbStatus.initialized,
+        recommendedBackend: sbStatus.recommended?.backend || null,
+        recommendedIsolation: sbStatus.recommended?.isolationLevel || null,
+        environmentsCount: Array.isArray(sbStatus.environments) ? sbStatus.environments.length : 0,
+        runningProcesses: Number(sbStatus.activeProcesses || 0),
+        availableBackends: (sbStatus.backends || []).filter(b => b.usable || b.available).map(b => b.id)
+      } : null,
+      resources: resStatus ? {
+        initialized: resStatus.initialized,
+        stats: resStatus.stats,
+        sources: resStatus.sources,
+        sandboxIntegrated: resStatus.sandboxIntegrated
+      } : null,
       database: store?.integrityCheck?.() || null,
       storageStats: store?.systemStats?.() || null,
       memory: store?.memoryStats?.() || null,

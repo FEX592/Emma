@@ -19,7 +19,8 @@ import makeWASocket, {
   makeCacheableSignalKeyStore,
   downloadMediaMessage,
   fetchLatestBaileysVersion,
-  fetchLatestWaWebVersion
+  fetchLatestWaWebVersion,
+  generateWAMessageContent
 } from 'gitplog';
 import QRCode from 'qrcode';
 import {
@@ -31,6 +32,16 @@ import {
   isValidSocketMethodPath,
   resolveEffectiveInteractAction
 } from '../agent/outbound-guard.mjs';
+import {
+  MENTION_ALL_MEMBER_LIMIT,
+  MENTION_OUTCOMES,
+  evaluateMentionAllEligibility,
+  isAdminRole,
+  isMentionAllSentinel,
+  isSelfParticipant,
+  probeNativeMentionAllSupport,
+  resolveParticipantCandidates
+} from '../agent/mentions.mjs';
 import { typingDelayMs, computeNaturalRecordingDurationMs, WhatsAppAntiBanRegulator } from './anti-ban.mjs';
 
 dns.setDefaultResultOrder?.('ipv4first');
@@ -1702,163 +1713,269 @@ export class BaileysAdapter {
       }));
   }
 
-  resolveMentions(jid, text, explicitMentions = [], { hidetag = false } = {}) {
-    const botUser = jidUser(this.sock?.user?.id || this.authState?.creds?.me?.id || '');
-    const botLid = jidUser(
-      this.sock?.user?.lid
-      || this.authState?.creds?.me?.lid
-      || (botUser ? this.phoneToLid.get(`${botUser}@s.whatsapp.net`) : '')
-      || ''
-    );
-    const isSelfJid = candidate => {
-      const u = jidUser(candidate);
-      return Boolean(u && ((botUser && u === botUser) || (botLid && u === botLid)));
-    };
+  getSelfIdentityJids() {
+    const out = new Set();
+    const rawId = identityJid(this.sock?.user?.id || this.authState?.creds?.me?.id || '');
+    const rawLid = identityJid(this.sock?.user?.lid || this.authState?.creds?.me?.lid || '');
+    if (rawId) {
+      out.add(rawId);
+      const mappedLid = this.phoneToLid.get(rawId);
+      if (mappedLid) out.add(identityJid(mappedLid));
+    }
+    if (rawLid) {
+      out.add(rawLid);
+      const mappedPn = this.lidToPhone.get(rawLid);
+      if (mappedPn) out.add(identityJid(mappedPn));
+    }
+    return [...out].filter(Boolean);
+  }
 
-    const candidates = new Map();
-    const addCandidate = (candidateJid, name = '', admin = null) => {
-      if (typeof candidateJid !== 'string' || !candidateJid.includes('@') || isSelfJid(candidateJid)) return;
-      const existing = candidates.get(candidateJid) || { jid: candidateJid, user: jidUser(candidateJid), names: new Set(), admin: admin || null };
-      if (admin && !existing.admin) existing.admin = admin;
-      const resolvedName = name || this.lookupName(candidateJid);
-      if (resolvedName) existing.names.add(resolvedName);
-      const pn = this.lidToPhone.get(candidateJid);
-      if (pn) existing.names.add(`+${jidUser(pn)}`);
-      candidates.set(candidateJid, existing);
+  async getNativeMentionAllSupport() {
+    if (typeof this.nativeMentionAllSupported === 'boolean') {
+      return {
+        supported: this.nativeMentionAllSupported,
+        mechanism: this.nativeMentionAllSupported ? 'mentionAll' : null,
+        wireField: this.nativeMentionAllSupported ? 'extendedTextMessage.contextInfo.nonJidMentions' : null
+      };
+    }
+    if (!this._mentionAllProbePromise) {
+      this._mentionAllProbePromise = probeNativeMentionAllSupport({
+        generateWAMessageContentFn: this.generateWAMessageContentFn || generateWAMessageContent
+      });
+    }
+    return this._mentionAllProbePromise;
+  }
+
+  async getGroupMentionCapabilities(jid, { refresh = false } = {}) {
+    const isGroup = typeof jid === 'string' && jid.endsWith('@g.us');
+    const support = await this.getNativeMentionAllSupport();
+    if (!isGroup) {
+      return {
+        chatId: jid,
+        isGroup: false,
+        nativeMentionAll: support,
+        eligibility: evaluateMentionAllEligibility({ chatId: jid, isGroup: false, nativeMentionAllSupported: support.supported })
+      };
+    }
+    let meta = refresh ? undefined : this.getCachedGroupMetadata(jid);
+    if ((!meta || !Array.isArray(meta.participants)) && this.sock?.groupMetadata && this.status === 'paired') {
+      try {
+        meta = await this.sock.groupMetadata(jid);
+        if (meta) this.rememberGroupMetadata(meta);
+      } catch {}
+    }
+    const selfJids = this.getSelfIdentityJids();
+    const participants = Array.isArray(meta?.participants) && meta.participants.length
+      ? meta.participants
+      : [...(this.groupParticipants.get(jid)?.values() || [])];
+    const groupSize = Math.max(Number(meta?.size || 0), participants.length);
+    const selfEntry = participants.find(p => isSelfParticipant(p, selfJids)) || null;
+    const selfIsAdmin = selfEntry ? isAdminRole(selfEntry.admin) : null;
+    return {
+      chatId: jid,
+      isGroup: true,
+      groupSize,
+      threshold: MENTION_ALL_MEMBER_LIMIT,
+      selfIsAdmin,
+      nativeMentionAll: support,
+      eligibility: evaluateMentionAllEligibility({
+        chatId: jid,
+        isGroup: true,
+        participants,
+        groupSize,
+        selfIsAdmin,
+        selfJids,
+        nativeMentionAllSupported: support.supported
+      })
     };
+  }
+
+  resolveMentions(jid, text, explicitMentions = [], {
+    hidetag = false,
+    mentionAll = false,
+    allowMassIndividualFallback = false,
+    nativeMentionAllSupported = true,
+    strictGroupOnly = null
+  } = {}) {
+    const isGroup = typeof jid === 'string' && jid.endsWith('@g.us');
+    const enforceGroupOnly = strictGroupOnly === null ? isGroup : Boolean(strictGroupOnly);
+    const selfJids = this.getSelfIdentityJids();
 
     const groupParticipantList = [...(this.groupParticipants.get(jid)?.values() || [])];
-    for (const p of groupParticipantList) {
-      addCandidate(p.id, p.name, p.admin || null);
-      if (p.lid && p.lid !== p.id && !candidates.has(p.id)) addCandidate(p.lid, p.name, p.admin || null);
-    }
-    for (const [knownJid, knownName] of this.jidNames.entries()) {
-      if (knownJid.includes('@') && !knownJid.endsWith('@g.us')) {
-        // Prefer participant JID in this group when known
-        const groupMap = this.groupParticipants.get(jid);
-        const mappedLid = this.phoneToLid.get(knownJid);
-        if (groupMap?.has(knownJid)) addCandidate(knownJid, knownName);
-        else if (mappedLid && groupMap?.has(mappedLid)) addCandidate(mappedLid, knownName);
-        else addCandidate(knownJid, knownName);
-      }
-    }
+    const cachedMeta = isGroup ? this.getCachedGroupMetadata(jid) : undefined;
+    const metaParticipants = Array.isArray(cachedMeta?.participants) ? cachedMeta.participants : [];
 
-    const resolvedJids = new Set();
-    let wireText = String(text || '');
-
-    const collectAllGroupJids = () => {
-      const targets = [];
-      for (const p of groupParticipantList) {
-        if (p?.id && !isSelfJid(p.id)) targets.push(p.id);
-      }
-      if (!targets.length) {
-        const meta = this.getCachedGroupMetadata(jid);
-        for (const p of meta?.participants || []) {
-          const pJid = p?.id || p?.jid;
-          if (pJid && !isSelfJid(pJid)) targets.push(pJid);
-        }
-      }
-      return targets;
-    };
-
-    const collectAdminGroupJids = () => {
-      const targets = [];
-      for (const p of groupParticipantList) {
-        if (p?.id && (p.admin === 'admin' || p.admin === 'superadmin') && !isSelfJid(p.id)) {
-          targets.push(p.id);
-        }
-      }
-      if (!targets.length) {
-        const meta = this.getCachedGroupMetadata(jid);
-        for (const p of meta?.participants || []) {
-          const pJid = p?.id || p?.jid;
-          if (pJid && (p.admin === 'admin' || p.admin === 'superadmin') && !isSelfJid(pJid)) {
-            targets.push(pJid);
-          }
-        }
-      }
-      return targets;
-    };
-
-    const resolveTarget = raw => {
-      if (typeof raw !== 'string' || !raw.trim()) return null;
-      const needle = raw.trim().replace(/^@/, '');
-      const asPhone = canonicalPhoneJid(needle);
-      if (needle.includes('@')) {
-        if (isSelfJid(needle)) return null;
-        const groupMap = this.groupParticipants.get(jid);
-        if (groupMap && !groupMap.has(needle)) {
-          const alt = this.phoneToLid.get(needle) || this.lidToPhone.get(needle);
-          if (alt && groupMap.has(alt)) return alt;
-        }
-        return needle;
-      }
-      if (asPhone) {
-        if (isSelfJid(asPhone)) return null;
-        const groupMap = this.groupParticipants.get(jid);
-        const lid = this.phoneToLid.get(asPhone);
-        return (lid && groupMap?.has(lid)) ? lid : asPhone;
-      }
-      const normalizedNeedle = this.normalizeName(needle);
-      for (const entry of candidates.values()) {
-        if (entry.user === needle) return entry.jid;
-        for (const name of entry.names) {
-          if (this.normalizeName(name) === normalizedNeedle) return entry.jid;
-        }
-      }
-      return null;
-    };
-
-    const explicitlyResolved = new Set();
     const normalizedExplicit = Array.isArray(explicitMentions)
       ? explicitMentions
       : (typeof explicitMentions === 'string' && explicitMentions.trim() ? [explicitMentions] : []);
-    for (const item of normalizedExplicit) {
-      const normalizedSentinel = String(item || '').trim().toLowerCase();
-      if (['@all', 'all', '@everyone', 'everyone'].includes(normalizedSentinel)) {
-        for (const groupTarget of collectAllGroupJids()) {
-          resolvedJids.add(groupTarget);
-          explicitlyResolved.add(groupTarget);
-        }
-        continue;
+    const wantsAll = Boolean(mentionAll) || normalizedExplicit.some(isMentionAllSentinel);
+    const wantsAdmins = normalizedExplicit.some(m => ['@admins', 'admins', '@admin', 'admin'].includes(String(m || '').trim().toLowerCase()));
+    const specificTargets = normalizedExplicit.filter(m => {
+      const s = String(m || '').trim().toLowerCase();
+      return s && !isMentionAllSentinel(s) && !['@admins', 'admins', '@admin', 'admin'].includes(s);
+    });
+
+    // Build authoritative candidate pool strictly from current group participants for @g.us chats.
+    const pool = [];
+    const seenIds = new Set();
+    const addPoolEntry = (p, { preferLid = false } = {}) => {
+      if (!p) return;
+      const rawId = identityJid(p.id || p.jid || p.lid || p.phoneNumber || p.pn);
+      if (!rawId) return;
+      const aliases = participantIdentityJids(p);
+      const lid = aliases.find(v => v.endsWith('@lid')) || (p.lid ? identityJid(p.lid) : null) || this.phoneToLid.get(rawId) || null;
+      const pn = canonicalPhoneJid(p.pn || p.phoneNumber || aliases.find(v => v.endsWith('@s.whatsapp.net'))) || this.lidToPhone.get(rawId) || null;
+      const mergedAliases = [...new Set([...aliases, rawId, lid, pn].map(identityJid).filter(Boolean))];
+      if (mergedAliases.some(a => seenIds.has(a))) return;
+      for (const a of mergedAliases) seenIds.add(a);
+      const pId = (preferLid && lid) ? lid : rawId;
+      const names = new Set();
+      if (p.name) names.add(p.name);
+      if (p.notify) names.add(p.notify);
+      if (p.verifiedName) names.add(p.verifiedName);
+      for (const a of mergedAliases) {
+        const looked = this.lookupName(a);
+        if (looked) names.add(looked);
       }
-      if (['@admins', 'admins', '@admin', 'admin'].includes(normalizedSentinel)) {
-        for (const adminTarget of collectAdminGroupJids()) {
-          resolvedJids.add(adminTarget);
-          explicitlyResolved.add(adminTarget);
-        }
-        continue;
+      const nameList = [...names];
+      pool.push({
+        id: pId,
+        jid: pId,
+        lid: lid || null,
+        pn: pn || null,
+        aliases: mergedAliases,
+        name: nameList[0] || '',
+        contactAliases: nameList,
+        admin: p.admin || null
+      });
+    };
+
+    if (isGroup) {
+      for (const p of groupParticipantList) addPoolEntry(p);
+      if (pool.length === 0) {
+        for (const p of metaParticipants) addPoolEntry(p);
       }
-      const target = resolveTarget(item);
-      if (target) {
-        resolvedJids.add(target);
-        explicitlyResolved.add(target);
+      // If group metadata has never been loaded for this chat yet, allow individual
+      // contact resolution from observed jidNames (still strictly refusing @all without metadata).
+      if (pool.length === 0 && !wantsAll) {
+        for (const [knownJid, knownName] of this.jidNames.entries()) {
+          if (knownJid.includes('@') && !knownJid.endsWith('@g.us')) {
+            addPoolEntry({ id: knownJid, name: knownName }, { preferLid: true });
+          }
+        }
+      }
+    } else {
+      for (const [knownJid, knownName] of this.jidNames.entries()) {
+        if (knownJid.includes('@') && !knownJid.endsWith('@g.us')) {
+          addPoolEntry({ id: knownJid, name: knownName }, { preferLid: true });
+        }
       }
     }
 
-    // Match @DisplayName tokens (longest names first) and rewrite to WhatsApp's native @userId handle when resolved.
-    const namePairs = [];
-    for (const entry of candidates.values()) {
-      for (const name of entry.names) {
-        if (name && name.length >= 2) namePairs.push({ name, jid: entry.jid, user: entry.user });
+    let wireText = String(text || '');
+    const resolvedJids = new Set();
+    const explicitlyResolved = new Set();
+    let useNativeMentionAll = false;
+    let outcome = MENTION_OUTCOMES.NONE;
+    let eligibility = null;
+    let warning = null;
+    let ambiguous = [];
+    let unresolved = [];
+    let excludedNonMembers = [];
+
+    if (wantsAll) {
+      const groupSize = Math.max(Number(cachedMeta?.size || 0), pool.length);
+      const selfEntry = pool.find(p => isSelfParticipant(p, selfJids)) || null;
+      const selfIsAdmin = selfEntry ? isAdminRole(selfEntry.admin) : null;
+      eligibility = evaluateMentionAllEligibility({
+        chatId: jid,
+        isGroup,
+        participants: pool,
+        groupSize,
+        selfIsAdmin,
+        selfJids,
+        nativeMentionAllSupported: Boolean(nativeMentionAllSupported)
+      });
+      if (eligibility.allowed) {
+        useNativeMentionAll = true;
+        outcome = MENTION_OUTCOMES.ALL;
+        if (!hidetag && !/(?:^|\s)@all\b/i.test(wireText)) {
+          wireText = wireText.trim() ? `@all ${wireText.trim()}` : '@all';
+        }
+      } else if (allowMassIndividualFallback && isGroup && pool.length > 0) {
+        for (const p of pool) {
+          if (!isSelfParticipant(p, selfJids)) {
+            resolvedJids.add(p.id);
+            explicitlyResolved.add(p.id);
+          }
+        }
+        outcome = resolvedJids.size > 1 ? MENTION_OUTCOMES.MULTIPLE : (resolvedJids.size === 1 ? MENTION_OUTCOMES.INDIVIDUAL : MENTION_OUTCOMES.NONE);
+        warning = `${eligibility.reason} Used explicitly authorized individual mentions fallback.`;
+      } else {
+        outcome = MENTION_OUTCOMES.UNSUPPORTED;
+        warning = eligibility.reason;
       }
     }
-    namePairs.sort((a, b) => b.name.length - a.name.length);
-    for (const pair of namePairs) {
+
+    if (wantsAdmins && isGroup) {
+      for (const p of pool) {
+        if (isAdminRole(p.admin) && !isSelfParticipant(p, selfJids)) {
+          resolvedJids.add(p.id);
+          explicitlyResolved.add(p.id);
+        }
+      }
+    }
+
+    if (specificTargets.length > 0) {
+      const targetInfo = resolveParticipantCandidates(specificTargets, pool, {
+        strictGroupOnly: enforceGroupOnly,
+        selfJids
+      });
+      ambiguous = targetInfo.ambiguous;
+      unresolved = targetInfo.unresolved;
+      excludedNonMembers = targetInfo.excludedNonMembers;
+      for (const hit of targetInfo.resolved) {
+        resolvedJids.add(hit.primaryJid);
+        explicitlyResolved.add(hit.primaryJid);
+      }
+    }
+
+    // Match inline @DisplayName tokens (longest first), skipping ambiguous duplicate names.
+    const nameMap = new Map();
+    for (const p of pool) {
+      if (isSelfParticipant(p, selfJids)) continue;
+      for (const name of p.contactAliases || []) {
+        if (!name || name.length < 2) continue;
+        const key = this.normalizeName(name);
+        if (!key) continue;
+        const list = nameMap.get(key) || [];
+        if (!list.some(item => item.id === p.id)) list.push({ name, id: p.id, user: jidUser(p.id) });
+        nameMap.set(key, list);
+      }
+    }
+    const uniqueNamePairs = [];
+    for (const [normKey, entries] of nameMap.entries()) {
+      if (entries.length === 1) uniqueNamePairs.push({ ...entries[0], normKey });
+    }
+    uniqueNamePairs.sort((a, b) => b.name.length - a.name.length);
+    for (const pair of uniqueNamePairs) {
       const pattern = new RegExp(`(^|[\\s([{"'])@${escapeRegex(pair.name)}(?=$|[\\s.,!?;:)"'\\]])`, 'gi');
       if (pattern.test(wireText)) {
-        resolvedJids.add(pair.jid);
+        resolvedJids.add(pair.id);
         wireText = wireText.replace(pattern, `$1@${pair.user}`);
       }
     }
 
-    // Match explicit @<digits> handles that correspond to a known participant or contact user ID.
+    // Match explicit @<digits> handles strictly against known eligible pool entries.
     for (const match of wireText.matchAll(/(?:^|[\s([{"'])@(\d{6,20})(?=$|[\s.,!?;:)"'\]])/g)) {
       const digits = match[1];
-      for (const entry of candidates.values()) {
-        if (entry.user === digits || jidUser(this.lidToPhone.get(entry.jid) || '') === digits) {
-          resolvedJids.add(entry.jid);
-        }
+      const matches = pool.filter(p => !isSelfParticipant(p, selfJids) && (
+        jidUser(p.id) === digits
+        || (p.pn && jidUser(p.pn) === digits)
+        || (p.lid && jidUser(p.lid) === digits)
+      ));
+      if (matches.length === 1) {
+        resolvedJids.add(matches[0].id);
       }
     }
 
@@ -1876,7 +1993,24 @@ export class BaileysAdapter {
       }
     }
 
-    return { wireText, mentions: [...resolvedJids] };
+    if (outcome !== MENTION_OUTCOMES.ALL && outcome !== MENTION_OUTCOMES.UNSUPPORTED) {
+      if (ambiguous.length > 0) outcome = MENTION_OUTCOMES.CLARIFY;
+      else if (resolvedJids.size > 1) outcome = MENTION_OUTCOMES.MULTIPLE;
+      else if (resolvedJids.size === 1) outcome = MENTION_OUTCOMES.INDIVIDUAL;
+      else outcome = MENTION_OUTCOMES.NONE;
+    }
+
+    return {
+      wireText,
+      mentions: [...resolvedJids],
+      mentionAll: useNativeMentionAll,
+      outcome,
+      ambiguous,
+      unresolved,
+      excludedNonMembers,
+      eligibility,
+      warning
+    };
   }
 
   async connect() {
@@ -4181,6 +4315,7 @@ export class BaileysAdapter {
       };
       const mentionedSelf = mentionedJids.some(isSelfMention);
       const mentionedOther = mentionedJids.some(item => !isSelfMention(item));
+      const mentionedAll = Boolean(contextInfo?.nonJidMentions);
 
       const quotedMessageId = contextInfo?.stanzaId || '';
       const quotedParticipant = contextInfo?.participant || '';
@@ -4305,6 +4440,7 @@ export class BaileysAdapter {
           quotedSenderName,
           mentionedSelf,
           mentionedOther,
+          mentionedAll,
           mentionedJids,
           mentionedContacts,
           repliedToSelf,
@@ -4406,25 +4542,62 @@ export class BaileysAdapter {
       cachedGroupMetadataCount: this.groupMetadataCache.size
     };
   }
-  async sendText(jid, text, { mentions = [], hidetag = false, quotedMessageId = null, fromMe = false, participant = undefined, typing = true } = {}) {
+  async sendText(jid, text, {
+    mentions = [],
+    hidetag = false,
+    mentionAll = false,
+    allowNoMention = false,
+    allowMassIndividualFallback = false,
+    quotedMessageId = null,
+    fromMe = false,
+    participant = undefined,
+    typing = true
+  } = {}) {
     if (!this.sock || this.status !== 'paired') throw Object.assign(new Error('Baileys session is not connected.'), { code: 'SESSION_NOT_PAIRED' });
     const guarded = guardOutboundText(scrubRawWhatsAppIds(String(text || '')));
     if (!guarded.ok) {
       throw Object.assign(new Error(`Blocked outbound internal/leaked content (${guarded.reason}).`), { code: 'OUTBOUND_LEAK_BLOCKED', details: { reason: guarded.reason } });
     }
-    const hasMentionsInput = (Array.isArray(mentions) && mentions.length > 0) || (typeof mentions === 'string' && mentions.trim().length > 0);
-    const needsAllOrAdmins = (Array.isArray(mentions) ? mentions : [mentions]).some(m => ['@all', 'all', '@everyone', 'everyone', '@admins', 'admins', '@admin', 'admin'].includes(String(m || '').trim().toLowerCase()));
-    const needsGroupFetch = typeof jid === 'string' && jid.endsWith('@g.us') && (
+    const normalizedMentions = allowNoMention ? [] : (Array.isArray(mentions) ? mentions : (typeof mentions === 'string' && mentions.trim() ? [mentions] : []));
+    const requestMentionAll = !allowNoMention && (Boolean(mentionAll) || normalizedMentions.some(isMentionAllSentinel));
+    const hasMentionsInput = normalizedMentions.length > 0 || requestMentionAll;
+    const isGroup = typeof jid === 'string' && jid.endsWith('@g.us');
+    const needsGroupFetch = isGroup && (
       !this.groupParticipants.has(jid)
-      || (needsAllOrAdmins && !this.getCachedGroupMetadata(jid))
+      || ((requestMentionAll || normalizedMentions.some(m => ['@admins', 'admins', '@admin', 'admin'].includes(String(m || '').trim().toLowerCase()))) && !this.getCachedGroupMetadata(jid))
     );
-    if (needsGroupFetch && (hasMentionsInput || /@\S/.test(guarded.text))) {
+    if (needsGroupFetch && (hasMentionsInput || (!allowNoMention && /@\S/.test(guarded.text)))) {
       await this.fetchGroupParticipants(jid);
     }
-    const resolved = this.resolveMentions(jid, guarded.text, mentions, { hidetag: Boolean(hidetag) });
+    const support = requestMentionAll ? await this.getNativeMentionAllSupport() : { supported: true };
+    const resolved = allowNoMention
+      ? { wireText: guarded.text, mentions: [], mentionAll: false, outcome: MENTION_OUTCOMES.NONE, ambiguous: [], unresolved: [], excludedNonMembers: [], eligibility: null, warning: null }
+      : this.resolveMentions(jid, guarded.text, normalizedMentions, {
+          hidetag: Boolean(hidetag),
+          mentionAll: requestMentionAll,
+          allowMassIndividualFallback: Boolean(allowMassIndividualFallback),
+          nativeMentionAllSupported: support.supported
+        });
+    if (requestMentionAll && resolved.outcome === MENTION_OUTCOMES.UNSUPPORTED) {
+      const err = new Error(resolved.warning || 'Native @all is not available for this group or WhatsApp session.');
+      err.code = 'MENTION_ALL_UNSUPPORTED';
+      err.details = { outcome: MENTION_OUTCOMES.UNSUPPORTED, eligibility: resolved.eligibility, fallbackBlocked: true };
+      throw err;
+    }
+    if (resolved.outcome === MENTION_OUTCOMES.CLARIFY && resolved.ambiguous.length > 0) {
+      const err = new Error(`Ambiguous mention target(s): ${resolved.ambiguous.map(a => a.query).join(', ')}. Specify exact participant before tagging.`);
+      err.code = 'MENTION_AMBIGUOUS';
+      err.details = { outcome: MENTION_OUTCOMES.CLARIFY, ambiguous: resolved.ambiguous, unresolved: resolved.unresolved };
+      throw err;
+    }
     const hasUrl = /https?:\/\/[^\s]+/i.test(resolved.wireText);
-    const content = resolved.mentions.length || hasUrl
-      ? { text: resolved.wireText, ...(resolved.mentions.length ? { mentions: resolved.mentions } : {}), ...(hasUrl ? { richPreview: true } : {}) }
+    const content = (resolved.mentions.length || resolved.mentionAll || hasUrl)
+      ? {
+          text: resolved.wireText,
+          ...(resolved.mentions.length ? { mentions: resolved.mentions } : {}),
+          ...(resolved.mentionAll ? { mentionAll: true } : {}),
+          ...(hasUrl ? { richPreview: true } : {})
+        }
       : { text: resolved.wireText };
     const options = {};
     if (quotedMessageId) {
@@ -4448,23 +4621,41 @@ export class BaileysAdapter {
     this.emitOutboundEvent({
       event: 'outbound.message',
       socketEvent: 'messages.upsert',
-      protocolType: resolved.mentions.length || quotedMessageId ? 'extendedTextMessage' : 'conversation',
+      protocolType: (resolved.mentions.length || resolved.mentionAll || quotedMessageId) ? 'extendedTextMessage' : 'conversation',
       operation: 'send_text',
       action: 'send_text',
       chatId: jid,
       messageId: result?.key?.id || null,
       quotedMessageId: quotedMessageId || null,
       participants: resolved.mentions.map(m => ({ jid: m, name: this.lookupName(m) || undefined })),
-      summary: `Sent text (${resolved.mentions.length ? 'with @mentions' : 'message'})`,
-      data: { mentionsCount: resolved.mentions.length, hasQuote: Boolean(quotedMessageId), typing: typing !== false }
+      summary: `Sent text (${resolved.mentionAll ? 'native @all' : (resolved.mentions.length ? 'with @mentions' : 'message')})`,
+      data: {
+        mentionsCount: resolved.mentions.length,
+        mentionAll: Boolean(resolved.mentionAll),
+        mentionOutcome: resolved.outcome,
+        hasQuote: Boolean(quotedMessageId),
+        typing: typing !== false
+      }
     });
     this.appLogger?.waOut?.('Sent WhatsApp text', {
       chat: jid,
       quoted: quotedMessageId || undefined,
       mentions: resolved.mentions.length || undefined,
+      mentionAll: resolved.mentionAll || undefined,
+      mentionOutcome: resolved.outcome,
       messageId: result?.key?.id || undefined
     }, resolved.wireText);
-    return { messageId: result?.key?.id || null, accepted: true };
+    const hasMentionMetadata = hasMentionsInput || allowNoMention || resolved.mentions.length > 0 || resolved.mentionAll || Boolean(resolved.warning);
+    return hasMentionMetadata
+      ? {
+          messageId: result?.key?.id || null,
+          accepted: true,
+          mentionOutcome: resolved.outcome,
+          mentionAllUsed: Boolean(resolved.mentionAll),
+          mentionedJids: resolved.mentions,
+          ...(resolved.warning ? { warning: resolved.warning } : {})
+        }
+      : { messageId: result?.key?.id || null, accepted: true };
   }
   capabilities() {
     const liveSocketMethods = new Set();
@@ -4666,6 +4857,7 @@ export class BaileysAdapter {
     const {
       operation, jid, text, mediaType, kind, path, mediaPath, caption = '', filename, fileName, mimetype,
       ptt = false, gifPlayback = false, asDocument = false, viewOnce = false, hidetag = false,
+      mentionAll = false, allowNoMention = false, allowMassIndividualFallback = false,
       mentions = [], numbers, participants: participantList, participantAction, socketArgs = [],
       query, limit, messageId, messageIds, quotedMessageId, emoji, fromMe = false, participant,
       groupAction, subject, description, setting, duration, question, options, values, selectableCount,
@@ -4757,6 +4949,9 @@ export class BaileysAdapter {
       return fallback;
     };
     const isHidetag = parseBoolFlag(hidetag, false);
+    const isMentionAll = parseBoolFlag(mentionAll, false);
+    const isAllowNoMention = parseBoolFlag(allowNoMention, false);
+    const isAllowMassFallback = parseBoolFlag(allowMassIndividualFallback, false);
     const isPtt = parseBoolFlag(ptt, false);
     const isGifPlayback = parseBoolFlag(gifPlayback, false);
     const isAsDocument = parseBoolFlag(asDocument, false);
@@ -4765,9 +4960,10 @@ export class BaileysAdapter {
     const isHd = parseBoolFlag(hd, false);
     const isUnpinFlag = parseBoolFlag(unpin, false);
     if (op === 'discover') return this.capabilities();
+    if (op === 'mention_capabilities') return this.getGroupMentionCapabilities(requireJid(), { refresh: true });
     if (op === 'list_media') return this.listInboundMedia({ jid, kind: kind || mediaType, query, limit });
     if (op === 'pull_media') return this.pullInboundMedia({ jid, messageId, quotedMessageId, kind: kind || mediaType, query });
-    if (op === 'send_text') return this.sendText(requireJid(), String(text || ''), { mentions, hidetag: isHidetag, quotedMessageId, fromMe: parseBoolFlag(fromMe, false), participant });
+    if (op === 'send_text') return this.sendText(requireJid(), String(text || ''), { mentions, hidetag: isHidetag, mentionAll: isMentionAll, allowNoMention: isAllowNoMention, allowMassIndividualFallback: isAllowMassFallback, quotedMessageId, fromMe: parseBoolFlag(fromMe, false), participant });
     if (op === 'send_media' || op === 'send_file') {
       requireJid();
       if (typeof path !== 'string' || !path.trim()) throw Object.assign(new Error('A media or file path is required.'), { code: 'WHATSAPP_MEDIA_PATH_INVALID' });
@@ -4786,7 +4982,7 @@ export class BaileysAdapter {
       const effectiveMime = mimetype || descriptor.mimetype;
       const data = await readFile(resolvedPath);
       const content = { [effectiveType]: data };
-      const hasMediaMentions = (Array.isArray(mentions) && mentions.length > 0) || (typeof mentions === 'string' && mentions.trim().length > 0);
+      const hasMediaMentions = isMentionAll || (Array.isArray(mentions) && mentions.length > 0) || (typeof mentions === 'string' && mentions.trim().length > 0);
       if (jid.endsWith('@g.us') && (hasMediaMentions || /@\S/.test(String(caption || ''))) && (!this.groupParticipants.has(jid) || !this.getCachedGroupMetadata(jid))) {
         await this.fetchGroupParticipants(jid);
       }
@@ -4795,12 +4991,22 @@ export class BaileysAdapter {
         if (!guardedCaption.ok) {
           throw Object.assign(new Error(`Blocked outbound internal/leaked caption (${guardedCaption.reason}).`), { code: 'OUTBOUND_LEAK_BLOCKED', details: { reason: guardedCaption.reason } });
         }
-        const resolved = this.resolveMentions(jid, guardedCaption.text, mentions, { hidetag: isHidetag });
+        const mediaSupport = isMentionAll ? await this.getNativeMentionAllSupport() : { supported: true };
+        const resolved = this.resolveMentions(jid, guardedCaption.text, mentions, { hidetag: isHidetag, mentionAll: isMentionAll, allowMassIndividualFallback: isAllowMassFallback, nativeMentionAllSupported: mediaSupport.supported });
+        if ((isMentionAll || (Array.isArray(mentions) && mentions.some(isMentionAllSentinel))) && resolved.outcome === MENTION_OUTCOMES.UNSUPPORTED) {
+          throw Object.assign(new Error(resolved.warning || 'Native @all is not available for this group or WhatsApp session.'), { code: 'MENTION_ALL_UNSUPPORTED', details: { eligibility: resolved.eligibility } });
+        }
         content.caption = resolved.wireText;
         if (resolved.mentions.length) content.mentions = resolved.mentions;
-      } else if (hasMediaMentions) {
-        const resolved = this.resolveMentions(jid, '', mentions, { hidetag: isHidetag });
+        if (resolved.mentionAll) content.mentionAll = true;
+      } else if (hasMediaMentions || isMentionAll) {
+        const mediaSupport = isMentionAll ? await this.getNativeMentionAllSupport() : { supported: true };
+        const resolved = this.resolveMentions(jid, '', mentions, { hidetag: isHidetag, mentionAll: isMentionAll, allowMassIndividualFallback: isAllowMassFallback, nativeMentionAllSupported: mediaSupport.supported });
+        if ((isMentionAll || (Array.isArray(mentions) && mentions.some(isMentionAllSentinel))) && resolved.outcome === MENTION_OUTCOMES.UNSUPPORTED) {
+          throw Object.assign(new Error(resolved.warning || 'Native @all is not available for this group or WhatsApp session.'), { code: 'MENTION_ALL_UNSUPPORTED', details: { eligibility: resolved.eligibility } });
+        }
         if (resolved.mentions.length) content.mentions = resolved.mentions;
+        if (resolved.mentionAll) content.mentionAll = true;
       }
       if (effectiveType === 'document') {
         content.fileName = effectiveName;

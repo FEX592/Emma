@@ -1,5 +1,26 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { redact } from './security.mjs';
+import {
+  CONTEXT_CAPACITY_STATUS,
+  MEASUREMENT_CONFIDENCE,
+  ModelContextTelemetry,
+  USAGE_SOURCE,
+  WARNING_CODES,
+  estimateContextPayloadTokens,
+  listDocumentedModelSpecs,
+  normalizeProviderUsage,
+  parseContextErrorBoundary
+} from './model-context-telemetry.mjs';
+
+export {
+  CONTEXT_CAPACITY_STATUS,
+  MEASUREMENT_CONFIDENCE,
+  USAGE_SOURCE,
+  WARNING_CODES,
+  listDocumentedModelSpecs,
+  normalizeProviderUsage,
+  parseContextErrorBoundary
+};
 
 /**
  * Provenance tier for every tracked rate-limit metric.
@@ -167,45 +188,26 @@ export function parseRetryAfterHeader(headers, nowMs = Date.now()) {
  * Used ONLY for pre-admission reservations (source = 'local'/'estimated'); reconciled against
  * provider-reported usage once available.
  */
-export function estimateRequestTokens(messages = [], tools = [], { defaultOutputTokens = 512 } = {}) {
-  let chars = 0;
-  let mediaTokens = 0;
-  if (Array.isArray(messages)) {
-    for (const msg of messages) {
-      if (!msg) continue;
-      if (typeof msg.content === 'string') {
-        chars += msg.content.length;
-      } else if (Array.isArray(msg.content)) {
-        for (const part of msg.content) {
-          if (!part) continue;
-          if (typeof part.text === 'string') chars += part.text.length;
-          else if (part.type === 'image_url' || part.type === 'image') mediaTokens += 765;
-          else {
-            try { chars += JSON.stringify(part).length; } catch {}
-          }
-        }
-      } else if (msg.content != null) {
-        try { chars += JSON.stringify(msg.content).length; } catch {}
-      }
-      if (Array.isArray(msg.attachments)) {
-        for (const att of msg.attachments) {
-          const kind = String(att?.kind || att?.mimeType || '').toLowerCase();
-          if (kind.includes('image')) mediaTokens += 765;
-          else if (kind.includes('pdf') || kind.includes('document')) mediaTokens += 1200;
-          else mediaTokens += 250;
-        }
-      }
-      if (Array.isArray(msg.tool_calls)) {
-        try { chars += JSON.stringify(msg.tool_calls).length; } catch {}
-      }
-    }
-  }
-  if (Array.isArray(tools) && tools.length > 0) {
-    try { chars += JSON.stringify(tools).length; } catch {}
-  }
-  const inputTokens = Math.max(16, Math.ceil(chars / 4) + mediaTokens);
-  const outputTokens = Math.max(64, Math.min(8192, Math.floor(defaultOutputTokens)));
-  return { inputTokens, outputTokens, totalTokens: inputTokens + outputTokens };
+export function estimateRequestTokens(messages = [], tools = [], { defaultOutputTokens = 512, provider = '', endpoint = '', model = '', effort = 'medium', purpose = 'task' } = {}) {
+  const est = estimateContextPayloadTokens({
+    provider,
+    endpoint,
+    model,
+    messages,
+    tools,
+    effort,
+    purpose
+  });
+  const outputTokens = Number.isFinite(defaultOutputTokens) && defaultOutputTokens > 0
+    ? Math.max(64, Math.min(16_384, Math.floor(defaultOutputTokens)))
+    : est.outputReservation;
+  return {
+    inputTokens: Math.max(16, est.estimatedInputTokens),
+    outputTokens,
+    reasoningTokens: est.reasoningReservation,
+    totalTokens: Math.max(16, est.estimatedInputTokens) + outputTokens,
+    breakdown: est.breakdown
+  };
 }
 
 function makeDimension({ limit = null, remaining = null, resetAt = null, source = LIMIT_SOURCE.UNKNOWN, windowMs = null } = {}) {
@@ -231,22 +233,22 @@ function detectProviderFamily({ provider = '', endpoint = '' } = {}) {
   return p || 'custom';
 }
 
-function extractUsageFromPayload(payload) {
+function extractUsageFromPayload(payload, { provider = '', endpoint = '', model = '' } = {}) {
   if (!payload || typeof payload !== 'object') return null;
-  const u = payload.usage || payload.response?.usage;
-  if (!u || typeof u !== 'object') return null;
-  const inputTokens = Number(u.input_tokens ?? u.prompt_tokens ?? u.promptTokens ?? u.promptTokenCount ?? 0);
-  const outputTokens = Number(u.output_tokens ?? u.completion_tokens ?? u.completionTokens ?? u.candidatesTokenCount ?? 0);
-  const cacheReadTokens = Number(u.cache_read_input_tokens ?? u.prompt_tokens_details?.cached_tokens ?? 0);
-  const cacheCreationTokens = Number(u.cache_creation_input_tokens ?? 0);
-  const totalTokens = Number(u.total_tokens ?? u.totalTokens ?? u.totalTokenCount ?? (inputTokens + outputTokens));
-  if (!(inputTokens > 0 || outputTokens > 0 || totalTokens > 0)) return null;
+  const normalized = normalizeProviderUsage(payload, { provider, endpoint, model });
+  if (!normalized || !(normalized.inputTokens > 0 || normalized.outputTokens > 0 || normalized.totalTokens > 0)) return null;
   return {
-    inputTokens: Math.max(0, Math.round(inputTokens)),
-    outputTokens: Math.max(0, Math.round(outputTokens)),
-    totalTokens: Math.max(0, Math.round(totalTokens || (inputTokens + outputTokens))),
-    ...(cacheReadTokens > 0 ? { cacheReadTokens: Math.round(cacheReadTokens) } : {}),
-    ...(cacheCreationTokens > 0 ? { cacheCreationTokens: Math.round(cacheCreationTokens) } : {})
+    inputTokens: normalized.inputTokens,
+    uncachedInputTokens: normalized.uncachedInputTokens,
+    cachedInputTokens: normalized.cachedInputTokens,
+    outputTokens: normalized.outputTokens,
+    reasoningTokens: normalized.reasoningTokens,
+    totalTokens: normalized.totalTokens,
+    source: normalized.source,
+    measurementConfidence: normalized.measurementConfidence,
+    providerReported: normalized.providerReported,
+    ...(normalized.cachedInputTokens > 0 ? { cacheReadTokens: normalized.cachedInputTokens } : {}),
+    ...(normalized.cacheWriteTokens > 0 ? { cacheCreationTokens: normalized.cacheWriteTokens } : {})
   };
 }
 
@@ -907,7 +909,55 @@ export class ApiTrafficRegulator {
     this.pid = process.pid;
     this.instanceId = randomUUID();
     this.closed = false;
+    this.contextTelemetry = new ModelContextTelemetry({
+      store,
+      logger,
+      now,
+      config: config.context || config,
+      onWarning: (warning) => {
+        if (warning.severity === 'error' || warning.severity === 'high') {
+          this.logger?.warn?.('CONTEXT', warning.message, {
+            code: warning.code,
+            provider: warning.provider,
+            model: warning.model,
+            taskId: warning.taskId?.slice?.(0, 8) || null
+          });
+        }
+      }
+    });
     this._hydrateFromStore();
+  }
+
+  getModelCapacity(opts = {}) {
+    return this.contextTelemetry.getModelCapacity(opts);
+  }
+
+  evaluateContext(opts = {}) {
+    return this.contextTelemetry.evaluateContext(opts);
+  }
+
+  estimateContextUsage(opts = {}) {
+    return this.contextTelemetry.evaluateContext(opts);
+  }
+
+  setModelMetadataOverride(opts = {}) {
+    return this.contextTelemetry.setModelMetadataOverride(opts);
+  }
+
+  clearModelMetadataOverride(opts = {}) {
+    return this.contextTelemetry.clearModelMetadataOverride(opts);
+  }
+
+  async discoverModelMetadata(opts = {}) {
+    return this.contextTelemetry.discoverModelMetadata(opts);
+  }
+
+  async countTokensWithProvider(opts = {}) {
+    return this.contextTelemetry.countTokensWithProvider(opts);
+  }
+
+  contextDiagnostics() {
+    return this.contextTelemetry.diagnostics();
   }
 
   _hydrateFromStore() {
@@ -1853,6 +1903,14 @@ export class ApiTrafficRegulator {
     priority = 'normal',
     estimatedInputTokens = 256,
     estimatedOutputTokens = 512,
+    reasoningReservation = 0,
+    cachedInputTokens = 0,
+    messages = null,
+    tools = null,
+    effort = 'medium',
+    conversationId = null,
+    checkContextOverflow = false,
+    overflowMarginTokens = 0,
     isStream = false,
     signal = null,
     taskId = null,
@@ -1874,29 +1932,65 @@ export class ApiTrafficRegulator {
       if (signal?.aborted) throw makeAbortError(signal);
       if (deadlineAt && this.now() >= deadlineAt) throw makeDeadlineError();
 
-      const reservation = await this.acquire({
+      const telemetryId = randomUUID();
+      const ctxRecord = this.contextTelemetry.beginRequest({
+        requestId: telemetryId,
+        taskId,
+        conversationId,
         provider,
         endpoint,
-        accountScope,
         model,
-        orgScope,
-        endpointScope,
-        sharePoolAcrossModels,
-        enforceModelScope,
-        enforceEndpointScope,
-        priority,
+        messages,
+        tools,
         estimatedInputTokens,
         estimatedOutputTokens,
-        isStream,
-        signal,
-        taskId,
-        deadlineAt
+        reasoningReservation,
+        cachedInputTokens,
+        purpose,
+        effort,
+        stream: Boolean(isStream),
+        checkOverflow: Boolean(checkContextOverflow),
+        overflowMarginTokens
       });
+
+      const effectiveEstIn = ctxRecord.estimatedInputTokens || estimatedInputTokens;
+      const effectiveEstOut = ctxRecord.outputReservation || estimatedOutputTokens;
+
+      let reservation = null;
+      try {
+        reservation = await this.acquire({
+          provider,
+          endpoint,
+          accountScope,
+          model,
+          orgScope,
+          endpointScope,
+          sharePoolAcrossModels,
+          enforceModelScope,
+          enforceEndpointScope,
+          priority,
+          estimatedInputTokens: effectiveEstIn,
+          estimatedOutputTokens: effectiveEstOut,
+          isStream,
+          signal,
+          taskId,
+          deadlineAt
+        });
+      } catch (acquireErr) {
+        this.contextTelemetry.completeRequest(telemetryId, {
+          ok: false,
+          status: 0,
+          error: acquireErr
+        });
+        throw acquireErr;
+      }
 
       let heldForStream = false;
       let streamStarted = false;
       const context = {
         attempt,
+        telemetryId,
+        contextTelemetry: ctxRecord,
         reservationId: reservation.id,
         reservationIds: reservation.ids || [reservation.id],
         poolKey: reservation.pool.poolKey,
@@ -1911,24 +2005,20 @@ export class ApiTrafficRegulator {
 
       const applyMetaAcrossHierarchy = (meta, { ok, status }) => {
         const nowMs = this.now();
-        // Learn org parent pool dynamically from provider response headers (e.g. anthropic-organization-id, openai-organization).
         if (meta?.accountScopeHint && !reservation.pool.orgScopeHint) {
           reservation.pool.orgScopeHint = meta.accountScopeHint;
           reservation.pool.dirty = true;
         }
-        // Learn model-scoped throttle dynamically without splitting unrelated models on the shared account pool.
         const modelLc = model ? String(model).toLowerCase() : '';
         if (!ok && meta?.hints?.scopeHint === 'model' && modelLc && reservation.pool.sharePoolAcrossModels) {
           reservation.pool.scopedModels.add(modelLc);
         }
         const targetPools = reservation.pools || [reservation.pool];
         for (const p of targetPools) {
-          // Only mirror a 429 cooldown onto a model pool when scope is model/unknown; mirror onto org pool when scope is account/org/unknown.
           if (!ok && meta?.hints?.isRateLimit) {
             if (p.scopeLevel === 'model' && meta.hints.scopeHint === 'account') continue;
             if (p.scopeLevel === 'org' && meta.hints.scopeHint === 'model') continue;
           }
-          // When applying to org parent pool on success, only apply confirmed headers if scope isn't strictly model.
           if (ok && p.scopeLevel === 'org' && !meta?.accountScopeHint && !orgScope) continue;
           this._applyMetadata(p, meta, { ok, status, nowMs });
         }
@@ -1940,13 +2030,28 @@ export class ApiTrafficRegulator {
         const headers = isEnvelope ? outcome.headers : (outcome?.headers || null);
         const payload = isEnvelope ? outcome.payload : null;
         const status = isEnvelope ? (outcome.status || 200) : 200;
+        const streamStatus = isEnvelope && outcome.streamStatus ? outcome.streamStatus : (isStream ? 'complete' : 'none');
+        const partialStreamText = isEnvelope && outcome.partialStreamText ? outcome.partialStreamText : '';
         const meta = typeof extractMetadata === 'function'
           ? extractMetadata({ headers, payload, status, error: null, provider, endpoint, model, nowMs: this.now() })
           : extractProviderRateLimitMetadata({ headers, payload, status, error: null, provider, endpoint, model, nowMs: this.now() });
 
-        const usage = (isEnvelope && outcome.usage) ? outcome.usage : meta.usage;
-        if (usage) reservation.reconcileUsage(usage);
-        applyMetaAcrossHierarchy({ ...meta, usage }, { ok: true, status });
+        const rawOrNormalizedUsage = (isEnvelope && outcome.usage) ? outcome.usage : (meta.usage || extractUsageFromPayload(payload, { provider, endpoint, model }));
+        const telemetryRecord = this.contextTelemetry.completeRequest(telemetryId, {
+          ok: true,
+          status,
+          usage: rawOrNormalizedUsage,
+          payload,
+          streamStatus,
+          partialStreamText
+        });
+        const usageForPool = rawOrNormalizedUsage || (telemetryRecord ? {
+          inputTokens: telemetryRecord.inputTokens,
+          outputTokens: telemetryRecord.outputTokens ?? 0,
+          totalTokens: telemetryRecord.totalTokens ?? telemetryRecord.inputTokens
+        } : null);
+        if (usageForPool) reservation.reconcileUsage(usageForPool);
+        applyMetaAcrossHierarchy({ ...meta, usage: usageForPool }, { ok: true, status });
 
         if (!heldForStream) reservation.release();
         return isEnvelope ? outcome.result : outcome;
@@ -1958,6 +2063,16 @@ export class ApiTrafficRegulator {
         const errPayload = error?.providerPayload || null;
         const isTimeout = error?.code === 'PROVIDER_TIMEOUT' || (error?.name === 'AbortError' && !signal?.aborted);
         if (isTimeout) reservation.pool.stats.timeoutCount += 1;
+
+        this.contextTelemetry.completeRequest(telemetryId, {
+          ok: false,
+          status,
+          usage: error?.usage || null,
+          payload: errPayload,
+          error,
+          streamStatus: error?.streamStatus || (isStream ? 'incomplete' : 'none'),
+          partialStreamText: error?.partialStreamText || ''
+        });
 
         const meta = typeof extractMetadata === 'function'
           ? extractMetadata({ headers: errHeaders, payload: errPayload, status, error, provider, endpoint, model, nowMs: this.now() })
@@ -1984,7 +2099,6 @@ export class ApiTrafficRegulator {
 
         const waitInfo = this._computeRetryWait(reservation.pool, meta, attempt);
         const delayMs = waitInfo.delayMs;
-        // Never shorten a provider-confirmed cooldown. Fail fast cleanly if caller deadline/cap cannot wait that long.
         const exceedsDeadline = deadlineAt && (this.now() + delayMs) >= deadlineAt;
         const exceedsExplicitWaitCap = Number.isFinite(failOnWaitExceedingMs) && delayMs > failOnWaitExceedingMs;
         if (exceedsDeadline || exceedsExplicitWaitCap) {
@@ -2114,7 +2228,8 @@ export class ApiTrafficRegulator {
       closed: this.closed,
       poolCount: pools.length,
       pools,
-      recentDecisions: this.globalDecisions.slice(-15)
+      recentDecisions: this.globalDecisions.slice(-15),
+      contextTelemetry: this.contextTelemetry.diagnostics()
     };
   }
 }

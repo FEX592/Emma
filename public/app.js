@@ -6,6 +6,8 @@ const PAGES = {
   gateway: { title: 'Gateway' },
   sessions: { title: 'Sessions' },
   access: { title: 'Agent owners' },
+  sandbox: { title: 'Sandbox' },
+  resources: { title: 'Resources' },
   settings: { title: 'Settings' },
   activity: { title: 'Activity' }
 };
@@ -34,7 +36,15 @@ const state = {
   ownerCount: 0,
   ttsKeyConfigured: false,
   updateStatus: null,
-  restarting: false
+  restarting: false,
+  sandbox: null,
+  sandboxAudit: [],
+  resources: null,
+  resourceResults: [],
+  resourceSkills: [],
+  resourceRepos: [],
+  resourceDirectories: [],
+  securityReport: null
 };
 
 function say(message, error = false) {
@@ -1034,13 +1044,369 @@ $('#overview-update-apply-btn')?.addEventListener('click', handleApplyUpdates);
 $('#update-apply-btn')?.addEventListener('click', handleApplyUpdates);
 $('#restart-service-btn')?.addEventListener('click', handleRestartService);
 
-$('#refresh-button').addEventListener('click', () => Promise.all([refreshStatus(), refreshSessions(), refreshAllowlist(), refreshSettings(), refreshSecrets(), refreshActivity(), refreshUpdateStatus()]));
+async function refreshSandbox() {
+  try {
+    const [statusData, auditData] = await Promise.all([
+      api('/api/sandbox'),
+      api('/api/sandbox/audit?limit=15')
+    ]);
+    state.sandbox = statusData;
+    state.sandboxAudit = auditData?.entries || [];
+    renderSandbox();
+  } catch (error) {
+    const msg = $('#sandbox-message');
+    if (msg) msg.textContent = error.message;
+  }
+}
+
+function renderSandbox() {
+  const sb = state.sandbox;
+  if (!sb) return;
+  const host = sb.host || {};
+  const hostFlags = host.flags || host;
+  const flags = [
+    hostFlags.isGvisor ? 'gVisor' : null,
+    hostFlags.isTermux ? 'Termux' : null,
+    hostFlags.isProot ? 'PRoot' : null,
+    hostFlags.isWsl ? 'WSL' : null,
+    hostFlags.isContainer ? 'container' : null,
+    hostFlags.isRoot ? 'root' : 'non-root'
+  ].filter(Boolean).join(' · ');
+  const rec = sb.recommended || null;
+  if ($('#sandbox-host-os')) $('#sandbox-host-os').textContent = host.distro || host.family || 'Linux';
+  if ($('#sandbox-host-flags')) $('#sandbox-host-flags').textContent = flags || 'Linux host';
+  if ($('#sandbox-backend-name')) $('#sandbox-backend-name').textContent = rec?.backend || 'none';
+  if ($('#sandbox-isolation-level')) $('#sandbox-isolation-level').textContent = rec?.isolationLevel || 'unknown';
+  if ($('#sandbox-env-count')) $('#sandbox-env-count').textContent = String(Array.isArray(sb.environments) ? sb.environments.length : 0);
+  if ($('#sandbox-proc-count')) $('#sandbox-proc-count').textContent = String(sb.activeProcesses ?? 0);
+  const pill = $('#sandbox-health-pill');
+  if (pill) {
+    pill.textContent = sb.initialized && rec?.backend ? 'Ready' : 'Needs attention';
+    pill.className = `state-pill ${sb.initialized && rec?.backend ? 'paired' : ''}`;
+  }
+
+  const backendList = $('#sandbox-backend-list');
+  if (backendList) {
+    backendList.replaceChildren();
+    const backends = sb.backends || [];
+    if (!backends.length) {
+      const empty = document.createElement('div');
+      empty.className = 'empty-state compact';
+      empty.textContent = 'No backends discovered yet';
+      backendList.append(empty);
+    } else {
+      for (const b of backends) {
+        const row = document.createElement('div');
+        row.className = 'event-row';
+        const left = document.createElement('span');
+        left.className = 'event-code';
+        left.textContent = `${b.id} (${b.isolationLevel || 'unknown'})`;
+        const mid = document.createElement('span');
+        mid.className = 'event-message';
+        mid.textContent = b.usable
+          ? (b.limitations?.[0] || b.reason || 'Ready on this host')
+          : `Unavailable: ${b.reason || 'binary or host capability missing'}`;
+        const right = document.createElement('span');
+        right.className = `state-pill ${b.usable ? 'paired' : ''}`;
+        right.textContent = b.usable ? 'Ready' : 'Unavailable';
+        row.append(left, mid, right);
+        backendList.append(row);
+      }
+    }
+  }
+
+  const envList = $('#sandbox-env-list');
+  if (envList) {
+    envList.replaceChildren();
+    const envs = sb.environments || [];
+    if (!envs.length) {
+      const empty = document.createElement('div');
+      empty.className = 'empty-state compact';
+      empty.textContent = 'No sandbox workspaces yet';
+      envList.append(empty);
+    } else {
+      for (const env of envs) {
+        const row = document.createElement('div');
+        row.className = 'mini-event-row';
+        const title = document.createElement('span');
+        title.className = 'mini-event-code';
+        title.textContent = `${env.id} · ${env.backend} (${env.isolationLevel || 'unknown'})`;
+        const actions = document.createElement('span');
+        const diagBtn = document.createElement('button');
+        diagBtn.type = 'button';
+        diagBtn.className = 'button secondary small';
+        diagBtn.textContent = 'Diagnose';
+        diagBtn.addEventListener('click', () => withAction(async () => {
+          const out = await api(`/api/sandbox/environments/${encodeURIComponent(env.id)}/diagnose`, { method: 'POST', body: '{}' });
+          say(out.ok ? `${env.id}: healthy` : `${env.id}: ${out.issues?.length || 1} issue(s)`, !out.ok);
+        }));
+        actions.append(diagBtn);
+        row.append(title, actions);
+        envList.append(row);
+      }
+    }
+  }
+
+  const auditList = $('#sandbox-audit-list');
+  if ($('#sandbox-audit-count')) $('#sandbox-audit-count').textContent = `${state.sandboxAudit.length} entries`;
+  if (auditList) {
+    auditList.replaceChildren();
+    if (!state.sandboxAudit.length) {
+      const empty = document.createElement('div');
+      empty.className = 'empty-state compact';
+      empty.textContent = 'No sandbox audit events yet';
+      auditList.append(empty);
+    } else {
+      for (const entry of state.sandboxAudit.slice(0, 8)) {
+        const row = document.createElement('div');
+        row.className = 'mini-event-row';
+        const code = document.createElement('span');
+        code.className = 'mini-event-code';
+        code.textContent = `${entry.action || 'event'} · ${entry.outcome || 'ok'}`;
+        const time = document.createElement('time');
+        time.className = 'mini-event-time';
+        const stamp = entry.at || entry.timestamp;
+        time.textContent = stamp ? new Date(stamp).toLocaleTimeString() : '—';
+        row.append(code, time);
+        auditList.append(row);
+      }
+    }
+  }
+}
+
+async function refreshResources({ query = '', category = '' } = {}) {
+  try {
+    const [statusData, skillsData, discoverData, reposData] = await Promise.all([
+      api('/api/resources'),
+      api('/api/resources/skills'),
+      api(`/api/resources/discover?q=${encodeURIComponent(query)}&category=${encodeURIComponent(category)}&limit=20`),
+      api('/api/resources/repos')
+    ]);
+    state.resources = statusData;
+    state.resourceSkills = skillsData?.skills || [];
+    state.resourceResults = discoverData?.results || [];
+    state.resourceRepos = reposData?.repositories || [];
+    state.resourceDirectories = reposData?.directories || [];
+    renderResources();
+  } catch (error) {
+    const msg = $('#resources-message');
+    if (msg) msg.textContent = error.message;
+  }
+}
+
+async function searchSkillReposUi({ query = '', domain = '' } = {}) {
+  const msg = $('#resources-repos-message');
+  if (msg) msg.textContent = 'Searching curated catalog and GitHub…';
+  try {
+    const data = await api(`/api/resources/repos?q=${encodeURIComponent(query)}&domain=${encodeURIComponent(domain)}&live=1&limit=24`);
+    state.resourceRepos = data?.repositories || [];
+    state.resourceDirectories = data?.directories || [];
+    if (msg) {
+      msg.textContent = data?.rateLimited
+        ? 'GitHub API rate limit hit — showing seed repositories & directories.'
+        : `Found ${state.resourceRepos.length} repositories and ${state.resourceDirectories.length} directories.`;
+    }
+    renderResources();
+  } catch (error) {
+    if (msg) msg.textContent = error.message;
+  }
+}
+
+function renderResources() {
+  const rs = state.resources;
+  if (rs) {
+    if ($('#resources-total-count')) $('#resources-total-count').textContent = String(rs.stats?.total ?? 0);
+    if ($('#resources-skill-count')) $('#resources-skill-count').textContent = String(state.resourceSkills.length);
+    if ($('#resources-source-count')) $('#resources-source-count').textContent = String((rs.sources || []).length);
+    if ($('#resources-sandbox-link')) $('#resources-sandbox-link').textContent = rs.sandboxIntegrated ? 'Connected' : 'Standalone';
+  }
+  if ($('#resources-search-count')) $('#resources-search-count').textContent = `${state.resourceResults.length} matches`;
+
+  const resultsEl = $('#resources-results-list');
+  if (resultsEl) {
+    resultsEl.replaceChildren();
+    if (!state.resourceResults.length) {
+      const empty = document.createElement('div');
+      empty.className = 'empty-state compact';
+      empty.textContent = 'No matching resources found';
+      resultsEl.append(empty);
+    } else {
+      for (const item of state.resourceResults.slice(0, 15)) {
+        const row = document.createElement('div');
+        row.className = 'event-row';
+        const name = document.createElement('span');
+        name.className = 'event-code';
+        name.textContent = `${item.name || item.id} · ${item.category || 'resource'}`;
+        const detail = document.createElement('span');
+        detail.className = 'event-message';
+        const summary = item.description || item.llmsTxtUrl || item.docsUrl || item.officialUrl || item.repositoryUrl || item.url || '';
+        detail.textContent = summary ? `${summary} [${item.provenance || 'unknown'}]` : `[${item.provenance || 'unknown'}]`;
+        const rec = document.createElement('span');
+        rec.className = 'state-pill';
+        rec.textContent = item.evaluation?.recommendation || item.domain || 'catalog';
+        row.append(name, detail, rec);
+        resultsEl.append(row);
+      }
+    }
+  }
+
+  const reposEl = $('#resources-repos-list');
+  const combinedRepos = [...state.resourceRepos, ...state.resourceDirectories];
+  if ($('#resources-repos-count')) {
+    $('#resources-repos-count').textContent = `${state.resourceRepos.length} repos · ${state.resourceDirectories.length} dirs`;
+  }
+  if (reposEl) {
+    reposEl.replaceChildren();
+    if (!combinedRepos.length) {
+      const empty = document.createElement('div');
+      empty.className = 'empty-state compact';
+      empty.textContent = 'No skill repositories match this filter';
+      reposEl.append(empty);
+    } else {
+      for (const repo of combinedRepos.slice(0, 18)) {
+        const row = document.createElement('div');
+        row.className = 'event-row';
+        const title = document.createElement('span');
+        title.className = 'event-code';
+        title.textContent = repo.name || repo.id;
+        const detail = document.createElement('span');
+        detail.className = 'event-message';
+        detail.textContent = `${repo.description || repo.repositoryUrl || repo.officialUrl || ''} [${repo.category === 'skill_directory' ? 'index-directory' : (repo.provenance || 'github')}]`;
+        const badge = document.createElement('span');
+        badge.className = 'state-pill';
+        badge.textContent = repo.domain || (repo.category === 'skill_directory' ? 'directory' : 'skills');
+        row.append(title, detail, badge);
+        reposEl.append(row);
+      }
+    }
+  }
+
+  const skillsEl = $('#resources-skills-list');
+  if (skillsEl) {
+    skillsEl.replaceChildren();
+    if (!state.resourceSkills.length) {
+      const empty = document.createElement('div');
+      empty.className = 'empty-state compact';
+      empty.textContent = 'No external skills adopted yet';
+      skillsEl.append(empty);
+    } else {
+      for (const sk of state.resourceSkills) {
+        const row = document.createElement('div');
+        row.className = 'mini-event-row';
+        const label = document.createElement('span');
+        label.className = 'mini-event-code';
+        label.textContent = `${sk.name || sk.id}${sk.sourceRepo ? ` · ${sk.sourceRepo}` : ''}`;
+        const meta = document.createElement('span');
+        meta.className = 'mini-event-time';
+        const parts = [];
+        parts.push(sk.active === false ? 'inactive' : 'active');
+        if (sk.license) parts.push(sk.license);
+        else if (sk.domain) parts.push(sk.domain);
+        meta.textContent = parts.join(' · ');
+        row.append(label, meta);
+        skillsEl.append(row);
+      }
+    }
+  }
+
+  const secEl = $('#resources-security-list');
+  if (secEl && state.securityReport) {
+    secEl.replaceChildren();
+    const report = state.securityReport;
+    const tools = Array.isArray(report.scanners) || Array.isArray(report.tools)
+      ? (report.scanners || report.tools)
+      : [
+          ...(Array.isArray(report.availableScanners) ? report.availableScanners.map(id => ({ name: id, available: true })) : []),
+          ...(Array.isArray(report.unavailableScanners) ? report.unavailableScanners.map(id => ({ name: id, available: false })) : [])
+        ];
+    if (!tools.length) {
+      const empty = document.createElement('div');
+      empty.className = 'empty-state compact';
+      empty.textContent = report.note || 'Defensive security scan completed.';
+      secEl.append(empty);
+    } else {
+      for (const t of tools) {
+        const row = document.createElement('div');
+        row.className = 'mini-event-row';
+        const label = document.createElement('span');
+        label.className = 'mini-event-code';
+        label.textContent = t.name || t.id;
+        const badge = document.createElement('span');
+        badge.className = `state-pill ${t.available ? 'paired' : ''}`;
+        badge.textContent = t.available ? 'Available' : 'Missing';
+        row.append(label, badge);
+        secEl.append(row);
+      }
+    }
+  }
+}
+
+$('#sandbox-discover-btn')?.addEventListener('click', () => withAction(async () => {
+  await api('/api/sandbox/discover', { method: 'POST', body: '{}' });
+  await refreshSandbox();
+  say('Sandbox capabilities refreshed');
+}));
+
+$('#sandbox-repair-btn')?.addEventListener('click', () => withAction(async () => {
+  const out = await api('/api/sandbox/environments/default/repair', { method: 'POST', body: JSON.stringify({ dryRun: false }) }).catch(async () => api('/api/sandbox/discover', { method: 'POST', body: '{}' }));
+  await refreshSandbox();
+  say(out?.ok === false ? 'Sandbox repair reported issues' : 'Sandbox checked & refreshed');
+}));
+
+$('#sandbox-create-form')?.addEventListener('submit', event => {
+  event.preventDefault();
+  withAction(async () => {
+    const id = $('#sandbox-new-id')?.value?.trim() || undefined;
+    const backend = $('#sandbox-new-backend')?.value || 'auto';
+    const created = await api('/api/sandbox/environments', {
+      method: 'POST',
+      body: JSON.stringify({ ...(id ? { id } : {}), backend })
+    });
+    if ($('#sandbox-new-id')) $('#sandbox-new-id').value = '';
+    if ($('#sandbox-message')) $('#sandbox-message').textContent = `Created "${created.id}" (${created.backend})`;
+    await refreshSandbox();
+    say(`Workspace "${created.id}" ready`);
+  });
+});
+
+$('#resources-search-form')?.addEventListener('submit', event => {
+  event.preventDefault();
+  const query = $('#resources-query-input')?.value?.trim() || '';
+  const category = $('#resources-category-select')?.value || '';
+  refreshResources({ query, category });
+});
+
+$('#resources-repos-form')?.addEventListener('submit', event => {
+  event.preventDefault();
+  const query = $('#resources-repos-query')?.value?.trim() || '';
+  const domain = $('#resources-repos-domain')?.value || '';
+  searchSkillReposUi({ query, domain });
+});
+
+$('#resources-check-updates-btn')?.addEventListener('click', () => withAction(async () => {
+  const out = await api('/api/resources/skills/check-updates', { method: 'POST', body: '{}' });
+  say(`Checked ${out.checked || 0} remote skill(s) · ${out.updatesAvailable || 0} update(s) available`);
+}));
+
+$('#resources-security-btn')?.addEventListener('click', () => withAction(async () => {
+  state.securityReport = await api('/api/resources/security', { method: 'POST', body: '{}' });
+  renderResources();
+  say('Defensive security check complete');
+}));
+
+$('#resources-cleanup-btn')?.addEventListener('click', () => withAction(async () => {
+  const out = await api('/api/resources/cleanup', { method: 'POST', body: '{}' });
+  await refreshResources();
+  say(`Cleaned ${out.removed || 0} expired cache entries`);
+}));
+
+$('#refresh-button').addEventListener('click', () => Promise.all([refreshStatus(), refreshSessions(), refreshAllowlist(), refreshSettings(), refreshSecrets(), refreshActivity(), refreshUpdateStatus(), refreshSandbox(), refreshResources()]));
 $('#activity-refresh').addEventListener('click', refreshActivity);
 $('#current-time').textContent = new Date().toLocaleDateString(undefined, { weekday: 'short', month: 'short', day: 'numeric' });
 
 navigateTo(routeFromHash(), { updateHash: !location.hash });
 await ensureAuthenticated();
-await Promise.all([refreshStatus(), refreshSessions(), refreshAllowlist(), refreshSettings(), refreshSecrets(), refreshActivity(), refreshUpdateStatus()]);
+await Promise.all([refreshStatus(), refreshSessions(), refreshAllowlist(), refreshSettings(), refreshSecrets(), refreshActivity(), refreshUpdateStatus(), refreshSandbox(), refreshResources()]);
 
 let sseOpen = false;
 const refreshCoalesce = new Map();

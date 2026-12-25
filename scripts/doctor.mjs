@@ -78,6 +78,26 @@ if (checkNet) {
   }
 }
 
+try {
+  const { detectHostCapabilities } = await import('../apps/sandbox/detect.mjs');
+  const caps = await detectHostCapabilities({ skipLiveProbes: process.env.EMMA_DOCTOR_OFFLINE === '1' });
+  const envLabel = [caps.env?.distroName || caps.env?.os || 'linux', caps.env?.isGvisor ? 'gvisor' : null, caps.env?.isTermux ? 'termux' : null, caps.env?.isProot ? 'proot' : null, caps.env?.isWsl ? 'wsl' : null].filter(Boolean).join(', ');
+  const available = [
+    caps.capabilities?.qemu?.available && caps.capabilities?.kvm?.available ? 'vm' : null,
+    caps.capabilities?.podman?.available ? 'podman' : null,
+    caps.capabilities?.docker?.available ? 'docker' : null,
+    caps.capabilities?.bwrap?.available ? 'bwrap' : null,
+    caps.capabilities?.namespaces?.user && caps.capabilities?.namespaces?.mount ? 'namespaces' : null,
+    caps.capabilities?.proot?.available ? 'proot' : null
+  ].filter(Boolean);
+  record('Sandbox backends', available.length > 0, `${envLabel}; available: ${available.length ? available.join(', ') : 'host-limited only'}`, 'Optional: install bubblewrap, podman, docker, or qemu for stronger isolation.');
+} catch (err) {
+  record('Sandbox backends', true, `skipped (${err?.message || 'error'})`);
+}
+
+const resourcesHome = resolve(emmaHome, 'resources');
+record('Resources registry', true, existsSync(resourcesHome) ? `${resourcesHome} (initialized)` : `${resourcesHome} (will initialize on first run)`);
+
 const failedRequired = checks.filter(c => !c.ok && ['Node.js', 'SQLite (node:sqlite)', 'Shell'].includes(c.name));
 if (failedRequired.length > 0) {
   process.exitCode = 1;
