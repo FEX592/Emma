@@ -1068,3 +1068,90 @@ test('adaptive learning records recovery & guardrail lessons, updates confidence
   assert.ok(afterLesson.successCount > beforeLesson.successCount);
   assert.ok(afterLesson.confidence >= beforeLesson.confidence);
 });
+
+test('rethinkAction blocks self-voice-note tool misuse while allowing existing, pulled, or downloaded audio files', async t => {
+  const { dir, store } = await makeTempRuntimeEnv(t);
+  const chatId = '15551234567@s.whatsapp.net';
+  const gateway = {
+    state: () => ({ state: 'paired', adapter: 'baileys', registered: true }),
+    capabilities: () => ['send_media', 'send_file', 'send_presence', 'pull_media', 'list_media'],
+    executeOperation: async () => ({ ok: true })
+  };
+  const agent = new AgentRuntime({
+    store,
+    settings: baseSettings,
+    workspace: dir,
+    gateway,
+    rethinkActions: false
+  });
+  const baseTask = (goal) => ({ id: 't-voice', goal, actorRole: 'owner', conversationId: chatId });
+  const tools = [{ name: 'whatsapp_operation' }];
+
+  // 1. Self voice note via send_media(ptt=true) with no inbound/pulled source -> BLOCKED
+  const blockedPtt = await agent.rethinkAction({
+    task: baseTask('Send me a voice note about my favorite song'),
+    call: { tool: 'whatsapp_operation', arguments: { operation: 'send_media', jid: chatId, mediaType: 'audio', ptt: true, path: '/tmp/my_song_reply.ogg' } },
+    context: { toolResults: [] },
+    tools
+  });
+  assert.equal(blockedPtt.action, 'rethink');
+  assert.equal(blockedPtt.reason, 'voice_reply_must_not_use_tool');
+
+  // 2. TTS output path via send_media -> BLOCKED
+  const blockedTts = await agent.rethinkAction({
+    task: baseTask('Download the audio and send it'),
+    call: { tool: 'whatsapp_operation', arguments: { operation: 'send_media', jid: chatId, mediaType: 'audio', path: '/tmp/tts_reply.mp3' } },
+    context: { toolResults: [] },
+    tools
+  });
+  assert.equal(blockedTts.action, 'rethink');
+  assert.equal(blockedTts.reason, 'voice_reply_must_not_use_tool');
+
+  // 3. Existing audio file listed by prior non-TTS tool -> ALLOWED
+  const allowedListed = await agent.rethinkAction({
+    task: baseTask('Check the project and send me the theme file'),
+    call: { tool: 'whatsapp_operation', arguments: { operation: 'send_media', jid: chatId, mediaType: 'audio', path: 'assets/theme.mp3' } },
+    context: { toolResults: [{ tool: 'list_files', args: { path: 'assets' }, result: { ok: true, entries: [{ name: 'theme.mp3' }] } }] },
+    tools
+  });
+  assert.equal(allowedListed.action, 'proceed');
+
+  // 4. Non-PTT downloaded song file -> ALLOWED
+  const allowedSong = await agent.rethinkAction({
+    task: baseTask('Download this song and send it here'),
+    call: { tool: 'whatsapp_operation', arguments: { operation: 'send_media', jid: chatId, mediaType: 'audio', ptt: false, path: '/tmp/track.mp3' } },
+    context: { toolResults: [] },
+    tools
+  });
+  assert.equal(allowedSong.action, 'proceed');
+
+  // 5. Inbound media audio file (even with ptt=true) -> ALLOWED
+  const allowedInbound = await agent.rethinkAction({
+    task: baseTask('Send that back'),
+    call: { tool: 'whatsapp_operation', arguments: { operation: 'send_media', jid: chatId, mediaType: 'audio', ptt: true, path: 'media/inbound/voice123.ogg' } },
+    context: { toolResults: [] },
+    tools
+  });
+  assert.equal(allowedInbound.action, 'proceed');
+
+  // 6. Non-PTT external audio URL -> ALLOWED
+  const allowedUrl = await agent.rethinkAction({
+    task: baseTask('Share this audio clip'),
+    call: { tool: 'whatsapp_operation', arguments: { operation: 'send_media', jid: chatId, mediaType: 'audio', url: 'https://example.com/clip.mp3' } },
+    context: { toolResults: [] },
+    tools
+  });
+  assert.equal(allowedUrl.action, 'proceed');
+
+  // 7. send_presence(recording) on explicit voice-reply task -> BLOCKED with clear automatic-indicator feedback
+  const blockedPresence = await agent.rethinkAction({
+    task: baseTask('Check the logs and reply in a voice note'),
+    call: { tool: 'whatsapp_operation', arguments: { operation: 'send_presence', jid: chatId, state: 'recording' } },
+    context: { toolResults: [] },
+    tools
+  });
+  assert.equal(blockedPresence.action, 'rethink');
+  assert.equal(blockedPresence.reason, 'voice_reply_must_not_use_tool');
+  assert.match(blockedPresence.feedback, /recording indicator/i);
+});
+

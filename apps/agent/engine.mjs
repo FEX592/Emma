@@ -5793,27 +5793,54 @@ Return strictly one JSON object:
           }
         }
         if (op === 'send_media' || op === 'send_file') {
-          const targetsAudio = effectiveArgs?.ptt === true
+          const mediaPath = String(effectiveArgs?.path || '').trim();
+          const mediaUrl = String(effectiveArgs?.url || '').trim();
+          const isPtt = effectiveArgs?.ptt === true;
+          const targetsAudio = isPtt
             || effectiveArgs?.mediaType === 'audio'
             || effectiveArgs?.kind === 'audio'
-            || /\.(?:ogg|opus|mp3|wav|m4a)$/i.test(String(effectiveArgs?.path || ''));
+            || /\.(?:ogg|opus|mp3|wav|m4a|flac|aac)$/i.test(mediaPath);
           const sameChatTarget = !targetJid || targetJid === resolvedTask?.conversationId;
+          const looksLikeTtsAudioPath = /(?:^|[\\/._-])(?:tts|edge[-_]?tts|gtts|pyttsx3?|espeak|piper|coqui|kokoro|elevenlabs|voice[-_]?reply|voice[-_]?note|speech[-_]?out|reply[-_]?audio)(?:$|[\\/._-])/i.test(mediaPath);
+          const hasInboundMediaPath = /(?:^|[\\/])media[\\/](?:inbound|saved|downloads?)[\\/]/i.test(mediaPath);
+          const hasExternalUrl = /^https?:\/\//i.test(mediaUrl);
+          const goalText = String(resolvedTask?.goal || '');
           const explicitlyForwardingFile = Boolean(effectiveArgs?.mediaId)
-            || /\b(?:forward|relay|attach|existing|inbound|pulled)\b|media\/inbound/i.test(String(resolvedTask?.goal || ''))
-            || /\.(?:ogg|opus|mp3|wav|m4a)\b/i.test(String(resolvedTask?.goal || ''));
-          const pulledMatchingAudio = Array.isArray(resolvedContext?.toolResults) && resolvedContext.toolResults.some(entry => (
-            entry?.tool === 'whatsapp_operation'
-            && entry?.args?.operation === 'pull_media'
-            && entry?.result?.ok
-            && entry?.result?.kind === 'audio'
-          ));
-          if (targetsAudio && sameChatTarget && !explicitlyForwardingFile && !pulledMatchingAudio) {
+            || hasInboundMediaPath
+            || /\b(?:forward|relay|attach|existing|inbound|pulled|download(?:ed)?|convert(?:ed)?|extract(?:ed)?|song|music|track|album|beat|podcast|sound|clip|audio\s*file|mp3|wav|m4a|flac|aac)\b|media\/inbound/i.test(goalText)
+            || /\.(?:ogg|opus|mp3|wav|m4a|flac|aac)\b/i.test(goalText);
+          const toolResults = Array.isArray(resolvedContext?.toolResults) ? resolvedContext.toolResults : [];
+          const pulledMatchingAudio = toolResults.some(entry => {
+            if (entry?.tool !== 'whatsapp_operation' || !entry?.result?.ok) return false;
+            if (entry?.args?.operation === 'pull_media') return entry.result.kind === 'audio';
+            if (entry?.args?.operation === 'list_media' && Array.isArray(entry.result.items)) {
+              const baseName = mediaPath ? (mediaPath.split(/[\\/]/).pop() || '') : '';
+              return entry.result.items.some(item => item?.kind === 'audio' && (!baseName || String(item?.path || item?.name || '').includes(baseName)));
+            }
+            return false;
+          });
+          const mediaPathFromPriorNonTtsTool = Boolean(mediaPath) && !looksLikeTtsAudioPath && toolResults.some(entry => {
+            if (!['list_files', 'read_file', 'quick_action', 'run_command', 'run_python'].includes(entry?.tool)) return false;
+            if (!entry?.result || entry.result.ok === false) return false;
+            const argsBlob = JSON.stringify(entry.args || {});
+            if (/\b(?:edge[-_]?tts|gtts|pyttsx3?|espeak(?:-ng)?|pico2wave|festival|flite|piper|coqui|elevenlabs|kokoro|synthesizeSpeech|text[-_]?to[-_]?speech|tts\.mjs)\b/i.test(argsBlob)) return false;
+            const baseName = mediaPath.split(/[\\/]/).pop() || '';
+            const resBlob = JSON.stringify(entry.result || {});
+            return Boolean(baseName && baseName.length >= 4 && resBlob.includes(baseName));
+          });
+          const isRegularExistingAudioFile = !isPtt && Boolean(mediaPath || hasExternalUrl) && !looksLikeTtsAudioPath;
+          const isAllowedAudioTransfer = Boolean(effectiveArgs?.mediaId)
+            || hasInboundMediaPath
+            || pulledMatchingAudio
+            || mediaPathFromPriorNonTtsTool
+            || (isRegularExistingAudioFile && (explicitlyForwardingFile || hasExternalUrl));
+          if (targetsAudio && sameChatTarget && !isAllowedAudioTransfer) {
             return {
               action: 'rethink',
               deterministic: true,
               code: 'ACTION_RETHINK_BLOCKED',
               reason: 'voice_reply_must_not_use_tool',
-              feedback: `Pre-action rethink BLOCKED whatsapp_operation(${op}): NEVER call send_media/send_file(ptt=true) to produce or send EMMA's own voice note reply. Return {"type":"final","delivery":"voice","text":"...","speechText":"..."} directly with NO tool call—the runtime synthesizes and delivers your voice note natively.`
+              feedback: `Pre-action rethink BLOCKED whatsapp_operation(${op}): NEVER call send_media/send_file(ptt=true) or pass TTS audio to send EMMA's own voice note reply. Return {"type":"final","delivery":"voice","text":"...","speechText":"..."} directly with NO tool call—the runtime synthesizes the voice note and sends the recording indicator automatically.`
             };
           }
         }
@@ -5824,7 +5851,7 @@ Return strictly one JSON object:
           deterministic: true,
           code: 'ACTION_RETHINK_BLOCKED',
           reason: 'voice_reply_must_not_use_tool',
-          feedback: 'Pre-action rethink BLOCKED send_presence(recording): do not call tools to simulate or send your own voice note. Return {"type":"final","delivery":"voice","text":"...","speechText":"..."} directly.'
+          feedback: 'Pre-action rethink BLOCKED send_presence(recording): do not call tools to simulate or send your own voice note—the server automatically displays the recording indicator while synthesizing and delivering {"type":"final","delivery":"voice","text":"...","speechText":"..."}.'
         };
       }
     }
@@ -7898,8 +7925,8 @@ Return EXACTLY ONE JSON object:
           if (context.attachments.length > 0) userPromptMsg.attachments = context.attachments;
           messages = [{ role: 'system', content: `${runtimeSystemPrompt(this.workspace, tools, this.hardware)}\n\n${this.gatewayConnectionPrompt()}` }, userPromptMsg];
           messages[0].content += voiceReplyForced
-            ? '\n\n## Voice reply mode\nYou always have the full, unconditional right to choose either text or a voice note whenever you want (built into your reply system; not a callable tool); do NOT treat your voice as an idle background feature. Answer this voice-related request as a voice note with {"type":"final","delivery":"voice","text":"clean WhatsApp text","speechText":"natural spoken phrasing without emojis/markdown/tags","voice":{"emotion":"Neutral|Calm|Happy|Sad|Angry|Fearful|PleasantSurprised"}}. Never call synthesis/media tools for your voice; server handles TTS + text fallback.'
-            : '\n\n## Voice reply mode\nYou always have the full, unconditional right to choose either text or a voice note whenever you want (built into your reply system; not a callable tool); do NOT treat your voice as an idle background feature. Use {"type":"final","delivery":"voice","text":"...","speechText":"..."} for conversational/spoken replies, or plain text for code/URLs/lists. Never call media/shell tools to synthesize your voice.';
+            ? '\n\n## Voice reply mode\nYou always have the full, unconditional right to choose either text or a voice note whenever you want (built into your reply system; not a callable tool); do NOT treat your voice as an idle background feature. Answer this voice-related request as a voice note with {"type":"final","delivery":"voice","text":"clean WhatsApp text","speechText":"natural spoken phrasing without emojis/markdown/tags","voice":{"emotion":"Neutral|Calm|Happy|Sad|Angry|Fearful|PleasantSurprised"}}. Never call synthesis/media tools or send_presence(recording) for your voice; server handles TTS, recording indicator, and text fallback.'
+            : '\n\n## Voice reply mode\nYou always have the full, unconditional right to choose either text or a voice note whenever you want (built into your reply system; not a callable tool); do NOT treat your voice as an idle background feature. Use {"type":"final","delivery":"voice","text":"...","speechText":"..."} for conversational/spoken replies, or plain text for code/URLs/lists. Never call media/shell tools or send_presence(recording) to synthesize your voice.';
           if (context.voiceDeliveryFailure) {
             messages[0].content += `\n\n## Observed voice delivery result for this chat\nThe last attempted voice note failed (${context.voiceDeliveryFailure}); the server switched the reply to the clean text fallback. This is an observed delivery result, not a preflight check and not proof that voice will fail permanently. Do not claim the voice note was delivered. You can fall back to text or retry voice if TTS settings were updated or speaking still makes sense.`;
           }
