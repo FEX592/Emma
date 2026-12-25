@@ -63,7 +63,54 @@ export function formatQuickActionSummary(command, result = {}) {
     } else if (Array.isArray(fin.statuses)) extraSummary = `\n${JSON.stringify(fin.statuses)}`;
     else if (Array.isArray(fin.bots)) extraSummary = `\nBots (${fin.bots.length}): ${JSON.stringify(fin.bots).slice(0, 1000)}`;
     else if (Array.isArray(fin.communities) || Array.isArray(fin.channels)) extraSummary = `\n${JSON.stringify(fin.communities || fin.channels).slice(0, 1200)}`;
-    else if (fin.code && lastOp !== 'send_text') extraSummary = `\nCode: ${fin.code}`;
+    else if (Array.isArray(fin.memories) || Array.isArray(fin.episodes) || (fin.jid === 'all' && Array.isArray(fin.messages))) {
+      const memories = Array.isArray(fin.memories) ? fin.memories : [];
+      const messages = Array.isArray(fin.messages) ? fin.messages : [];
+      const episodes = Array.isArray(fin.episodes) ? fin.episodes : [];
+      const triggers = Array.isArray(fin.triggers) ? fin.triggers : [];
+      const totalHits = memories.length + messages.length + episodes.length + triggers.length;
+      if (totalHits === 0) {
+        const qLabel = String(result?.params?.query || '').trim();
+        return qLabel
+          ? `No cross-chat matches found for "${qLabel}".`
+          : 'No matching memories, messages, episodes, or triggers found.';
+      }
+      const sections = [];
+      if (memories.length) {
+        sections.push(
+          `Memories (${memories.length}):\n` + memories.slice(0, 8).map(m => {
+            const loc = m.chatId ? ` [${m.chatId}]` : (m.scope ? ` [${m.scope}]` : '');
+            return `- ${m.key || 'memory'}${loc}: ${String(m.content || '').slice(0, 220)}`;
+          }).join('\n')
+        );
+      }
+      if (messages.length) {
+        sections.push(
+          `Messages (${messages.length}):\n` + messages.slice(0, 8).map(m => {
+            const chat = m.chatId ? `[${m.chatId}] ` : '';
+            const who = m.senderName || m.senderId || 'user';
+            return `- ${chat}${who}: ${String(m.content || '').slice(0, 200)}`;
+          }).join('\n')
+        );
+      }
+      if (episodes.length) {
+        sections.push(
+          `Episodes (${episodes.length}):\n` + episodes.slice(0, 5).map(e => {
+            const chat = e.conversationId ? `[${e.conversationId}] ` : '';
+            return `- ${chat}${String(e.goal || '').slice(0, 100)} -> ${String(e.outcome || '').slice(0, 160)}`;
+          }).join('\n')
+        );
+      }
+      if (triggers.length) {
+        sections.push(
+          `Triggers (${triggers.length}):\n` + triggers.slice(0, 5).map(tr => {
+            const chat = tr.chatId ? `[${tr.chatId}] ` : '';
+            return `- ${chat}${tr.name}: ${String(tr.description || tr.eventType || '').slice(0, 140)}`;
+          }).join('\n')
+        );
+      }
+      extraSummary = `\n${sections.join('\n\n')}`.slice(0, 2600);
+    } else if (fin.code && lastOp !== 'send_text') extraSummary = `\nCode: ${fin.code}`;
     else if (fin.result && typeof fin.result === 'object') extraSummary = `\n${JSON.stringify(fin.result).slice(0, 1200)}`;
   }
   return `${baseText}${extraSummary}`;

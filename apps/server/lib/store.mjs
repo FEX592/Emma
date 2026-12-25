@@ -2896,14 +2896,16 @@ export class Store {
     };
   }
 
-  addConversationMessage({ conversationId, senderId, senderName = null, senderRole = 'user', role = 'user', content, messageType = 'text', metadata = null, attachments = [], messageId = null }) {
+  addConversationMessage({ conversationId, senderId, senderName = null, senderRole = 'user', role = 'user', content, messageType = 'text', metadata = null, attachments = [], messageId = null, createdAt = null }) {
     if (!conversationId || typeof content !== 'string' || !content.trim()) return null;
     const id = crypto.randomUUID();
     const conv = String(conversationId).slice(0, 200);
     const safeType = String(messageType || 'text').slice(0, 40);
     const safeMetadata = metadata && typeof metadata === 'object' ? JSON.stringify(redactMetadata({ ...metadata, attachments })) : (attachments?.length ? JSON.stringify(redactMetadata({ attachments })) : null);
+    const parsedTs = createdAt ? Date.parse(createdAt) : NaN;
+    const effectiveCreatedAt = Number.isFinite(parsedTs) ? new Date(parsedTs).toISOString() : new Date().toISOString();
     this.stmt(`INSERT INTO conversation_messages(id,conversation_id,sender_id,sender_name,sender_role,role,content,message_type,metadata_json,message_id,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)`)
-      .run(id, conv, String(senderId || 'unknown').slice(0, 160), senderName ? redact(String(senderName).slice(0, 80)) : null, String(senderRole || 'user').slice(0, 40), String(role || 'user').slice(0, 20), redact(content).slice(0, 2000), safeType, safeMetadata, messageId ? String(messageId).slice(0, 120) : null, new Date().toISOString());
+      .run(id, conv, String(senderId || 'unknown').slice(0, 160), senderName ? redact(String(senderName).slice(0, 80)) : null, String(senderRole || 'user').slice(0, 40), String(role || 'user').slice(0, 20), redact(content).slice(0, 2000), safeType, safeMetadata, messageId ? String(messageId).slice(0, 120) : null, effectiveCreatedAt);
     const count = (this.#convPruneCounters.get(conv) || 0) + 1;
     if (count >= 20) {
       this.#convPruneCounters.set(conv, 0);
@@ -3088,11 +3090,15 @@ export class Store {
         SELECT conversation_id, MIN(created_at) AS anchor_created
         FROM conversation_messages
         WHERE message_id IS NOT NULL
-          AND (conversation_id LIKE '%@s.whatsapp.net' OR conversation_id LIKE '%@g.us')
+          AND message_id NOT LIKE 'local-%'
+          AND message_id NOT LIKE 'reply-%'
+          AND (conversation_id LIKE '%@s.whatsapp.net' OR conversation_id LIKE '%@g.us' OR conversation_id LIKE '%@lid')
         GROUP BY conversation_id
       ) oldest ON cm.conversation_id = oldest.conversation_id AND cm.created_at = oldest.anchor_created
       LEFT JOIN chat_reading_priorities cp ON cp.chat_id = cm.conversation_id
       WHERE cm.message_id IS NOT NULL
+        AND cm.message_id NOT LIKE 'local-%'
+        AND cm.message_id NOT LIKE 'reply-%'
       ORDER BY CASE cp.priority WHEN 'high' THEN 0 WHEN 'normal' THEN 1 WHEN 'low' THEN 2 ELSE 3 END, cm.created_at DESC
       LIMIT ?
     `).all(cap);

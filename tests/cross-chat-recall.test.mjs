@@ -5,7 +5,8 @@ import { join } from 'node:path';
 import os from 'node:os';
 
 import { Store } from '../apps/server/lib/store.mjs';
-import { DEFAULT_SETTINGS } from '../apps/server/lib/settings.mjs';
+import { DEFAULT_CHAT_ACCESS, DEFAULT_SETTINGS } from '../apps/server/lib/settings.mjs';
+import { createQuickActionEngine } from '../apps/server/lib/quick-action-engine.mjs';
 import {
   AgentRuntime,
   executeTool,
@@ -334,3 +335,153 @@ test('screenInboundMessage and AgentRuntime preload cross-chat recall hits inclu
   assert.equal(store.getTask(task.id).status, 'completed');
   assert.ok(capturedTaskPrompts.some(p => p.includes('Cross-chat recall hits') && p.includes('group.antilink')));
 });
+
+test('/recall quick action works standalone (owner + non-owner isolation) and via AgentRuntime tool', async (t) => {
+  const { home, workspace, store, settings } = await makeFixture(t);
+  store.setSetting('whatsapp.allowedNumbers', ['2347077276997']);
+  store.setSetting('whatsapp.chatAccess', {
+    ...DEFAULT_CHAT_ACCESS,
+    dmPolicy: 'all',
+    nonOwnerTools: 'chat'
+  });
+
+  const ownerActor = 'whatsapp:2347077276997';
+  const ownerDm = '2347077276997@s.whatsapp.net';
+  const opsGroup = '120363777000111@g.us';
+
+  const aliceActor = 'whatsapp:15551110001';
+  const aliceDm = '15551110001@s.whatsapp.net';
+  const aliceGroup = '120363777000222@g.us';
+
+  const bobActor = 'whatsapp:15552220002';
+  const bobDm = '15552220002@s.whatsapp.net';
+
+  // Seed owner data in opsGroup
+  store.saveMemory(ownerActor, 'group.antilink', 'Antilink auto-deletes chat.whatsapp.com invite links.', {
+    scope: 'chat',
+    conversationId: opsGroup,
+    kind: 'rule',
+    importance: 5
+  });
+  store.addConversationMessage({
+    conversationId: opsGroup,
+    senderId: ownerActor,
+    senderName: 'Fex',
+    senderRole: 'owner',
+    role: 'user',
+    content: 'Enable antilink moderation in opsGroup.',
+    messageId: 'OPS-ANTILINK-1'
+  });
+
+  // Seed Alice + Bob data around "budget"
+  store.addConversationMessage({
+    conversationId: aliceGroup,
+    senderId: aliceActor,
+    senderName: 'Alice',
+    senderRole: 'participant',
+    role: 'user',
+    content: 'Alice budget cap is 500 USD.',
+    messageId: 'ALICE-BUDGET-1'
+  });
+  store.saveMemory(aliceActor, 'alice.budget', 'Alice budget tracker in Sheets.', { scope: 'actor' });
+  store.addConversationMessage({
+    conversationId: bobDm,
+    senderId: bobActor,
+    senderName: 'Bob',
+    senderRole: 'participant',
+    role: 'user',
+    content: 'Bob secret budget vault code 9999.',
+    messageId: 'BOB-BUDGET-1'
+  });
+  store.saveMemory(bobActor, 'bob.budget_secret', 'Bob classified budget vault 9999.', { scope: 'actor' });
+
+  const sentReplies = [];
+  const qaEngine = createQuickActionEngine({
+    store,
+    settings,
+    workspace,
+    home,
+    sendReply: async (jid, text) => {
+      sentReplies.push({ jid, text });
+      return { ok: true, messageId: `reply-${sentReplies.length}`, text };
+    }
+  });
+  t.after(() => qaEngine.close());
+
+  // 1) Owner runs `/recall antilink setup` standalone in DM -> sees opsGroup hits in formatted reply
+  const ownerRun = await qaEngine.run({
+    message: {
+      chatId: ownerDm,
+      messageId: 'IN-OWNER-QA-1',
+      senderJid: ownerDm,
+      senderName: 'Fex',
+      text: '/recall antilink'
+    },
+    senderNumber: '2347077276997',
+    senderName: 'Fex',
+    auth: { allowed: true, role: 'owner', isOwner: true },
+    allowAcceptedInbound: true
+  });
+  assert.equal(ownerRun.ok, true);
+  assert.equal(ownerRun.slug, 'recall');
+  assert.ok(sentReplies[0]?.text.includes('Memories ('));
+  assert.ok(sentReplies[0]?.text.includes('group.antilink'));
+  assert.ok(sentReplies[0]?.text.includes('Messages ('));
+  assert.ok(sentReplies[0]?.text.includes(opsGroup));
+
+  // 2) Non-owner Alice runs `/recall budget` -> gets Alice hits only, zero Bob leakage
+  const aliceRun = await qaEngine.run({
+    message: {
+      chatId: aliceDm,
+      messageId: 'IN-ALICE-QA-1',
+      senderJid: aliceDm,
+      senderName: 'Alice',
+      text: '/recall budget'
+    },
+    senderNumber: '15551110001',
+    senderName: 'Alice',
+    auth: { allowed: true, role: 'participant', isOwner: false },
+    allowAcceptedInbound: true
+  });
+  assert.equal(aliceRun.ok, true);
+  assert.ok(sentReplies[1]?.text.includes('alice.budget'));
+  assert.ok(sentReplies[1]?.text.includes('Alice budget cap'));
+  assert.ok(!sentReplies[1]?.text.includes('9999'));
+  assert.ok(!sentReplies[1]?.text.includes('Bob classified'));
+
+  // 3) Empty search gives helpful no-match message
+  await qaEngine.run({
+    message: {
+      chatId: ownerDm,
+      messageId: 'IN-OWNER-QA-2',
+      senderJid: ownerDm,
+      senderName: 'Fex',
+      text: '/recall zzznomatch999'
+    },
+    senderNumber: '2347077276997',
+    senderName: 'Fex',
+    auth: { allowed: true, role: 'owner', isOwner: true },
+    allowAcceptedInbound: true
+  });
+  assert.match(sentReplies[2]?.text || '', /No cross-chat matches found/i);
+
+  // 4) Agent tool `quick_action` running `/recall keywords=antilink limit=5` works seamlessly
+  const toolRes = await executeTool('quick_action', {
+    action: 'run',
+    command: '/recall keywords=antilink limit=5'
+  }, {
+    store,
+    settings,
+    workspace,
+    home,
+    actorId: ownerActor,
+    actorRole: 'owner',
+    conversationId: ownerDm,
+    taskId: 'qa-tool-recall-1'
+  });
+  assert.equal(toolRes.ok, true);
+  assert.equal(toolRes.slug, 'recall');
+  assert.ok(toolRes.finalResult.memories.some(m => m.key === 'group.antilink'));
+  assert.ok(toolRes.finalResult.messages.some(m => m.chatId === opsGroup));
+});
+

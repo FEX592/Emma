@@ -9,9 +9,12 @@ import makeWASocket, {
   Browsers,
   DEFAULT_CACHE_TTLS,
   DisconnectReason,
+  PROCESSABLE_HISTORY_TYPES,
   WAMessageStubType,
   aesEncryptGCM,
   decryptPollVote,
+  downloadAndProcessHistorySyncNotification,
+  getHistoryMsg,
   hmacSign,
   jidNormalizedUser,
   proto,
@@ -854,8 +857,8 @@ export function encryptPollVotePayload({ creationKey, creationMessage = null, se
 const ACTIVE_AUTH_DIR_OWNERS = new Map();
 
 export class BaileysAdapter {
-  constructor({ home, onMessage = null, onEvent = null, onState = null, onHistorySync = null, getHistorySyncAnchors = null, historySync = undefined, logger = undefined, appLogger = null, socketFactory = makeWASocket, authStateLoader = useMultiFileAuthState, mediaDownloader = undefined, versionFetcher = fetchLatestWaWebVersion, antiBan = undefined, browser = undefined, browserProfile = undefined } = {}) {
-    this.kind = 'baileys'; this.liveIntegration = true; this.home = resolve(home); this.authDir = resolve(this.home, 'auth', 'baileys'); this.mediaDir = resolve(this.home, 'media', 'inbound'); this.onMessage = onMessage; this.onEvent = onEvent; this.onState = onState; this.onHistorySync = onHistorySync; this.getHistorySyncAnchors = getHistorySyncAnchors; this.appLogger = appLogger; this.logger = createSafeLogger(logger || appLogger?.asBaileysLogger?.()); this.socketFactory = socketFactory; this.versionFetcher = versionFetcher; this.waVersion = null; this.versionRefreshPromise = null; this.lastVersionCheckAt = 0; this.browserOverridden = browser !== undefined; this.browserProfile = browserProfile || (String(process.env.EMMA_WA_BROWSER || 'android').trim().toLowerCase() === 'ubuntu' ? 'desktop' : 'android'); this.browser = browser || browserForProfile(this.browserProfile); this.authStateLoader = authStateLoader; this.customMediaDownloader = typeof mediaDownloader === 'function' ? mediaDownloader : null; this.mediaDownloader = this.customMediaDownloader || downloadMediaMessage; this.sock = null; this.authState = null; this.saveCreds = null; this.pendingCredSaves = new Set(); this.status = 'unpaired'; this.lastErrorCode = null; this.pendingPairing = null; this.connecting = null; this.reconnectTimer = null; this.reconnectAttempt = 0; this.pairingRetries = 0; this.hasConnectedOnce = false; this.preferIPv4 = process.env.EMMA_WA_FORCE_IPV4 === '1' || process.env.EMMA_WA_FORCE_IPV4 === 'true'; this.lidToPhone = new Map(); this.phoneToLid = new Map(); this.jidNames = new Map(); this.groupParticipants = new Map(); this.groupMetadataCache = new Map(); this.recentMessages = new Map(); this.pollVotes = new Map(); this.sentMessageIds = new Set(); this.readMessageIds = new Set(); this.recentEventKeys = new Map(); this.connectionWaiters = new Set(); this.stopped = false;
+  constructor({ home, onMessage = null, onEvent = null, onState = null, onHistorySync = null, getHistorySyncAnchors = null, historySync = undefined, historySyncProcessor = undefined, logger = undefined, appLogger = null, socketFactory = makeWASocket, authStateLoader = useMultiFileAuthState, mediaDownloader = undefined, versionFetcher = fetchLatestWaWebVersion, antiBan = undefined, browser = undefined, browserProfile = undefined } = {}) {
+    this.kind = 'baileys'; this.liveIntegration = true; this.home = resolve(home); this.authDir = resolve(this.home, 'auth', 'baileys'); this.mediaDir = resolve(this.home, 'media', 'inbound'); this.onMessage = onMessage; this.onEvent = onEvent; this.onState = onState; this.onHistorySync = onHistorySync; this.getHistorySyncAnchors = getHistorySyncAnchors; this.historySyncProcessor = typeof historySyncProcessor === 'function' ? historySyncProcessor : null; this.appLogger = appLogger; this.logger = createSafeLogger(logger || appLogger?.asBaileysLogger?.()); this.socketFactory = socketFactory; this.versionFetcher = versionFetcher; this.waVersion = null; this.versionRefreshPromise = null; this.lastVersionCheckAt = 0; this.browserOverridden = browser !== undefined; this.browserProfile = browserProfile || (String(process.env.EMMA_WA_BROWSER || 'android').trim().toLowerCase() === 'ubuntu' ? 'desktop' : 'android'); this.browser = browser || browserForProfile(this.browserProfile); this.authStateLoader = authStateLoader; this.customMediaDownloader = typeof mediaDownloader === 'function' ? mediaDownloader : null; this.mediaDownloader = this.customMediaDownloader || downloadMediaMessage; this.sock = null; this.authState = null; this.saveCreds = null; this.pendingCredSaves = new Set(); this.status = 'unpaired'; this.lastErrorCode = null; this.pendingPairing = null; this.connecting = null; this.reconnectTimer = null; this.reconnectAttempt = 0; this.pairingRetries = 0; this.hasConnectedOnce = false; this.preferIPv4 = process.env.EMMA_WA_FORCE_IPV4 === '1' || process.env.EMMA_WA_FORCE_IPV4 === 'true'; this.lidToPhone = new Map(); this.phoneToLid = new Map(); this.jidNames = new Map(); this.groupParticipants = new Map(); this.groupMetadataCache = new Map(); this.recentMessages = new Map(); this.pollVotes = new Map(); this.sentMessageIds = new Set(); this.readMessageIds = new Set(); this.recentEventKeys = new Map(); this.connectionWaiters = new Set(); this.stopped = false;
     this.antiBan = antiBan instanceof WhatsAppAntiBanRegulator
       ? antiBan
       : new WhatsAppAntiBanRegulator({ logger: appLogger, ...(antiBan && typeof antiBan === 'object' ? antiBan : {}) });
@@ -3935,54 +3938,383 @@ export class BaileysAdapter {
     }
   }
 
-  extractLightweightHistoryRecord(message, { syncType = 'RECENT' } = {}) {
+  async normalizeInboundMessage(message, {
+    rawType = 'notify',
+    syncType = null,
+    downloadMedia = true,
+    includeSelf = false,
+    allowRemoteLookup = true
+  } = {}) {
     if (!message || typeof message !== 'object') return null;
     const key = message?.key || {};
-    const rawChat = key.remoteJid || null;
-    if (!rawChat || rawChat === 'status@broadcast' || String(rawChat).endsWith('@newsletter')) return null;
+    const rawJid = key.remoteJid || null;
+    if (!rawJid || rawJid === 'status@broadcast' || String(rawJid).endsWith('@newsletter')) return null;
     if (typeof message?.messageStubType === 'number') return null;
-    const chatId = rawChat.endsWith('@lid')
-      ? (canonicalPhoneJid(key.remoteJidAlt) || canonicalPhoneJid(this.lidToPhone.get(rawChat) || '') || rawChat)
-      : rawChat;
-    if (rawChat.endsWith('@lid') && key.remoteJidAlt) this.rememberLidPhoneMapping(rawChat, key.remoteJidAlt);
-    if (key.id) this.rememberMessageKey(key, message, chatId);
+
+    let botUser = jidUser(this.sock?.user?.id || this.authState?.creds?.me?.id || '');
+    let botLid = jidUser(
+      this.sock?.user?.lid
+      || this.authState?.creds?.me?.lid
+      || (botUser ? this.phoneToLid.get(`${botUser}@s.whatsapp.net`) : '')
+      || ''
+    );
 
     const shape = inspectWhatsAppMessageShape(message);
     if (NON_CONVERSATIONAL_MESSAGE_TYPES.has(shape.waMessageType)) return null;
-    let text = messageText(message);
+    const unwrapped = shape.unwrapped;
+    const isViewOnce = shape.isViewOnce;
     const mediaKind = shape.mediaKind;
-    // Lightweight sync strictly skips downloading media blobs and substitutes a compact placeholder when captionless.
-    if (mediaKind) this.historySyncState.skippedMediaDownloads += 1;
-    if (!text && mediaKind) {
-      const fileName = shape.unwrapped?.documentMessage?.fileName || '';
-      text = shape.isVoiceNote
-        ? '[Voice note]'
-        : (fileName ? `[${mediaKind}: ${fileName}]` : `[${mediaKind} attachment]`);
-    }
-    if (!text) return null;
+    let text = messageText(message);
+    const hadOriginalText = Boolean(text);
 
-    const rawSender = key.participantPn || key.participantAlt || key.participant || key.senderPn || key.remoteJidAlt || chatId;
-    const senderJid = rawSender?.endsWith('@lid')
-      ? (canonicalPhoneJid(this.lidToPhone.get(rawSender) || '') || rawSender)
-      : (canonicalPhoneJid(rawSender) || rawSender);
+    const alternateJid = key.remoteJidAlt;
+    const rawParticipant = key.participant || key.participantLid || null;
+    const participantAliases = [key.participantAlt, key.participantPn, key.senderPn, key.senderLid].filter(Boolean);
+    const alternateParticipantJid = participantAliases.find(value => canonicalPhoneJid(value)) || participantAliases[0] || null;
+    if (rawJid.endsWith('@lid')) this.rememberLidPhoneMapping(rawJid, alternateJid);
+    if (rawParticipant?.endsWith('@lid')) this.rememberLidPhoneMapping(rawParticipant, alternateParticipantJid || key.senderPn || key.participantPn);
+    if (key.senderLid?.endsWith('@lid')) this.rememberLidPhoneMapping(key.senderLid, key.senderPn || alternateParticipantJid);
+    if (key.participantLid?.endsWith('@lid')) this.rememberLidPhoneMapping(key.participantLid, key.participantPn || alternateParticipantJid);
+
+    const jid = rawJid.endsWith('@lid')
+      ? (canonicalPhoneJid(alternateJid) || canonicalPhoneJid(this.lidToPhone.get(rawJid) || '') || (allowRemoteLookup ? await this.resolvePhoneJid(rawJid) : rawJid))
+      : rawJid;
+    if (key.id) {
+      this.rememberMessageKey(key, message, jid || undefined);
+    }
+
+    const rawSender = alternateParticipantJid || rawParticipant || alternateJid || jid;
+    let senderJid = canonicalPhoneJid(rawSender) || rawSender;
+    if (rawSender?.endsWith('@lid')) {
+      const cachedSenderPn = canonicalPhoneJid(this.lidToPhone.get(rawSender) || '');
+      if (cachedSenderPn) {
+        senderJid = cachedSenderPn;
+      } else if (allowRemoteLookup) {
+        senderJid = await this.resolvePhoneJid(rawSender, { groupJid: jid?.endsWith('@g.us') ? jid : null });
+      } else {
+        try {
+          const mappedPn = await this.sock?.signalRepository?.lidMapping?.getPNForLID?.(rawSender);
+          const normPn = canonicalPhoneJid(mappedPn);
+          if (normPn) {
+            this.rememberLidPhoneMapping(rawSender, normPn);
+            senderJid = normPn;
+          }
+        } catch {}
+      }
+    }
+
+    const inboundPollCreation = key.id && jid ? extractPollCreationData(message) : null;
+    if (inboundPollCreation) {
+      const pollGroupMeta = jid.endsWith('@g.us') ? this.getCachedGroupMetadata(jid) : null;
+      const mePn = identityJid(this.sock?.user?.id || this.authState?.creds?.me?.id || '');
+      const meLid = identityJid(this.sock?.user?.lid || this.authState?.creds?.me?.lid || (mePn ? this.phoneToLid.get(mePn) : '') || '');
+      const isGroupLid = jid.endsWith('@g.us') && (pollGroupMeta?.addressingMode || 'lid') === 'lid' && Boolean(meLid);
+      const isDmLid = !jid.endsWith('@g.us') && Boolean(rawJid.endsWith('@lid')) && Boolean(meLid);
+      this.recordPollCreation({
+        messageId: key.id,
+        jid,
+        rawRemoteJid: rawJid || jid,
+        question: inboundPollCreation.question,
+        options: inboundPollCreation.options,
+        selectableCount: inboundPollCreation.selectableCount,
+        encKey: inboundPollCreation.encKey,
+        pollType: inboundPollCreation.pollType,
+        correctAnswer: inboundPollCreation.correctAnswer,
+        isImagePoll: inboundPollCreation.isImagePoll,
+        hideVoter: inboundPollCreation.hideVoter,
+        canAddOption: inboundPollCreation.canAddOption,
+        creatorJid: key.fromMe
+          ? ((isGroupLid || isDmLid) ? meLid : (mePn || jid))
+          : (rawParticipant || rawJid || senderJid || jid),
+        serverId: key.server_id || key.serverId || null
+      });
+    }
+
     const pushName = typeof message?.pushName === 'string' ? message.pushName.trim() : '';
-    if (pushName && senderJid) this.recordContactName(senderJid, pushName);
-    const fromSelf = this.isSelfMessage({ ...message, senderJid });
+    if (pushName) {
+      this.recordContactName(senderJid, pushName);
+      if (rawParticipant) this.recordContactName(rawParticipant, pushName);
+    }
+
+    if (jid?.endsWith('@g.us') && (rawParticipant || senderJid)) {
+      const groupMap = this.groupParticipants.get(jid) || new Map();
+      const participantKey = rawParticipant || senderJid;
+      const participantIds = [participantKey, senderJid, ...participantAliases].map(identityJid).filter(Boolean);
+      const matched = [...groupMap.entries()].find(([, entry]) =>
+        participantIds.some(candidate => [entry?.id, entry?.lid, entry?.pn, ...(entry?.aliases || [])].map(identityJid).includes(candidate))
+      );
+      const mapKey = matched?.[0] || participantKey;
+      const prev = matched?.[1] || groupMap.get(mapKey) || {};
+      const aliases = [...new Set([...(prev.aliases || []), ...participantIds].map(identityJid).filter(Boolean))];
+      groupMap.set(mapKey, {
+        ...prev,
+        id: prev.id || participantKey,
+        aliases,
+        lid: aliases.find(value => value.endsWith('@lid')) || prev.lid || null,
+        pn: aliases.find(value => value.endsWith('@s.whatsapp.net')) || prev.pn || null,
+        name: pushName || prev.name || aliases.map(alias => this.lookupName(alias)).find(Boolean) || '',
+        user: jidUser(prev.id || participantKey)
+      });
+      this.groupParticipants.set(jid, groupMap);
+    }
+
+    const senderUser = jidUser(rawSender) || jidUser(senderJid);
+    const participantUser = jidUser(rawParticipant);
+    const isSelfSender = Boolean(
+      key.fromMe
+      || (senderUser && ((botUser && senderUser === botUser) || (botLid && senderUser === botLid)))
+      || (participantUser && ((botUser && participantUser === botUser) || (botLid && participantUser === botLid)))
+      || (key.id && this.isSelfMessageId(key.id))
+    );
+
+    const isUnavailableViewOnce = Boolean(!text && !mediaKind && isViewOnce && key.isViewOnce);
+    if (isUnavailableViewOnce) {
+      text = '[View-once message — media withheld by WhatsApp for this linked device]';
+    }
+    if (!text && !mediaKind && shape.waMessageType !== 'unknown' && shape.waMessageType !== 'protocolStub'
+      && !NON_CONVERSATIONAL_MESSAGE_TYPES.has(shape.waMessageType)) {
+      text = collectUserFacingMessageText(unwrapped) || `[WhatsApp ${humanizeMessageType(shape.waMessageType)} message received]`;
+    }
+
+    if (!downloadMedia && mediaKind) {
+      // Lightweight sync strictly skips downloading media blobs and substitutes a compact placeholder when captionless.
+      this.historySyncState.skippedMediaDownloads += 1;
+      if (!text) {
+        const docFileName = unwrapped?.documentMessage?.fileName || '';
+        text = shape.isVoiceNote
+          ? '[Voice note]'
+          : (docFileName ? `[${mediaKind}: ${docFileName}]` : `[${mediaKind} attachment]`);
+      }
+    }
+
+    if ((!text && !mediaKind) || !jid || (isSelfSender && !includeSelf)) {
+      return null;
+    }
+    if (downloadMedia && !isSelfSender) {
+      this.antiBan.recordInbound(jid);
+    }
+
+    const contextInfo = extractContextInfo(unwrapped);
+    const mentionedJids = Array.isArray(contextInfo?.mentionedJid) ? contextInfo.mentionedJid : [];
+    if (allowRemoteLookup && jid.endsWith('@g.us') && !botLid && mentionedJids.some(item => typeof item === 'string' && item.endsWith('@lid'))) {
+      if (!this.getCachedGroupMetadata(jid) && this.sock?.groupMetadata) {
+        try {
+          const meta = await this.sock.groupMetadata(jid);
+          if (meta) this.rememberGroupMetadata(meta);
+        } catch {}
+      }
+      if (botUser) {
+        botLid = botLid || jidUser(this.phoneToLid.get(`${botUser}@s.whatsapp.net`) || '');
+      }
+    }
+    if (allowRemoteLookup && botUser && mentionedJids.some(item => typeof item === 'string' && item.endsWith('@lid') && !this.lidToPhone.has(identityJid(item)))) {
+      await Promise.allSettled(
+        mentionedJids
+          .filter(item => typeof item === 'string' && item.endsWith('@lid') && !this.lidToPhone.has(identityJid(item)))
+          .slice(0, 10)
+          .map(item => this.resolvePhoneJid(item, { groupJid: jid.endsWith('@g.us') ? jid : null }))
+      );
+      botLid = botLid || jidUser(this.phoneToLid.get(`${botUser}@s.whatsapp.net`) || '');
+    }
+
+    const isSelfMention = item => {
+      const normalizedItem = identityJid(item);
+      const u = jidUser(item);
+      if (!u && !normalizedItem) return false;
+      if ((botUser && u === botUser) || (botLid && u === botLid)) return true;
+      if (normalizedItem && botUser) {
+        const mappedPhone = canonicalPhoneJid(this.lidToPhone.get(normalizedItem));
+        if (mappedPhone && jidUser(mappedPhone) === botUser) return true;
+      }
+      return false;
+    };
+    const mentionedSelf = mentionedJids.some(isSelfMention);
+    const mentionedOther = mentionedJids.some(item => !isSelfMention(item));
+    const mentionedAll = Boolean(contextInfo?.nonJidMentions);
+
+    const quotedMessageId = contextInfo?.stanzaId || '';
+    const quotedParticipant = contextInfo?.participant || '';
+    const quotedUser = jidUser(quotedParticipant);
+    const quotedRecord = quotedMessageId
+      ? (this.recentMessages.get(`${jid}:${quotedMessageId}`) || this.recentMessages.get(`id:${quotedMessageId}`) || null)
+      : null;
+    const repliedToSelf = Boolean(
+      (quotedUser && ((botUser && quotedUser === botUser) || (botLid && quotedUser === botLid)))
+      || quotedRecord?.key?.fromMe === true
+      || (quotedMessageId && this.isSelfMessageId(quotedMessageId))
+    );
+    if (quotedMessageId && contextInfo?.quotedMessage && !quotedRecord) {
+      const quotedWrapper = {
+        key: {
+          remoteJid: jid,
+          id: quotedMessageId,
+          fromMe: repliedToSelf,
+          ...(quotedParticipant ? { participant: quotedParticipant } : {})
+        },
+        message: contextInfo.quotedMessage
+      };
+      this.rememberMessageKey(quotedWrapper.key, quotedWrapper, jid);
+    }
+
+    const mentionsAndQuotedTask = async () => {
+      if (text && mentionedJids.length) {
+        if (allowRemoteLookup && jid.endsWith('@g.us')) await this.fetchGroupParticipants(jid);
+        for (const mJid of mentionedJids) {
+          const u = jidUser(mJid);
+          if (!u) continue;
+          const label = isSelfMention(mJid) ? 'EMMA' : this.lookupName(mJid);
+          if (label) {
+            text = text.replace(new RegExp(`@${escapeRegex(u)}\\b`, 'g'), `@${label}`);
+          }
+        }
+      }
+      const resolvedContacts = await Promise.all(
+        mentionedJids.slice(0, 30).map(async mentionedJid => {
+          if (isSelfMention(mentionedJid)) return null;
+          const phoneNumber = allowRemoteLookup
+            ? await this.resolvePhoneNumber(mentionedJid, { groupJid: jid.endsWith('@g.us') ? jid : null })
+            : (canonicalPhoneJid(this.lidToPhone.get(identityJid(mentionedJid)) || mentionedJid) ? jidUser(canonicalPhoneJid(this.lidToPhone.get(identityJid(mentionedJid)) || mentionedJid)) : null);
+          if (!phoneNumber) return null;
+          return {
+            name: this.lookupName(mentionedJid) || this.lookupName(`${phoneNumber}@s.whatsapp.net`) || '',
+            phoneNumber,
+            user: jidUser(mentionedJid) || ''
+          };
+        })
+      );
+      return resolvedContacts.filter(Boolean);
+    };
+
+    const attachmentsTask = async () => {
+      if (!downloadMedia) return [];
+      const downloadedAttachment = shape.mediaInfo
+        ? await this.extractInboundAttachment(message, unwrapped, mediaKind, { isViewOnce, mediaMessageKey: shape.mediaInfo.key })
+        : null;
+      const list = downloadedAttachment ? [downloadedAttachment] : [];
+      if (!downloadedAttachment && contextInfo?.quotedMessage) {
+        const quotedMsgContainer = {
+          key: {
+            remoteJid: jid,
+            id: quotedMessageId || randomUUID(),
+            fromMe: repliedToSelf,
+            ...(quotedParticipant ? { participant: quotedParticipant } : {})
+          },
+          message: contextInfo.quotedMessage
+        };
+        const quotedUnwrapped = unwrapMessage(quotedMsgContainer);
+        const quotedMediaInfo = extractMediaInfo(quotedUnwrapped);
+        const quotedMediaKind = extractMediaKind(quotedUnwrapped);
+        if (quotedMediaInfo) {
+          const quotedAttachment = await this.extractInboundAttachment(
+            quotedMsgContainer,
+            quotedUnwrapped,
+            quotedMediaKind,
+            { isViewOnce: isViewOnceMessage(quotedMsgContainer, quotedUnwrapped), mediaMessageKey: quotedMediaInfo.key }
+          );
+          if (quotedAttachment) {
+            quotedAttachment.fromQuotedMessage = true;
+            if (quotedMessageId) quotedAttachment.sourceMessageId = quotedMessageId;
+            list.push(quotedAttachment);
+          }
+        }
+      }
+      return list;
+    };
+
+    const [mentionedContacts, attachments] = await Promise.all([mentionsAndQuotedTask(), attachmentsTask()]);
+
+    const quotedSenderName = repliedToSelf
+      ? 'EMMA'
+      : (quotedParticipant ? this.lookupName(quotedParticipant) : '');
+    let quotedText = contextInfo?.quotedMessage ? messageText({ message: contextInfo.quotedMessage }) : '';
+    if (quotedText) {
+      const quotedCtx = extractContextInfo(contextInfo?.quotedMessage);
+      const quotedMentions = Array.isArray(quotedCtx?.mentionedJid) ? quotedCtx.mentionedJid : [];
+      for (const mJid of quotedMentions) {
+        const u = jidUser(mJid);
+        if (!u) continue;
+        const label = isSelfMention(mJid) ? 'EMMA' : this.lookupName(mJid);
+        if (label) quotedText = quotedText.replace(new RegExp(`@${escapeRegex(u)}\\b`, 'g'), `@${label}`);
+      }
+      if (botUser) quotedText = quotedText.replace(new RegExp(`@${escapeRegex(botUser)}\\b`, 'g'), '@EMMA');
+      if (botLid) quotedText = quotedText.replace(new RegExp(`@${escapeRegex(botLid)}\\b`, 'g'), '@EMMA');
+      quotedText = quotedText.replace(/@(\d{10,20})\b/g, (match, digits) => {
+        const label = this.lookupName(`${digits}@s.whatsapp.net`) || this.lookupName(`${digits}@lid`);
+        return label ? `@${label}` : match;
+      });
+    }
+
+    const fileName = unwrapped?.documentMessage?.fileName || '';
     const rawTs = Number(message?.messageTimestamp?.low ?? message?.messageTimestamp ?? 0);
     const timestampSec = Number.isFinite(rawTs) && rawTs > 0 ? rawTs : Math.floor(Date.now() / 1000);
-    return {
-      messageId: key.id || null,
-      chatId,
-      senderJid: senderJid || chatId,
-      senderId: senderJid || chatId,
-      senderName: fromSelf ? 'EMMA' : (pushName || this.lookupName(senderJid) || ''),
-      fromSelf,
-      mediaKind: mediaKind || null,
-      syncType: String(syncType || 'RECENT'),
-      timestampSec,
-      timestampIso: new Date(timestampSec * 1000).toISOString(),
-      text: String(text).slice(0, 1200)
-    };
+    const timestampIso = new Date(timestampSec * 1000).toISOString();
+
+    const payload = downloadMedia
+      ? {
+          messageId: key.id || randomUUID(),
+          chatId: jid,
+          senderJid,
+          text,
+          timestamp: message.messageTimestamp || timestampSec,
+          rawType
+        }
+      : {
+          messageId: key.id || null,
+          chatId: jid,
+          senderJid: senderJid || jid,
+          senderId: senderJid || jid,
+          senderName: isSelfSender ? 'EMMA' : (pushName || this.lookupName(senderJid) || ''),
+          fromSelf: isSelfSender,
+          mediaKind: mediaKind || null,
+          syncType: String(syncType || 'RECENT'),
+          timestampSec,
+          timestampIso,
+          text: String(text).slice(0, 1200),
+          rawType,
+          timestamp: message.messageTimestamp || timestampSec
+        };
+
+    Object.defineProperty(payload, 'meta', {
+      value: {
+        socketEvent: 'messages.upsert',
+        waMessageType: isUnavailableViewOnce && shape.waMessageType === 'unknown' ? 'unavailableViewOnce' : shape.waMessageType,
+        wrapperTypes: shape.wrapperTypes,
+        isVoiceNote: shape.isVoiceNote,
+        pushName,
+        senderLid: rawParticipant?.endsWith('@lid') ? rawParticipant : (rawJid.endsWith('@lid') ? rawJid : null),
+        quotedMessageId,
+        quotedText: quotedText ? String(quotedText).slice(0, 500) : '',
+        quotedSenderName,
+        mentionedSelf,
+        mentionedOther,
+        mentionedAll,
+        mentionedJids,
+        mentionedContacts,
+        repliedToSelf,
+        mediaKind,
+        isViewOnce,
+        viewOnceUnavailable: isUnavailableViewOnce,
+        fileName: fileName || attachments[0]?.fileName || '',
+        attachments,
+        isMediaOnly: Boolean(!hadOriginalText && mediaKind),
+        fromSelf: isSelfSender,
+        botNumber: botUser || null,
+        botLid: botLid || null,
+        ...(!downloadMedia ? { historySync: true, lightweight: true, syncType: String(syncType || 'RECENT') } : {})
+      },
+      enumerable: false
+    });
+    return payload;
+  }
+
+  async extractLightweightHistoryRecord(message, { syncType = 'RECENT', rawType = 'history', allowRemoteLookup = false } = {}) {
+    return this.normalizeInboundMessage(message, {
+      rawType,
+      syncType,
+      downloadMedia: false,
+      includeSelf: true,
+      allowRemoteLookup
+    });
   }
 
   async handleHistorySyncPayload(history = {}, { trigger = 'socket_history_set' } = {}) {
@@ -4006,10 +4338,20 @@ export class BaileysAdapter {
 
     const rawMessages = Array.isArray(history.messages) ? history.messages : [];
     const syncType = history.syncType ?? trigger;
+    const isAppendTrigger = trigger === 'socket_append';
+    if (isAppendTrigger && this.pendingContactHydrations.size) {
+      await Promise.allSettled([...this.pendingContactHydrations]);
+    }
     const normalizedMessages = [];
     for (const item of rawMessages) {
       const msg = (item?.message && item.message.key) ? item.message : item;
-      const record = this.extractLightweightHistoryRecord(msg, { syncType });
+      const record = await this.normalizeInboundMessage(msg, {
+        rawType: isAppendTrigger ? 'append' : 'history',
+        syncType,
+        downloadMedia: false,
+        includeSelf: true,
+        allowRemoteLookup: isAppendTrigger
+      });
       if (record) normalizedMessages.push(record);
     }
 
@@ -4049,7 +4391,7 @@ export class BaileysAdapter {
     if (this.stopped || !this.sock || this.status !== 'paired') return { skipped: true, reason: 'not_paired' };
     if (this.historySyncInFlight) return this.historySyncInFlight;
     const now = Date.now();
-    if (!force && this.historySyncState.lastSyncMs > 0 && (now - this.historySyncState.lastSyncMs) < this.historySyncConfig.cooldownMs) {
+    if (!force && !this.historySyncState.lastError && this.historySyncState.lastSyncMs > 0 && (now - this.historySyncState.lastSyncMs) < this.historySyncConfig.cooldownMs) {
       return { skipped: true, reason: 'cooldown' };
     }
 
@@ -4057,6 +4399,7 @@ export class BaileysAdapter {
       this.historySyncState.inProgress = true;
       this.historySyncState.lastError = null;
       const startedAt = Date.now();
+      const batchesBefore = this.historySyncState.totalBatches;
       let mode = 'passive_ready';
       let onDemandRequested = false;
       let anchorFetchesRequested = 0;
@@ -4078,7 +4421,8 @@ export class BaileysAdapter {
           }
         }
 
-        if ((!onDemandRequested || force) && typeof this.sock?.fetchMessageHistory === 'function') {
+        const receivedImmediateBatches = this.historySyncState.totalBatches > batchesBefore;
+        if ((!onDemandRequested || force || !receivedImmediateBatches) && typeof this.sock?.fetchMessageHistory === 'function') {
           let anchors = [];
           try {
             const loaded = await this.getHistorySyncAnchors?.({ limit: this.historySyncConfig.anchorChatsLimit });
@@ -4088,7 +4432,7 @@ export class BaileysAdapter {
             const byChat = new Map();
             for (const stored of this.recentMessages.values()) {
               const k = stored?.key;
-              if (!k?.id || !k?.remoteJid || k.remoteJid === 'status@broadcast') continue;
+              if (!k?.id || !k?.remoteJid || k.remoteJid === 'status@broadcast' || String(k.remoteJid).endsWith('@newsletter')) continue;
               const tsSec = Number(stored?.message?.messageTimestamp?.low ?? stored?.message?.messageTimestamp ?? 0);
               const tsMs = tsSec > 0 ? tsSec * 1000 : Date.now();
               byChat.set(k.remoteJid, { chatId: k.remoteJid, messageId: k.id, fromMe: Boolean(k.fromMe), timestampMs: tsMs });
@@ -4151,22 +4495,47 @@ export class BaileysAdapter {
   }
 
   async handleMessages({ messages, type }) {
+    const batch = Array.isArray(messages) ? messages : [];
+    const regularMessages = [];
+    for (const message of batch) {
+      const histNotification = getHistoryMsg(message?.message);
+      if (histNotification) {
+        const syncType = histNotification.syncType;
+        const alreadyHandledByLib = PROCESSABLE_HISTORY_TYPES.includes(syncType);
+        if (!alreadyHandledByLib && syncType !== 2 && syncType !== 1) {
+          const dedupeId = message?.key?.id ? `histsync:${message.key.id}` : '';
+          if (!dedupeId || this.rememberRecentEventKey(dedupeId, 60_000)) {
+            try {
+              const processor = this.historySyncProcessor || downloadAndProcessHistorySyncNotification;
+              const data = await processor(histNotification, this.sock?.options || {}, this.logger);
+              if (data?.lidPnMappings?.length) {
+                await this.sock?.signalRepository?.lidMapping?.storeLIDPNMappings?.(data.lidPnMappings).catch(() => {});
+              }
+              if (data) {
+                await this.handleHistorySyncPayload(data, { trigger: 'socket_history_notification' });
+              }
+            } catch (error) {
+              this.historySyncState.lastError = error?.message || 'HISTORY_NOTIFICATION_SYNC_FAILED';
+              this.logger?.warn?.({ errorCode: error?.code || 'HISTORY_NOTIFICATION_SYNC_FAILED', syncType }, 'Failed to download history sync notification');
+            }
+          }
+        }
+        continue;
+      }
+      regularMessages.push(message);
+    }
+
     if (type === 'append') {
-      await this.handleHistorySyncPayload({ messages, syncType: 'APPEND' }, { trigger: 'socket_append' });
+      if (regularMessages.length > 0) {
+        await this.handleHistorySyncPayload({ messages: regularMessages, syncType: 'APPEND' }, { trigger: 'socket_append' });
+      }
       return;
     }
-    if (type !== 'notify') return;
+    if (type !== 'notify' || regularMessages.length === 0) return;
     if (this.pendingContactHydrations.size) await Promise.allSettled([...this.pendingContactHydrations]);
-    const botUser = jidUser(this.sock?.user?.id || this.authState?.creds?.me?.id || '');
-    let botLid = jidUser(
-      this.sock?.user?.lid
-      || this.authState?.creds?.me?.lid
-      || (botUser ? this.phoneToLid.get(`${botUser}@s.whatsapp.net`) : '')
-      || ''
-    );
-    const batch = Array.isArray(messages) ? messages : [];
+
     const perChatOrder = new Map();
-    const messageSlots = batch.map(message => {
+    const messageSlots = regularMessages.map(message => {
       const key = message?.key || {};
       const chatOrderKey = canonicalPhoneJid(key.remoteJidAlt) || key.remoteJid || '__default__';
       let chatState = perChatOrder.get(chatOrderKey);
@@ -4194,281 +4563,17 @@ export class BaileysAdapter {
 
     await Promise.allSettled(messageSlots.map(async ({ message, slot, chatState }) => {
       try {
-      const shape = inspectWhatsAppMessageShape(message);
-      const unwrapped = shape.unwrapped;
-      const isViewOnce = shape.isViewOnce;
-      const mediaKind = shape.mediaKind;
-      let text = messageText(message);
-      const key = message?.key || {};
-      const rawJid = key.remoteJid;
-      const alternateJid = key.remoteJidAlt;
-      const rawParticipant = key.participant || key.participantLid || null;
-      const participantAliases = [key.participantAlt, key.participantPn, key.senderPn, key.senderLid].filter(Boolean);
-      const alternateParticipantJid = participantAliases.find(value => canonicalPhoneJid(value)) || participantAliases[0] || null;
-      if (rawJid?.endsWith('@lid')) this.rememberLidPhoneMapping(rawJid, alternateJid);
-      if (rawParticipant?.endsWith('@lid')) this.rememberLidPhoneMapping(rawParticipant, alternateParticipantJid || key.senderPn || key.participantPn);
-      if (key.senderLid?.endsWith('@lid')) this.rememberLidPhoneMapping(key.senderLid, key.senderPn || alternateParticipantJid);
-      if (key.participantLid?.endsWith('@lid')) this.rememberLidPhoneMapping(key.participantLid, key.participantPn || alternateParticipantJid);
-      const jid = rawJid?.endsWith('@lid')
-        ? (canonicalPhoneJid(alternateJid) || await this.resolvePhoneJid(rawJid))
-        : rawJid;
-      if (message?.key?.id) {
-        this.rememberMessageKey(message.key, message, jid || undefined);
-      }
-      const rawSender = alternateParticipantJid || rawParticipant || alternateJid || jid;
-      const senderJid = rawSender?.endsWith('@lid')
-        ? await this.resolvePhoneJid(rawSender, { groupJid: jid?.endsWith('@g.us') ? jid : null })
-        : (canonicalPhoneJid(rawSender) || rawSender);
-      const inboundPollCreation = message?.key?.id && jid ? extractPollCreationData(message) : null;
-      if (inboundPollCreation) {
-        const pollGroupMeta = jid.endsWith('@g.us') ? this.getCachedGroupMetadata(jid) : null;
-        const mePn = identityJid(this.sock?.user?.id || this.authState?.creds?.me?.id || '');
-        const meLid = identityJid(this.sock?.user?.lid || this.authState?.creds?.me?.lid || (mePn ? this.phoneToLid.get(mePn) : '') || '');
-        const isGroupLid = jid.endsWith('@g.us') && (pollGroupMeta?.addressingMode || 'lid') === 'lid' && Boolean(meLid);
-        const isDmLid = !jid.endsWith('@g.us') && Boolean(rawJid?.endsWith('@lid')) && Boolean(meLid);
-        this.recordPollCreation({
-          messageId: message.key.id,
-          jid,
-          rawRemoteJid: rawJid || jid,
-          question: inboundPollCreation.question,
-          options: inboundPollCreation.options,
-          selectableCount: inboundPollCreation.selectableCount,
-          encKey: inboundPollCreation.encKey,
-          pollType: inboundPollCreation.pollType,
-          correctAnswer: inboundPollCreation.correctAnswer,
-          isImagePoll: inboundPollCreation.isImagePoll,
-          hideVoter: inboundPollCreation.hideVoter,
-          canAddOption: inboundPollCreation.canAddOption,
-          creatorJid: message.key.fromMe
-            ? ((isGroupLid || isDmLid) ? meLid : (mePn || jid))
-            : (rawParticipant || rawJid || senderJid || jid),
-          serverId: key.server_id || key.serverId || null
+        const payload = await this.normalizeInboundMessage(message, {
+          rawType: type,
+          downloadMedia: true,
+          includeSelf: false,
+          allowRemoteLookup: true
         });
-      }
-      const pushName = typeof message?.pushName === 'string' ? message.pushName.trim() : '';
-      if (pushName) {
-        this.recordContactName(senderJid, pushName);
-        if (rawParticipant) this.recordContactName(rawParticipant, pushName);
-      }
-      if (jid?.endsWith('@g.us') && (rawParticipant || senderJid)) {
-        const groupMap = this.groupParticipants.get(jid) || new Map();
-        const participantKey = rawParticipant || senderJid;
-        const participantIds = [participantKey, senderJid, ...participantAliases].map(identityJid).filter(Boolean);
-        const matched = [...groupMap.entries()].find(([, entry]) =>
-          participantIds.some(candidate => [entry?.id, entry?.lid, entry?.pn, ...(entry?.aliases || [])].map(identityJid).includes(candidate))
-        );
-        const mapKey = matched?.[0] || participantKey;
-        const prev = matched?.[1] || groupMap.get(mapKey) || {};
-        const aliases = [...new Set([...(prev.aliases || []), ...participantIds].map(identityJid).filter(Boolean))];
-        groupMap.set(mapKey, {
-          ...prev,
-          id: prev.id || participantKey,
-          aliases,
-          lid: aliases.find(value => value.endsWith('@lid')) || prev.lid || null,
-          pn: aliases.find(value => value.endsWith('@s.whatsapp.net')) || prev.pn || null,
-          name: pushName || prev.name || aliases.map(alias => this.lookupName(alias)).find(Boolean) || '',
-          user: jidUser(prev.id || participantKey)
-        });
-        this.groupParticipants.set(jid, groupMap);
-      }
-      const senderUser = jidUser(rawSender) || jidUser(senderJid);
-      const participantUser = jidUser(rawParticipant);
-      const isSelfSender = Boolean(
-        message?.key?.fromMe
-        || (senderUser && ((botUser && senderUser === botUser) || (botLid && senderUser === botLid)))
-        || (participantUser && ((botUser && participantUser === botUser) || (botLid && participantUser === botLid)))
-        || (message?.key?.id && this.isSelfMessageId(message.key.id))
-      );
-      const isUnavailableViewOnce = Boolean(!text && !mediaKind && isViewOnce && message?.key?.isViewOnce);
-      if (isUnavailableViewOnce) {
-        text = '[View-once message — media withheld by WhatsApp for this linked device]';
-      }
-      if (!text && !mediaKind && shape.waMessageType !== 'unknown' && shape.waMessageType !== 'protocolStub'
-        && !NON_CONVERSATIONAL_MESSAGE_TYPES.has(shape.waMessageType)) {
-        text = collectUserFacingMessageText(unwrapped) || `[WhatsApp ${humanizeMessageType(shape.waMessageType)} message received]`;
-      }
-      if ((!text && !mediaKind) || !jid || isSelfSender) {
-        slot.skipped = true;
-        return;
-      }
-      this.antiBan.recordInbound(jid);
-      const contextInfo = extractContextInfo(unwrapped);
-      const mentionedJids = Array.isArray(contextInfo?.mentionedJid) ? contextInfo.mentionedJid : [];
-      if (jid.endsWith('@g.us') && !botLid && mentionedJids.some(item => typeof item === 'string' && item.endsWith('@lid'))) {
-        if (!this.getCachedGroupMetadata(jid) && this.sock?.groupMetadata) {
-          try {
-            const meta = await this.sock.groupMetadata(jid);
-            if (meta) this.rememberGroupMetadata(meta);
-          } catch {}
+        if (!payload) {
+          slot.skipped = true;
+          return;
         }
-        if (botUser) {
-          botLid = botLid || jidUser(this.phoneToLid.get(`${botUser}@s.whatsapp.net`) || '');
-        }
-      }
-      if (botUser && mentionedJids.some(item => typeof item === 'string' && item.endsWith('@lid') && !this.lidToPhone.has(identityJid(item)))) {
-        await Promise.allSettled(
-          mentionedJids
-            .filter(item => typeof item === 'string' && item.endsWith('@lid') && !this.lidToPhone.has(identityJid(item)))
-            .slice(0, 10)
-            .map(item => this.resolvePhoneJid(item, { groupJid: jid.endsWith('@g.us') ? jid : null }))
-        );
-        botLid = botLid || jidUser(this.phoneToLid.get(`${botUser}@s.whatsapp.net`) || '');
-      }
-      const isSelfMention = item => {
-        const normalizedItem = identityJid(item);
-        const u = jidUser(item);
-        if (!u && !normalizedItem) return false;
-        if ((botUser && u === botUser) || (botLid && u === botLid)) return true;
-        if (normalizedItem && botUser) {
-          const mappedPhone = canonicalPhoneJid(this.lidToPhone.get(normalizedItem));
-          if (mappedPhone && jidUser(mappedPhone) === botUser) return true;
-        }
-        return false;
-      };
-      const mentionedSelf = mentionedJids.some(isSelfMention);
-      const mentionedOther = mentionedJids.some(item => !isSelfMention(item));
-      const mentionedAll = Boolean(contextInfo?.nonJidMentions);
-
-      const quotedMessageId = contextInfo?.stanzaId || '';
-      const quotedParticipant = contextInfo?.participant || '';
-      const quotedUser = jidUser(quotedParticipant);
-      const quotedRecord = quotedMessageId
-        ? (this.recentMessages.get(`${jid}:${quotedMessageId}`) || this.recentMessages.get(`id:${quotedMessageId}`) || null)
-        : null;
-      const repliedToSelf = Boolean(
-        (quotedUser && ((botUser && quotedUser === botUser) || (botLid && quotedUser === botLid)))
-        || quotedRecord?.key?.fromMe === true
-        || (quotedMessageId && this.isSelfMessageId(quotedMessageId))
-      );
-      if (quotedMessageId && contextInfo?.quotedMessage && !quotedRecord) {
-        const quotedWrapper = {
-          key: {
-            remoteJid: jid,
-            id: quotedMessageId,
-            fromMe: repliedToSelf,
-            ...(quotedParticipant ? { participant: quotedParticipant } : {})
-          },
-          message: contextInfo.quotedMessage
-        };
-        this.rememberMessageKey(quotedWrapper.key, quotedWrapper, jid);
-      }
-
-      const mentionsAndQuotedTask = async () => {
-        if (text && mentionedJids.length) {
-          if (jid.endsWith('@g.us')) await this.fetchGroupParticipants(jid);
-          for (const mJid of mentionedJids) {
-            const u = jidUser(mJid);
-            if (!u) continue;
-            const label = isSelfMention(mJid) ? 'EMMA' : this.lookupName(mJid);
-            if (label) {
-              text = text.replace(new RegExp(`@${escapeRegex(u)}\\b`, 'g'), `@${label}`);
-            }
-          }
-        }
-        const resolvedContacts = await Promise.all(
-          mentionedJids.slice(0, 30).map(async mentionedJid => {
-            if (isSelfMention(mentionedJid)) return null;
-            const phoneNumber = await this.resolvePhoneNumber(mentionedJid, { groupJid: jid.endsWith('@g.us') ? jid : null });
-            if (!phoneNumber) return null;
-            return {
-              name: this.lookupName(mentionedJid) || this.lookupName(`${phoneNumber}@s.whatsapp.net`) || '',
-              phoneNumber,
-              user: jidUser(mentionedJid) || ''
-            };
-          })
-        );
-        return resolvedContacts.filter(Boolean);
-      };
-
-      const attachmentsTask = async () => {
-        const downloadedAttachment = shape.mediaInfo
-          ? await this.extractInboundAttachment(message, unwrapped, mediaKind, { isViewOnce, mediaMessageKey: shape.mediaInfo.key })
-          : null;
-        const list = downloadedAttachment ? [downloadedAttachment] : [];
-        if (!downloadedAttachment && contextInfo?.quotedMessage) {
-          const quotedMsgContainer = {
-            key: {
-              remoteJid: jid,
-              id: quotedMessageId || randomUUID(),
-              fromMe: repliedToSelf,
-              ...(quotedParticipant ? { participant: quotedParticipant } : {})
-            },
-            message: contextInfo.quotedMessage
-          };
-          const quotedUnwrapped = unwrapMessage(quotedMsgContainer);
-          const quotedMediaInfo = extractMediaInfo(quotedUnwrapped);
-          const quotedMediaKind = extractMediaKind(quotedUnwrapped);
-          if (quotedMediaInfo) {
-            const quotedAttachment = await this.extractInboundAttachment(
-              quotedMsgContainer,
-              quotedUnwrapped,
-              quotedMediaKind,
-              { isViewOnce: isViewOnceMessage(quotedMsgContainer, quotedUnwrapped), mediaMessageKey: quotedMediaInfo.key }
-            );
-            if (quotedAttachment) {
-              quotedAttachment.fromQuotedMessage = true;
-              if (quotedMessageId) quotedAttachment.sourceMessageId = quotedMessageId;
-              list.push(quotedAttachment);
-            }
-          }
-        }
-        return list;
-      };
-
-      const [mentionedContacts, attachments] = await Promise.all([mentionsAndQuotedTask(), attachmentsTask()]);
-
-      const quotedSenderName = repliedToSelf
-        ? 'EMMA'
-        : (quotedParticipant ? this.lookupName(quotedParticipant) : '');
-      let quotedText = contextInfo?.quotedMessage ? messageText({ message: contextInfo.quotedMessage }) : '';
-      if (quotedText) {
-        const quotedCtx = extractContextInfo(contextInfo?.quotedMessage);
-        const quotedMentions = Array.isArray(quotedCtx?.mentionedJid) ? quotedCtx.mentionedJid : [];
-        for (const mJid of quotedMentions) {
-          const u = jidUser(mJid);
-          if (!u) continue;
-          const label = isSelfMention(mJid) ? 'EMMA' : this.lookupName(mJid);
-          if (label) quotedText = quotedText.replace(new RegExp(`@${escapeRegex(u)}\\b`, 'g'), `@${label}`);
-        }
-        if (botUser) quotedText = quotedText.replace(new RegExp(`@${escapeRegex(botUser)}\\b`, 'g'), '@EMMA');
-        if (botLid) quotedText = quotedText.replace(new RegExp(`@${escapeRegex(botLid)}\\b`, 'g'), '@EMMA');
-        quotedText = quotedText.replace(/@(\d{10,20})\b/g, (match, digits) => {
-          const label = this.lookupName(`${digits}@s.whatsapp.net`) || this.lookupName(`${digits}@lid`);
-          return label ? `@${label}` : match;
-        });
-      }
-      const fileName = unwrapped?.documentMessage?.fileName || '';
-      const payload = { messageId: message.key.id || randomUUID(), chatId: jid, senderJid, text, timestamp: message.messageTimestamp || Math.floor(Date.now() / 1000), rawType: type };
-      Object.defineProperty(payload, 'meta', {
-        value: {
-          socketEvent: 'messages.upsert',
-          waMessageType: isUnavailableViewOnce && shape.waMessageType === 'unknown' ? 'unavailableViewOnce' : shape.waMessageType,
-          wrapperTypes: shape.wrapperTypes,
-          isVoiceNote: shape.isVoiceNote,
-          pushName,
-          senderLid: rawParticipant?.endsWith('@lid') ? rawParticipant : (rawJid?.endsWith('@lid') ? rawJid : null),
-          quotedMessageId,
-          quotedText: quotedText ? String(quotedText).slice(0, 500) : '',
-          quotedSenderName,
-          mentionedSelf,
-          mentionedOther,
-          mentionedAll,
-          mentionedJids,
-          mentionedContacts,
-          repliedToSelf,
-          mediaKind,
-          isViewOnce,
-          viewOnceUnavailable: isUnavailableViewOnce,
-          fileName: fileName || attachments[0]?.fileName || '',
-          attachments,
-          isMediaOnly: Boolean(!text && mediaKind),
-          fromSelf: false,
-          botNumber: botUser || null,
-          botLid: botLid || null
-        },
-        enumerable: false
-      });
-      slot.payload = payload;
+        slot.payload = payload;
       } catch (error) {
         slot.skipped = true;
         this.logger?.error?.({ errorCode: error?.code || 'INBOUND_PREP_FAILED', message: error?.message }, 'Inbound message preparation failed');

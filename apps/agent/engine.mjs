@@ -972,6 +972,11 @@ function normalizeToolArguments(toolName, rawArgs, sourceAlias = '') {
         if (lim !== undefined) args.limit = lim;
       }
       if (typeof args.scope === 'string') args.scope = args.scope.trim().toLowerCase();
+      if (toolName === 'search_memory') {
+        if (args.includeMessages !== undefined) args.includeMessages = coerceBool(args.includeMessages, true);
+        if (args.includeEpisodes !== undefined) args.includeEpisodes = coerceBool(args.includeEpisodes, true);
+        if (args.includeTriggers !== undefined) args.includeTriggers = coerceBool(args.includeTriggers, true);
+      }
     }
     if (toolName === 'save_memory') {
       if ((args.content === undefined || args.content === null) && typeof args.value === 'string') args.content = args.value;

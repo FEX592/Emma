@@ -13,6 +13,7 @@ import {
   evaluateSensitiveOrDestructiveRepair,
   buildSystemRepairNotification
 } from '../apps/agent/reflection.mjs';
+import { proto } from 'gitplog';
 import { BaileysAdapter } from '../apps/gateway/baileys.mjs';
 
 const REPO_ROOT = new URL('../', import.meta.url).pathname;
@@ -220,6 +221,30 @@ test('Store creates pre-repair SQLite safety snapshots, persists repair notifica
   assert.equal(anchors[0].chatId, '120363000111222333@g.us');
   assert.equal(anchors[0].messageId, 'HMSG-1');
   assert.equal(anchors[0].fromMe, true);
+
+  // @lid chats must also provide valid oldest-message anchors, while synthetic local-/reply- IDs are excluded
+  store.upsertHistoryMessages([
+    {
+      chatId: '445566778899@lid',
+      messageId: 'local-synthetic-ignore',
+      senderId: 'emma',
+      fromSelf: true,
+      text: 'Synthetic local echo',
+      timestampIso: '2026-01-01T09:00:00.000Z'
+    },
+    {
+      chatId: '445566778899@lid',
+      messageId: 'REAL-LID-MSG-1',
+      senderId: '445566778899@lid',
+      fromSelf: false,
+      text: 'Real @lid peer message',
+      timestampIso: '2026-01-01T09:05:00.000Z'
+    }
+  ]);
+  const lidAnchor = store.listHistorySyncAnchors({ limit: 10 }).find(a => a.chatId === '445566778899@lid');
+  assert.ok(lidAnchor, '@lid chat should yield a history sync anchor');
+  assert.equal(lidAnchor.messageId, 'REAL-LID-MSG-1');
+  assert.equal(lidAnchor.fromMe, false);
 });
 
 test('AgentRuntime saves consequential file backups, separates attempted from verified repairs, blocks unauthorized destructive repairs, and notifies both user and owner via server API', async t => {
@@ -507,3 +532,334 @@ test('BaileysAdapter runs automatic lightweight history sync on reconnect withou
   await new Promise(resolveWait => setTimeout(resolveWait, 30));
   assert.equal(onDemandCalls.length, 0, 'Fresh pairing must not run reconnect history sync');
 });
+
+test('BaileysAdapter intercepts syncType 9 (RECENT_CONVERSATIONS_ON_DEMAND) notifications and runs anchor fetch when PDO is async', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'emma-baileys-sync9-'));
+  t.after(async () => rm(dir, { recursive: true, force: true }));
+
+  const sockets = [];
+  const lidMappingsStored = [];
+  const anchorCalls = [];
+  const onDemandCalls = [];
+  const processorCalls = [];
+  const persistedBatches = [];
+  const onMessageCalls = [];
+
+  class FakeSocket {
+    constructor() {
+      this.ev = new EventEmitter();
+      this.user = { id: '15550001111:1@s.whatsapp.net', lid: '111222333@lid' };
+      this.ws = new EventEmitter();
+      this.on = () => {};
+      this.signalRepository = {
+        lidMapping: {
+          storeLIDPNMappings: async list => {
+            lidMappingsStored.push(...list);
+          }
+        }
+      };
+    }
+    async requestRecentConversationsOnDemand(opts) {
+      // Simulate real WhatsApp network: IQ returns immediately without synchronously emitting messaging-history.set
+      onDemandCalls.push(opts);
+    }
+    async fetchMessageHistory(count, oldestKey, oldestTs) {
+      anchorCalls.push({ count, oldestKey, oldestTs });
+    }
+    end() {}
+  }
+
+  const adapter = new BaileysAdapter({
+    home: dir,
+    historySync: { cooldownMs: 0, conversationCount: 10, messagesPerConversation: 10 },
+    authStateLoader: async () => ({
+      state: { creds: { registered: true, me: { id: '15550001111@s.whatsapp.net' } }, keys: {} },
+      saveCreds: () => {}
+    }),
+    socketFactory: () => {
+      const sock = new FakeSocket();
+      sockets.push(sock);
+      return sock;
+    },
+    historySyncProcessor: async notification => {
+      processorCalls.push(notification.syncType);
+      return {
+        syncType: notification.syncType,
+        chats: [{ id: '120363000555666777@g.us', subject: 'Sync9 Group' }],
+        contacts: [{ id: '15554445555@s.whatsapp.net', name: 'Cara' }],
+        lidPnMappings: [{ lid: '999888777@lid', pn: '15554445555@s.whatsapp.net' }],
+        messages: [
+          {
+            key: {
+              remoteJid: '120363000555666777@g.us',
+              id: 'SYNC9-MSG-1',
+              fromMe: false,
+              participant: '999888777@lid'
+            },
+            pushName: 'Cara',
+            messageTimestamp: 1767262500,
+            message: { conversation: 'Recovered from syncType 9 notification' }
+          }
+        ]
+      };
+    },
+    getHistorySyncAnchors: async () => [
+      { chatId: '15554445555@s.whatsapp.net', messageId: 'REAL-ANCHOR-1', fromMe: false, timestampMs: 1767260000000 }
+    ],
+    onMessage: async msg => {
+      onMessageCalls.push(msg);
+    },
+    onHistorySync: async batch => {
+      persistedBatches.push(batch);
+      return { inserted: batch.messages.length, skippedDuplicate: 0, chatsTouched: 1 };
+    }
+  });
+  t.after(() => adapter.shutdown());
+
+  await adapter.connect();
+  const sock = sockets[0];
+  sock.ev.emit('connection.update', { connection: 'open' });
+  await new Promise(r => setTimeout(r, 40));
+
+  // Async PDO did not synchronously yield batches, so anchor fetch MUST also run!
+  assert.equal(onDemandCalls.length, 1);
+  assert.equal(anchorCalls.length, 1);
+  assert.equal(anchorCalls[0].oldestKey.id, 'REAL-ANCHOR-1');
+
+  // Now simulate WhatsApp asynchronously sending the RECENT_CONVERSATIONS_ON_DEMAND (syncType 9) notification
+  sock.ev.emit('messages.upsert', {
+    type: 'notify',
+    messages: [
+      {
+        key: { remoteJid: '15550001111@s.whatsapp.net', id: 'PROTO-HIST-9', fromMe: false },
+        message: {
+          protocolMessage: {
+            type: proto.Message.ProtocolMessage.Type.HISTORY_SYNC_NOTIFICATION,
+            historySyncNotification: {
+              syncType: proto.HistorySync.HistorySyncType.RECENT_CONVERSATIONS_ON_DEMAND
+            }
+          }
+        }
+      }
+    ]
+  });
+  await new Promise(r => setTimeout(r, 40));
+
+  assert.deepEqual(processorCalls, [proto.HistorySync.HistorySyncType.RECENT_CONVERSATIONS_ON_DEMAND]);
+  assert.equal(lidMappingsStored.length, 1);
+  assert.equal(persistedBatches.length, 1);
+  assert.equal(persistedBatches[0].trigger, 'socket_history_notification');
+  assert.equal(persistedBatches[0].messages[0].text, 'Recovered from syncType 9 notification');
+  assert.equal(persistedBatches[0].messages[0].senderJid, '15554445555@s.whatsapp.net');
+  assert.equal(onMessageCalls.length, 0, 'Protocol history sync notifications must never invoke inbound LLM triage');
+});
+
+test('Server runs synced/append messages through lightweight actual inbound pipeline without media downloads or LLM triage', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'emma-sync-lightweight-inbound-'));
+  t.after(async () => rm(dir, { recursive: true, force: true }));
+
+  const socks = [];
+  const sentMessages = [];
+  let mediaDownloadCalls = 0;
+  let modelCalls = 0;
+
+  class FakeSocket {
+    constructor() {
+      this.ev = new EventEmitter();
+      this.user = { id: '15550001111:1@s.whatsapp.net', lid: '111222333@lid' };
+      this.ws = new EventEmitter();
+      this.on = () => {};
+    }
+    async sendMessage(jid, content, opts = {}) {
+      sentMessages.push({ jid, content, opts });
+      return { key: { remoteJid: jid, id: `SENT-${sentMessages.length}`, fromMe: true } };
+    }
+    async groupMetadata(jid) {
+      return { id: jid, subject: 'Ops Group', participants: [] };
+    }
+    async requestRecentConversationsOnDemand() {}
+    async fetchMessageHistory() {}
+    end() {}
+  }
+
+  const adapter = new BaileysAdapter({
+    home: dir,
+    historySync: { cooldownMs: 0 },
+    authStateLoader: async () => ({
+      state: { creds: { registered: true, me: { id: '15550001111@s.whatsapp.net', lid: '111222333@lid' } }, keys: {} },
+      saveCreds: () => {}
+    }),
+    socketFactory: () => {
+      const sock = new FakeSocket();
+      socks.push(sock);
+      return sock;
+    },
+    mediaDownloader: async () => {
+      mediaDownloadCalls += 1;
+      return Buffer.from('never');
+    }
+  });
+
+  const app = await createApp({
+    home: dir,
+    agentRoot: dir,
+    adapter,
+    agentProvider: {
+      async complete() {
+        modelCalls += 1;
+        return { decision: 'ignore', shouldReply: false };
+      }
+    },
+    settings: BASE_SETTINGS,
+    reviewResponses: false,
+    typingOptions: { minMs: 0, maxMs: 0, msPerChar: 0, jitterRatio: 0, sleep: async () => {} },
+    host: '127.0.0.1',
+    port: 0
+  });
+  await new Promise(resolveListen => app.server.listen(0, '127.0.0.1', resolveListen));
+  t.after(() => app.close());
+
+  const ownerNum = '15559990000';
+  const groupJid = '120363777888999@g.us';
+  app.store.setSetting('whatsapp.allowedNumbers', [ownerNum]);
+  app.store.setSetting('whatsapp.chatAccess', {
+    dmPolicy: 'all',
+    groupPolicy: 'all',
+    groupReadMode: 'adaptive'
+  });
+
+  // Pre-store EMMA's earlier message so quoted reply detection finds repliedToSelf
+  app.store.addConversationMessage({
+    conversationId: groupJid,
+    senderId: 'emma',
+    senderName: 'EMMA',
+    senderRole: 'assistant',
+    role: 'assistant',
+    content: 'Antilink is watching this chat.',
+    messageId: 'EMMA-PRIOR-1',
+    createdAt: new Date(Date.now() - 120_000).toISOString()
+  });
+
+  // Install a deterministic standalone trigger for invite links
+  app.store.createWhatsAppTrigger({
+    ownerActorId: `whatsapp:${ownerNum}`,
+    conversationId: groupJid,
+    name: 'Sync Antilink Trigger',
+    eventType: 'messages.upsert',
+    conditions: [{ path: 'text', contains: 'chat.whatsapp.com' }],
+    actions: [{ type: 'send_text', text: 'Invite links are blocked here.', quotedMessageId: '{{messageId}}' }],
+    enabled: true,
+    bypassAgent: true,
+    bypassReadMode: true
+  });
+
+  if (!socks.length) await adapter.connect();
+  const sock = socks[socks.length - 1];
+  sock.ev.emit('connection.update', { connection: 'open' });
+  await new Promise(r => setTimeout(r, 20));
+
+  const nowSec = Math.floor(Date.now() / 1000) - 10;
+  // Simulate missed offline messages delivered via messages.upsert(type='append')
+  sock.ev.emit('messages.upsert', {
+    type: 'append',
+    messages: [
+      {
+        key: {
+          remoteJid: groupJid,
+          id: 'APP-MENTION-QUOTE-1',
+          fromMe: false,
+          participant: `${ownerNum}@s.whatsapp.net`
+        },
+        pushName: 'OwnerFex',
+        messageTimestamp: nowSec,
+        message: {
+          extendedTextMessage: {
+            text: '@111222333 status check please',
+            contextInfo: {
+              stanzaId: 'EMMA-PRIOR-1',
+              participant: '15550001111@s.whatsapp.net',
+              mentionedJid: ['111222333@lid'],
+              quotedMessage: { conversation: 'Antilink is watching this chat.' }
+            }
+          }
+        }
+      },
+      {
+        key: {
+          remoteJid: groupJid,
+          id: 'APP-PTT-2',
+          fromMe: false,
+          participant: '15553334444@s.whatsapp.net'
+        },
+        pushName: 'Bob',
+        messageTimestamp: nowSec + 1,
+        message: {
+          audioMessage: { ptt: true, mimetype: 'audio/ogg' }
+        }
+      },
+      {
+        key: {
+          remoteJid: groupJid,
+          id: 'APP-LINK-3',
+          fromMe: false,
+          participant: '15553334444@s.whatsapp.net'
+        },
+        pushName: 'Bob',
+        messageTimestamp: nowSec + 2,
+        message: {
+          conversation: 'Join my spam group https://chat.whatsapp.com/ABC123'
+        }
+      }
+    ]
+  });
+
+  const deadline = Date.now() + 2500;
+  while (sentMessages.length === 0 && Date.now() < deadline) {
+    await new Promise(r => setTimeout(r, 25));
+  }
+
+  assert.equal(mediaDownloadCalls, 0, 'Synced append messages must never download media blobs');
+  assert.equal(modelCalls, 0, 'Synced append messages must never invoke LLM triage');
+  assert.equal(app.store.listTasks({ limit: 10 }).length, 0, 'Synced append messages must never spawn LLM agent tasks');
+
+  const storedMsgs = app.store.listConversationMessages(groupJid, { limit: 10 });
+  const mentionMsg = storedMsgs.find(m => m.messageId === 'APP-MENTION-QUOTE-1');
+  assert.ok(mentionMsg, 'Synced message should be persisted in conversation_messages');
+  assert.equal(mentionMsg.senderRole, 'owner');
+  assert.match(mentionMsg.content, /^\[Replying to EMMA \(your own earlier message\): Antilink is watching this chat\.\]/);
+  assert.ok(mentionMsg.content.includes('@EMMA status check please'));
+  assert.equal(mentionMsg.metadata?.repliedToSelf, true);
+  assert.equal(mentionMsg.metadata?.mentionedSelf, true);
+  assert.equal(mentionMsg.metadata?.rawType, 'append');
+  assert.equal(mentionMsg.metadata?.lightweight, true);
+
+  const pttMsg = storedMsgs.find(m => m.messageId === 'APP-PTT-2');
+  assert.equal(pttMsg.content, '[Voice note]');
+  assert.equal(pttMsg.metadata?.isVoiceNote, true);
+
+  // Fresh append message matched deterministic trigger without LLM!
+  assert.equal(sentMessages.length, 1);
+  assert.equal(sentMessages[0].jid, groupJid);
+  assert.equal(sentMessages[0].content.text, 'Invite links are blocked here.');
+
+  // Replay of exact same messageId via notify must be deduplicated cleanly via inbound_messages
+  sock.ev.emit('messages.upsert', {
+    type: 'notify',
+    messages: [
+      {
+        key: {
+          remoteJid: groupJid,
+          id: 'APP-MENTION-QUOTE-1',
+          fromMe: false,
+          participant: `${ownerNum}@s.whatsapp.net`
+        },
+        pushName: 'OwnerFex',
+        messageTimestamp: nowSec,
+        message: { conversation: '@111222333 status check please' }
+      }
+    ]
+  });
+  await new Promise(r => setTimeout(r, 60));
+  assert.equal(modelCalls, 0, 'Duplicate replay via notify after sync must stay deduplicated');
+});
+

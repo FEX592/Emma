@@ -568,19 +568,21 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
     }
   };
 
-  const preflightInboundMessage = async message => {
-    if (shuttingDown) return { skip: true };
+  const resolveInboundMessageDetails = async message => {
     const senderNumber = (typeof selectedAdapter?.resolvePhoneNumber === 'function'
       ? await selectedAdapter.resolvePhoneNumber(message?.senderJid, { groupJid: isGroupJid(message?.chatId) ? message.chatId : null })
       : null) || phoneNumberFromJid(message?.senderJid);
-    const isMediaOnly = Boolean((message?.meta?.isMediaOnly || !message?.text) && message?.meta?.mediaKind);
-    if ((!message?.text && !isMediaOnly) || !message?.chatId) return { skip: true };
+    const isMediaOnly = Boolean((message?.meta?.isMediaOnly || !message?.text) && (message?.meta?.mediaKind || message?.mediaKind));
+    if ((!message?.text && !isMediaOnly) || !message?.chatId) {
+      return { valid: false };
+    }
 
     const senderLidUser = message?.meta?.senderLid ? String(message.meta.senderLid).split('@')[0].split(':')[0] : null;
     const botNumber = message?.meta?.botNumber ? String(message.meta.botNumber).split('@')[0].split(':')[0] : null;
     const botLid = message?.meta?.botLid ? String(message.meta.botLid).split('@')[0].split(':')[0] : null;
     const isSelfSender = Boolean(
-      message?.fromMe
+      message?.fromSelf
+      || message?.fromMe
       || message?.key?.fromMe
       || message?.meta?.fromSelf
       || selectedAdapter.isSelfMessage?.(message)
@@ -588,6 +590,90 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
       || (senderNumber && botNumber && senderNumber === botNumber)
       || (senderLidUser && botLid && senderLidUser === botLid)
     );
+
+    const validDestination = isReplyDestination({ senderNumber, chatId: message.chatId });
+    const ownerNumbers = store.getSetting('whatsapp.allowedNumbers') || [];
+    const policy = chatAccessPolicy(store);
+    const auth = isSelfSender
+      ? { allowed: true, isOwner: false, role: 'assistant', reason: 'self' }
+      : evaluateChatAccess({ senderNumber, chatId: message.chatId, text: message.text || '', ownerNumbers, policy });
+
+    const actorId = isSelfSender
+      ? 'emma'
+      : `whatsapp:${senderNumber || message.senderJid || message.chatId}`;
+    const senderName = isSelfSender
+      ? 'EMMA'
+      : (message?.meta?.pushName
+        || message?.senderName
+        || selectedAdapter.getContactName?.(message?.senderJid, { chatId: message?.chatId })
+        || (senderNumber ? `+${senderNumber}` : String(message.senderJid || message.chatId)));
+    const isGroup = isGroupJid(message.chatId);
+    const effectiveMediaKind = message?.meta?.mediaKind || message?.mediaKind || null;
+    const mediaLabel = effectiveMediaKind
+      ? `[${effectiveMediaKind}${message?.meta?.fileName ? `: ${message.meta.fileName}` : ''}]`
+      : '';
+    const hasSyntheticMediaPlaceholder = Boolean(isMediaOnly && message.text && String(message.text).trim().startsWith('['));
+    const baseText = message.text
+      ? ((mediaLabel && !hasSyntheticMediaPlaceholder) ? `${message.text} ${mediaLabel}` : message.text)
+      : mediaLabel;
+    const quotedRecord = message?.meta?.quotedMessageId
+      ? store.getConversationMessageById?.(message.chatId, message.meta.quotedMessageId)
+      : null;
+    const repliedToSelf = Boolean(
+      message?.meta?.repliedToSelf
+      || (quotedRecord && (quotedRecord.role === 'assistant' || quotedRecord.senderId === 'emma'))
+    );
+    const effectiveQuotedText = message?.meta?.quotedText || quotedRecord?.content || '';
+    const quoteSender = repliedToSelf
+      ? 'EMMA (your own earlier message): '
+      : (message?.meta?.quotedSenderName ? `${message.meta.quotedSenderName}: ` : '');
+    const quotePrefix = effectiveQuotedText
+      ? `[Replying to ${quoteSender}${String(effectiveQuotedText).slice(0, 300)}]\n`
+      : '';
+    const transcriptContent = `${quotePrefix}${baseText}`;
+    const inboundMessageEvent = describeInboundMessageEvent(message, isGroup);
+
+    return {
+      valid: true,
+      senderNumber,
+      isMediaOnly,
+      isSelfSender,
+      validDestination,
+      ownerNumbers,
+      policy,
+      auth,
+      actorId,
+      senderName,
+      isGroup,
+      effectiveMediaKind,
+      repliedToSelf,
+      effectiveQuotedText,
+      transcriptContent,
+      inboundMessageEvent
+    };
+  };
+
+  const preflightInboundMessage = async message => {
+    if (shuttingDown) return { skip: true };
+    const details = await resolveInboundMessageDetails(message);
+    if (!details.valid) return { skip: true };
+    const {
+      senderNumber,
+      isSelfSender,
+      validDestination,
+      ownerNumbers,
+      policy,
+      auth,
+      actorId,
+      senderName,
+      isGroup,
+      effectiveMediaKind,
+      repliedToSelf,
+      effectiveQuotedText,
+      transcriptContent,
+      inboundMessageEvent
+    } = details;
+
     if (isSelfSender) {
       appLogger.route('Ignored self/echo inbound message', {
         chat: message.chatId,
@@ -597,11 +683,8 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
       return { skip: true };
     }
 
-    if (!isReplyDestination({ senderNumber, chatId: message.chatId })) return { skip: true };
+    if (!validDestination) return { skip: true };
 
-    const ownerNumbers = store.getSetting('whatsapp.allowedNumbers') || [];
-    const policy = chatAccessPolicy(store);
-    const auth = evaluateChatAccess({ senderNumber, chatId: message.chatId, text: message.text || '', ownerNumbers, policy });
     if (!auth.allowed) {
       appLogger.route('Ignored unauthorized inbound message', { chat: message.chatId, sender: senderNumber || message.senderJid, reason: auth.reason });
       return { skip: true };
@@ -619,39 +702,13 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
       if (message?.messageId) store.updateInboundMessage?.({ conversationId: message.chatId, messageId: message.messageId, status, taskId, error });
     };
 
-    const actorId = `whatsapp:${senderNumber || message.senderJid}`;
-    const senderName = message?.meta?.pushName
-      || selectedAdapter.getContactName?.(message?.senderJid, { chatId: message?.chatId })
-      || (senderNumber ? `+${senderNumber}` : String(message.senderJid));
-    const isGroup = isGroupJid(message.chatId);
-    const mediaLabel = message?.meta?.mediaKind
-      ? `[${message.meta.mediaKind}${message?.meta?.fileName ? `: ${message.meta.fileName}` : ''}]`
-      : '';
-    const baseText = message.text
-      ? (mediaLabel ? `${message.text} ${mediaLabel}` : message.text)
-      : mediaLabel;
-    const quotedRecord = message?.meta?.quotedMessageId
-      ? store.getConversationMessageById?.(message.chatId, message.meta.quotedMessageId)
-      : null;
-    const repliedToSelf = Boolean(
-      message?.meta?.repliedToSelf
-      || (quotedRecord && (quotedRecord.role === 'assistant' || quotedRecord.senderId === 'emma'))
-    );
-    const effectiveQuotedText = message?.meta?.quotedText || quotedRecord?.content || '';
-    const quoteSender = repliedToSelf
-      ? 'EMMA (your own earlier message): '
-      : (message?.meta?.quotedSenderName ? `${message.meta.quotedSenderName}: ` : '');
-    const quotePrefix = effectiveQuotedText
-      ? `[Replying to ${quoteSender}${String(effectiveQuotedText).slice(0, 300)}]\n`
-      : '';
-    const transcriptContent = `${quotePrefix}${baseText}`;
     appLogger.waIn(
       message?.meta?.viewOnceUnavailable ? 'Inbound WhatsApp view-once (media withheld)' : 'Inbound WhatsApp message',
       {
         chat: message.chatId,
         sender: `${senderName} (${auth.role})`,
         type: isGroup ? 'group' : 'dm',
-        media: message?.meta?.mediaKind || undefined,
+        media: effectiveMediaKind || undefined,
         viewOnce: message?.meta?.viewOnceUnavailable ? 'unavailable' : undefined,
         attachments: message?.meta?.attachments?.length || undefined,
         quoted: message?.meta?.quotedMessageId || undefined,
@@ -661,7 +718,6 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
       transcriptContent
     );
 
-    const inboundMessageEvent = describeInboundMessageEvent(message, isGroup);
     store.addConversationMessage({
       conversationId: message.chatId,
       senderId: actorId,
@@ -669,7 +725,7 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
       senderRole: auth.role,
       role: 'user',
       content: transcriptContent,
-      messageType: message?.meta?.mediaKind || (message?.text ? 'text' : 'other'),
+      messageType: effectiveMediaKind || (message?.text ? 'text' : 'other'),
       metadata: {
         rawType: message?.rawType || 'notify',
         socketEvent: inboundMessageEvent.socketEvent,
@@ -1873,18 +1929,173 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
   if (process.env.EMMA_WHATSAPP_MODE && process.env.EMMA_WHATSAPP_MODE !== 'live') throw new Error('Unsupported EMMA_WHATSAPP_MODE; remove it and use the live WhatsApp adapter.');
   const savedPairingSettings = pairingSettingsForStore(store);
   const handleHistorySyncBatch = async batch => {
-    const messages = Array.isArray(batch?.messages) ? batch.messages : [];
-    const res = store.upsertHistoryMessages ? store.upsertHistoryMessages(messages) : { inserted: 0, skippedDuplicate: 0, chatsTouched: 0 };
+    const rawMessages = Array.isArray(batch?.messages) ? batch.messages : [];
+    const sortedMessages = [...rawMessages]
+      .filter(m => m && typeof m.chatId === 'string' && m.chatId.trim() && (typeof m.text === 'string' && m.text.trim() || m?.meta?.mediaKind || m?.mediaKind))
+      .sort((a, b) => {
+        const tsA = Date.parse(a.timestampIso || '') || (Number(a.timestampSec || 0) > 0 ? Number(a.timestampSec) * 1000 : 0);
+        const tsB = Date.parse(b.timestampIso || '') || (Number(b.timestampSec || 0) > 0 ? Number(b.timestampSec) * 1000 : 0);
+        return tsA - tsB;
+      });
+
+    let inserted = 0;
+    let skippedDuplicate = 0;
+    let triggersMatched = 0;
+    const touchedChats = new Map();
+    const isAppendBatch = batch?.trigger === 'socket_append';
+    const syncFreshWindowMs = 5 * 60_000;
+
+    for (const msg of sortedMessages) {
+      if (shuttingDown) break;
+      const conv = String(msg.chatId).trim();
+      if (conv === 'status@broadcast' || conv.endsWith('@newsletter')) continue;
+
+      if (msg.messageId && store.getConversationMessageById?.(conv, msg.messageId)) {
+        skippedDuplicate += 1;
+        continue;
+      }
+
+      const details = await resolveInboundMessageDetails(msg);
+      if (!details.valid) continue;
+
+      const parsedIso = Date.parse(msg.timestampIso || '');
+      const tsMs = Number.isFinite(parsedIso) && parsedIso > 0
+        ? parsedIso
+        : (Number(msg.timestampSec || 0) > 0 ? Number(msg.timestampSec) * 1000 : Date.now());
+      const createdAt = new Date(tsMs).toISOString();
+      const isRecentNonSelf = !details.isSelfSender && (Date.now() - tsMs) <= syncFreshWindowMs;
+      const effectiveIsAppend = isAppendBatch || msg?.rawType === 'append';
+
+      if (!details.isSelfSender && msg.messageId) {
+        const claim = store.claimInboundMessage?.({ conversationId: conv, messageId: msg.messageId });
+        if (claim && !claim.claimed) {
+          skippedDuplicate += 1;
+          continue;
+        }
+      }
+
+      const syncType = String(msg?.syncType || batch?.syncType || 'RECENT');
+      const metadata = {
+        rawType: msg?.rawType || (effectiveIsAppend ? 'append' : 'history'),
+        socketEvent: details.inboundMessageEvent.socketEvent,
+        protocolType: details.inboundMessageEvent.protocolType,
+        isVoiceNote: details.inboundMessageEvent.isVoiceNote,
+        isViewOnce: details.inboundMessageEvent.isViewOnce,
+        ...(details.inboundMessageEvent.viewOnceUnavailable ? { viewOnceUnavailable: true } : {}),
+        quotedMessageId: msg?.meta?.quotedMessageId || null,
+        ...(msg?.meta?.mentionedSelf ? { mentionedSelf: true } : {}),
+        ...(details.repliedToSelf ? { repliedToSelf: true } : {}),
+        mediaKind: details.effectiveMediaKind,
+        fromSelf: details.isSelfSender,
+        historySync: true,
+        lightweight: true,
+        syncType,
+        timestampSec: Number(msg?.timestampSec || 0) > 0 ? Number(msg.timestampSec) : Math.floor(tsMs / 1000)
+      };
+
+      const storedId = store.addConversationMessage({
+        conversationId: conv,
+        senderId: details.isSelfSender ? 'emma' : details.actorId,
+        senderName: details.senderName,
+        senderRole: details.isSelfSender ? 'assistant' : (details.auth.allowed ? details.auth.role : 'participant'),
+        role: details.isSelfSender ? 'assistant' : 'user',
+        content: details.transcriptContent,
+        messageType: details.effectiveMediaKind || (msg?.text ? 'text' : 'history'),
+        metadata,
+        attachments: [],
+        messageId: msg.messageId || null,
+        createdAt
+      });
+
+      if (!storedId) {
+        if (!details.isSelfSender && msg.messageId) {
+          store.updateInboundMessage?.({ conversationId: conv, messageId: msg.messageId, status: 'ignored', error: 'empty_sync_content' });
+        }
+        continue;
+      }
+
+      inserted += 1;
+      const prevTouch = touchedChats.get(conv) || { lastAt: '', unreadAdds: 0 };
+      const nextLastAt = !prevTouch.lastAt || createdAt > prevTouch.lastAt ? createdAt : prevTouch.lastAt;
+      const nextUnreadAdds = prevTouch.unreadAdds + (effectiveIsAppend && isRecentNonSelf ? 1 : 0);
+      touchedChats.set(conv, { lastAt: nextLastAt, unreadAdds: nextUnreadAdds });
+
+      if (!details.isSelfSender) {
+        if (effectiveIsAppend && sortedMessages.length <= 5) {
+          appLogger.waIn(
+            'Inbound WhatsApp message (sync)',
+            {
+              chat: conv,
+              sender: `${details.senderName} (${details.auth.role || 'participant'})`,
+              type: details.isGroup ? 'group' : 'dm',
+              media: details.effectiveMediaKind || undefined,
+              quoted: msg?.meta?.quotedMessageId || undefined,
+              repliedToSelf: details.repliedToSelf || undefined,
+              messageId: msg?.messageId || undefined
+            },
+            details.transcriptContent
+          );
+        }
+
+        let triggerMatchedCount = 0;
+        if (isRecentNonSelf && details.validDestination && details.auth.allowed && !shuttingDown) {
+          const inboundPolicy = evaluateStandaloneInboundPolicy({
+            store,
+            message: msg,
+            text: msg.text || '',
+            senderNumber: details.senderNumber,
+            chatId: conv,
+            actorId: details.actorId,
+            auth: details.auth
+          });
+          const policyBlocksStandalone = Boolean(!inboundPolicy.allowed || (inboundPolicy.filtered && !inboundPolicy.ownerPolicyInstruction));
+          const readModeOnlyFilter = isReadModeOnlyFilter(inboundPolicy);
+          if (!policyBlocksStandalone || readModeOnlyFilter) {
+            const triggerResult = await triggerEngine.run({ message: msg }).catch(() => ({ matched: [] }));
+            triggerMatchedCount = Array.isArray(triggerResult?.matched) ? triggerResult.matched.length : 0;
+            if (triggerMatchedCount > 0) triggersMatched += triggerMatchedCount;
+          }
+        }
+        if (msg.messageId) {
+          store.updateInboundMessage?.({
+            conversationId: conv,
+            messageId: msg.messageId,
+            status: triggerMatchedCount > 0 ? 'completed' : 'ignored',
+            error: null
+          });
+        }
+      }
+    }
+
+    for (const [conv, touch] of touchedChats.entries()) {
+      const existing = store.getChatPriority?.(conv);
+      const nextLast = !existing?.lastMessageAt || touch.lastAt > existing.lastMessageAt ? touch.lastAt : existing.lastMessageAt;
+      if (touch.unreadAdds > 0) {
+        for (let i = 0; i < touch.unreadAdds; i += 1) {
+          store.setChatPriority?.(conv, { lastMessageAt: nextLast, incrementUnread: true });
+        }
+      } else {
+        store.setChatPriority?.(conv, { lastMessageAt: nextLast });
+      }
+    }
+
+    const res = {
+      inserted,
+      skippedDuplicate,
+      chatsTouched: touchedChats.size,
+      triggersMatched
+    };
     if (res.inserted > 0) {
       broadcastSse?.('activity', { topic: 'history_sync', inserted: res.inserted, chatsTouched: res.chatsTouched });
     }
     appLogger.gateway('WhatsApp history sync batch stored', {
       trigger: batch?.trigger || 'unknown',
       syncType: batch?.syncType ?? null,
-      ingested: messages.length,
+      ingested: rawMessages.length,
       inserted: res.inserted,
       skippedDuplicate: res.skippedDuplicate,
-      chatsTouched: res.chatsTouched
+      chatsTouched: res.chatsTouched,
+      ...(triggersMatched > 0 ? { triggersMatched } : {})
     });
     return res;
   };

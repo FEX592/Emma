@@ -81,7 +81,8 @@ export const STANDALONE_NON_OWNER_FULL_TOOLS = new Set([
 export const STANDALONE_NON_OWNER_CHAT_TOOLS = new Set([
   'save_memory',
   'search_memory',
-  'delete_memory'
+  'delete_memory',
+  'quick_action'
 ]);
 
 const VALID_DIAGNOSE_SCOPES = new Set([
@@ -863,7 +864,20 @@ function normalizeStandaloneToolArgs(toolName, rawArgs) {
   } else if (toolName === 'read_file') {
     return normalizeStandaloneReadFileArgs(args);
   } else if (toolName === 'save_memory' || toolName === 'search_memory' || toolName === 'delete_memory') {
-    deleteStandaloneNullKeys(args, ['scope', 'kind', 'about', 'query', 'importance', 'pinned']);
+    deleteStandaloneNullKeys(args, ['scope', 'kind', 'about', 'query', 'importance', 'pinned', 'keywords', 'includeMessages', 'includeEpisodes', 'includeTriggers', 'limit']);
+    if (toolName === 'search_memory') {
+      if (typeof args.keywords === 'string' && args.keywords.trim()) {
+        args.keywords = args.keywords.split(/[,;\n]+/).map(k => k.trim()).filter(Boolean).slice(0, 12);
+      }
+      if (args.limit !== undefined) {
+        const lim = coerceStandaloneLineInt(args.limit);
+        if (lim !== undefined) args.limit = lim;
+      }
+      if (typeof args.scope === 'string') args.scope = args.scope.trim().toLowerCase();
+      if (args.includeMessages !== undefined) args.includeMessages = coerceBool(args.includeMessages, true);
+      if (args.includeEpisodes !== undefined) args.includeEpisodes = coerceBool(args.includeEpisodes, true);
+      if (args.includeTriggers !== undefined) args.includeTriggers = coerceBool(args.includeTriggers, true);
+    }
     if (toolName === 'save_memory') {
       if ((args.content === undefined || args.content === null) && typeof args.value === 'string') args.content = args.value;
       if ((args.content === undefined || args.content === null) && typeof args.text === 'string') args.content = args.text;
@@ -933,8 +947,11 @@ function normalizeStandaloneToolArgs(toolName, rawArgs) {
     deleteStandaloneNullKeys(args, [
       'jid', 'target', 'targetJid', 'sourceJid', 'priority', 'mediaType', 'kind',
       'participantAction', 'groupAction', 'setting', 'state', 'action',
-      'messageId', 'quotedMessageId', 'query', 'event', 'direction', 'reason', 'emoji'
+      'messageId', 'quotedMessageId', 'query', 'keywords', 'event', 'direction', 'reason', 'emoji'
     ]);
+    if (typeof args.keywords === 'string' && args.keywords.trim()) {
+      args.keywords = args.keywords.split(/[,;\n]+/).map(k => k.trim()).filter(Boolean).slice(0, 12);
+    }
     if (args.socketArgs === null || args.socketArgs === '') delete args.socketArgs;
     else if (typeof args.socketArgs === 'string' && args.socketArgs.trim().startsWith('[')) {
       try {
@@ -1283,16 +1300,73 @@ export async function executeStandaloneBotTool(name, rawArgs = {}, ctx = {}) {
     if (args.scope !== undefined && !VALID_MEMORY_SCOPES.has(args.scope)) {
       throw makeStandaloneError('MODEL_PROPOSAL_INVALID', `Unsupported memory scope "${args.scope}".`);
     }
-    return {
-      memories: store.searchMemory(actorId || 'local-owner', args.query || '', {
-        kind: args.kind || null,
-        scope: args.scope || null,
-        conversationId,
-        about: args.about || null,
-        linkOwnerActorId: memoryLinkOwnerActorId || actorId,
-        touch: true
-      }).map(({ key, content, kind, importance, pinned, scope, updatedAt }) => ({ key, content, kind, importance, pinned, scope, updatedAt }))
+    const isOwnerRole = ['owner', 'local-owner'].includes(actorRole);
+    const reqScope = args.scope || null;
+    const isCrossChat = reqScope === 'all' || reqScope === 'chats';
+    const hasQuery = Boolean(String(args.query || '').trim() || (Array.isArray(args.keywords) && args.keywords.length > 0));
+    const searchLimit = Number.isInteger(args.limit) ? Math.max(1, Math.min(50, args.limit)) : (isCrossChat ? 15 : 20);
+    const memories = store.searchMemory(actorId || 'local-owner', args.query || '', {
+      keywords: args.keywords || [],
+      kind: args.kind || null,
+      scope: reqScope,
+      conversationId,
+      about: args.about || null,
+      linkOwnerActorId: memoryLinkOwnerActorId || actorId,
+      isOwner: isOwnerRole,
+      limit: searchLimit,
+      touch: true
+    }).map(({ key, content, kind, importance, pinned, scope, conversationId: memConv, updatedAt }) => ({
+      key,
+      content,
+      kind,
+      importance,
+      pinned,
+      scope,
+      ...(memConv ? { chatId: memConv } : {}),
+      updatedAt
+    }));
+    const includeMessages = args.includeMessages ?? (isCrossChat && hasQuery && !args.about);
+    const includeEpisodes = args.includeEpisodes ?? (isCrossChat && hasQuery && !args.about);
+    const includeTriggers = args.includeTriggers ?? (isCrossChat && hasQuery && !args.about);
+    const out = {
+      scope: reqScope || 'default',
+      accessScope: isOwnerRole ? 'all_chats' : 'user_related_chats',
+      memories
     };
+    if (includeMessages && typeof store.searchConversationMessages === 'function') {
+      out.messages = store.searchConversationMessages({
+        actorId: actorId || 'local-owner',
+        query: args.query || '',
+        keywords: args.keywords || [],
+        conversationId,
+        scope: isCrossChat ? 'all' : (reqScope === 'chat' ? 'chat' : 'all'),
+        isOwner: isOwnerRole,
+        limit: Math.min(20, searchLimit)
+      });
+    }
+    if (includeEpisodes && typeof store.searchEpisodes === 'function') {
+      out.episodes = store.searchEpisodes({
+        actorId: actorId || 'local-owner',
+        query: args.query || '',
+        keywords: args.keywords || [],
+        conversationId,
+        scope: isCrossChat ? 'all' : (reqScope === 'chat' ? 'chat' : 'actor'),
+        isOwner: isOwnerRole,
+        limit: Math.min(10, searchLimit)
+      });
+    }
+    if (includeTriggers && typeof store.crossChatRecall === 'function') {
+      const recalled = store.crossChatRecall({
+        actorId: actorId || 'local-owner',
+        conversationId,
+        query: args.query || '',
+        keywords: args.keywords || [],
+        isOwner: isOwnerRole,
+        limit: Math.min(8, searchLimit)
+      });
+      if (recalled.triggers.length) out.triggers = recalled.triggers;
+    }
+    return out;
   }
 
   if (cleanName === 'delete_memory') {
@@ -1701,6 +1775,9 @@ export async function executeStandaloneBotTool(name, rawArgs = {}, ctx = {}) {
       if (act === 'run') {
         const nameOrCmd = args.command || args.name || args.slug;
         const stepRunner = (stepTool, stepArgs, stepMeta) => {
+          if (!allowedTools.has(stepTool)) {
+            throw makeStandaloneError('ACCESS_DENIED', `Tool "${stepTool}" is not allowed for role ${actorRole}.`, { tool: stepTool, actorRole });
+          }
           const guard = deterministicStandaloneToolCheck(stepTool, stepArgs, {
             store,
             actorId,
@@ -1785,9 +1862,26 @@ export async function executeStandaloneBotTool(name, rawArgs = {}, ctx = {}) {
       return { chatId: jid || null, direction, count: events.length, events };
     }
     if (op === 'read_chat_history') {
+      const cap = Number.isInteger(operationArgs.limit) ? Math.max(1, Math.min(50, operationArgs.limit)) : 20;
+      const rawJid = String(operationArgs.jid || '').trim().toLowerCase();
+      const searchAll = rawJid === 'all' || rawJid === '*';
+      const hasQuery = Boolean(String(operationArgs.query || '').trim() || (Array.isArray(operationArgs.keywords) && operationArgs.keywords.length));
+      if ((searchAll || hasQuery) && typeof store.searchConversationMessages === 'function') {
+        const isOwnerRole = ['owner', 'local-owner'].includes(actorRole);
+        const targetJid = searchAll ? null : normalizeStandaloneJid(operationArgs.jid, conversationId, gateway);
+        const messages = store.searchConversationMessages({
+          actorId: actorId || 'local-owner',
+          query: operationArgs.query || '',
+          keywords: operationArgs.keywords || [],
+          conversationId: searchAll ? conversationId : targetJid,
+          scope: searchAll ? 'all' : 'chat',
+          isOwner: isOwnerRole,
+          limit: cap
+        });
+        return { jid: searchAll ? 'all' : targetJid, query: operationArgs.query || null, count: messages.length, messages };
+      }
       const jid = normalizeStandaloneJid(operationArgs.jid, conversationId, gateway);
       if (!jid) throw makeStandaloneError('WHATSAPP_JID_INVALID', 'Provide a valid chat jid.');
-      const cap = Number.isInteger(operationArgs.limit) ? Math.max(1, Math.min(50, operationArgs.limit)) : 20;
       const messages = store.listConversationMessages(jid, { limit: cap, maxChars: 12_000 });
       store.setChatPriority(jid, { markRead: true });
       return { jid, count: messages.length, messages };
