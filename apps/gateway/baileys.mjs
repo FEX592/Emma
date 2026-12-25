@@ -2063,6 +2063,7 @@ export class BaileysAdapter {
         printQRInTerminal: false,
         browser: this.browser,
         connectTimeoutMs: 30_000,
+        keepAliveIntervalMs: 30_000,
         msgRetryCounterCache: this.msgRetryCounterCache,
         cachedGroupMetadata: async jid => this.getCachedGroupMetadata(jid),
         getMessage: async key => this.getStoredMessageContent(key),

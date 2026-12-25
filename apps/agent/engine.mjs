@@ -526,7 +526,7 @@ const TASK_MANAGER_TOOL = {
 };
 const LOAD_SKILL_TOOL = {
   name: 'load_skill',
-  description: 'Load a skill, socket, or quick-action doc on demand (e.g. "skills/memory-protocol.md", "sockets/bailey/groups.md", "quick-actions/tagall.md").',
+  description: 'Load a markdown reference doc on demand ("index_tools.md", "skills/memory-protocol.md", "sockets/bailey/groups.md", "quick-actions/tagall.md"). NEVER pass callable tool names (e.g. manage_whatsapp_triggers) here — invoke those tools directly.',
   arguments: {
     type: 'object',
     required: ['name'],
@@ -1704,7 +1704,7 @@ function validateStrictToolArguments(toolName, rawArgs, { liveWhatsappCapabiliti
   }
   if (toolName === 'load_skill') {
     if (typeof args.name !== 'string' || !args.name.trim()) {
-      throw new AgentError('SKILL_PATH_INVALID', 'Provide a valid relative path inside skills/, sockets/, or quick-actions/.');
+      throw new AgentError('SKILL_PATH_INVALID', 'Provide a valid relative doc path (index_tools.md, skills/..., sockets/..., or quick-actions/...).');
     }
     return args;
   }
@@ -4815,13 +4815,32 @@ export async function executeTool(name, args, options = {}) {
   if (name === 'load_skill') {
     const rawName = String(validatedArgs?.name || '').trim().replace(/^\/+/, '');
     if (!rawName || rawName.includes('..') || rawName.includes('\0')) {
-      throw new AgentError('SKILL_PATH_INVALID', 'Provide a valid relative path inside skills/, sockets/, or quick-actions/.');
+      throw new AgentError('SKILL_PATH_INVALID', 'Provide a valid relative doc path (index_tools.md, skills/..., sockets/..., or quick-actions/...).');
     }
     const allowedRoots = ['skills', 'sockets', 'quick-actions'];
+    const allowedRootDocs = new Set(['index_tools.md']);
     const normalized = rawName.endsWith('.md') ? rawName : `${rawName}.md`;
     const firstSeg = normalized.split('/')[0];
-    if (!allowedRoots.includes(firstSeg)) {
-      throw new AgentError('SKILL_PATH_INVALID', 'Only skills/, sockets/, and quick-actions/ references can be loaded with load_skill.');
+    const isAllowedRootDoc = !normalized.includes('/') && allowedRootDocs.has(normalized);
+    if (!isAllowedRootDoc && !allowedRoots.includes(firstSeg)) {
+      const bareName = rawName.replace(/\.md$/i, '');
+      const knownTools = [...TOOL_DEFINITIONS, ...(Array.isArray(capabilities) ? capabilities : [])];
+      const matchedTool = !rawName.includes('/') ? knownTools.find(t => t.name === bareName) : null;
+      const isAuthorized = matchedTool && (
+        ['owner', 'local-owner'].includes(actorRole)
+        || CHAT_TOOLS.some(t => t.name === matchedTool.name)
+      );
+      if (matchedTool && isAuthorized) {
+        const reqArgs = Array.isArray(matchedTool.arguments?.required) ? matchedTool.arguments.required : [];
+        const reqNote = reqArgs.length ? ` (required args: ${reqArgs.join(', ')})` : '';
+        throw new AgentError(
+          'SKILL_PATH_INVALID',
+          `"${matchedTool.name}" is a callable tool (already loaded), NOT a skill doc. Call "${matchedTool.name}" directly instead of load_skill${reqNote}. For full tool docs, call load_skill("index_tools.md").`,
+          false,
+          { tool: matchedTool.name, required: reqArgs }
+        );
+      }
+      throw new AgentError('SKILL_PATH_INVALID', 'Only skills/, sockets/, quick-actions/, and index_tools.md references can be loaded with load_skill.');
     }
     const projectBase = resolve(new URL(PROJECT_ROOT).pathname);
     const candidateBases = [projectBase];
@@ -4830,9 +4849,9 @@ export async function executeTool(name, args, options = {}) {
       if (wsBase !== sep && wsBase !== projectBase) candidateBases.unshift(wsBase);
     }
     for (const base of candidateBases) {
-      const allowedDir = resolve(base, firstSeg);
+      const allowedDir = isAllowedRootDoc ? base : resolve(base, firstSeg);
       const target = resolve(base, normalized);
-      if (!target.startsWith(allowedDir + sep)) continue;
+      if (isAllowedRootDoc ? target !== resolve(base, normalized) : !target.startsWith(allowedDir + sep)) continue;
       try {
         await assertNoSymlink(target, base);
       } catch (symErr) {
@@ -6858,7 +6877,7 @@ function runtimeSystemPrompt(root, tools = null, hardware = null, sandbox = null
   let staticPrefix = RUNTIME_SYS_PROMPT_CACHE.get(cacheKey);
   if (!staticPrefix) {
     const activeToolsSection = Array.isArray(tools)
-      ? `\n\n## Active callable tools (${tools.length})\nCall ONLY: ${tools.map(t => t.name).join(', ') || '(none)'}. Call load_skill(name) to read full skill, socket, or quick-action docs on demand. NEVER call "final", "no_reply", "clarification", "progress", or "pause" as tool names, and never leak raw JSON tool calls or private reasoning into replies.`
+      ? `\n\n## Active callable tools (${tools.length})\nCall ONLY: ${tools.map(t => t.name).join(', ') || '(none)'}. Call load_skill(name) ONLY for markdown docs (index_tools.md, skills/..., sockets/..., quick-actions/...) — never for callable tool names. NEVER call "final", "no_reply", "clarification", "progress", or "pause" as tool names, and never leak raw JSON tool calls or private reasoning into replies.`
       : '';
     staticPrefix = `${compactMarkdownWhitespace(sysPrompt)}${activeToolsSection}\n\n## Reference indexes (use load_skill on demand)${skillIndex}${socketIndex}${quickActionIndex}`;
     if (RUNTIME_SYS_PROMPT_CACHE.size >= 32) {
