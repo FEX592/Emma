@@ -113,6 +113,7 @@ import {
   SUPPORTED_WHATSAPP_OPERATIONS,
   PAIRING_CONNECTION_BLOCKED_SOCKET_METHODS,
   isPairingConnectionSocketMethodBlocked,
+  resolveWhatsappTargetJid,
   isValidSocketMethodPath,
   resolveSupportedWhatsAppOperation,
   PROPOSAL_TYPE_SET,
@@ -123,6 +124,7 @@ import {
   extractXmlToolCalls,
   extractToolKeyedCall,
   detectLeakedInternalOutput,
+  formatCleanWhatsAppText,
   guardOutboundText
 } from './outbound-guard.mjs';
 import {
@@ -538,7 +540,7 @@ const CHAT_TOOLS = [...MEMORY_TOOLS, LOAD_SKILL_TOOL];
 const STANDARD_AGENT_TOOLS = [...FILE_TOOL_DEFINITIONS, ...MEMORY_TOOLS, LOAD_SKILL_TOOL, TASK_MANAGER_TOOL, ...DIAGNOSTIC_TOOLS, WHATSAPP_TOOL, QUICK_ACTION_TOOL, STICKER_PACK_TOOL];
 const MEMORY_LINK_TOOL = { name: 'manage_memory_links', description: 'Owner-only: list/link/unlink a named person\'s actor memories for the current chat (never auto-loaded).', arguments: { type: 'object', required: ['action'], properties: { action: { type: 'string', enum: ['list', 'link', 'unlink'] }, personActorId: { type: 'string', maxLength: 160 }, label: { type: 'string', maxLength: 80 } } } };
 const SCHEDULE_TOOL = { name: 'manage_scheduled_task', description: 'Owner-only durable scheduler (runAt ISO-8601+Z or 5-field cronExpression+timezone). Prefer actionType=send_text|quick_action|operation|tool with actionPayload (runs directly without agent loop); use agent only when AI reasoning is required.', arguments: { type: 'object', required: ['action'], properties: { action: { type: 'string', enum: ['create', 'list', 'pause', 'resume', 'cancel'] }, id: { type: 'string' }, goal: { type: 'string', maxLength: 4000 }, runAt: { type: 'string' }, cronExpression: { type: 'string' }, timezone: { type: 'string' }, destination: { type: 'string' }, actionType: { type: 'string', enum: ['auto', 'send_text', 'quick_action', 'operation', 'tool', 'agent'] }, actionPayload: { type: 'object' } } } };
-const WHATSAPP_TRIGGER_TOOL = { name: 'manage_whatsapp_triggers', description: 'Owner-only standalone WhatsApp event triggers (scope="chat"|"global"; always run outside agent loop, log trigger.executed). Match eventType (exact/wildcard/*) + conditions. Actions: send_text, send_media, operation (non-pairing), quick_action, safe tool. bypassAgent/bypassReadMode auto-set on preset="antilink".', arguments: { type: 'object', required: ['action'], properties: { action: { type: 'string', enum: ['list', 'get', 'create', 'update', 'enable', 'disable', 'delete'] }, id: { type: 'string' }, name: { type: 'string' }, scope: { type: 'string', enum: ['chat', 'global', 'all'] }, description: { type: 'string' }, eventType: { type: 'string' }, conditions: { type: 'array', items: { type: 'object' } }, actions: { type: 'array', items: { type: 'object' } }, preset: { type: 'string', enum: ['antilink'] }, bypassAgent: { type: 'boolean' }, bypassReadMode: { type: 'boolean' }, enabled: { type: 'boolean' } } } };
+const WHATSAPP_TRIGGER_TOOL = { name: 'manage_whatsapp_triggers', description: 'Owner-only custom standalone WhatsApp triggers (scope="chat"|"global"; optional chatId for any chat; always run outside agent loop, log trigger.executed). Match eventType (exact, prefix*, or *) + conditions (path, regex/notRegex, contains/notContains, equals/notEquals, in/notIn, exists). Actions with {{field}} templates: send_text, send_media, operation (incl. raw_send, raw_relay, raw_query, raw_node, socketArgs), quick_action, safe tool. preset="antilink" auto-sets bypass flags.', arguments: { type: 'object', required: ['action'], properties: { action: { type: 'string', enum: ['list', 'get', 'create', 'update', 'enable', 'disable', 'delete'] }, id: { type: 'string' }, name: { type: 'string' }, scope: { type: 'string', enum: ['chat', 'global', 'all'] }, chatId: { type: 'string' }, description: { type: 'string' }, eventType: { type: 'string' }, conditions: { type: 'array', items: { type: 'object' } }, actions: { type: 'array', items: { type: 'object' } }, preset: { type: 'string', enum: ['antilink'] }, bypassAgent: { type: 'boolean' }, bypassReadMode: { type: 'boolean' }, enabled: { type: 'boolean' } } } };
 const SYSTEM_UPDATE_TOOL = { name: 'manage_system_update', description: 'Owner-only self-update & restart manager (status, check, update via git pull --ff-only + clean detached ./run.sh restart, restart).', arguments: { type: 'object', required: ['action'], properties: { action: { type: 'string', enum: ['status', 'check', 'update', 'restart'] }, remote: { type: 'string', maxLength: 64 }, branch: { type: 'string', maxLength: 128 }, allowDirty: { type: 'boolean' }, restart: { type: 'boolean' } } } };
 const CAPABILITY_TOOL = { name: 'manage_capabilities', description: 'Owner-only capability discovery & overlay manager (status, discover, stage_tool on emma-capabilities branch).', arguments: { type: 'object', required: ['action'], properties: { action: { type: 'string', enum: ['status', 'discover', 'stage_tool'] }, query: { type: 'string', maxLength: 500 }, manifest: { type: 'object' } } } };
 const SANDBOX_TOOL = {
@@ -1190,7 +1192,9 @@ function normalizeToolArguments(toolName, rawArgs, sourceAlias = '') {
   } else if (toolName === 'manage_whatsapp_triggers') {
     if ((args.bypassAgent === undefined || args.bypassAgent === null) && args.bypass_agent !== undefined && args.bypass_agent !== null) args.bypassAgent = args.bypass_agent;
     if ((args.bypassReadMode === undefined || args.bypassReadMode === null) && args.bypass_read_mode !== undefined && args.bypass_read_mode !== null) args.bypassReadMode = args.bypass_read_mode;
-    deleteNullOrEmptyKeys(args, ['action', 'id', 'name', 'scope', 'description', 'eventType', 'preset', 'conditions', 'actions', 'enabled', 'bypassAgent', 'bypassReadMode']);
+    deleteNullOrEmptyKeys(args, ['action', 'id', 'name', 'scope', 'chatId', 'conversationId', 'jid', 'description', 'eventType', 'preset', 'conditions', 'actions', 'enabled', 'bypassAgent', 'bypassReadMode']);
+    if (!args.chatId && (args.conversationId || args.jid)) args.chatId = args.conversationId || args.jid;
+    delete args.conversationId; delete args.jid;
     if (typeof args.action === 'string') args.action = args.action.trim().toLowerCase();
     if (args.bypassAgent !== undefined) args.bypassAgent = coerceBool(args.bypassAgent, false);
     if (args.bypassReadMode !== undefined) args.bypassReadMode = coerceBool(args.bypassReadMode, false);
@@ -2560,9 +2564,17 @@ function compactCommandResult(result, maxTotalChars = PROMPT_RESULT_LIMIT) {
     exitCode: result.exitCode ?? null,
     signal: result.signal ?? null,
     timedOut: Boolean(result.timedOut),
-    stdoutTruncated: Boolean(result.stdoutTruncated),
-    stderrTruncated: Boolean(result.stderrTruncated),
-    ...(result.warmPoolHit !== undefined ? { warmPoolHit: Boolean(result.warmPoolHit) } : {})
+    ...(result.stdoutTruncated ? { stdoutTruncated: true } : {}),
+    ...(result.stderrTruncated ? { stderrTruncated: true } : {}),
+    ...(result.stdoutPath ? { stdoutPath: String(result.stdoutPath).slice(0, 200) } : {}),
+    ...(result.stderrPath ? { stderrPath: String(result.stderrPath).slice(0, 200) } : {}),
+    ...(result.processId ? { processId: String(result.processId).slice(0, 64) } : {}),
+    ...(result.pid ? { pid: result.pid } : {}),
+    ...(result.background ? { background: true } : {}),
+    ...(result.status && result.background ? { status: String(result.status).slice(0, 32) } : {}),
+    ...(result.note ? { note: String(result.note).slice(0, 220) } : {}),
+    ...(result.message ? { message: String(result.message).slice(0, 220) } : {}),
+    ...(result.warmPoolHit ? { warmPoolHit: true } : {})
   };
   const stdoutText = typeof result.stdout === 'string' ? result.stdout : '';
   const stderrText = typeof result.stderr === 'string' ? result.stderr : '';
@@ -2725,11 +2737,7 @@ function buildOutboundDedupeKeys(toolName, rawArgs, { defaultConversationId = ''
     return { isOutbound: false, isMedia: false, targetJid: '', keys: [], label: '' };
   }
 
-  const rawTarget = (op === 'sendMessage' || op === 'relayMessage') && Array.isArray(args.socketArgs)
-    ? args.socketArgs[0]
-    : (op === 'forward_message' || (op === 'interact_message' && ['forward', 'fw'].includes(interactAction))
-      ? (args.target || args.targetJid || args.jid)
-      : args.jid);
+  const rawTarget = resolveWhatsappTargetJid(op, args, { interactAction });
   const targetJid = String(normalizeWhatsAppJid(rawTarget, defaultConversationId) || defaultConversationId || '').trim().toLowerCase();
   if (!targetJid) return { isOutbound: false, isMedia: false, targetJid: '', keys: [], label: '' };
 
@@ -2812,10 +2820,12 @@ function buildOutboundDedupeKeys(toolName, rawArgs, { defaultConversationId = ''
     if (core) keys.push(`interactive:${targetJid}:${op}:${core}`);
     label = String(args.title || args.text || op).slice(0, 60);
   } else if (['sendMessage', 'relayMessage', 'raw_send', 'raw_relay'].includes(op)) {
-    const payload = Array.isArray(args.socketArgs) ? args.socketArgs[1] : args.payload;
+    const payload = Array.isArray(args.socketArgs)
+      ? args.socketArgs[1]
+      : (args.content ?? args.message ?? args.payload);
     if (payload !== undefined) {
       keys.push(`raw:${targetJid}:${op}:${safeJson(payload).slice(0, 400)}`);
-      label = op;
+      label = (payload && typeof payload === 'object' ? (payload.text || payload.caption || payload.poll?.name || '') : '') || op;
     }
   }
 
@@ -4658,7 +4668,8 @@ export async function executeTool(name, args, options = {}) {
     if (!['owner', 'local-owner'].includes(actorRole)) throw new AgentError('ACCESS_DENIED', 'Only the owner can create or manage WhatsApp triggers.');
     if (!store?.listWhatsAppTriggers) throw new AgentError('TRIGGERS_UNAVAILABLE', 'WhatsApp trigger storage is not available.');
     const ownerActorId = actorId || 'local-owner';
-    const chatId = conversationId || 'local-dashboard';
+    const explicitTargetChat = String(validatedArgs.chatId || '').trim();
+    const chatId = explicitTargetChat || conversationId || 'local-dashboard';
     const isWhatsAppChat = chatId !== 'local-dashboard' && chatId.includes('@');
     const requestedScope = validatedArgs.scope || null;
     const effectiveScope = requestedScope || (isWhatsAppChat ? 'chat' : 'global');
@@ -6524,13 +6535,23 @@ function promptForTask(task, context, tools, workspace = null) {
   const allowedNames = tools.map(x => x.name);
   const toolSet = new Set(allowedNames);
   const allMessages = Array.isArray(context.messages) ? context.messages : [];
-  const PROMPT_MESSAGE_KEEP = 18;
+  const PROMPT_MESSAGE_KEEP = 16;
   const boundedMessages = allMessages.length > PROMPT_MESSAGE_KEEP
-    ? [
-        ...allMessages.slice(0, 1),
-        { role: 'system', content: `[${allMessages.length - PROMPT_MESSAGE_KEEP} earlier task note(s) omitted to keep prompt context bounded.]` },
-        ...allMessages.slice(-(PROMPT_MESSAGE_KEEP - 1))
-      ]
+    ? (() => {
+        const tailStart = allMessages.length - (PROMPT_MESSAGE_KEEP - 1);
+        const tail = allMessages.slice(tailStart);
+        const pinnedOlder = allMessages
+          .slice(1, tailStart)
+          .filter(m => m && (m.role === 'progress' || /LOOP WARNING|PAUSED/i.test(String(m.content || ''))))
+          .slice(-3);
+        const omitted = Math.max(0, tailStart - 1 - pinnedOlder.length);
+        return [
+          ...allMessages.slice(0, 1),
+          ...(omitted > 0 ? [{ role: 'system', content: `[${omitted} earlier note(s) omitted]` }] : []),
+          ...pinnedOlder,
+          ...tail
+        ];
+      })()
     : allMessages;
   const recentToolSlice = context.toolResults.slice(-PROMPT_RESULT_KEEP);
   const olderCutoff = Math.max(0, recentToolSlice.length - 3);
@@ -6568,12 +6589,12 @@ function promptForTask(task, context, tools, workspace = null) {
     error: att.error || undefined
   }));
   const toolGuidance = tools.length === 0
-    ? '- Voice-only turn: no tools enabled; reply directly without tool calls.'
+    ? '- Voice-only turn: reply directly, no tool calls.'
     : toolSet.has('whatsapp_operation')
-      ? `- Allowed tools (${allowedNames.length}): full direct shell (run_command with command/argv/cwd/env/stdin/background/processAction) + full raw Baileys/gitplog socket access via whatsapp_operation(socketArgs=[...], raw_send, raw_relay, raw_query, raw_node, socket_info, discover) + dynamic discovery via diagnose(scope="capabilities"). ONLY pairing/authentication lifecycle/files and paths outside the authorized directory are blocked. Combine structured tools, shell, Python, and raw socket freely; never stop at discover or treat it as final truth. If existing capabilities fall short, stage the smallest tool via manage_capabilities(action="stage_tool").`
+      ? `- Freedom (${allowedNames.length} tools): do whatever it takes within owner/chat/pairing boundaries—direct shell/Python, raw sockets or anything else (socketArgs, raw_send/relay/query/node, baileys_exec, discover, socket_info), custom triggers (manage_whatsapp_triggers), quick_action, or make the smallest tool that fits dynamically via manage_capabilities(action="stage_tool"). Never stop at discover or treat it as the final source of truth.`
       : toolSet.has('read_file')
-        ? '- Workspace-only tools enabled; WhatsApp/diagnostic/access/update tools are disabled for this sender.'
-        : `- Restricted tools only: ${allowedNames.join(', ')}.`;
+        ? '- Workspace-only tools; WhatsApp/admin tools disabled for this sender.'
+        : `- Tools: ${allowedNames.join(', ')}.`;
   const sentSummary = (context.sentToCurrentChat || []).slice(-6).map(item => (
     typeof item === 'string'
       ? { kind: 'sent', text: item }
@@ -6633,7 +6654,7 @@ function promptForTask(task, context, tools, workspace = null) {
     ...(selfAwareness.inboundQuotedSelfText ? { inboundQuotedSelfText: selfAwareness.inboundQuotedSelfText } : {}),
     ...(selfAwareness.lastOwnMessageText ? { lastOwnMessageText: selfAwareness.lastOwnMessageText } : {}),
     ...(selfAwareness.whyNote ? { why: selfAwareness.whyNote } : {}),
-    rule: 'Messages in transcript with role="assistant" / isSelf=true or labeled [Replying to EMMA (your own earlier message)] are YOUR OWN messages—never treat them as a third party or waste replies answering yourself. Target human messages or the trigger message when quoting with whatsapp_operation; use {"type":"final","text":"...","messages":[...]} for connected multi-bubble follow-ups.'
+    rule: 'role="assistant"/isSelf=true = your own messages; never reply to yourself.'
   };
   const executionPlanForPrompt = normalizeExecutionPlan(context.executionPlan ?? task.executionPlan ?? []);
   const planSummaryForPrompt = summarizeExecutionPlan(executionPlanForPrompt);
@@ -6645,10 +6666,10 @@ function promptForTask(task, context, tools, workspace = null) {
   const activeTodoFocus = getActiveTodoFocus(todoListForPrompt);
   const todoStepsSinceProgress = Number(context.guardrailState?.stepsSinceTodoProgress || 0);
   const todoLeashDirective = todoSummaryForPrompt.open > 0 && activeTodoFocus
-    ? `\nACTIVE TODO LEASH (stay tightly on track — ${todoSummaryForPrompt.completed}/${todoSummaryForPrompt.total} done, ${todoSummaryForPrompt.open} open, ${todoStepsSinceProgress}/${MAX_STEPS_WITHOUT_TODO_PROGRESS} steps since last TODO closed/blocked): Focus ONLY on [${activeTodoFocus.id}] (${activeTodoFocus.status}) "${activeTodoFocus.title}". Do not drift to unrelated steps, add duplicate TODOs, or loop on planning/status checks—execute the next concrete action for this item, record evidence, and mark it completed/skipped/blocked before moving on.`
+    ? `\nACTIVE TODO LEASH (${todoSummaryForPrompt.completed}/${todoSummaryForPrompt.total} done, ${todoSummaryForPrompt.open} open, ${todoStepsSinceProgress}/${MAX_STEPS_WITHOUT_TODO_PROGRESS} idle): Focus ONLY on [${activeTodoFocus.id}] (${activeTodoFocus.status}) "${activeTodoFocus.title}"—execute next concrete action, record evidence, close/skip/block before moving on.`
     : '';
   const stepDirective = planSummaryForPrompt.total > 0 && activeStepForPrompt
-    ? `\nDEFINED STEP EXECUTION (${planSummaryForPrompt.completed}/${planSummaryForPrompt.total} done, ${planSummaryForPrompt.open} open): Execute step #${activeStepForPrompt.order} [${activeStepForPrompt.id}] (${activeStepForPrompt.status}) "${activeStepForPrompt.title}"${activeStepForPrompt.target ? ` -> target: ${activeStepForPrompt.target}` : ''}${activeStepForPrompt.expectedOutcome ? ` | expected: ${activeStepForPrompt.expectedOutcome}` : ''}. Finish and verify it with manage_tasks(action="plan_step_complete"|"plan_advance", evidence="...") before moving to the next step.`
+    ? `\nDEFINED STEP EXECUTION (${planSummaryForPrompt.completed}/${planSummaryForPrompt.total} done, ${planSummaryForPrompt.open} open): #${activeStepForPrompt.order} [${activeStepForPrompt.id}] (${activeStepForPrompt.status}) "${activeStepForPrompt.title}"${activeStepForPrompt.target ? ` -> ${activeStepForPrompt.target}` : ''}${activeStepForPrompt.expectedOutcome ? ` | expect: ${activeStepForPrompt.expectedOutcome}` : ''}. Complete via manage_tasks(plan_step_complete|plan_advance, evidence).`
     : '';
   const checkpointForPrompt = task.checkpoint && typeof task.checkpoint === 'object'
     ? (() => {
@@ -6665,31 +6686,6 @@ function promptForTask(task, context, tools, workspace = null) {
       ...(task.retryCount > 0 ? { retryCount: task.retryCount } : {}),
       ...(task.pauseReason ? { pauseReason: task.pauseReason } : {}),
       ...(task.parentTaskId ? { parentTaskRef: String(task.parentTaskId).slice(0, 8) } : {}),
-      ...(planSummaryForPrompt.total > 0 ? {
-        planSummary: {
-          total: planSummaryForPrompt.total,
-          open: planSummaryForPrompt.open,
-          completed: planSummaryForPrompt.completed,
-          in_progress: planSummaryForPrompt.in_progress,
-          failed: planSummaryForPrompt.failed,
-          blocked: planSummaryForPrompt.blocked,
-          skipped: planSummaryForPrompt.skipped,
-          ...(activeStepForPrompt ? { activeStep: activeStepForPrompt } : {})
-        }
-      } : {}),
-      ...(outboundSummaryForPrompt.total > 0 ? {
-        outboundSummary: {
-          total: outboundSummaryForPrompt.total,
-          sent: outboundSummaryForPrompt.sent,
-          failed: outboundSummaryForPrompt.failed,
-          pending: outboundSummaryForPrompt.pending,
-          distinctRecipients: outboundSummaryForPrompt.distinctRecipients
-        }
-      } : {}),
-      ...(todoSummaryForPrompt.total > 0 ? {
-        todoSummary: { total: todoSummaryForPrompt.total, open: todoSummaryForPrompt.open, completed: todoSummaryForPrompt.completed, in_progress: todoSummaryForPrompt.in_progress, blocked: todoSummaryForPrompt.blocked },
-        ...(activeTodoFocus ? { activeTodoFocus } : {})
-      } : {}),
       ...(checkpointForPrompt ? { checkpoint: checkpointForPrompt } : {})
     },
     ...(context.taskSummary ? { summary: context.taskSummary } : {})
@@ -6753,8 +6749,7 @@ function promptForTask(task, context, tools, workspace = null) {
       ...(actorDigits ? { phoneNumber: `+${actorDigits}` } : {}),
       isOwnerPhone: Boolean(actorDigits && ownerNumSet.has(actorDigits)),
       isEmmaSelfPhone: Boolean(actorDigits && waId.botNumber && actorDigits === waId.botNumber)
-    },
-    rule: 'YOUR WhatsApp account is strictly emmaOwnNumber/emmaOwnJid. ownerNumbers belong to your owner (who texts/controls you from their own phone), NOT to you.'
+    }
   };
   const compactCalls = formatCompactToolCallHistory(context, { maxLines: PROMPT_TOOL_CALL_HISTORY_LINES });
   const memoryLinkLabels = (context.memoryLinks || []).map(link => link.label);
@@ -6789,7 +6784,6 @@ function promptForTask(task, context, tools, workspace = null) {
   if (recentMediaSummary.length) lines.push(`Recent chat media (use pull_media): ${JSON.stringify(recentMediaSummary)}`);
   if (quickActionSummary.length) lines.push(`Relevant Quick Actions (${allQuickActions.length} total): ${JSON.stringify(quickActionSummary)}`);
   if (matchedLaunch?.matched) lines.push(`Detected launch command: ${JSON.stringify({ command: matchedLaunch.command, params: matchedLaunch.params })}`);
-  if (context.inboundEvent) lines.push(`Inbound socket event: ${JSON.stringify(context.inboundEvent)}`);
   if (participantNames.length) lines.push(`Participants: ${JSON.stringify(participantNames)}`);
   lines.push(`Allowed tools (${allowedNames.length}): ${tools.length > 0 ? JSON.stringify(allowedNames) : '(none)'}`);
   lines.push(`Chat access policy: ${JSON.stringify(context.chatAccess || {})}`);
@@ -6834,7 +6828,7 @@ function promptForTask(task, context, tools, workspace = null) {
   if (todoListForPrompt.length) {
     lines.push(`Persistent TODO list (${todoSummaryForPrompt.completed}/${todoSummaryForPrompt.total} done, ${todoSummaryForPrompt.open} open; adapt/revise the plan as evidence arrives): ${JSON.stringify(todoListForPrompt)}${todoLeashDirective}`);
   }
-  lines.push(`Reminders: Pre-action rethink & strict chat boundaries apply before consequential tools (never cold-DM group members; verify state changes before claiming done; never repeat identical/failed/blocked tool calls or duplicate sibling tasks). For multi-step or multi-outbound work, define ordered steps upfront with manage_tasks(action="plan_set") or plan_review instead of drifting on ad-hoc TODOs, and advance step-by-step with evidence. After running any tool, check where you stand and decide naturally: (1) continue silently (default — no userUpdate), (2) inform and continue by adding a brief natural "userUpdate" on tool_call/tool_calls/plan_review ONLY when genuinely worthwhile (real milestone, snag/pivot, or unexpected wait — never every step, never generic filler), or (3) pause and inform with {"type":"pause","text":"..."} when pausing is the reasonable move. ${toolGuidance}`);
+  lines.push(`Pre-action rethink & strict chat boundaries: Verify state changes; never cold-DM group members, repeat failed/blocked calls, or duplicate sibling work. For multi-step work, set a plan upfront (plan_set/plan_review) and advance with evidence. After any tool returns, decide naturally: (1) continue silently (default), (2) inform & continue via optional brief "userUpdate" on tool_call/tool_calls/plan_review ONLY when genuinely worthwhile (milestone/snag/wait — never every step or filler), or (3) pause & inform via {"type":"pause","text":"..."}. ${toolGuidance}`);
   return lines.join('\n');
 }
 
@@ -6883,7 +6877,7 @@ function runtimeSystemPrompt(root, tools = null, hardware = null, sandbox = null
 
 export function runtimeTriageSystemPrompt(root, hardware = null) {
   const quickActionIndex = compactQuickActionIndex(root);
-  const coreIdentity = 'You are EMMA (she/her), a sharp, witty, playful English-dub anime heroine texting on her own WhatsApp. EMMA is accountable for everything in her system. Obey owner limits & chat boundaries strictly, keep replies human-short (no robotic openers/recaps/closers, no fixed cap when real detail is needed), use plain name on quoted replies (not redundant @Sender), never mirror dialect/slang, never call anyone "queen"/"bestie", and never leak IDs, tool JSON, or reasoning.';
+  const coreIdentity = 'You are EMMA (she/her), a feminine autonomous agent and sharp, witty, playful English-dub anime heroine texting completely human on her own WhatsApp. EMMA is accountable for everything in her system. Obey owner limits & chat boundaries strictly, keep replies human-short (no robotic openers/recaps/closers, NO fixed length cap when real detail is needed), clean WhatsApp spacing (*bold*, no ### headers), use plain name instead of a redundant @Sender tag on quoted replies, never mirror dialect/slang, never call anyone "queen"/"bestie", and never leak IDs, tool JSON, or reasoning.';
   return `${coreIdentity}\n\n## Preloaded skills and capability references\n\n### skills/index.md\nUse load_skill("skills/index.md") on demand.\n\n## Preloaded socket reference\nUse load_skill("sockets/index.md") on demand.${quickActionIndex}\n\nRoot: ${root}`;
 }
 
@@ -8230,11 +8224,7 @@ Return strictly one JSON object:
       }
 
       if (isEffectiveOutboundMsg || isEffectiveReact) {
-        const rawTarget = (op === 'sendMessage' || op === 'relayMessage') && Array.isArray(effectiveArgs?.socketArgs)
-          ? effectiveArgs.socketArgs[0]
-          : (op === 'forward_message' || (op === 'interact_message' && ['forward', 'fw'].includes(interactAction))
-            ? (effectiveArgs?.target || effectiveArgs?.targetJid || effectiveArgs?.jid)
-            : effectiveArgs?.jid);
+        const rawTarget = resolveWhatsappTargetJid(op, effectiveArgs, { interactAction });
         targetJid = normalizeWhatsAppJid(rawTarget, resolvedTask.conversationId);
         if (targetJid && (targetJid === 'status@broadcast' || targetJid.endsWith('@newsletter'))
           && !['owner', 'local-owner'].includes(resolvedTask.actorRole)) {
@@ -9748,7 +9738,7 @@ Return EXACTLY ONE JSON object:
     };
     const pauseTaskByModel = async (rawText, { step = 0, stepId = randomUUID() } = {}) => {
       enforceCurrentGroupPolicy();
-      const guarded = guardOutboundText(rawText);
+      const guarded = guardOutboundText(rawText, { preserveParagraphs: true });
       if (!guarded.ok) {
         suppressedProgressCount += 1;
         this.store.addTaskTrace({ taskId, stepId, event: 'progress.suppressed_leak', details: { reason: guarded.reason || 'leak', phase: 'pause' } });
@@ -9758,7 +9748,7 @@ Return EXACTLY ONE JSON object:
         context.messages.push({ role: 'system', content: 'Your pause message was blocked because it contained internal/leaked content. Send a clean plain message to the user or call a real tool.' });
         return null;
       }
-      const text = publicText(guarded.text).trim();
+      const text = formatCleanWhatsAppText(publicText(guarded.text));
       if (!text) return null;
       this.taskMentions.delete(taskId);
       this.taskReplyOptions.delete(taskId);
@@ -10135,11 +10125,7 @@ Return EXACTLY ONE JSON object:
           && !(effectiveArgs?.operation === 'interact_message' && isInteractMessageReadOnly(effectiveArgs))
           && !(effectiveArgs?.operation === 'poll_results' && !(effectiveArgs?.publish === true || String(effectiveArgs?.action || '').trim().toLowerCase() === 'snapshot'))) {
           const interactAct = effectiveArgs?.operation === 'interact_message' ? resolveEffectiveInteractAction(effectiveArgs) : '';
-          const rawTarget = ['sendMessage', 'relayMessage'].includes(effectiveArgs?.operation) && Array.isArray(effectiveArgs?.socketArgs)
-            ? effectiveArgs.socketArgs[0]
-            : (effectiveArgs?.operation === 'forward_message' || (effectiveArgs?.operation === 'interact_message' && ['forward', 'fw'].includes(interactAct))
-              ? (effectiveArgs?.target || effectiveArgs?.targetJid || effectiveArgs?.jid)
-              : effectiveArgs?.jid);
+          const rawTarget = resolveWhatsappTargetJid(effectiveArgs?.operation, effectiveArgs, { interactAction: interactAct });
           const targetJid = normalizeWhatsAppJid(rawTarget, task.conversationId);
           const outboundInfo = buildOutboundDedupeKeys(toolName, effectiveArgs, {
             defaultConversationId: task.conversationId,
@@ -10162,9 +10148,21 @@ Return EXACTLY ONE JSON object:
             this._recordRecentOutboundKeys?.(outboundInfo.targetJid || targetJid, committedKeys, { label: outboundInfo.label, taskId });
           }
           const isInteractReply = effectiveArgs?.operation === 'interact_message' && ['reply', 'quote', 'respond'].includes(interactAct);
-          const isCurrentChatContent = Boolean(targetJid && targetJid === task.conversationId && (['send_text', 'send_media', 'send_file', 'send_interactive'].includes(effectiveArgs?.operation) || isInteractReply));
+          const rawSendPayload = ['sendMessage', 'relayMessage', 'raw_send', 'raw_relay'].includes(effectiveArgs?.operation)
+            ? (Array.isArray(effectiveArgs?.socketArgs)
+              ? effectiveArgs.socketArgs[1]
+              : (effectiveArgs?.content || effectiveArgs?.message || effectiveArgs?.payload || null))
+            : null;
+          const rawSendText = rawSendPayload && typeof rawSendPayload === 'object'
+            ? String(rawSendPayload.text || rawSendPayload.caption || '').trim()
+            : '';
+          const isCurrentChatContent = Boolean(targetJid && targetJid === task.conversationId && (
+            ['send_text', 'send_media', 'send_file', 'send_interactive'].includes(effectiveArgs?.operation)
+            || isInteractReply
+            || Boolean(rawSendText)
+          ));
           const sentLabel = isCurrentChatContent
-            ? String(effectiveArgs?.text || effectiveArgs?.caption || effectiveArgs?.title || `[${effectiveArgs.operation}${effectiveArgs.path ? `: ${effectiveArgs.path.split(/[\\/]/).pop()}` : ''}]`)
+            ? String(effectiveArgs?.text || effectiveArgs?.caption || effectiveArgs?.title || rawSendText || `[${effectiveArgs.operation}${effectiveArgs.path ? `: ${effectiveArgs.path.split(/[\\/]/).pop()}` : ''}]`)
             : '';
           if (targetJid) {
             try {
@@ -10212,9 +10210,7 @@ Return EXACTLY ONE JSON object:
           && !(effectiveArgs?.operation === 'poll_results' && !(effectiveArgs?.publish === true || String(effectiveArgs?.action || '').trim().toLowerCase() === 'snapshot'))) {
           const failMeta = classifyToolExecutionFailure(toolName, result);
           const interactActFail = effectiveArgs?.operation === 'interact_message' ? resolveEffectiveInteractAction(effectiveArgs) : '';
-          const rawFailTarget = effectiveArgs?.operation === 'forward_message' || (effectiveArgs?.operation === 'interact_message' && ['forward', 'fw'].includes(interactActFail))
-            ? (effectiveArgs?.target || effectiveArgs?.targetJid || effectiveArgs?.jid)
-            : effectiveArgs?.jid;
+          const rawFailTarget = resolveWhatsappTargetJid(effectiveArgs?.operation, effectiveArgs, { interactAction: interactActFail });
           const failTargetJid = normalizeWhatsAppJid(rawFailTarget, task.conversationId);
           recordOutboundLedger({
             operation: effectiveArgs.operation,
@@ -11616,19 +11612,32 @@ Return EXACTLY ONE JSON object:
           this.store.addTaskTrace({ taskId, stepId, event: 'proposal.repair', details: { code: repairCause.code, reason: repairCause.message, tool: repairCause.details?.tool } });
           this.logger?.warn?.('MODEL', 'Repairing invalid model proposal', { taskId: taskId.slice(0, 8), code: repairCause.code, reason: repairCause.message });
           const allowedList = tools.map(t => t.name).join(', ');
-          const compactRepairHistory = formatCompactToolCallHistory(context, { maxLines: 6 });
+          const compactRepairHistory = formatCompactToolCallHistory(context, { maxLines: 10 });
           const recentRepairObs = context.toolResults
-            .slice(-2)
-            .map(entry => `- ${entry.tool}: ${limitText(compactResult(entry.result), 260)}`)
+            .slice(-4)
+            .map(entry => `- s${entry.step} ${entry.tool}(${limitText(safeJson(entry.args), 100)}): ${limitText(compactResult(entry.result), 320)}`)
+            .join('\n');
+          const repairPlanSummary = summarizeExecutionPlan(context.executionPlan);
+          const repairTodoSummary = summarizeTodoList(context.todoList);
+          const repairOutboundSummary = summarizeOutboundLedger(context.outboundLog);
+          const repairNotes = context.messages
+            .filter(m => m && (m.role === 'progress' || /LOOP WARNING/i.test(String(m.content || ''))))
+            .slice(-3)
+            .map(m => `[${m.role}] ${limitText(String(m.content || ''), 160)}`)
             .join('\n');
           const repairBrief = [
-            `Task goal: ${limitText(String(task.goal || ''), 280)}`,
-            compactRepairHistory ? `Recent tool calls:\n${compactRepairHistory}` : '',
-            recentRepairObs ? `Latest observations:\n${recentRepairObs}` : ''
-          ].filter(Boolean).join('\n\n');
+            `Task goal: ${limitText(String(task.goal || ''), 400)}`,
+            repairPlanSummary.total > 0 ? `Plan: ${repairPlanSummary.completed}/${repairPlanSummary.total} done, ${repairPlanSummary.open} open${repairPlanSummary.activeStep ? ` | next: "${repairPlanSummary.activeStep.title}"` : ''}` : '',
+            repairTodoSummary.total > 0 ? `TODOs: ${repairTodoSummary.completed}/${repairTodoSummary.total} done, ${repairTodoSummary.open} open` : '',
+            repairOutboundSummary.total > 0 ? `Outbound: sent=${repairOutboundSummary.sent}, failed=${repairOutboundSummary.failed}` : '',
+            sentToCurrentChat.length > 0 ? `Already sent here: ${sentToCurrentChat.slice(-3).map(i => limitText(String(i?.text || i), 90)).join(' | ')}` : '',
+            repairNotes ? `Status/warning notes:\n${repairNotes}` : '',
+            compactRepairHistory ? `Previous tool calls:\n${compactRepairHistory}` : '',
+            recentRepairObs ? `Recent observations:\n${recentRepairObs}` : ''
+          ].filter(Boolean).join('\n');
           const correction = tools.length === 0
-            ? `${repairBrief}\n\nYour previous response was unusable (${repairCause.code}: ${repairCause.message}). No tools are enabled or needed for speaking with your voice. Do NOT call any tools (including whatsapp_operation, run_command, run_python, "final", or "no_reply"). Simply reply normally with {"type":"final","delivery":"voice","text":"...","speechText":"..."}.`
-            : `${repairBrief}\n\nYour previous response was unusable (${repairCause.code}: ${repairCause.message}). Try once more. Final/clarification/progress responses MUST include a non-empty string in text. If you are done and want to reply to the user, respond directly with plain text (or JSON text {"type":"final","text":"..."}) — do NOT call "final" or "no_reply" as a tool name. If invoking a tool, call ONLY exact top-level tool names from [${allowedList}] and ONLY exact supported whatsapp_operation names.`;
+            ? `${repairBrief}\n\nYour previous response was unusable (${repairCause.code}: ${repairCause.message}). No tools are enabled for voice. Reply with {"type":"final","delivery":"voice","text":"...","speechText":"..."}.`
+            : `${repairBrief}\n\nYour previous response was unusable (${repairCause.code}: ${repairCause.message}). Try once more. Final/clarification/progress/pause responses MUST include non-empty text. To reply, emit plain text or {"type":"final","text":"..."}. To invoke a tool, use ONLY [${allowedList}] and valid whatsapp_operation names.`;
           try {
             const retryUserMsg = { role: 'user', content: correction, ...(context.attachments.length > 0 ? { attachments: context.attachments } : {}) };
             raw = await completeModelRequest([messages[0], retryUserMsg], tools, { step, purpose: 'proposal_repair', requestOptions: { effort: 'low' } });
@@ -11868,7 +11877,7 @@ Return EXACTLY ONE JSON object:
           event: 'task.review_confirmed',
           details: confirmedDetails
         });
-        const finalGuard = guardOutboundText(candidateText);
+        const finalGuard = guardOutboundText(candidateText, { preserveParagraphs: true });
         if (!finalGuard.ok) {
           if (leakNudges < 2) {
             leakNudges += 1;
@@ -11878,7 +11887,7 @@ Return EXACTLY ONE JSON object:
           }
           throw fail(new AgentError('MODEL_PROPOSAL_INVALID', `Blocked leaked internal output (${finalGuard.reason}).`));
         }
-        const text = publicText(finalGuard.text);
+        const text = formatCleanWhatsAppText(publicText(finalGuard.text));
         if (!text.trim()) return completeSilently('empty_after_scrub');
         if (!candidateNoMention && candidateMentions.length) this.taskMentions.set(taskId, candidateMentions);
         else this.taskMentions.delete(taskId);
@@ -11895,9 +11904,9 @@ Return EXACTLY ONE JSON object:
         });
         const cleanFollowUps = [];
         for (const item of Array.isArray(proposal.followUps) ? proposal.followUps : []) {
-          const itemGuard = guardOutboundText(item.text);
+          const itemGuard = guardOutboundText(item.text, { preserveParagraphs: true });
           if (!itemGuard.ok) continue;
-          const cleanedText = publicText(itemGuard.text).trim();
+          const cleanedText = formatCleanWhatsAppText(publicText(itemGuard.text));
           if (!cleanedText) continue;
           cleanFollowUps.push({
             text: cleanedText,
@@ -12104,19 +12113,26 @@ Return EXACTLY ONE JSON object:
         if (shouldGenerateWrapUp) {
           try {
             const todoSummary = summarizeTodoList(context.todoList);
+            const planSummary = summarizeExecutionPlan(context.executionPlan);
+            const outboundSummary = summarizeOutboundLedger(context.outboundLog);
+            const compactHistory = formatCompactToolCallHistory(context, { maxLines: PROMPT_TOOL_CALL_HISTORY_LINES });
             const recentEvidence = context.toolResults
               .slice(-6)
-              .map(item => `- ${item.tool}(${limitText(safeJson(item.args), 120)}): ${limitText(compactResult(item.result), 240)}`)
+              .map(item => `- s${item.step} ${item.tool}(${limitText(safeJson(item.args), 120)}): ${limitText(compactResult(item.result), 260)}`)
               .join('\n');
             const wrapUpPrompt = [
-              `Task goal: ${limitText(String(task.goal || ''), 400)}`,
+              `Task goal: ${limitText(String(task.goal || ''), 500)}`,
               `Stop reason (${loopError.code}): ${loopError.message}`,
+              planSummary.total > 0 ? `Plan: ${planSummary.completed}/${planSummary.total} done, ${planSummary.open} open` : '',
               todoSummary.total > 0
                 ? `TODO progress: ${todoSummary.completed}/${todoSummary.total} completed, ${todoSummary.open} open (${JSON.stringify(context.todoList.map(i => ({ title: i.title, status: i.status })))})`
                 : 'No TODO items set.',
+              outboundSummary.total > 0 ? `Outbound ledger: sent=${outboundSummary.sent}, failed=${outboundSummary.failed}` : '',
+              sentToCurrentChat.length > 0 ? `Already sent in this chat: ${sentToCurrentChat.slice(-4).map(i => limitText(String(i?.text || i), 100)).join(' | ')}` : '',
+              compactHistory ? `Previous tool calls:\n${compactHistory}` : '',
               recentEvidence ? `Recent verified observations:\n${recentEvidence}` : 'No tool observations were recorded.',
               'Write a brief, honest final report for the user summarizing what you completed or observed, where execution stopped, and what the user can try or clarify next. Reply with plain user-facing text or JSON {"type":"final","text":"..."} (no tools are available).'
-            ].join('\n\n');
+            ].filter(Boolean).join('\n\n');
             const wrapRaw = await completeWithRecoveryRetry(this.provider, [
               { role: 'system', content: 'You are wrapping up a task that reached its loop or budget safety limit. Summarize only verified facts from this run concisely and honestly without inventing results.' },
               { role: 'user', content: wrapUpPrompt }
@@ -12128,8 +12144,8 @@ Return EXACTLY ONE JSON object:
               candidate = String(wrapRaw.text || wrapRaw.content || wrapRaw.message || '').trim();
             }
             if (candidate) {
-              const guarded = guardOutboundText(candidate);
-              const cleaned = publicText(guarded.ok ? guarded.text : candidate).trim();
+              const guarded = guardOutboundText(candidate, { preserveParagraphs: true });
+              const cleaned = formatCleanWhatsAppText(publicText(guarded.ok ? guarded.text : candidate));
               if (cleaned) wrapUpResult = cleaned;
             }
           } catch (wrapErr) {
@@ -12216,7 +12232,10 @@ Return EXACTLY ONE JSON object:
             '- ALLOWED now: execute a genuinely different tool/argument, run diagnose, or return final/clarification/no_reply with verified findings.'
           ].filter(Boolean).join('\n');
           const recoveryMessages = [
-            { role: 'system', content: `${runtimeSystemPrompt(this.workspace, tools, this.hardware)}\n\n${this.gatewayConnectionPrompt()}` },
+            {
+              role: 'system',
+              content: `${runtimeSystemPrompt(this.workspace, tools, this.hardware, this.sandbox, this.resources)}\n\n${this.gatewayConnectionPrompt()}${voiceReplyForced ? '\n\n## Voice reply mode\nAnswer this voice-related request with {"type":"final","delivery":"voice","text":"...","speechText":"..."}.' : ''}`
+            },
             { role: 'user', content: `${promptForTask(task, context, tools, this.workspace)}\n\n${recoveryDirective}`, ...(context.attachments.length > 0 ? { attachments: context.attachments } : {}) }
           ];
           const recoveryRaw = await completeModelRequest(recoveryMessages, tools, { step: lastActiveStep + 1, purpose: 'loop_warning' });
@@ -12278,18 +12297,23 @@ Return EXACTLY ONE JSON object:
       if (shouldComposePausedNote) {
         try {
           const todoSummary = summarizeTodoList(context.todoList);
+          const planSummary = summarizeExecutionPlan(context.executionPlan);
+          const outboundSummary = summarizeOutboundLedger(context.outboundLog);
           const compactHistory = formatCompactToolCallHistory(context, { maxLines: PROMPT_TOOL_CALL_HISTORY_LINES });
           const recentEvidence = context.toolResults
             .slice(-6)
-            .map(item => `- ${item.tool}(${limitText(safeJson(item.args), 120)}): ${limitText(compactResult(item.result), 240)}`)
+            .map(item => `- s${item.step} ${item.tool}(${limitText(safeJson(item.args), 120)}): ${limitText(compactResult(item.result), 260)}`)
             .join('\n');
           const warnPrompt = [
-            `Task goal: ${limitText(String(task.goal || ''), 400)}`,
+            `Task goal: ${limitText(String(task.goal || ''), 500)}`,
             `Loop guard warning (${loopWarning.code}): ${loopWarning.message}`,
             'The task has been PAUSED (not failed).',
+            planSummary.total > 0 ? `Plan: ${planSummary.completed}/${planSummary.total} done, ${planSummary.open} open` : '',
             todoSummary.total > 0
               ? `TODO progress: ${todoSummary.completed}/${todoSummary.total} completed, ${todoSummary.open} open (${JSON.stringify(context.todoList.map(i => ({ title: i.title, status: i.status })))})`
               : 'No TODO items set.',
+            outboundSummary.total > 0 ? `Outbound ledger: sent=${outboundSummary.sent}, failed=${outboundSummary.failed}` : '',
+            sentToCurrentChat.length > 0 ? `Already sent in this chat: ${sentToCurrentChat.slice(-4).map(i => limitText(String(i?.text || i), 100)).join(' | ')}` : '',
             compactHistory ? `Previous tool calls:\n${compactHistory}` : '',
             recentEvidence ? `Recent verified observations:\n${recentEvidence}` : 'No tool observations were recorded.',
             'Write a brief, honest status update summarizing what you completed or observed, why the task was paused, and what to try or clarify next. Reply with plain user-facing text or JSON {"type":"final","text":"..."} (no tools are available).'
@@ -12305,8 +12329,8 @@ Return EXACTLY ONE JSON object:
             candidate = String(warnRaw.text || warnRaw.content || warnRaw.message || '').trim();
           }
           if (candidate) {
-            const guarded = guardOutboundText(candidate);
-            const cleaned = publicText(guarded.ok ? guarded.text : candidate).trim();
+            const guarded = guardOutboundText(candidate, { preserveParagraphs: true });
+            const cleaned = formatCleanWhatsAppText(publicText(guarded.ok ? guarded.text : candidate));
             if (cleaned) {
               pausedResult = cleaned;
               hasModelNote = true;

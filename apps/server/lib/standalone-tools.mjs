@@ -12,6 +12,7 @@ import {
   resolveEffectiveInteractAction,
   isInteractMessageReadOnly,
   isPairingConnectionSocketMethodBlocked,
+  resolveWhatsappTargetJid,
   isValidSocketMethodPath
 } from '../../agent/outbound-guard.mjs';
 import { isBlockedPairingOp, SAFE_DIRECT_TRIGGER_TOOLS } from '../../agent/fast-dispatch.mjs';
@@ -622,11 +623,7 @@ export function deterministicStandaloneToolCheck(toolName, rawToolArgs = {}, {
     const isMutatingNewsletter = op === 'newsletter_action' && !NEWSLETTER_READ_ONLY_ACTIONS.has(String(toolArgs?.action || 'info').trim().toLowerCase());
     if ((OUTBOUND_POLICY_OPERATIONS.has(op) || isPollPublish || isMutatingInteract || isMutatingNewsletter) && store) {
       const interactAct = op === 'interact_message' ? resolveEffectiveInteractAction(toolArgs) : '';
-      const rawTarget = (op === 'sendMessage' || op === 'relayMessage') && Array.isArray(toolArgs?.socketArgs)
-        ? toolArgs.socketArgs[0]
-        : (op === 'forward_message' || (op === 'interact_message' && ['forward', 'fw'].includes(interactAct))
-          ? (toolArgs?.target || toolArgs?.targetJid || toolArgs?.jid)
-          : (toolArgs?.jid ?? toolArgs?.to ?? toolArgs?.chat ?? toolArgs?.chatId ?? toolArgs?.recipient ?? toolArgs?.target));
+      const rawTarget = resolveWhatsappTargetJid(op, toolArgs, { interactAction: interactAct });
       if (isMutatingNewsletter && !['owner', 'local-owner'].includes(actorRole)) {
         return {
           action: 'rethink',
@@ -655,9 +652,17 @@ export function deterministicStandaloneToolCheck(toolName, rawToolArgs = {}, {
       }
     }
     const outboundStrings = [];
-    if (['send_text', 'send_media', 'send_file', 'send_interactive', 'send_poll', 'edit_message', 'interact_message', 'newsletter_action'].includes(op)) {
+    if (['send_text', 'send_media', 'send_file', 'send_interactive', 'send_poll', 'edit_message', 'interact_message', 'newsletter_action', 'raw_send', 'raw_relay', 'sendMessage', 'relayMessage'].includes(op)) {
       for (const field of [toolArgs?.text, toolArgs?.caption, toolArgs?.title, toolArgs?.subtitle, toolArgs?.footer, toolArgs?.question, toolArgs?.name, toolArgs?.option]) {
         if (typeof field === 'string' && field.trim()) outboundStrings.push(field);
+      }
+      const rawPayload = Array.isArray(toolArgs?.socketArgs)
+        ? toolArgs.socketArgs[1]
+        : (toolArgs?.content || toolArgs?.message || toolArgs?.payload || null);
+      if (rawPayload && typeof rawPayload === 'object' && toolArgs?.bypassGuard !== true) {
+        for (const field of [rawPayload.text, rawPayload.caption]) {
+          if (typeof field === 'string' && field.trim()) outboundStrings.push(field);
+        }
       }
       for (const arr of [toolArgs?.options, toolArgs?.values]) {
         if (Array.isArray(arr)) {
@@ -1560,7 +1565,8 @@ export async function executeStandaloneBotTool(name, rawArgs = {}, ctx = {}) {
     }
     if (!store?.listWhatsAppTriggers) throw makeStandaloneError('TRIGGERS_UNAVAILABLE', 'WhatsApp trigger storage is not available.');
     const ownerActorId = actorId || 'local-owner';
-    const chatId = conversationId || 'local-dashboard';
+    const explicitTargetChat = String(args.chatId || args.conversationId || args.jid || '').trim();
+    const chatId = explicitTargetChat || conversationId || 'local-dashboard';
     const isWhatsAppChat = chatId !== 'local-dashboard' && chatId.includes('@');
     const action = String(args.action || 'list').trim().toLowerCase();
     if (!VALID_TRIGGER_ACTIONS.has(action)) {
@@ -2002,11 +2008,7 @@ export async function executeStandaloneBotTool(name, rawArgs = {}, ctx = {}) {
     if (typeof operationArgs.quotedMessageId === 'string') operationArgs.quotedMessageId = resolveMessageRef(operationArgs.quotedMessageId);
 
     if (OUTBOUND_POLICY_OPERATIONS.has(op) && store) {
-      const policyTarget = op === 'forward_message'
-        ? (operationArgs.target || operationArgs.targetJid || operationArgs.jid)
-        : ((op === 'sendMessage' || op === 'relayMessage') && Array.isArray(operationArgs.socketArgs)
-          ? operationArgs.socketArgs[0]
-          : operationArgs.jid);
+      const policyTarget = resolveWhatsappTargetJid(op, operationArgs);
       const destCheck = checkStandaloneDestinationPolicy({
         store,
         targetJid: policyTarget || conversationId,

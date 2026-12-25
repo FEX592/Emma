@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { parseBotLaunchCommand, runQuickAction, QuickActionError } from './quick-actions.mjs';
+import { isPairingConnectionSocketMethodBlocked } from './outbound-guard.mjs';
 
 export const VALID_SCHEDULE_ACTION_TYPES = new Set(['auto', 'send_text', 'quick_action', 'operation', 'tool', 'agent']);
 export const SAFE_DIRECT_TRIGGER_TOOLS = new Set([
@@ -10,24 +11,10 @@ export const SAFE_DIRECT_TRIGGER_TOOLS = new Set([
   'diagnose',
   'repair'
 ]);
-const PAIRING_LIFECYCLE_BLOCKED_OPS = new Set([
-  'requestpairingcode',
-  'fetchqrcode',
-  'logout',
-  'end',
-  'connect',
-  'reconnect',
-  'disconnect',
-  'shutdown',
-  'ws',
-  'ev',
-  'authstate',
-  'savecreds'
-]);
 
 export function isBlockedPairingOp(op) {
-  const clean = String(op || '').trim().toLowerCase().replace(/[^a-z0-9_]/g, '');
-  return !clean || PAIRING_LIFECYCLE_BLOCKED_OPS.has(clean);
+  const clean = String(op || '').trim();
+  return !clean || isPairingConnectionSocketMethodBlocked(clean);
 }
 
 export function formatQuickActionSummary(command, result = {}) {
@@ -215,11 +202,15 @@ export async function executeDirectWhatsAppTriggerAction({
       throw Object.assign(new Error(`Trigger operation "${op}" is blocked.`), { code: 'CAPABILITY_UNSUPPORTED' });
     }
     const { type: _omitType, ...rest } = action;
+    const isRawStanzaOp = op === 'raw_query' || op === 'raw_node';
+    const hasSocketTarget = (op === 'sendMessage' || op === 'relayMessage') && Array.isArray(action.socketArgs) && action.socketArgs[0];
     const opArgs = {
       ...rest,
       operation: op,
-      jid: action.jid || chatId,
-      ...(action.messageId !== undefined ? { messageId: action.messageId } : (triggerMessageId ? { messageId: triggerMessageId } : {}))
+      ...(!isRawStanzaOp && !hasSocketTarget ? { jid: action.jid || action.target || action.targetJid || chatId } : {}),
+      ...(!isRawStanzaOp && !hasSocketTarget
+        ? (action.messageId !== undefined ? { messageId: action.messageId } : (triggerMessageId ? { messageId: triggerMessageId } : {}))
+        : {})
     };
     const result = await gateway.executeOperation(opArgs);
     return { handled: true, mode: 'fast_direct', actionType: 'operation', result };

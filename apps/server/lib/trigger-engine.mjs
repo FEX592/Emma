@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { normalizeTriggerEvent, triggerMatches, resolveTriggerTemplates } from './whatsapp-triggers.mjs';
 import { executeDirectWhatsAppTriggerAction } from '../../agent/fast-dispatch.mjs';
-import { guardOutboundText } from '../../agent/outbound-guard.mjs';
+import { guardOutboundText, resolveWhatsappTargetJid } from '../../agent/outbound-guard.mjs';
 import {
   checkStandaloneDestinationPolicy,
   deterministicStandaloneToolCheck,
@@ -234,9 +234,13 @@ export function createTriggerEngine({
             action.text = guarded.text;
           }
 
-          const rawTargetJid = rawType === 'tool'
-            ? (action.arguments?.target || action.arguments?.targetJid || action.arguments?.jid || action.arguments?.to || action.arguments?.chatId || normalized.chatId)
-            : (action.jid || normalized.chatId);
+          const rawTargetJid = rawType === 'tool' && String(action.tool || '').trim() === 'whatsapp_operation'
+            ? (resolveWhatsappTargetJid(action.arguments?.operation, action.arguments) || normalized.chatId)
+            : rawType === 'tool'
+              ? (action.arguments?.target || action.arguments?.targetJid || action.arguments?.jid || action.arguments?.to || action.arguments?.chatId || normalized.chatId)
+              : rawType === 'operation'
+                ? (resolveWhatsappTargetJid(action.operation, action) || normalized.chatId)
+                : (action.jid || action.target || action.targetJid || normalized.chatId);
           const isWhatsAppTriggerAction = rawType === 'send_text'
             || rawType === 'send_media'
             || rawType === 'operation'
@@ -308,16 +312,29 @@ export function createTriggerEngine({
                 trigger,
                 actionType: 'send_media'
               });
-            } else if (rawType === 'tool' && action.tool === 'whatsapp_operation' && ['send_text', 'send_media', 'send_file'].includes(action.arguments?.operation)) {
-              const targetChat = normalizeStandaloneJid(action.arguments?.jid, normalized.chatId, currentGateway) || normalized.chatId;
-              const sentContent = action.arguments?.text || action.arguments?.caption || `[Sent ${action.arguments?.mediaType || 'media'} via trigger "${trigger.name}"]`;
-              recordTriggerTranscript({
-                chatId: targetChat,
-                content: sentContent,
-                messageId: direct?.result?.messageId || null,
-                trigger,
-                actionType: 'tool'
-              });
+            } else if ((rawType === 'tool' && action.tool === 'whatsapp_operation') || rawType === 'operation') {
+              const opArgs = rawType === 'operation' ? action : (action.arguments || {});
+              const opName = String(opArgs?.operation || '');
+              const trackedOps = new Set(['send_text', 'send_media', 'send_file', 'send_poll', 'vote_poll', 'sendMessage', 'relayMessage', 'raw_send', 'raw_relay']);
+              if (trackedOps.has(opName)) {
+                const resolvedRawTarget = resolveWhatsappTargetJid(opName, opArgs);
+                const targetChat = normalizeStandaloneJid(resolvedRawTarget, normalized.chatId, currentGateway) || normalized.chatId;
+                const payloadObj = Array.isArray(opArgs.socketArgs)
+                  ? opArgs.socketArgs[1]
+                  : (opArgs.content || opArgs.message || opArgs.payload || null);
+                const rawPreview = (payloadObj && typeof payloadObj === 'object')
+                  ? (payloadObj.text || payloadObj.caption || payloadObj.poll?.name || '')
+                  : '';
+                const sentContent = opArgs.text || opArgs.caption || opArgs.question || rawPreview
+                  || `[Sent ${opArgs.mediaType || opName} via trigger "${trigger.name}"]`;
+                recordTriggerTranscript({
+                  chatId: targetChat,
+                  content: String(sentContent),
+                  messageId: direct?.result?.messageId || direct?.result?.key?.id || null,
+                  trigger,
+                  actionType: rawType
+                });
+              }
             }
             return { type: rawType, ok: true, ...(action.tool ? { tool: action.tool } : {}), ...(action.operation ? { operation: action.operation } : {}) };
           }

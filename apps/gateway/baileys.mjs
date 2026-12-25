@@ -30,6 +30,7 @@ import {
   GATEWAY_CONVENIENCE_OPERATIONS,
   PAIRING_CONNECTION_BLOCKED_SOCKET_METHODS,
   STORE_WHATSAPP_OPERATIONS,
+  formatCleanWhatsAppText,
   guardOutboundText,
   isInteractMessageReadOnly,
   isPairingConnectionSocketMethodBlocked,
@@ -4671,10 +4672,15 @@ export class BaileysAdapter {
     typing = true
   } = {}) {
     if (!this.sock || this.status !== 'paired') throw Object.assign(new Error('Baileys session is not connected.'), { code: 'SESSION_NOT_PAIRED' });
-    const guarded = guardOutboundText(scrubRawWhatsAppIds(String(text || '')));
+    const guarded = guardOutboundText(scrubRawWhatsAppIds(String(text || '')), { preserveParagraphs: true });
     if (!guarded.ok) {
       throw Object.assign(new Error(`Blocked outbound internal/leaked content (${guarded.reason}).`), { code: 'OUTBOUND_LEAK_BLOCKED', details: { reason: guarded.reason } });
     }
+    const formattedText = formatCleanWhatsAppText(guarded.text);
+    if (!formattedText) {
+      throw Object.assign(new Error('Blocked empty outbound text after formatting.'), { code: 'OUTBOUND_LEAK_BLOCKED', details: { reason: 'empty_after_format' } });
+    }
+    guarded.text = formattedText;
     const normalizedMentions = allowNoMention ? [] : (Array.isArray(mentions) ? mentions : (typeof mentions === 'string' && mentions.trim() ? [mentions] : []));
     const requestMentionAll = !allowNoMention && (Boolean(mentionAll) || normalizedMentions.some(isMentionAllSentinel));
     const hasMentionsInput = normalizedMentions.length > 0 || requestMentionAll;
@@ -7046,6 +7052,25 @@ export class BaileysAdapter {
     };
     const skipAntiBan = parseBoolFlag(bypassAntiBan, false);
     const skipGuard = parseBoolFlag(bypassGuard, false);
+    if (op === 'baileys_exec') {
+      const targetMethod = String(action || rawOpArgs?.method || rawOpArgs?.op || '').trim();
+      if (targetMethod && targetMethod.toLowerCase() !== 'baileys_exec') {
+        if (isPairingConnectionSocketMethodBlocked(targetMethod)) {
+          throw Object.assign(new Error(`Pairing/connection operation "${targetMethod}" is strictly blocked.`), { code: 'WHATSAPP_OPERATION_UNSUPPORTED' });
+        }
+        return this.executeOperation({ ...rawOpArgs, operation: targetMethod });
+      }
+      if (node !== undefined || stanza !== undefined) {
+        return this.executeOperation({ ...rawOpArgs, operation: rawOpArgs?.expectResponse === false ? 'raw_node' : 'raw_query' });
+      }
+      if (rawMessagePayload !== undefined && (jid || target || targetJid)) {
+        return this.executeOperation({ ...rawOpArgs, operation: 'raw_relay' });
+      }
+      if ((content !== undefined || payload !== undefined) && (jid || target || targetJid)) {
+        return this.executeOperation({ ...rawOpArgs, operation: 'raw_send' });
+      }
+      return this.socketInfo();
+    }
     if (op === 'raw_send') {
       const targetRaw = String(jid || target || targetJid || '').trim();
       if (!isValidRawJid(targetRaw)) {

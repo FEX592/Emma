@@ -183,6 +183,20 @@ export const GATEWAY_CONVENIENCE_OPERATIONS = new Set([
   'socket_info'
 ]);
 
+export function resolveWhatsappTargetJid(op, args = {}, { interactAction = '' } = {}) {
+  const cleanOp = String(op || '').trim();
+  if ((cleanOp === 'sendMessage' || cleanOp === 'relayMessage') && Array.isArray(args?.socketArgs) && args.socketArgs[0]) {
+    return args.socketArgs[0];
+  }
+  if (cleanOp === 'raw_send' || cleanOp === 'raw_relay') {
+    return args?.jid || args?.target || args?.targetJid || args?.to || args?.chatId || args?.chat || args?.recipient;
+  }
+  if (cleanOp === 'forward_message' || (cleanOp === 'interact_message' && ['forward', 'fw'].includes(interactAction))) {
+    return args?.target || args?.targetJid || args?.jid || args?.to || args?.chatId;
+  }
+  return args?.jid ?? args?.to ?? args?.chat ?? args?.chatId ?? args?.recipient ?? args?.target ?? args?.targetJid;
+}
+
 export const INTERACT_MESSAGE_READ_ONLY_ACTIONS = new Set([
   'inspect',
   'get',
@@ -1053,7 +1067,7 @@ export function scrubRawWhatsAppIds(text) {
     .replace(/\b\d{8,24}@newsletter\b/gi, 'that channel');
 }
 
-const ROBOTIC_LEAD_FILLER_RE = /^(?:(?:certainly|absolutely|of course|sure(?: thing)?|great question|good question|happy to help|i'?d be happy to help(?: with that)?|glad you asked)[!.,:;]\s+)+/i;
+const ROBOTIC_LEAD_FILLER_RE = /^(?:(?:certainly|absolutely|of course|sure(?: thing)?|great question|good question|happy to help|i'?d be happy to help(?: with that)?|glad you asked)[!.,:;]\s+|here(?:'s| is) (?:what i found|the breakdown|the short version|a quick summary):\s+)+/i;
 const ROBOTIC_TRAIL_FILLER_RE = /(?:\s+(?:let me know if (?:you need anything(?: else)?|you have any (?:other |further )?questions|there'?s anything else(?: i can help with)?|you'?d like me to explain(?: more| further)?)|feel free to (?:ask|reach out)(?: if you (?:need anything(?: else)?|have any (?:other |further )?questions))?|don'?t hesitate to ask(?: if you (?:need anything(?: else)?|have any (?:other |further )?questions))?|hope (?:this|that) helps(?: a lot)?|i'?m here if you need anything(?: else)?)[.!]*)+$/i;
 
 export function stripRoboticFiller(rawText) {
@@ -1065,20 +1079,129 @@ export function stripRoboticFiller(rawText) {
   return next || input;
 }
 
-export function guardOutboundText(rawText) {
-  const actionCue = /\b(?:snorts?|snickers?|scoffs?|sighs?|chuckles?|giggles?|winks?|waves?|shrugs?|leans?|smirks?|grins?|grumbles?|gasps?|roll(?:s|ed|ing)?\s+eyes?|tap(?:s|ped|ping)?\s+(?:my\s+)?chin|flip(?:s|ped|ping)?\s+(?:my\s+)?hair)\b/i;
-  const withoutStageDirections = String(rawText || '').split('\n').map(line => line
-    .replace(/(?:\*[^*\r\n]{1,240}\*|\([^()\r\n]{1,240}\)|\[[^\][\r\n]{1,240}\])/g, cue => actionCue.test(cue) ? '' : cue)
-    .trim()).filter(line => line).join('\n');
-  const stripped = stripRoboticFiller(scrubRawWhatsAppIds(
+const STAGE_DIRECTION_CUE_RE = /\b(?:snorts?|snickers?|scoffs?|sighs?|chuckles?|giggles?|winks?|waves?|shrugs?|leans?|smirks?|grins?|grumbles?|gasps?|blushes?|pouts?|nods?|blinks?|stares?|clears?\s+(?:my\s+)?throat|crosses?\s+(?:my\s+)?arms|roll(?:s|ed|ing)?\s+eyes?|tap(?:s|ped|ping)?\s+(?:my\s+)?chin|flip(?:s|ped|ping)?\s+(?:my\s+)?hair)\b/i;
+
+function protectSegments(text, regex, prefix) {
+  const saved = [];
+  const replaced = text.replace(regex, match => {
+    const token = `\u0000${prefix}${saved.length}\u0000`;
+    saved.push(match);
+    return token;
+  });
+  return { text: replaced, saved };
+}
+
+function restoreSegments(text, saved, prefix) {
+  if (!saved.length) return text;
+  const re = new RegExp(`\\u0000${prefix}(\\d+)\\u0000`, 'g');
+  return text.replace(re, (_, idx) => saved[Number(idx)] ?? '');
+}
+
+export function formatCleanWhatsAppText(rawText) {
+  const input = String(rawText || '');
+  if (!input.trim()) return '';
+
+  // Protect fenced code blocks, inline code, and URLs so code/links are never altered.
+  const fenced = protectSegments(input.replace(/\r\n?/g, '\n'), /```[\s\S]*?```/g, 'FENCE');
+  const inline = protectSegments(fenced.text, /`[^`\n]+`/g, 'CODE');
+  const urls = protectSegments(inline.text, /https?:\/\/[^\s<>)\]]+/gi, 'URL');
+
+  let out = urls.text;
+
+  // Convert Markdown links [Label](url) -> Label: url (URL already tokenized or plain).
+  out = out.replace(/\[([^\]\r\n]+)\]\((\u0000URL\d+\u0000)\)/g, (_, label, urlTok) => {
+    const cleanLabel = String(label || '').trim();
+    const resolvedLabel = restoreSegments(cleanLabel, urls.saved, 'URL');
+    const resolvedUrl = restoreSegments(urlTok, urls.saved, 'URL');
+    if (!cleanLabel || resolvedLabel === resolvedUrl) return urlTok;
+    return `${cleanLabel}: ${urlTok}`;
+  });
+
+  // Convert Markdown **bold** -> WhatsApp *bold*.
+  out = out.replace(/(?<!\*)\*\*([^\s*](?:[^*\n]*?[^\s*])?)\*\*(?!\*)/g, '*$1*');
+  // Convert multi-word __bold__ -> WhatsApp *bold* without touching __dunder__ identifiers.
+  out = out.replace(/(?<![\w\\])__([^\s_][^_\n]*?\s+[^_\n]*?[^\s_])__(?![\w])/g, '*$1*');
+
+  // Strip Markdown horizontal rules, convert headings to clean WhatsApp *bold*,
+  // and normalize bullet markers consistently while preserving intentional indentation.
+  const lines = out.split('\n').map(rawLine => {
+    const trimmed = rawLine.trim();
+    if (!trimmed) return '';
+    if (/^(?:-{3,}|\*{3,}|_{3,})$/.test(trimmed)) return '';
+    // Only collapse runs of spaces after leading indentation.
+    const indentMatch = rawLine.match(/^([ \t]*)/);
+    const indent = indentMatch ? indentMatch[1] : '';
+    let body = rawLine.slice(indent.length).replace(/[ \t]{2,}/g, ' ').trimEnd();
+
+    // Markdown headings -> WhatsApp bold heading without raw # symbols.
+    const headingMatch = body.match(/^#{1,6}[ \t]+(.+?)[ \t]*#*$/);
+    if (headingMatch) {
+      const inner = headingMatch[1].replace(/\*{1,3}([^*]+)\*{1,3}/g, '$1').trim();
+      return inner ? `*${inner}*` : '';
+    }
+
+    // Normalize messy unordered bullet glyphs (* , • , ◦ , ▪ ) to clean "- ".
+    body = body.replace(/^(?:[•◦▪][ \t]*|\*[ \t]+)/, '- ');
+
+    // Remove stray space before sentence punctuation (not ellipses or paths).
+    body = body.replace(/([A-Za-z0-9)\]*_])[ \t]+([,;!?])(?=\s|$)/g, '$1$2');
+    body = body.replace(/([A-Za-z0-9)\]*_])[ \t]+\.(?!\.)(?=\s|$)/g, '$1.');
+
+    return `${indent}${body}`;
+  });
+
+  out = lines.join('\n');
+
+  // Strip stray leading/trailing blank lines and collapse 3+ blank lines to one blank line.
+  out = out.replace(/\n{3,}/g, '\n\n').trim();
+
+  // Restore protected tokens (URLs, inline code, fenced code blocks).
+  out = restoreSegments(out, urls.saved, 'URL');
+  out = restoreSegments(out, inline.saved, 'CODE');
+  out = restoreSegments(out, fenced.saved, 'FENCE');
+
+  return out;
+}
+
+export function guardOutboundText(rawText, options = {}) {
+  const preserveParagraphs = Boolean(options?.preserveParagraphs);
+  const source = String(rawText || '').replace(/\r\n?/g, '\n');
+  const fenced = protectSegments(source, /```[\s\S]*?```/g, 'GUARD_FENCE');
+
+  const lines = fenced.text.split('\n');
+  const keptLines = [];
+  for (const line of lines) {
+    const hadStageMatch = { removed: false };
+    const cleanedLine = line.replace(
+      /(?:\*[^*\r\n]{1,240}\*|\([^()\r\n]{1,240}\)|\[[^\][\r\n]{1,240}\])/g,
+      cue => {
+        if (STAGE_DIRECTION_CUE_RE.test(cue)) {
+          hadStageMatch.removed = true;
+          return '';
+        }
+        return cue;
+      }
+    ).trimEnd();
+    if (!cleanedLine.trim()) {
+      if (preserveParagraphs && !hadStageMatch.removed) keptLines.push('');
+      continue;
+    }
+    keptLines.push(cleanedLine.trim());
+  }
+  const withoutStageDirections = keptLines.join('\n');
+  const strippedRaw = stripRoboticFiller(scrubRawWhatsAppIds(
     stripPrivateReasoning(withoutStageDirections).replace(SPEECH_STYLE_MARKERS_RE, '')
   ).replace(/[ \t]{2,}/g, ' ').trim());
-  if (!stripped) return { ok: false, text: '', reason: 'empty_after_strip' };
-  const leak = detectLeakedInternalOutput(stripped);
+  const normalizedSpacing = preserveParagraphs
+    ? strippedRaw.replace(/\n{3,}/g, '\n\n').trim()
+    : strippedRaw;
+  const restored = restoreSegments(normalizedSpacing, fenced.saved, 'GUARD_FENCE').trim();
+  if (!restored) return { ok: false, text: '', reason: 'empty_after_strip' };
+  const leak = detectLeakedInternalOutput(restored);
   if (leak.leaked) {
     return { ok: false, text: '', reason: leak.reason };
   }
-  return { ok: true, text: stripped, reason: null };
+  return { ok: true, text: restored, reason: null };
 }
 const SPEECH_STYLE_NAMES = '(?:emotion|style|prosody|neutral|calm|happy|sad|angry|fearful|pleasant[_ -]?surprised|whisper|shouting|excited|curious|empathetic)';
 const SPEECH_STYLE_MARKERS_RE = new RegExp(`(?:<\\/?${SPEECH_STYLE_NAMES}\\b[^>]*>|<\\|${SPEECH_STYLE_NAMES}\\|>|\\[\\/?${SPEECH_STYLE_NAMES}(?::[^\\]]+)?\\])`, 'gi');
