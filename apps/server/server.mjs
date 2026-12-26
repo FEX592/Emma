@@ -510,7 +510,12 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
     getGateway: () => selectedAdapter,
     getSettings: () => settings,
     hardware,
-    logger: appLogger
+    logger: appLogger,
+    // Modules run independently of the agent loop by default (ctx.on/emit/sendText
+    // never touch AgentRuntime). This lazy getter is the sole, deliberate opt-in:
+    // a module calls ctx.askEmma(...) only when IT decides the agent's reasoning
+    // is worth the cost, via AgentRuntime.createTask — never invoked automatically.
+    getAgentRuntime: () => agent
   });
 
   const quickActionEngine = createQuickActionEngine({

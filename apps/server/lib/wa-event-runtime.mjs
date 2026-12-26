@@ -7,6 +7,7 @@ import { getDefaultHardwareCoordinator } from './hardware-parallel.mjs';
 import { formatCleanWhatsAppText, guardOutboundText, isPairingConnectionSocketMethodBlocked } from '../../agent/outbound-guard.mjs';
 import { checkStandaloneDestinationPolicy, evaluateStandaloneInboundPolicy } from './standalone-tools.mjs';
 import { DEFAULT_CHAT_ACCESS, validateChatAccess } from './settings.mjs';
+import { formatModuleOutput, success as fmtSuccess, error as fmtError, warning as fmtWarning, info as fmtInfo } from '../../agent/module-output.mjs';
 
 export const MAX_EVENT_DEPTH = 8;
 const DEFAULT_MODULE_TIMEOUT_MS = 15_000;
@@ -211,7 +212,8 @@ export function createWhatsAppEventRuntime({
   settings = null,
   getSettings = null,
   hardware = null,
-  logger = null
+  logger = null,
+  getAgentRuntime = null
 } = {}) {
   const hw = hardware || getDefaultHardwareCoordinator();
   const rootDir = resolve(modulesDir || join(home || process.cwd(), 'whatsapp-modules'));
@@ -229,6 +231,7 @@ export function createWhatsAppEventRuntime({
 
   const resolveGateway = () => (typeof getGateway === 'function' ? getGateway() : gateway);
   const resolveSettings = () => (typeof getSettings === 'function' ? getSettings() : settings);
+  const resolveAgentRuntime = () => (typeof getAgentRuntime === 'function' ? getAgentRuntime() : null);
 
   const ensureRootDir = async () => {
     await mkdir(rootDir, { recursive: true });
@@ -522,6 +525,31 @@ export function createWhatsAppEventRuntime({
       return sendText(targetJid, text, { ...opts, ...(quotedMessageId ? { quotedMessageId } : {}), ...(quoted ? { quoted } : {}) });
     };
 
+    // Deliberate, opt-in-only bridge from a module into the agent's reasoning
+    // loop. Never called by the runtime itself — modules run independently of
+    // the agent loop by default; this exists only for a module to reach for
+    // when IT decides agentic reasoning is worth the cost for one event.
+    const askEmma = async (goal, opts = {}) => {
+      const rt2 = resolveAgentRuntime();
+      if (!rt2 || typeof rt2.createTask !== 'function') {
+        throw createGuardedRuntimeError('AGENT_UNAVAILABLE', 'Agent runtime is not available to this module.');
+      }
+      if (typeof goal !== 'string' || !goal.trim()) {
+        throw createGuardedRuntimeError('MODULE_ASK_EMMA_INVALID', 'ctx.askEmma(goal, opts) requires a non-empty goal string.');
+      }
+      return rt2.createTask({
+        goal: goal.trim().slice(0, 4000),
+        title: opts.title || `Module: ${moduleId}`,
+        priority: opts.priority || 'normal',
+        conversationId: opts.conversationId || instance.meta.id,
+        actorId: opts.actorId || 'local-owner',
+        actorRole: opts.actorRole || 'owner',
+        attachments: Array.isArray(opts.attachments) ? opts.attachments : [],
+        triggerMessageId: opts.triggerMessageId || null,
+        quotedMessageId: opts.quotedMessageId || null
+      });
+    };
+
     const ctx = {
       meta: {
         id: moduleId,
@@ -535,6 +563,16 @@ export function createWhatsAppEventRuntime({
       },
       sock: rt.sock,
       baileys: rt,
+      askEmma,
+      // Shared formatter so every module (and Emma, writing new ones) renders
+      // success/error/warning/info the same WhatsApp-native way. See
+      // apps/agent/module-output.mjs — no module should hand-roll a box.
+      format: {
+        success: (message, extra) => fmtSuccess(instance.meta.name || moduleId, message, extra),
+        error: (message, extra) => fmtError(instance.meta.name || moduleId, message, extra),
+        warning: (message, extra) => fmtWarning(instance.meta.name || moduleId, message, extra),
+        info: (message, extra) => fmtInfo(instance.meta.name || moduleId, message, extra)
+      },
       on: (pattern, handler, opts) => addListener(pattern, handler, opts, false),
       once: (pattern, handler, opts) => addListener(pattern, handler, opts, true),
       off: (pattern, handler) => {

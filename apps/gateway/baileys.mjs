@@ -4779,6 +4779,71 @@ export class BaileysAdapter {
       cachedGroupMetadataCount: this.groupMetadataCache.size
     };
   }
+  /**
+   * Sends text with a genuine native "Follow channel" presentation when, and
+   * only when, every precondition for that is actually met:
+   *   1. The channel invite/jid resolves to a real newsletter.
+   *   2. This account is confirmed as its owner/admin (can post to it).
+   *   3. Baileys on this install exposes a way to post to a newsletter.
+   * If any of those fail, it falls back to a normal sendText — it never
+   * invents a forwardedNewsletterMessageInfo pointing at a post that doesn't
+   * exist, since WhatsApp (and item 4's own spec) treats that as forged
+   * system metadata, not a presentation choice.
+   */
+  async sendChannelAttributedText(jid, text, { inviteCode = null, quotedMessageId = null, mentions = [] } = {}) {
+    const plainFallback = reason => this.sendText(jid, text, { quotedMessageId, mentions })
+      .then(result => ({ ...result, channelAttribution: { attached: false, reason } }));
+
+    if (!this.sock || this.status !== 'paired') return plainFallback('socket_unavailable');
+    const cleanInvite = parseInviteCode(inviteCode);
+    if (!cleanInvite) return plainFallback('no_invite_code');
+
+    let channelJid = null;
+    let channelName = null;
+    try {
+      const info = typeof this.sock.newsletterGetInviteInfo === 'function'
+        ? await this.sock.newsletterGetInviteInfo(cleanInvite)
+        : (typeof this.sock.newsletterMetadata === 'function' ? await this.sock.newsletterMetadata('invite', cleanInvite) : null);
+      channelJid = info?.id || null;
+      channelName = info?.name || info?.subject || null;
+      // Only a confirmed owner/admin role means posting-and-forwarding is real,
+      // not a fabrication.
+      const role = String(info?.viewer_metadata?.role || info?.role || '').toLowerCase();
+      if (!channelJid || !['owner', 'admin'].includes(role)) return plainFallback('not_channel_admin');
+    } catch {
+      return plainFallback('channel_lookup_failed');
+    }
+
+    if (typeof this.sock.newsletterSendMessage !== 'function') {
+      // This Baileys build doesn't expose a documented way to post as the
+      // channel, so there is no real post to forward — fall back rather than
+      // guess at an undocumented API.
+      return plainFallback('newsletter_post_unsupported');
+    }
+
+    try {
+      const posted = await this.sock.newsletterSendMessage(channelJid, { text: formatCleanWhatsAppText(text) });
+      const serverId = posted?.server_id || posted?.serverId || posted?.id;
+      if (!serverId) return plainFallback('newsletter_post_no_id');
+      const sent = await this.sock.sendMessage(jid, {
+        text: formatCleanWhatsAppText(text),
+        contextInfo: {
+          forwardingScore: 1,
+          isForwarded: true,
+          forwardedNewsletterMessageInfo: {
+            newsletterJid: channelJid,
+            newsletterName: channelName || undefined,
+            serverMessageId: Number(serverId)
+          }
+        }
+      }, quotedMessageId ? { quoted: { key: { id: quotedMessageId } } } : {});
+      this.emitOutboundEvent({ event: 'outbound.message', socketEvent: 'messages.upsert', protocolType: 'sendMessage.channel_attributed', operation: 'send_text_channel_attributed', chatId: jid, summary: 'Sent text with native channel attribution' });
+      return { ok: true, channelAttribution: { attached: true, channelJid }, raw: sanitizeSocketResult(sent) };
+    } catch (err) {
+      return plainFallback(`newsletter_post_error:${err?.code || 'unknown'}`);
+    }
+  }
+
   async sendText(jid, text, {
     mentions = [],
     hidetag = false,
@@ -5237,6 +5302,17 @@ export class BaileysAdapter {
     if (op === 'list_media') return this.listInboundMedia({ jid, kind: kind || mediaType, query, limit });
     if (op === 'pull_media') return this.pullInboundMedia({ jid, messageId, quotedMessageId, kind: kind || mediaType, query });
     if (op === 'send_text') return this.sendText(requireJid(), String(text || ''), { mentions, hidetag: isHidetag, mentionAll: isMentionAll, allowNoMention: isAllowNoMention, allowMassIndividualFallback: isAllowMassFallback, quotedMessageId, fromMe: parseBoolFlag(fromMe, false), participant });
+    if (op === 'send_text_channel_attributed') {
+      // Native WhatsApp "Follow channel" presentation (item 4). This only ever
+      // attaches forwardedNewsletterMessageInfo that points at a message EMMA
+      // genuinely just posted to a real, owned channel — never fabricated
+      // metadata. If any precondition fails, it sends a plain message instead.
+      return this.sendChannelAttributedText(requireJid(), String(text || ''), {
+        inviteCode: inviteCode || code || link,
+        quotedMessageId,
+        mentions
+      });
+    }
     if (op === 'send_media' || op === 'send_file') {
       requireJid();
       if (typeof path !== 'string' || !path.trim()) throw Object.assign(new Error('A media or file path is required.'), { code: 'WHATSAPP_MEDIA_PATH_INVALID' });
