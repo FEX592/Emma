@@ -134,7 +134,7 @@ await mkdir(agentRoot, { recursive: true, mode: 0o700 });
 
 const isManagedContainer = Boolean(process.env.APPLET_ID || process.env.K_SERVICE);
 const host = process.env.EMMA_HOST || (isManagedContainer ? '0.0.0.0' : '127.0.0.1');
-const port = Number(process.env.EMMA_PORT || (isManagedContainer ? process.env.PORT : undefined) || 3000);
+const port = Number(process.env.EMMA_PORT || 3000);
 if (!Number.isInteger(port) || port < 1024 || port > 65535) throw new Error('EMMA_PORT must be an integer from 1024 through 65535.');
 const allowRemote = process.env.EMMA_ALLOW_REMOTE === '1' || process.env.EMMA_ALLOW_REMOTE === 'true';
 if (!['127.0.0.1', '::1', 'localhost'].includes(host) && !allowRemote && !isManagedContainer) {

@@ -641,6 +641,8 @@ export class Store {
         description TEXT NOT NULL DEFAULT '',
         enabled INTEGER NOT NULL DEFAULT 1,
         bypass_read_mode INTEGER NOT NULL DEFAULT 0,
+        scope TEXT NOT NULL DEFAULT 'global',
+        scope_targets_json TEXT NOT NULL DEFAULT '[]',
         timeout_ms INTEGER NOT NULL DEFAULT 15000,
         max_consecutive_errors INTEGER NOT NULL DEFAULT 10,
         version INTEGER NOT NULL DEFAULT 1,
@@ -650,6 +652,8 @@ export class Store {
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL
       );
+      try { this.db.exec("ALTER TABLE wa_modules ADD COLUMN scope TEXT NOT NULL DEFAULT 'global'"); } catch {}
+      try { this.db.exec("ALTER TABLE wa_modules ADD COLUMN scope_targets_json TEXT NOT NULL DEFAULT '[]'"); } catch {}
       CREATE TABLE IF NOT EXISTS wa_module_state (
         module_id TEXT NOT NULL REFERENCES wa_modules(id) ON DELETE CASCADE,
         key TEXT NOT NULL,
@@ -4000,6 +4004,8 @@ export class Store {
   // --- Self-programmable WhatsApp event module persistence ---
   #formatWaModule(row) {
     if (!row) return null;
+    let scopeTargets = [];
+    try { scopeTargets = JSON.parse(row.scope_targets_json || '[]'); } catch {}
     return {
       id: row.id,
       ownerActorId: row.owner_actor_id,
@@ -4009,6 +4015,8 @@ export class Store {
       description: row.description || '',
       enabled: Boolean(row.enabled),
       bypassReadMode: Boolean(row.bypass_read_mode),
+      scope: row.scope || 'global',
+      scopeTargets,
       timeoutMs: Number(row.timeout_ms) || 15_000,
       maxConsecutiveErrors: Number(row.max_consecutive_errors) || 10,
       version: Number(row.version) || 1,
@@ -4034,6 +4042,9 @@ export class Store {
     const description = String(record.description ?? existing?.description ?? '').slice(0, 500);
     const enabled = (record.enabled ?? existing?.enabled ?? true) ? 1 : 0;
     const bypassReadMode = (record.bypassReadMode ?? existing?.bypassReadMode ?? false) ? 1 : 0;
+    const scope = String(record.scope ?? existing?.scope ?? 'global').toLowerCase().trim();
+    const scopeTargets = Array.isArray(record.scopeTargets) ? record.scopeTargets : (existing?.scopeTargets || []);
+    const scopeTargetsJson = JSON.stringify(scopeTargets).slice(0, 20_000);
     const timeoutMs = Math.max(250, Math.min(120_000, Number(record.timeoutMs ?? existing?.timeoutMs ?? 15_000) || 15_000));
     const maxConsecutiveErrors = Math.max(1, Math.min(200, Number(record.maxConsecutiveErrors ?? existing?.maxConsecutiveErrors ?? 10) || 10));
     const version = Math.max(1, Number(record.version ?? existing?.version ?? 1) || 1);
@@ -4043,9 +4054,9 @@ export class Store {
     this.stmt(`
       INSERT INTO wa_modules(
         id, owner_actor_id, name, entry, dir, description, enabled, bypass_read_mode,
-        timeout_ms, max_consecutive_errors, version, last_error, last_error_at, consecutive_errors,
+        scope, scope_targets_json, timeout_ms, max_consecutive_errors, version, last_error, last_error_at, consecutive_errors,
         created_at, updated_at
-      ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+      ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
       ON CONFLICT(id) DO UPDATE SET
         owner_actor_id=excluded.owner_actor_id,
         name=excluded.name,
@@ -4054,6 +4065,8 @@ export class Store {
         description=excluded.description,
         enabled=excluded.enabled,
         bypass_read_mode=excluded.bypass_read_mode,
+        scope=excluded.scope,
+        scope_targets_json=excluded.scope_targets_json,
         timeout_ms=excluded.timeout_ms,
         max_consecutive_errors=excluded.max_consecutive_errors,
         version=excluded.version,
@@ -4061,7 +4074,7 @@ export class Store {
         last_error_at=excluded.last_error_at,
         consecutive_errors=excluded.consecutive_errors,
         updated_at=excluded.updated_at
-    `).run(id, ownerActorId, name, entry, dir, description, enabled, bypassReadMode, timeoutMs, maxConsecutiveErrors, version, lastError, lastErrorAt, consecutiveErrors, createdAt, updatedAt);
+    `).run(id, ownerActorId, name, entry, dir, description, enabled, bypassReadMode, scope, scopeTargetsJson, timeoutMs, maxConsecutiveErrors, version, lastError, lastErrorAt, consecutiveErrors, createdAt, updatedAt);
     const saved = this.getWaModule(id);
     this.#emitChange('wa_modules', { action: existing ? 'update' : 'create', id });
     return saved;
