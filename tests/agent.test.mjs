@@ -878,7 +878,7 @@ test('learning retrieves successful approaches and failed-step warnings without 
 test('WhatsApp convenience operations default to current chat and normalize bare phone JIDs', async () => {
   const calls = [];
   const gateway = { async executeOperation(args) { calls.push(args); return { accepted: true }; } };
-  const context = { workspace: '/', store: {}, taskId: 'jid-test', conversationId: '15551234567@s.whatsapp.net', gateway };
+  const context = { workspace: '/', store: {}, taskId: 'jid-test', actorId: 'whatsapp:15551234567', actorRole: 'owner', conversationId: '15551234567@s.whatsapp.net', gateway };
   await executeTool('whatsapp_operation', { operation: 'send_text', text: 'reply' }, context);
   await executeTool('whatsapp_operation', { operation: 'send_media', jid: '442071838750', mediaType: 'image', path: '/tmp/photo.jpg' }, context);
   assert.equal(calls[0].jid, '15551234567@s.whatsapp.net');
@@ -904,7 +904,7 @@ test('normalizeWhatsAppJid accepts JIDs, formatted numbers, group ids and chat a
 
 test('whatsapp_operation reports an unusable jid with what was received', async () => {
   const gateway = { async executeOperation() { throw new Error('must not be called'); } };
-  const context = { workspace: '/', store: {}, taskId: 'j', conversationId: 'local-dashboard', gateway };
+  const context = { workspace: '/', store: {}, taskId: 'j', actorId: 'whatsapp:15551234567', actorRole: 'owner', conversationId: 'local-dashboard', gateway };
   await assert.rejects(executeTool('whatsapp_operation', { operation: 'send_text', jid: 'Family group', text: 'hi' }, context), error => error.code === 'WHATSAPP_JID_INVALID' && error.details.received === 'Family group' && /not a usable WhatsApp ID/.test(error.message));
   await assert.rejects(executeTool('whatsapp_operation', { operation: 'send_text', text: 'hi' }, context), error => error.code === 'WHATSAPP_JID_INVALID' && /No WhatsApp chat is attached/.test(error.message) && error.details.received === undefined);
 });
