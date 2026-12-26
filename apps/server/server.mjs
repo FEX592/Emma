@@ -1323,36 +1323,18 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
             store.diagnostic({ level: 'error', code: current.errorCode || 'WHATSAPP_AGENT_FAILED', summary: `Agent task failed before a WhatsApp reply could be sent${failure?.message ? `: ${failure.message}` : '.'}`, correlationId: task.id, details: failure?.details || {} });
             const diagnostic = agentFailureReply(current.errorCode, task.id, failure?.details, failure?.message);
             const safeFallback = current.result || 'Ugh, I hit a snag and could not finish that. Please try again in a moment.';
-            const failureRes = typeof agent?.composeSystemNotification === 'function'
-              ? await deliverModelSystemNotification({
-                  kind: 'task_failure',
-                  chatId: message.chatId,
-                  event: {
-                    goal: limitText(bodyText, 240),
-                    diagnostic,
-                    errorCode: current.errorCode || '',
-                    ...(current.result ? { wrapUpReport: limitText(current.result, 700) } : {})
-                  },
-                  quoteMessageId: message.messageId || null,
-                  dedupeKey: `${message.chatId}:${message.messageId}:failure`,
-                  inboundMessageId: message.messageId,
-                  taskId: task.id,
-                  allowOwnerPolicyChange,
-                  allowAcceptedInbound,
-                  allowSuppress: false,
-                  allowVoice: false,
-                  allowReaction: false,
-                  fallbackText: safeFallback
-                })
-              : await sendSafeReply(message.chatId, await agent.explainFailure(diagnostic, current.errorCode, safeFallback), task.id, {
-                  quotedMessageId: message.messageId || null,
-                  dedupeKey: `${message.chatId}:${message.messageId}:failure`,
-                  inboundMessageId: message.messageId,
-                  taskId: task.id,
-                  kind: 'failure',
-                  allowOwnerPolicyChange,
-                  allowAcceptedInbound
-                });
+            const failureText = typeof agent?.explainFailure === 'function'
+              ? await agent.explainFailure(diagnostic, current.errorCode, safeFallback)
+              : safeFallback;
+            const failureRes = await sendSafeReply(message.chatId, failureText, task.id, {
+              quotedMessageId: message.messageId || null,
+              dedupeKey: `${message.chatId}:${message.messageId}:failure`,
+              inboundMessageId: message.messageId,
+              taskId: task.id,
+              kind: 'failure',
+              allowOwnerPolicyChange,
+              allowAcceptedInbound
+            });
             const toolCompleted = store.listTaskTraces?.(task.id)?.some(trace => trace.event === 'tool.result') || false;
             const retryableProviderFailure = ['PROVIDER_TRANSIENT', 'PROVIDER_TIMEOUT', 'PROVIDER_UNREACHABLE'].includes(current.errorCode);
             const recoveryStatus = retryableProviderFailure && !toolCompleted ? 'retryable' : (failureRes?.ok ? 'completed' : 'needs_attention');

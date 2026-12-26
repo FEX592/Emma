@@ -169,7 +169,9 @@ app = await createApp({
   allowRemote: allowRemote || isManagedContainer,
   trustedHosts,
   dashboardToken,
-  authRequired: true,
+  authRequired: process.env.EMMA_AUTH_REQUIRED !== undefined
+    ? (process.env.EMMA_AUTH_REQUIRED === '1' || process.env.EMMA_AUTH_REQUIRED === 'true')
+    : (isManagedContainer ? Boolean(process.env.EMMA_DASHBOARD_TOKEN) : true),
   logger: appLogger,
   onRestartRequested: ({ reason = 'SELF_UPDATE_RESTART', delayMs = 1200 } = {}) => {
     if (shuttingDown || restartTimer) return;

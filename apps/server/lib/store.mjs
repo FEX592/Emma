@@ -652,8 +652,6 @@ export class Store {
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL
       );
-      try { this.db.exec("ALTER TABLE wa_modules ADD COLUMN scope TEXT NOT NULL DEFAULT 'global'"); } catch {}
-      try { this.db.exec("ALTER TABLE wa_modules ADD COLUMN scope_targets_json TEXT NOT NULL DEFAULT '[]'"); } catch {}
       CREATE TABLE IF NOT EXISTS wa_module_state (
         module_id TEXT NOT NULL REFERENCES wa_modules(id) ON DELETE CASCADE,
         key TEXT NOT NULL,
@@ -673,6 +671,10 @@ export class Store {
       CREATE INDEX IF NOT EXISTS wa_module_logs_mod_created ON wa_module_logs(module_id, created_at DESC);
       CREATE INDEX IF NOT EXISTS wa_module_logs_created ON wa_module_logs(created_at DESC);
     `);
+    this.ensureColumns('wa_modules', {
+      scope: "TEXT NOT NULL DEFAULT 'global'",
+      scope_targets_json: "TEXT NOT NULL DEFAULT '[]'"
+    });
     this.ensureColumns('agent_lessons', {
       confidence_tier: "TEXT NOT NULL DEFAULT 'likely'",
       version: 'INTEGER NOT NULL DEFAULT 1',

@@ -1,0 +1,8 @@
+{
+  "name": "Emma",
+  "description": "WhatsApp control plane, autonomous agent, and gateway dashboard for real-time messaging, owner access management, and live integrations.",
+  "prompt": "Emma WhatsApp control plane and autonomous agent dashboard",
+  "capabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
