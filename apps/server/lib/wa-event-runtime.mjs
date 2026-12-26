@@ -8,6 +8,8 @@ import { formatCleanWhatsAppText, guardOutboundText, isPairingConnectionSocketMe
 import { checkStandaloneDestinationPolicy, evaluateStandaloneInboundPolicy } from './standalone-tools.mjs';
 import { DEFAULT_CHAT_ACCESS, validateChatAccess } from './settings.mjs';
 import { formatModuleOutput, success as fmtSuccess, error as fmtError, warning as fmtWarning, info as fmtInfo } from '../../agent/module-output.mjs';
+import { checkOutboundDisclosure, deriveChildTaskAuthority } from '../../agent/security/execution-guard.mjs';
+import { INPUT_CHANNELS } from '../../agent/security/trust-boundary.mjs';
 
 export const MAX_EVENT_DEPTH = 8;
 const DEFAULT_MODULE_TIMEOUT_MS = 15_000;
@@ -502,6 +504,10 @@ export function createWhatsAppEventRuntime({
       if (!guarded.ok) {
         throw createGuardedRuntimeError('OUTBOUND_LEAK_BLOCKED', `Blocked unsafe outbound text (${guarded.reason}).`);
       }
+      const disclosure = checkOutboundDisclosure(guarded.text);
+      if (!disclosure.ok) {
+        throw createGuardedRuntimeError('OUTBOUND_LEAK_BLOCKED', `Blocked sensitive disclosure (${disclosure.reason}).`);
+      }
       const clean = formatCleanWhatsAppText(guarded.text);
       if (!clean) throw createGuardedRuntimeError('OUTBOUND_EMPTY', 'Cannot send empty text.');
       if (testMode && testSocket) {
@@ -537,15 +543,32 @@ export function createWhatsAppEventRuntime({
       if (typeof goal !== 'string' || !goal.trim()) {
         throw createGuardedRuntimeError('MODULE_ASK_EMMA_INVALID', 'ctx.askEmma(goal, opts) requires a non-empty goal string.');
       }
+      // Never blindly grant owner privileges to module-spawned agent tasks.
+      // Only allow owner role when backed by an explicitly verified owner event.
+      const sourceEvent = opts.event || null;
+      const verifiedOwnerEvent = Boolean(
+        opts.verifiedOwner === true
+        || (sourceEvent && (sourceEvent.isOwner === true || sourceEvent.fromSelf === true))
+      );
+      const requestedRole = verifiedOwnerEvent ? (opts.actorRole || 'owner') : 'external';
+      const actorId = String(opts.actorId || sourceEvent?.actorJid || `module:${moduleId}`).slice(0, 160);
+      const childAuth = deriveChildTaskAuthority({
+        parentActorRole: verifiedOwnerEvent ? 'owner' : 'external',
+        parentActorId: actorId,
+        requestedRole,
+        requestedGoal: goal.trim().slice(0, 4000),
+        originChannel: INPUT_CHANNELS.AGENT_MESSAGE
+      });
       return rt2.createTask({
         goal: goal.trim().slice(0, 4000),
         title: opts.title || `Module: ${moduleId}`,
         priority: opts.priority || 'normal',
-        conversationId: opts.conversationId || instance.meta.id,
-        actorId: opts.actorId || 'local-owner',
-        actorRole: opts.actorRole || 'owner',
+        conversationId: opts.conversationId || sourceEvent?.chatId || instance.meta.id,
+        actorId,
+        actorRole: childAuth.actorRole,
+        checkpoint: { securityProvenance: childAuth.provenance, originModule: moduleId },
         attachments: Array.isArray(opts.attachments) ? opts.attachments : [],
-        triggerMessageId: opts.triggerMessageId || null,
+        triggerMessageId: opts.triggerMessageId || sourceEvent?.id || null,
         quotedMessageId: opts.quotedMessageId || null
       });
     };

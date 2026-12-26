@@ -1,3 +1,5 @@
+import { checkOutboundDisclosure, recordSecurityEvent } from './security/execution-guard.mjs';
+
 const THINKING_TAG_NAMES = '(?:think|thinking|thought|reasoning|analysis|scratchpad|reflection|inner_monologue)';
 const CLOSED_THINKING_RE = new RegExp(`<${THINKING_TAG_NAMES}\\b[^>]*>[\\s\\S]*?<\\/${THINKING_TAG_NAMES}>`, 'gi');
 const UNCLOSED_THINKING_RE = new RegExp(`<${THINKING_TAG_NAMES}\\b[^>]*>[\\s\\S]*$`, 'gi');
@@ -1507,6 +1509,27 @@ export function guardOutboundText(rawText, options = {}) {
   const leak = detectLeakedInternalOutput(restored);
   if (leak.leaked) {
     return { ok: false, text: '', reason: leak.reason };
+  }
+  if (options?.skipDisclosureCheck !== true) {
+    const disclosure = checkOutboundDisclosure(restored, {
+      systemPromptFingerprints: Array.isArray(options?.systemPromptFingerprints) ? options.systemPromptFingerprints : [],
+      ...(options?.env ? { env: options.env } : {})
+    });
+    if (!disclosure.ok) {
+      recordSecurityEvent({
+        event: 'security.outbound_disclosure_blocked',
+        severity: 'critical',
+        action: 'blocked_outbound_leak',
+        reason: `Blocked outbound disclosure (${disclosure.reason})`,
+        categories: [disclosure.category || 'data_exfiltration_attempt'],
+        details: { reason: disclosure.reason },
+        store: options?.store || null,
+        taskId: options?.taskId || null,
+        actorId: options?.actorId || null,
+        actorRole: options?.actorRole || null
+      });
+      return { ok: false, text: '', reason: disclosure.reason };
+    }
   }
   return { ok: true, text: restored, reason: null };
 }

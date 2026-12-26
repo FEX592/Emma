@@ -1,4 +1,5 @@
 import { isProtectedCategory } from './context-classifier.mjs';
+import { verifyTrustBoundariesPreserved } from './security/trust-boundary.mjs';
 
 /**
  * Deterministic & Structural Context Integrity Verifier for EMMA.
@@ -103,6 +104,20 @@ export function verifyContextIntegrity(original, candidate, {
       protectedViolated: false,
       structuralError: 'content_emptied',
       missingAnchors: [],
+      missingNegations: [],
+      action: 'restore_original'
+    };
+  }
+
+  // Invariant 2b: Trust boundaries, provenance IDs, and data-only policy attributes must NEVER be stripped during compression.
+  const boundaryCheck = verifyTrustBoundariesPreserved(orig, cand);
+  if (!boundaryCheck.ok) {
+    return {
+      ok: false,
+      score: 0,
+      protectedViolated: true,
+      structuralError: `trust_boundary_violated:${boundaryCheck.reason}`,
+      missingAnchors: Array.isArray(boundaryCheck.missing) ? boundaryCheck.missing.slice(0, 8) : [],
       missingNegations: [],
       action: 'restore_original'
     };

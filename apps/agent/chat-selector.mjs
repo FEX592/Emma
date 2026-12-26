@@ -1,5 +1,8 @@
 import { DEFAULT_CHAT_ACCESS, normalizeChannelJid, normalizeGroupJid, policyForConversation, validateChatAccess } from '../server/lib/settings.mjs';
 import { parseBotLaunchCommand } from './quick-actions.mjs';
+import { validateMemoryWrite } from './security/execution-guard.mjs';
+import { analyzePromptInjection } from './security/injection-detector.mjs';
+import { INPUT_CHANNELS, defaultTrustForChannel } from './security/trust-boundary.mjs';
 
 export function phoneNumberFromJid(jid) {
   if (typeof jid !== 'string') return null;
@@ -1017,6 +1020,28 @@ export class ChatSelector {
     const resolvedInboundMessageEvent = inboundMessageEvent || describeInboundMessageEvent(message, isGroup);
     const recentWhatsAppEvents = compactWhatsAppEvents(store, chatId, 6);
 
+    const inboundChannel = isGroup ? INPUT_CHANNELS.WHATSAPP_GROUP : INPUT_CHANNELS.WHATSAPP_DM;
+    const inboundTextForScan = [
+      String(transcriptContent || ''),
+      message?.meta?.quotedText ? `\n[quoted]: ${message.meta.quotedText}` : ''
+    ].join('');
+    const inboundInjection = analyzePromptInjection(inboundTextForScan, {
+      channel: inboundChannel,
+      trustLevel: defaultTrustForChannel(inboundChannel, {
+        actorRole: auth.isOwner ? 'owner' : 'external',
+        isOwner: auth.isOwner,
+        isQuoted: Boolean(message?.meta?.quotedMessageId)
+      }),
+      source: `whatsapp:${chatId}`,
+      isDirectUserTurn: true
+    });
+    if (inboundInjection.severity === 'high' || inboundInjection.severity === 'critical') {
+      this.appLogger?.warn?.('High-risk prompt injection signal detected in inbound message', {
+        chat: chatId,
+        severity: inboundInjection.severity,
+        categories: inboundInjection.categories
+      });
+    }
     let screening = await agent.screenInboundMessage({
       text: transcriptContent,
       chatId,
@@ -1089,19 +1114,35 @@ export class ChatSelector {
           : (screening.memoryNote.scope || (isGroup ? 'chat' : 'actor'));
         const actorId = `whatsapp:${senderNumber || message?.senderJid || 'unknown'}`;
         if (!noteContent) return { engage: false, allowed: true, isGroup, isTagged, priority, auth, screening, reason: 'empty_memory_note' };
-        store.saveMemory(actorId, String(screening.memoryNote.key).slice(0, 80), noteContent, {
-          scope: noteScope,
-          conversationId: chatId,
+        const noteCheck = validateMemoryWrite({
+          key: String(screening.memoryNote.key).slice(0, 80),
+          content: noteContent,
           kind: trustedDurableNote ? noteKind : 'fact',
+          scope: noteScope,
           importance: trustedDurableNote && Number.isInteger(screening.memoryNote.importance) ? screening.memoryNote.importance : 1,
           pinned: false,
-          source: 'screening_untrusted'
+          actorRole: auth.isOwner ? 'owner' : 'external',
+          source: 'screening_untrusted',
+          store,
+          actorId
         });
-        this.appLogger?.memory?.('Saved ambient observation from model screening', {
-          key: screening.memoryNote.key,
-          scope: noteScope,
-          chat: chatId
-        });
+        if (noteCheck.allowed) {
+          store.saveMemory(actorId, String(screening.memoryNote.key).slice(0, 80), noteContent, {
+            scope: noteCheck.scope,
+            conversationId: chatId,
+            kind: noteCheck.kind,
+            importance: noteCheck.importance,
+            pinned: false,
+            source: 'screening_untrusted',
+            trustLevel: noteCheck.trustLevel,
+            memoryClass: noteCheck.memoryClass
+          });
+          this.appLogger?.memory?.('Saved ambient observation from model screening', {
+            key: screening.memoryNote.key,
+            scope: noteCheck.scope,
+            chat: chatId
+          });
+        }
       } catch {}
     }
 

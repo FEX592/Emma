@@ -21,6 +21,7 @@ import {
   normalizeToolKeyName
 } from '../../agent/outbound-guard.mjs';
 import { isBlockedPairingOp, SAFE_DIRECT_TRIGGER_TOOLS } from '../../agent/fast-dispatch.mjs';
+import { authorizeExecution, validateMemoryWrite } from '../../agent/security/execution-guard.mjs';
 import {
   runQuickAction,
   findQuickActions,
@@ -933,11 +934,19 @@ function normalizeStandaloneToolArgs(toolName, rawArgs) {
     if (args.allowDirty !== undefined) args.allowDirty = coerceBool(args.allowDirty, false);
     if (args.restart !== undefined) args.restart = coerceBool(args.restart, true);
   } else if (toolName === 'manage_whatsapp_modules') {
-    if ((args.id === undefined || args.id === null || (typeof args.id === 'string' && !args.id.trim())) && typeof (args.moduleId ?? args.module_id ?? args.module) === 'string') {
-      args.id = (args.moduleId ?? args.module_id ?? args.module).trim();
+    if ((args.id === undefined || args.id === null || (typeof args.id === 'string' && !args.id.trim())) && typeof (args.moduleId ?? args.module_id ?? args.module ?? args.moduleName ?? args.module_name ?? args.slug ?? args.target) === 'string') {
+      args.id = (args.moduleId ?? args.module_id ?? args.module ?? args.moduleName ?? args.module_name ?? args.slug ?? args.target).trim();
     }
     if ((args.path === undefined || args.path === null || (typeof args.path === 'string' && !args.path.trim())) && typeof (args.filePath ?? args.file_path ?? args.file) === 'string') {
       args.path = (args.filePath ?? args.file_path ?? args.file).trim();
+    }
+    if ((!args.id && !args.name) && typeof args.path === 'string' && args.path.trim()) {
+      const normPath = args.path.trim().replace(/\\/g, '/').replace(/^\.\//, '');
+      const modPathMatch = normPath.match(/^(?:.*\/)?(?:whatsapp-modules|modules)\/([a-z0-9][a-z0-9._-]{0,63})\/(.+)$/i);
+      if (modPathMatch && !modPathMatch[2].split('/').includes('..')) {
+        args.id = modPathMatch[1];
+        args.path = modPathMatch[2];
+      }
     }
     if ((args.code === undefined || args.code === null) && typeof (args.source ?? args.script) === 'string') {
       args.code = args.source ?? args.script;
@@ -1439,6 +1448,17 @@ export async function executeStandaloneBotTool(name, rawArgs = {}, ctx = {}) {
   if (!allowedTools.has(cleanName)) {
     throw makeStandaloneError('ACCESS_DENIED', `Tool "${cleanName}" is not allowed for role ${actorRole}.`, { tool: cleanName, actorRole });
   }
+  const standaloneAuth = authorizeExecution({
+    tool: cleanName,
+    args,
+    actorId: actorId || null,
+    actorRole: actorRole !== undefined ? actorRole : null,
+    store,
+    taskId
+  });
+  if (!standaloneAuth.allowed) {
+    throw makeStandaloneError(standaloneAuth.code || 'ACCESS_DENIED', standaloneAuth.reason || `Execution denied for tool "${cleanName}".`, { tool: cleanName, actorRole: actorRole || 'missing' });
+  }
 
   if (cleanName === 'save_memory') {
     const content = typeof args.content === 'string'
@@ -1459,15 +1479,33 @@ export async function executeStandaloneBotTool(name, rawArgs = {}, ctx = {}) {
     if (scope === 'global' && !['owner', 'local-owner'].includes(actorRole)) {
       throw makeStandaloneError('ACCESS_DENIED', 'Only configured owners can save global shared memories.');
     }
-    const saved = store.saveMemory(actorId || 'local-owner', key, content, {
-      kind: args.kind,
+    const memCheck = validateMemoryWrite({
+      key,
+      content,
+      kind: args.kind || 'fact',
+      scope,
       importance: args.importance,
       pinned: Boolean(args.pinned),
+      actorRole: actorRole || 'external',
       source: triggerMode ? 'trigger' : 'quick_action',
-      scope,
-      conversationId
+      store,
+      taskId,
+      actorId: actorId || 'local-owner'
     });
-    return { saved: true, ...saved };
+    if (!memCheck.allowed) {
+      throw makeStandaloneError(memCheck.code || 'MEMORY_POISONING_BLOCKED', memCheck.reason || 'Untrusted or instruction-override content cannot be saved to memory.');
+    }
+    const saved = store.saveMemory(actorId || 'local-owner', key, content, {
+      kind: memCheck.kind,
+      importance: memCheck.importance,
+      pinned: memCheck.pinned,
+      source: triggerMode ? 'trigger' : 'quick_action',
+      scope: memCheck.scope,
+      conversationId,
+      trustLevel: memCheck.trustLevel,
+      memoryClass: memCheck.memoryClass
+    });
+    return { saved: true, ...saved, ...(memCheck.downgraded ? { securityDowngraded: true } : {}) };
   }
 
   if (cleanName === 'search_memory') {

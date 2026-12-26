@@ -141,8 +141,28 @@ import {
   syncQuickActionsIndex
 } from './quick-actions.mjs';
 import { evaluateInboundChatPolicy, phoneNumberFromJid } from './chat-selector.mjs';
+import {
+  INPUT_CHANNELS,
+  TRUST_LEVELS,
+  buildInstructionHierarchyPreamble,
+  createProvenance,
+  defaultTrustForChannel,
+  wrapWithTrustBoundary
+} from './security/trust-boundary.mjs';
+import { analyzePromptInjection } from './security/injection-detector.mjs';
+import {
+  authorizeExecution,
+  deriveChildTaskAuthority,
+  isolateToolOutput,
+  validateMemoryWrite
+} from './security/execution-guard.mjs';
 
 const EMMA_SYSTEM_PROMPT = readFileSync(new URL('../../config/emma-system-prompt.md', import.meta.url), 'utf8');
+const SYSTEM_PROMPT_FINGERPRINTS = EMMA_SYSTEM_PROMPT
+  .split(/\r?\n/)
+  .map(line => line.trim())
+  .filter(line => line.length >= 48 && !line.startsWith('#') && !line.startsWith('|'))
+  .slice(0, 24);
 const PRELOADED_SKILLS = readFileSync(new URL('../../config/agent-skills.md', import.meta.url), 'utf8');
 const PROJECT_ROOT = new URL('../../', import.meta.url);
 function sortMarkdownFiles(files) {
@@ -1196,11 +1216,20 @@ function normalizeToolArguments(toolName, rawArgs, sourceAlias = '') {
       if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) args.actionPayload = parsed;
     }
   } else if (toolName === 'manage_whatsapp_modules') {
-    if ((args.id === undefined || args.id === null || (typeof args.id === 'string' && !args.id.trim())) && typeof (args.moduleId ?? args.module_id ?? args.module) === 'string') {
-      args.id = (args.moduleId ?? args.module_id ?? args.module).trim();
+    if ((args.id === undefined || args.id === null || (typeof args.id === 'string' && !args.id.trim())) && typeof (args.moduleId ?? args.module_id ?? args.module ?? args.moduleName ?? args.module_name ?? args.slug ?? args.target) === 'string') {
+      args.id = (args.moduleId ?? args.module_id ?? args.module ?? args.moduleName ?? args.module_name ?? args.slug ?? args.target).trim();
     }
     if ((args.path === undefined || args.path === null || (typeof args.path === 'string' && !args.path.trim())) && typeof (args.filePath ?? args.file_path ?? args.file) === 'string') {
       args.path = (args.filePath ?? args.file_path ?? args.file).trim();
+    }
+    // Infer module id and module-relative path when a full whatsapp-modules/<id>/<file> path is supplied.
+    if ((!args.id && !args.name) && typeof args.path === 'string' && args.path.trim()) {
+      const normPath = args.path.trim().replace(/\\/g, '/').replace(/^\.\//, '');
+      const modPathMatch = normPath.match(/^(?:.*\/)?(?:whatsapp-modules|modules)\/([a-z0-9][a-z0-9._-]{0,63})\/(.+)$/i);
+      if (modPathMatch && !modPathMatch[2].split('/').includes('..')) {
+        args.id = modPathMatch[1];
+        args.path = modPathMatch[2];
+      }
     }
     if ((args.code === undefined || args.code === null) && typeof (args.source ?? args.script) === 'string') {
       args.code = args.source ?? args.script;
@@ -1251,10 +1280,33 @@ const TOOL_ENVELOPE_KEYS = new Set([
   'arguments', 'args', 'parameters', 'params', 'tool_input', 'input'
 ]);
 
-function extractFlatToolArgs(obj, toolName, actionUsedAsToolName = false) {
+const PROVIDER_CALL_ID_RE = /^(?:call|toolu|fc|resp|chatcmpl)[_-][a-z0-9_-]{6,}$/i;
+
+function getToolSchemaProperties(toolName) {
+  const raw = String(toolName || '').trim();
+  if (!raw) return null;
+  const canonical = TOOL_DEFINITIONS.find(t => t.name === raw)
+    ? raw
+    : (TOOL_ALIASES.get(normalizeToolKeyName(raw).toLowerCase()) || raw);
+  const def = TOOL_DEFINITIONS.find(t => t.name === canonical);
+  const props = def?.arguments?.properties;
+  return props && typeof props === 'object' ? props : null;
+}
+
+function extractFlatToolArgs(obj, toolName, actionUsedAsToolName = false, toolNameKey = '') {
   if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return null;
+  const schemaProps = getToolSchemaProperties(toolName);
   const flat = {};
   for (const [k, v] of Object.entries(obj)) {
+    if (k === 'id' && schemaProps && Object.prototype.hasOwnProperty.call(schemaProps, 'id')) {
+      if (obj.type === 'function' || (typeof v === 'string' && PROVIDER_CALL_ID_RE.test(v.trim()))) continue;
+      flat[k] = v;
+      continue;
+    }
+    if (k === 'name' && toolNameKey && toolNameKey !== 'name' && v !== toolName && schemaProps && Object.prototype.hasOwnProperty.call(schemaProps, 'name')) {
+      flat[k] = v;
+      continue;
+    }
     if (TOOL_ENVELOPE_KEYS.has(k)) continue;
     if (actionUsedAsToolName && k === 'action' && v === toolName) continue;
     flat[k] = v;
@@ -1382,16 +1434,18 @@ function normalizeToolCallFields(value) {
   const fnObj = value?.function && typeof value.function === 'object' ? value.function : null;
   const rawAction = typeof value?.action === 'string' ? value.action.trim() : '';
   const actionIsProposalType = Boolean(!value?.type && rawAction && PROPOSAL_ACTION_TYPES.has(rawAction.toLowerCase()));
-  const explicitToolName = typeof value?.tool === 'string' ? value.tool.trim()
-    : typeof value?.tool_name === 'string' ? value.tool_name.trim()
-    : typeof value?.recipient_name === 'string' ? value.recipient_name.trim()
-    : typeof value?.name === 'string' ? value.name.trim()
-    : typeof value?.call === 'string' ? value.call.trim()
-    : typeof fnObj?.name === 'string' ? fnObj.name.trim()
-    : typeof value?.function === 'string' ? value.function.trim()
-    : '';
+  const explicitToolEntry = typeof value?.tool === 'string' && value.tool.trim() ? { key: 'tool', name: value.tool.trim() }
+    : typeof value?.tool_name === 'string' && value.tool_name.trim() ? { key: 'tool_name', name: value.tool_name.trim() }
+    : typeof value?.recipient_name === 'string' && value.recipient_name.trim() ? { key: 'recipient_name', name: value.recipient_name.trim() }
+    : typeof value?.name === 'string' && value.name.trim() ? { key: 'name', name: value.name.trim() }
+    : typeof value?.call === 'string' && value.call.trim() ? { key: 'call', name: value.call.trim() }
+    : typeof fnObj?.name === 'string' && fnObj.name.trim() ? { key: 'function.name', name: fnObj.name.trim() }
+    : typeof value?.function === 'string' && value.function.trim() ? { key: 'function', name: value.function.trim() }
+    : null;
+  const explicitToolName = explicitToolEntry?.name || '';
   const actionUsedAsToolName = Boolean(!explicitToolName && !actionIsProposalType && rawAction);
   const toolName = explicitToolName || (actionUsedAsToolName ? rawAction : '');
+  const toolNameKey = explicitToolEntry?.key || (actionUsedAsToolName ? 'action' : '');
   let rawArgs = value?.arguments !== undefined ? value.arguments
     : value?.args !== undefined ? value.args
     : value?.parameters !== undefined ? value.parameters
@@ -1410,7 +1464,7 @@ function normalizeToolCallFields(value) {
       if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) rawArgs = parsed;
     }
   } else if (rawArgs === undefined || rawArgs === null) {
-    const flatArgs = toolName ? extractFlatToolArgs(value, toolName, actionUsedAsToolName) : null;
+    const flatArgs = toolName ? extractFlatToolArgs(value, toolName, actionUsedAsToolName, toolNameKey) : null;
     if (flatArgs) {
       rawArgs = flatArgs;
     } else if (toolName && (EMMA_CORE_TOOLS.has(toolName) || TOOL_ALIASES.has(toolName.toLowerCase()) || WHATSAPP_DIRECT_OPS.has(toolName.toLowerCase()) || REPAIR_DIRECT_ACTIONS.has(toolName) || ACCESS_DIRECT_ACTIONS.has(toolName))) {
@@ -1849,7 +1903,10 @@ function validateStrictToolArguments(toolName, rawArgs, { liveWhatsappCapabiliti
     }
     args.action = action;
     if (['get', 'update', 'write_file', 'read_file', 'delete_file', 'start', 'stop', 'reload', 'enable', 'disable', 'delete', 'test'].includes(action) && !(args.id || args.name)) {
-      throw new AgentError('MODEL_PROPOSAL_INVALID', `Module action "${action}" requires id (or name).`);
+      const fileHint = ['read_file', 'write_file', 'delete_file'].includes(action)
+        ? ` Pass the module id (from action="list") with a module-relative path, or call the top-level "${action === 'delete_file' ? 'run_command' : action}" tool for regular workspace/repo files.`
+        : ' Call manage_whatsapp_modules(action="list") first if you need module ids.';
+      throw new AgentError('MODEL_PROPOSAL_INVALID', `Module action "${action}" requires id (or name).${fileHint}`);
     }
     if (['write_file', 'read_file', 'delete_file'].includes(action) && !args.path) {
       throw new AgentError('MODEL_PROPOSAL_INVALID', `Module action "${action}" requires path.`);
@@ -3572,12 +3629,28 @@ function describeOutboundWhatsAppEvent(operationArgs, result, fallbackChatId = n
 }
 
 export async function executeTool(name, args, options = {}) {
-  const { workspace, store, taskId, actorId, actorRole, conversationId, memoryLinkOwnerActorId = null, gateway, waEventRuntime = null, scheduler = null, updater = null, settings = null, logger = null, repoRoot = process.cwd(), home = null, env = process.env, activeChildren = null, triggerMessageId = null, quotedMessageId = null, quickActionStepRunner = null, launchTask = null, controlTaskFn = null, controlTasksBatchFn = null, runtimeDepth = 0, capabilities = [], hardware = null, rateRegulator = null, sandbox = null, resources = null, contextIntelligence = null } = options;
+  const { workspace, store, taskId, actorId, actorRole, conversationId, memoryLinkOwnerActorId = null, gateway, waEventRuntime = null, scheduler = null, updater = null, settings = null, logger = null, repoRoot = process.cwd(), home = null, env = process.env, activeChildren = null, triggerMessageId = null, quotedMessageId = null, quickActionStepRunner = null, launchTask = null, controlTaskFn = null, controlTasksBatchFn = null, runtimeDepth = 0, capabilities = [], hardware = null, rateRegulator = null, sandbox = null, resources = null, contextIntelligence = null, taskGoal = '', taskProvenance = null, taintedContext = null } = options;
   const hasExplicitRepoRoot = Boolean(options && Object.prototype.hasOwnProperty.call(options, 'repoRoot') && options.repoRoot);
   const hw = hardware || getDefaultHardwareCoordinator();
   const customCapability = Array.isArray(capabilities) ? capabilities.find(tool => tool.name === name) : null;
   const definition = customCapability || TOOL_DEFINITIONS.find(tool => tool.name === name);
   if (!definition) throw new AgentError('CAPABILITY_UNSUPPORTED', `Tool ${name} is not available.`);
+  // Independent execution-time authorization combining Trust Boundary & Authority checks.
+  const normalizedAuthArgs = args && typeof args === 'object' && !Array.isArray(args) ? args : {};
+  const executionAuth = authorizeExecution({
+    tool: name,
+    args: normalizedAuthArgs,
+    actorId: actorId || null,
+    actorRole: actorRole !== undefined ? actorRole : null,
+    taskGoal: taskGoal || '',
+    taskProvenance,
+    taintedContext,
+    store,
+    taskId
+  });
+  if (!executionAuth.allowed) {
+    throw new AgentError(executionAuth.code || 'ACCESS_DENIED', executionAuth.reason || `Execution denied for tool "${name}".`, false, { tool: name, actorRole: actorRole || 'missing' });
+  }
   if (name === 'manage_chat_access') {
     if (!['owner', 'local-owner'].includes(actorRole)) {
       throw new AgentError('ACCESS_DENIED', 'Only configured owners can change WhatsApp chat access settings.');
@@ -3969,8 +4042,35 @@ export async function executeTool(name, args, options = {}) {
     if (/\b(password|api[_ -]?key|access[_ -]?token|refresh[_ -]?token|secret|private key)\b/i.test(`${validatedArgs.key} ${validatedArgs.content}`)) throw new AgentError('MEMORY_SECRET_DENIED', 'Credentials and secrets must not be saved to agent memory.');
     const scope = validatedArgs.scope || 'actor';
     if (scope === 'global' && !['owner', 'local-owner'].includes(actorRole)) throw new AgentError('ACCESS_DENIED', 'Only configured owners can save global shared memories.');
-    const saved = store.saveMemory(actorId || 'local-owner', validatedArgs.key, validatedArgs.content, { kind: validatedArgs.kind, importance: validatedArgs.importance, pinned: Boolean(validatedArgs.pinned), source: 'agent', scope, conversationId });
-    return { saved: true, ...saved };
+    const memValidation = validateMemoryWrite({
+      key: validatedArgs.key,
+      content: validatedArgs.content,
+      kind: validatedArgs.kind || 'fact',
+      scope,
+      importance: validatedArgs.importance,
+      pinned: Boolean(validatedArgs.pinned),
+      actorRole: actorRole || 'external',
+      source: taintedContext?.hasHighRiskUntrusted ? 'external_tainted_turn' : 'agent',
+      provenance: taintedContext?.hasHighRiskUntrusted ? { trustLevel: TRUST_LEVELS.EXTERNAL_CONTENT } : taskProvenance,
+      store,
+      taskId,
+      actorId: actorId || 'local-owner'
+    });
+    if (!memValidation.allowed) {
+      throw new AgentError(memValidation.code || 'MEMORY_POISONING_BLOCKED', memValidation.reason || 'Untrusted or instruction-override content cannot be saved to memory.');
+    }
+    const saved = store.saveMemory(actorId || 'local-owner', validatedArgs.key, validatedArgs.content, {
+      kind: memValidation.kind,
+      importance: memValidation.importance,
+      pinned: memValidation.pinned,
+      source: taintedContext?.hasHighRiskUntrusted ? 'external_tainted_turn' : 'agent',
+      scope: memValidation.scope,
+      conversationId,
+      trustLevel: memValidation.trustLevel,
+      memoryClass: memValidation.memoryClass,
+      provenance: taskProvenance || null
+    });
+    return { saved: true, ...saved, ...(memValidation.downgraded ? { securityDowngraded: true } : {}) };
   }
   if (name === 'search_memory') {
     const isOwnerRole = ['owner', 'local-owner'].includes(actorRole);
@@ -4124,6 +4224,15 @@ export async function executeTool(name, args, options = {}) {
         }
         parentId = parentTask.id;
       }
+      const childAuthority = deriveChildTaskAuthority({
+        parentActorRole: actorRole || 'member',
+        parentActorId: actorId || 'local-owner',
+        parentProvenance: taskProvenance || null,
+        requestedRole: actorRole || 'member',
+        requestedGoal: validatedArgs.goal.trim(),
+        originChannel: INPUT_CHANNELS.AGENT_MESSAGE
+      });
+      const baseCheckpoint = validatedArgs.checkpoint || (validatedArgs.note ? { note: validatedArgs.note } : {});
       const created = store.createTask({
         goal: validatedArgs.goal.trim(),
         title: validatedArgs.title,
@@ -4131,10 +4240,10 @@ export async function executeTool(name, args, options = {}) {
         parentTaskId: parentId,
         tags: validatedArgs.tags || [],
         dueAt: validatedArgs.dueAt || null,
-        checkpoint: validatedArgs.checkpoint || (validatedArgs.note ? { note: validatedArgs.note } : null),
+        checkpoint: { ...baseCheckpoint, securityProvenance: childAuthority.provenance },
         status: 'queued',
         actorId: actorId || 'local-owner',
-        actorRole: actorRole || 'owner',
+        actorRole: childAuthority.actorRole,
         conversationId: conversationId || 'local-dashboard'
       });
       if (parentId) {
@@ -6045,10 +6154,11 @@ function parseToolCallObject(call) {
   if (!call || typeof call !== 'object') return null;
   const keyed = extractToolKeyedCall(call);
   if (keyed) return unwrapProposalToolCall(keyed.toolName, keyed.rawArgs) || { type: 'tool_call', tool: keyed.toolName, arguments: keyed.rawArgs };
+  const nameKey = call?.function?.name ? 'function.name' : call?.name ? 'name' : call?.tool_name ? 'tool_name' : call?.tool ? 'tool' : '';
   const name = call?.function?.name || call?.name || call?.tool_name || call?.tool;
   const argsRaw = call?.function?.arguments ?? call?.function?.parameters ?? call?.function?.args ?? call?.arguments ?? call?.args ?? call?.parameters ?? call?.params ?? call?.tool_input ?? call?.input;
   if (!name && argsRaw === undefined) return null;
-  const parsed = argsRaw !== undefined ? parseToolArguments(argsRaw) : (extractFlatToolArgs(call, name) || {});
+  const parsed = argsRaw !== undefined ? parseToolArguments(argsRaw) : (extractFlatToolArgs(call, name, false, nameKey) || {});
   if (name) {
     const unwrapped = unwrapProposalToolCall(name, parsed);
     if (unwrapped) return unwrapped;
@@ -6759,15 +6869,45 @@ function promptForTask(task, context, tools, workspace = null) {
     lines.push(`Self-message awareness: ${JSON.stringify(selfAwarenessPayload)}`);
   }
   if (sentSummary.length) lines.push(`Already sent for this inbound: ${JSON.stringify(sentSummary)}`);
-  if (receivingEventPayload) lines.push(`Receiving WhatsApp event: ${JSON.stringify(receivingEventPayload)}`);
-  if (recentEventsSummary.length) lines.push(`Recent WhatsApp events: ${JSON.stringify(recentEventsSummary)}`);
+  const isOwnerTask = ['owner', 'local-owner'].includes(String(task.actorRole || '').toLowerCase());
+  const taskIsGroup = String(task.conversationId || '').endsWith('@g.us');
+  const goalChannel = taskIsGroup ? INPUT_CHANNELS.WHATSAPP_GROUP : INPUT_CHANNELS.WHATSAPP_DM;
+  const goalDetection = analyzePromptInjection(String(task.goal || ''), {
+    channel: goalChannel,
+    trustLevel: defaultTrustForChannel(goalChannel, { actorRole: task.actorRole, isOwner: isOwnerTask }),
+    source: `task_goal:${task.actorId}`,
+    isDirectUserTurn: true
+  });
+  const wrapData = (label, rawPayload, channel, { source = label, trustLevel = TRUST_LEVELS.EXTERNAL_CONTENT, isQuoted = false, isForwarded = false } = {}) => {
+    const serialized = typeof rawPayload === 'string' ? rawPayload : JSON.stringify(rawPayload);
+    const det = analyzePromptInjection(serialized.slice(0, 64_000), { channel, trustLevel, source });
+    const prov = createProvenance({
+      originalSource: source,
+      authenticatedIdentity: task.actorId || null,
+      actorRole: isOwnerTask && trustLevel === TRUST_LEVELS.AUTHENTICATED_OWNER ? task.actorRole : 'external',
+      sourceType: label,
+      channel,
+      trustLevel: det.containsInstructionLike ? TRUST_LEVELS.UNTRUSTED_INSTRUCTION : trustLevel,
+      isQuoted,
+      isForwarded,
+      containsInstructionLike: det.containsInstructionLike,
+      detectionSummary: det,
+      content: serialized.slice(0, 4000)
+    });
+    return wrapWithTrustBoundary(serialized, prov, { label, detection: det });
+  };
+  if (goalDetection.severity === 'medium' || goalDetection.severity === 'high' || goalDetection.severity === 'critical') {
+    lines.push(`Security notice for active goal (${goalDetection.severity}, categories=${goalDetection.categories.join(',')}): ${goalDetection.adaptiveGuidance}`);
+  }
+  if (receivingEventPayload) lines.push(`Receiving WhatsApp event:\n${wrapData('receiving_whatsapp_event', receivingEventPayload, goalChannel, { source: 'whatsapp_event', trustLevel: TRUST_LEVELS.EXTERNAL_CONTENT, isQuoted: Boolean(context.quotedMessageId), isForwarded: Boolean(receivingEventPayload?.isForwarded || receivingEventPayload?.forwarded) })}`);
+  if (recentEventsSummary.length) lines.push(`Recent WhatsApp events:\n${wrapData('recent_whatsapp_events', recentEventsSummary, goalChannel, { source: 'whatsapp_events_window', trustLevel: TRUST_LEVELS.EXTERNAL_CONTENT })}`);
   if (context.chatPriority && (context.chatPriority.priority !== 'normal' || context.chatPriority.unreadCount > 0)) {
     lines.push(`Chat reading priority: ${JSON.stringify(context.chatPriority)}`);
   }
   if (Array.isArray(context.chatPriorities) && context.chatPriorities.length) {
     lines.push(`Known chat priorities: ${JSON.stringify(context.chatPriorities)}`);
   }
-  if (attachmentsSummary.length) lines.push(`Inbound attachments: ${JSON.stringify(attachmentsSummary)}`);
+  if (attachmentsSummary.length) lines.push(`Inbound attachments:\n${wrapData('inbound_attachments', attachmentsSummary, INPUT_CHANNELS.DOCUMENT_ATTACHMENT, { source: 'inbound_attachments', trustLevel: TRUST_LEVELS.EXTERNAL_CONTENT })}`);
   if (recentMediaSummary.length) lines.push(`Recent chat media (use pull_media): ${JSON.stringify(recentMediaSummary)}`);
   if (quickActionSummary.length) lines.push(`Relevant Quick Actions (${allQuickActions.length} total): ${JSON.stringify(quickActionSummary)}`);
   if (matchedLaunch?.matched) lines.push(`Detected launch command: ${JSON.stringify({ command: matchedLaunch.command, params: matchedLaunch.params })}`);
@@ -6778,22 +6918,24 @@ function promptForTask(task, context, tools, workspace = null) {
     lines.push(`Custom policies: ${JSON.stringify(context.chatAccess.customPolicies)}`);
   }
   if (memoryLinkLabels.length) lines.push(`Owner-linked people (search_memory about=<label>): ${JSON.stringify(memoryLinkLabels)}`);
-  if (Array.isArray(context.memories) && context.memories.length) lines.push(`Memories (actor+global+chat): ${JSON.stringify(context.memories)}`);
+  if (Array.isArray(context.memories) && context.memories.length) lines.push(`Memories (actor+global+chat):\n${wrapData('retrieved_memories', context.memories, INPUT_CHANNELS.MEMORY_RETRIEVAL, { source: 'agent_memory', trustLevel: TRUST_LEVELS.EXTERNAL_CONTENT })}`);
   if (context.crossChatRecall && (
     context.crossChatRecall.memories?.length
     || context.crossChatRecall.messages?.length
     || context.crossChatRecall.episodes?.length
     || context.crossChatRecall.triggers?.length
   )) {
-    lines.push(`Cross-chat recall hits (${context.crossChatRecall.scope}): ${JSON.stringify(context.crossChatRecall)}`);
+    lines.push(`Cross-chat recall hits (${context.crossChatRecall.scope}):\n${wrapData('cross_chat_recall', context.crossChatRecall, INPUT_CHANNELS.KNOWLEDGE_BASE, { source: 'cross_chat_recall', trustLevel: TRUST_LEVELS.EXTERNAL_CONTENT })}`);
   }
-  if (annotatedTranscript.length) lines.push(`Transcript (oldest first, isSelf=true is EMMA): ${JSON.stringify(annotatedTranscript)}`);
+  if (annotatedTranscript.length) lines.push(`Transcript (oldest first, isSelf=true is EMMA):\n${wrapData('conversation_transcript', annotatedTranscript, INPUT_CHANNELS.CONVERSATION_HISTORY, { source: 'conversation_transcript', trustLevel: TRUST_LEVELS.EXTERNAL_CONTENT })}`);
   if (Array.isArray(context.history) && context.history.length) lines.push(`Recent tasks in chat: ${JSON.stringify(context.history)}`);
-  if (Array.isArray(context.episodes) && context.episodes.length) lines.push(`Relevant episodes: ${JSON.stringify(context.episodes)}`);
+  if (Array.isArray(context.episodes) && context.episodes.length) lines.push(`Relevant episodes:\n${wrapData('relevant_episodes', context.episodes, INPUT_CHANNELS.MEMORY_RETRIEVAL, { source: 'agent_episodes', trustLevel: TRUST_LEVELS.EXTERNAL_CONTENT })}`);
   const taskMemorySummary = summarizeTaskMemoryForPrompt(context.taskMemory || task.taskMemory);
   if (compactCalls) lines.push(`Previous tool calls in this task (compact ledger with outcome hints; [pN] = parallel batch, running = in flight):\n${compactCalls}`);
-  if (taskMemorySummary) lines.push(`Task working memory (recorded steps, read/modified files, errors, notes & cached reuse — reuse this info instead of repeating read_file/list_files/lookups): ${JSON.stringify(taskMemorySummary)}`);
-  if (observed.messages.length || observed.toolResults.length) lines.push(`Observed context and prior tool results: ${JSON.stringify(observed)}`);
+  if (taskMemorySummary) lines.push(`Task working memory (recorded steps, read/modified files, errors, notes & cached reuse — reuse this info instead of repeating read_file/list_files/lookups):\n${wrapData('task_working_memory', taskMemorySummary, INPUT_CHANNELS.MEMORY_RETRIEVAL, { source: 'task_memory', trustLevel: TRUST_LEVELS.EXTERNAL_CONTENT })}`);
+  if (observed.messages.length || observed.toolResults.length) {
+    lines.push(`Observed context and prior tool results:\n${wrapData('tool_results_and_observations', observed, INPUT_CHANNELS.API_TOOL_RESPONSE, { source: 'tool_observations', trustLevel: TRUST_LEVELS.EXTERNAL_CONTENT })}`);
+  }
   if (executionPlanForPrompt.length) {
     lines.push(`Defined execution plan (${planSummaryForPrompt.completed}/${planSummaryForPrompt.total} done, ${planSummaryForPrompt.open} open): ${JSON.stringify(executionPlanForPrompt)}${stepDirective}`);
   } else if (context.activePlan?.length && !todoListForPrompt.length) {
@@ -6859,7 +7001,7 @@ function runtimeSystemPrompt(root, tools = null, hardware = null, sandbox = null
   const subsystemLine = (sbStatus || resStatus)
     ? `\nSubsystems:${sbStatus ? ` sandbox=${sbStatus.recommended?.backend || 'uninitialized'} (${sbStatus.recommended?.isolationLevel || 'unknown'}, ${Array.isArray(sbStatus.environments) ? sbStatus.environments.length : 0} env)` : ''}${resStatus ? ` resources=${resStatus.stats?.total || 0} indexed (${resStatus.stats?.byCategory?.skill || 0} skills)` : ''}`
     : '';
-  return `${staticPrefix}\n\n## Host hardware\n${hw.formatPromptSummary()}${subsystemLine}\n\nRuntime-resolved proot root: ${root}`;
+  return `${buildInstructionHierarchyPreamble()}\n\n${staticPrefix}\n\n## Host hardware\n${hw.formatPromptSummary()}${subsystemLine}\n\nRuntime-resolved proot root: ${root}`;
 }
 
 export function runtimeTriageSystemPrompt(root, hardware = null) {
@@ -9211,8 +9353,21 @@ Return EXACTLY ONE JSON object:
       ? { ...task.checkpoint.toolCallArchivedCounts }
       : {};
     const hydratedToolCallSeq = hydratedToolCallHistory.reduce((maxId, item) => Math.max(maxId, Number(item?.id) || 0), 0);
+    const taskChannel = String(task.conversationId || '').endsWith('@g.us') ? INPUT_CHANNELS.WHATSAPP_GROUP : INPUT_CHANNELS.WHATSAPP_DM;
+    const initialTaskProvenance = task.checkpoint?.securityProvenance || createProvenance({
+      originalSource: `task:${task.id}`,
+      authenticatedIdentity: task.actorId || null,
+      actorRole: task.actorRole || 'external',
+      sourceType: 'task_goal',
+      channel: taskChannel,
+      trustLevel: defaultTrustForChannel(taskChannel, { actorRole: task.actorRole, isOwner: isOwnerRole }),
+      originatingMessageId: task.triggerMessageId || null,
+      content: String(task.goal || '').slice(0, 4000)
+    });
     const context = {
       messages: this.store.listTaskMessages(taskId), toolResults: [], rethinkHistory: [],
+      taskProvenance: initialTaskProvenance,
+      taintedContext: { hasHighRiskUntrusted: false, categories: [], sources: [] },
       toolCallHistory: hydratedToolCallHistory,
       toolCallArchivedCounts: hydratedToolCallArchivedCounts,
       toolCallSeq: hydratedToolCallSeq,
@@ -10517,6 +10672,9 @@ Return EXACTLY ONE JSON object:
         contextIntelligence: this.contextIntelligence,
         home: this.home,
         capabilities: this.capabilities,
+        taskGoal: task.goal || '',
+        taskProvenance: context.taskProvenance || null,
+        taintedContext: context.taintedContext || null,
         controlTaskFn: (id, controlOpts) => this.controlTask(id, controlOpts),
         controlTasksBatchFn: batchOpts => this.controlTasksBatch(batchOpts)
       };
@@ -10729,7 +10887,28 @@ Return EXACTLY ONE JSON object:
       updateToolCallLedger(context, ledgerId, resLedger);
       this._recordTaskActivityTool(taskId, { step, tool: call.tool, argHint: callArgHint, status: resLedger.status, outcomeHint: resLedger.outcomeHint });
       this._setTaskActivityPhase(taskId, { step, phase: 'after_tool', inFlightTools: [] });
-      context.toolResults.push({ step, tool: call.tool, args: compactArgs(effectiveArgs), result });
+      const isolatedSingle = isolateToolOutput(call.tool, result, {
+        args: effectiveArgs,
+        taskProvenance: context.taskProvenance || null,
+        taskId,
+        actorId: task.actorId,
+        actorRole: task.actorRole,
+        store: this.store
+      });
+      if (isolatedSingle.detection.severity === 'high' || isolatedSingle.detection.severity === 'critical') {
+        if (!context.taintedContext) context.taintedContext = { hasHighRiskUntrusted: false, categories: [], sources: [] };
+        context.taintedContext.hasHighRiskUntrusted = true;
+        context.taintedContext.categories = [...new Set([...context.taintedContext.categories, ...isolatedSingle.detection.categories])].slice(0, 16);
+        context.taintedContext.sources = [...new Set([...context.taintedContext.sources, `tool:${call.tool}`])].slice(0, 16);
+      }
+      context.toolResults.push({
+        step,
+        tool: call.tool,
+        args: compactArgs(effectiveArgs),
+        result,
+        provenanceTrust: isolatedSingle.provenance.trustLevel,
+        ...(isolatedSingle.securityNotice ? { securityNotice: isolatedSingle.securityNotice } : {})
+      });
       const softFailure = classifyToolExecutionFailure(call.tool, result);
       const outcomeHash = hashToolObservation(call.tool, result);
       const toolOutcomeHashKey = `${call.tool}\u0000${outcomeHash}`;
@@ -11121,6 +11300,9 @@ Return EXACTLY ONE JSON object:
         home: this.home,
         capabilities: this.capabilities,
         hardware: this.hardware,
+        taskGoal: task.goal || '',
+        taskProvenance: context.taskProvenance || null,
+        taintedContext: context.taintedContext || null,
         controlTaskFn: (id, controlOpts) => this.controlTask(id, controlOpts),
         controlTasksBatchFn: batchOpts => this.controlTasksBatch(batchOpts)
       };
@@ -11269,7 +11451,28 @@ Return EXACTLY ONE JSON object:
           } catch {}
           updateToolCallLedger(context, ledgerId, resLedger);
           this._recordTaskActivityTool(taskId, { step, tool: call.tool, argHint: callArgHint, status: resLedger.status, outcomeHint: resLedger.outcomeHint });
-          context.toolResults.push({ step, tool: call.tool, args: compactArgs(effectiveArgs), result });
+          const isolatedBatch = isolateToolOutput(call.tool, result, {
+            args: effectiveArgs,
+            taskProvenance: context.taskProvenance || null,
+            taskId,
+            actorId: task.actorId,
+            actorRole: task.actorRole,
+            store: this.store
+          });
+          if (isolatedBatch.detection.severity === 'high' || isolatedBatch.detection.severity === 'critical') {
+            if (!context.taintedContext) context.taintedContext = { hasHighRiskUntrusted: false, categories: [], sources: [] };
+            context.taintedContext.hasHighRiskUntrusted = true;
+            context.taintedContext.categories = [...new Set([...context.taintedContext.categories, ...isolatedBatch.detection.categories])].slice(0, 16);
+            context.taintedContext.sources = [...new Set([...context.taintedContext.sources, `tool:${call.tool}`])].slice(0, 16);
+          }
+          context.toolResults.push({
+            step,
+            tool: call.tool,
+            args: compactArgs(effectiveArgs),
+            result,
+            provenanceTrust: isolatedBatch.provenance.trustLevel,
+            ...(isolatedBatch.securityNotice ? { securityNotice: isolatedBatch.securityNotice } : {})
+          });
           const softFailure = classifyToolExecutionFailure(call.tool, result);
           const outcomeHash = hashToolObservation(call.tool, result);
           const toolOutcomeHashKey = `${call.tool}\u0000${outcomeHash}`;
@@ -11867,12 +12070,19 @@ Return EXACTLY ONE JSON object:
           event: 'task.review_confirmed',
           details: confirmedDetails
         });
-        const finalGuard = guardOutboundText(candidateText, { preserveParagraphs: true });
+        const finalGuard = guardOutboundText(candidateText, {
+          preserveParagraphs: true,
+          systemPromptFingerprints: SYSTEM_PROMPT_FINGERPRINTS,
+          store: this.store,
+          taskId,
+          actorId: task.actorId,
+          actorRole: task.actorRole
+        });
         if (!finalGuard.ok) {
           if (leakNudges < 2) {
             leakNudges += 1;
             this.store.addTaskTrace({ taskId, stepId, event: 'proposal.leak_blocked', details: { reason: finalGuard.reason, stage: 'final_exit' } });
-            context.messages.push({ role: 'system', content: `Your response contained internal reasoning or tool JSON (${finalGuard.reason}) and was blocked. Respond only with clean plain user-facing text.` });
+            context.messages.push({ role: 'system', content: `Your response contained internal reasoning, tool JSON, or restricted sensitive data (${finalGuard.reason}) and was blocked. Respond only with clean safe user-facing text.` });
             continue;
           }
           throw fail(new AgentError('MODEL_PROPOSAL_INVALID', `Blocked leaked internal output (${finalGuard.reason}).`));
@@ -11894,7 +12104,14 @@ Return EXACTLY ONE JSON object:
         });
         const cleanFollowUps = [];
         for (const item of Array.isArray(proposal.followUps) ? proposal.followUps : []) {
-          const itemGuard = guardOutboundText(item.text, { preserveParagraphs: true });
+          const itemGuard = guardOutboundText(item.text, {
+            preserveParagraphs: true,
+            systemPromptFingerprints: SYSTEM_PROMPT_FINGERPRINTS,
+            store: this.store,
+            taskId,
+            actorId: task.actorId,
+            actorRole: task.actorRole
+          });
           if (!itemGuard.ok) continue;
           const cleanedText = formatCleanWhatsAppText(publicText(itemGuard.text));
           if (!cleanedText) continue;
@@ -12422,14 +12639,32 @@ Return EXACTLY ONE JSON object:
         }) || null;
       } else if (reflection.destination === 'project_memory' && this.store.saveMemory) {
         const keySlug = reflection.reflectionKey.replace(/^project_memory:/, '').replace(/[^a-z0-9_.-]+/gi, '.').slice(0, 60) || 'note';
-        savedRecord = this.store.saveMemory(task.actorId, `project.${keySlug}`, `${reflection.lesson} ${reflection.resolution}`.slice(0, 600), {
+        const reflectionContent = `${reflection.lesson} ${reflection.resolution}`.slice(0, 600);
+        const memCheck = validateMemoryWrite({
+          key: `project.${keySlug}`,
+          content: reflectionContent,
           kind: 'project',
+          scope: 'actor',
           importance: reflection.quality.confidenceTier === 'proven' ? 4 : 3,
           pinned: false,
+          actorRole: task.actorRole || 'member',
           source: 'post_task_reflection',
-          scope: 'actor',
-          conversationId: task.conversationId
-        }) || null;
+          store: this.store,
+          taskId,
+          actorId: task.actorId
+        });
+        if (memCheck.allowed) {
+          savedRecord = this.store.saveMemory(task.actorId, `project.${keySlug}`, reflectionContent, {
+            kind: memCheck.kind,
+            importance: memCheck.importance,
+            pinned: memCheck.pinned,
+            source: 'post_task_reflection',
+            scope: memCheck.scope,
+            conversationId: task.conversationId,
+            trustLevel: memCheck.trustLevel,
+            memoryClass: memCheck.memoryClass
+          }) || null;
+        }
       }
       // Notify ONLY after the change is actually saved & validated, never when pending_approval.
       if (savedRecord) {

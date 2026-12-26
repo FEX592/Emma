@@ -117,6 +117,19 @@ export function classifyTextSegment(text, { role = 'user', label = '', isToolSch
   const header = `${label}\n${trimmed.slice(0, 600)}`;
   const normalizedRole = String(role || 'user').toLowerCase();
 
+  // Untrusted data wrapped in a trust boundary must NEVER be promoted into protected
+  // instruction, developer, or security_policy categories during classification.
+  if (/<emma_data_boundary\b/i.test(trimmed)) {
+    const isToolBoundary = /\btool_result:/i.test(trimmed.slice(0, 260)) || /\bchannel="(?:terminal_output|api_tool_response)"/i.test(trimmed.slice(0, 260));
+    return {
+      category: isToolBoundary ? CONTEXT_CATEGORIES.TOOL_OUTPUT : CONTEXT_CATEGORIES.EXTERNAL_REFERENCE,
+      protected: false,
+      cacheable: false,
+      compressible: false,
+      reason: 'trust_bounded_untrusted_data'
+    };
+  }
+
   if (normalizedRole === 'system' || normalizedRole === 'developer') {
     if (SECURITY_POLICY_RE.test(header)) {
       return {

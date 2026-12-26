@@ -204,7 +204,8 @@ test('normalizeError never reports an unknown failure as a bare TASK_FAILED', ()
 test('diagnose and repair report real state and fix stuck tasks', async t => {
   const { home, store } = await setup(); t.after(async () => { store.close(); await rm(home, { recursive: true, force: true }); });
   const stuck = store.createTask({ goal: 'stuck one', actorId: 'u', actorRole: 'agent', conversationId: 'c' }); store.updateTask(stuck.id, { status: 'running' });
-  const context = { workspace: home, store, taskId: 't', actorId: 'u', gateway: { state: () => ({ state: 'reconnecting', registered: true }), reconnect: async function () { this.state = () => ({ state: 'paired', registered: true }); } }, settings, env: { CUSTOM_API_KEY: 'secret-value' } };
+  const context = { workspace: home, store, taskId: 't', actorId: 'u', actorRole: 'owner', gateway: { state: () => ({ state: 'reconnecting', registered: true }), reconnect: async function () { this.state = () => ({ state: 'paired', registered: true }); } }, settings, env: { CUSTOM_API_KEY: 'secret-value' } };
+  await assert.rejects(executeTool('repair', { action: 'reconnect_whatsapp' }, { ...context, actorRole: undefined }), { code: 'AUTHORITY_VERIFICATION_REQUIRED' });
   const system = await executeTool('diagnose', { scope: 'system' }, context);
   assert.equal(system.database.ok, true); assert.equal(system.provider.keyConfigured, true); assert.equal(JSON.stringify(system).includes('secret-value'), false);
   assert.equal((await executeTool('repair', { action: 'reconnect_whatsapp' }, context)).changed, true);

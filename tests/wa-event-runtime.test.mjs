@@ -7,7 +7,7 @@ import { EventEmitter } from 'node:events';
 import { Store } from '../apps/server/lib/store.mjs';
 import { createWhatsAppEventRuntime, MAX_EVENT_DEPTH } from '../apps/server/lib/wa-event-runtime.mjs';
 import { executeStandaloneBotTool } from '../apps/server/lib/standalone-tools.mjs';
-import { executeTool } from '../apps/agent/engine.mjs';
+import { executeTool, validateProposal } from '../apps/agent/engine.mjs';
 import { BaileysAdapter } from '../apps/gateway/baileys.mjs';
 import { createApp } from '../apps/server/server.mjs';
 
@@ -389,3 +389,61 @@ test('HTTP /api/whatsapp/modules endpoints manage modules end-to-end', async () 
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test('validateProposal preserves id and name on flat manage_whatsapp_modules tool calls and infers id from module paths', () => {
+  // Flat tool_call with id
+  const withId = validateProposal({
+    type: 'tool_call',
+    tool: 'manage_whatsapp_modules',
+    action: 'read_file',
+    id: 'welcome-bot',
+    path: 'index.mjs'
+  }, 't1', 's1');
+  assert.equal(withId.tool, 'manage_whatsapp_modules');
+  assert.equal(withId.arguments.action, 'read_file');
+  assert.equal(withId.arguments.id, 'welcome-bot');
+  assert.equal(withId.arguments.path, 'index.mjs');
+
+  // Flat tool_call with name (tool key is distinct from name)
+  const withName = validateProposal({
+    type: 'tool_call',
+    tool: 'manage_whatsapp_modules',
+    action: 'read_file',
+    name: 'welcome-bot',
+    path: 'lib/helper.mjs'
+  }, 't1', 's2');
+  assert.equal(withName.arguments.name, 'welcome-bot');
+  assert.equal(withName.arguments.path, 'lib/helper.mjs');
+
+  // Alias moduleName and path inference
+  const withAlias = validateProposal({
+    type: 'tool_call',
+    tool: 'manage_whatsapp_modules',
+    action: 'read_file',
+    moduleName: 'anti-link',
+    path: 'index.mjs'
+  }, 't1', 's3');
+  assert.equal(withAlias.arguments.id, 'anti-link');
+
+  const inferredFromPath = validateProposal({
+    type: 'tool_call',
+    tool: 'manage_whatsapp_modules',
+    action: 'read_file',
+    path: 'whatsapp-modules/anti-link/lib/rules.mjs'
+  }, 't1', 's4');
+  assert.equal(inferredFromPath.arguments.id, 'anti-link');
+  assert.equal(inferredFromPath.arguments.path, 'lib/rules.mjs');
+
+  // Provider call ID (call_*) must NOT be mistaken for a module id
+  assert.throws(
+    () => validateProposal({
+      type: 'tool_call',
+      tool: 'manage_whatsapp_modules',
+      id: 'call_abc123456789',
+      action: 'read_file',
+      path: 'index.mjs'
+    }, 't1', 's5'),
+    err => err.code === 'MODEL_PROPOSAL_INVALID' && /top-level "read_file" tool/i.test(err.message)
+  );
+});
+

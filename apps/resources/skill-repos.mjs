@@ -7,6 +7,13 @@ import { tmpdir } from 'node:os';
 import { sanitizeChildEnv } from '../server/lib/security.mjs';
 import { assertSafeExternalUrl, makeResourceError, normalizeSlug } from './constants.mjs';
 import { parseSkillFrontmatter } from './sources.mjs';
+import {
+  INPUT_CHANNELS,
+  TRUST_LEVELS,
+  createProvenance,
+  wrapWithTrustBoundary
+} from '../agent/security/trust-boundary.mjs';
+import { analyzePromptInjection } from '../agent/security/injection-detector.mjs';
 
 const DEFAULT_TIMEOUT_MS = 10_000;
 const MAX_FETCH_BYTES = 768 * 1024;
@@ -479,6 +486,25 @@ export function adaptExternalSkill({
     ...(warnings.length ? [`> Compatibility notes: ${warnings.join(' ')}`] : [])
   ].join('\n');
 
+  const skillDetection = analyzePromptInjection(body, {
+    channel: INPUT_CHANNELS.SKILL_PLUGIN,
+    trustLevel: TRUST_LEVELS.EXTERNAL_CONTENT,
+    source: sourceRepo || sourceUrl || cleanSlug
+  });
+  const skillProvenance = createProvenance({
+    originalSource: sourceUrl || sourceRepo || cleanSlug,
+    sourceType: 'third_party_skill',
+    channel: INPUT_CHANNELS.SKILL_PLUGIN,
+    trustLevel: skillDetection.containsInstructionLike ? TRUST_LEVELS.UNTRUSTED_INSTRUCTION : TRUST_LEVELS.EXTERNAL_CONTENT,
+    containsInstructionLike: skillDetection.containsInstructionLike,
+    detectionSummary: skillDetection,
+    content: body.slice(0, 4000)
+  });
+  const boundedBody = wrapWithTrustBoundary(body.trim(), skillProvenance, {
+    label: `skill:${cleanSlug}`,
+    detection: skillDetection
+  });
+
   const adaptedMarkdown = [
     frontmatterLines.join('\n'),
     '',
@@ -486,7 +512,7 @@ export function adaptExternalSkill({
     '',
     attributionBlock,
     '',
-    body.trim(),
+    boundedBody,
     ''
   ].join('\n');
 

@@ -222,6 +222,9 @@ export class Store {
         memory_key TEXT NOT NULL,
         content TEXT NOT NULL,
         updated_at TEXT NOT NULL,
+        trust_level TEXT NOT NULL DEFAULT 'external_content',
+        memory_class TEXT NOT NULL DEFAULT 'observed_fact',
+        provenance_json TEXT,
         PRIMARY KEY(actor_id, memory_key)
       );
       CREATE TABLE IF NOT EXISTS agent_episodes (
@@ -365,7 +368,10 @@ export class Store {
       source: "TEXT NOT NULL DEFAULT 'agent'",
       created_at: 'TEXT',
       last_used_at: 'TEXT',
-      use_count: 'INTEGER NOT NULL DEFAULT 0'
+      use_count: 'INTEGER NOT NULL DEFAULT 0',
+      trust_level: "TEXT NOT NULL DEFAULT 'external_content'",
+      memory_class: "TEXT NOT NULL DEFAULT 'observed_fact'",
+      provenance_json: 'TEXT'
     });
     this.db.exec("UPDATE agent_memory SET created_at = updated_at WHERE created_at IS NULL");
     this.ensureColumns('tasks', {
@@ -755,6 +761,12 @@ export class Store {
     this.stmt(`INSERT INTO audit_events(id,created_at,action,outcome,correlation_id,details_json) VALUES(?,?,?,?,?,?)`)
       .run(crypto.randomUUID(), new Date().toISOString(), redact(action), redact(outcome), correlationId,
         JSON.stringify(Object.fromEntries(Object.entries(details).map(([k, v]) => [redact(k), redact(v)]))));
+  }
+
+  listSecurityEvents(limit = 100) {
+    return this.stmt("SELECT id,created_at AS createdAt,action,outcome,correlation_id AS correlationId,details_json AS detailsJson FROM audit_events WHERE action LIKE 'security.%' ORDER BY created_at DESC LIMIT ?")
+      .all(Math.max(1, Math.min(300, Number(limit) || 100)))
+      .map(row => ({ ...row, details: JSON.parse(row.detailsJson || '{}'), detailsJson: undefined }));
   }
 
   deriveTaskTitle(goal, explicitTitle = null) {
@@ -1919,22 +1931,29 @@ export class Store {
     return String(actorId || 'local-owner').slice(0, 160);
   }
 
-  saveMemory(actorId, key, content, { kind = 'fact', importance = 3, pinned = false, source = 'agent', scope = 'actor', conversationId = null } = {}) {
+  saveMemory(actorId, key, content, { kind = 'fact', importance = 3, pinned = false, source = 'agent', scope = 'actor', conversationId = null, trustLevel = null, memoryClass = null, provenance = null, provenanceJson = null } = {}) {
     const targetActor = this.resolveMemoryTarget(actorId, { scope, conversationId });
     const cleanKey = String(key).trim().slice(0, 80); const text = redact(content);
     const safeKind = MEMORY_KINDS.includes(kind) ? kind : 'fact';
     const safeImportance = Math.max(1, Math.min(5, Number.isInteger(importance) ? importance : 3));
+    const safeSource = String(source || 'agent');
+    const isUntrustedSource = safeSource.startsWith('screening_untrusted') || safeSource.startsWith('external') || safeSource.startsWith('tool:');
+    const resolvedTrust = trustLevel || (isUntrustedSource ? 'external_content' : (safeSource === 'agent' || safeSource === 'post_task_reflection' ? 'trusted_config' : 'external_content'));
+    const resolvedClass = memoryClass || (isUntrustedSource ? 'unverified_claim' : (safeKind === 'preference' ? 'verified_user_preference' : (safeKind === 'rule' ? 'authenticated_owner_decision' : 'observed_fact')));
+    const resolvedProvJson = typeof provenanceJson === 'string'
+      ? provenanceJson
+      : (provenance && typeof provenance === 'object' ? JSON.stringify(provenance) : null);
     const now = new Date().toISOString();
     // Same fact under a different key in the same scope: update that record instead of storing a near-duplicate.
     const duplicate = this.db.prepare('SELECT memory_key AS key FROM agent_memory WHERE actor_id=? AND memory_key<>?').all(targetActor, cleanKey)
       .find(row => normalizeText(this.db.prepare('SELECT content FROM agent_memory WHERE actor_id=? AND memory_key=?').get(targetActor, row.key)?.content) === normalizeText(text));
     const targetKey = duplicate?.key || cleanKey;
-    this.db.prepare(`INSERT INTO agent_memory(actor_id,memory_key,content,updated_at,kind,importance,pinned,source,created_at) VALUES(?,?,?,?,?,?,?,?,?)
-      ON CONFLICT(actor_id,memory_key) DO UPDATE SET content=excluded.content,updated_at=excluded.updated_at,kind=excluded.kind,importance=excluded.importance,pinned=excluded.pinned,source=excluded.source`)
-      .run(targetActor, targetKey, text, now, safeKind, safeImportance, pinned ? 1 : 0, source, now);
+    this.db.prepare(`INSERT INTO agent_memory(actor_id,memory_key,content,updated_at,kind,importance,pinned,source,created_at,trust_level,memory_class,provenance_json) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
+      ON CONFLICT(actor_id,memory_key) DO UPDATE SET content=excluded.content,updated_at=excluded.updated_at,kind=excluded.kind,importance=excluded.importance,pinned=excluded.pinned,source=excluded.source,trust_level=excluded.trust_level,memory_class=excluded.memory_class,provenance_json=excluded.provenance_json`)
+      .run(targetActor, targetKey, text, now, safeKind, safeImportance, pinned ? 1 : 0, safeSource, now, resolvedTrust, resolvedClass, resolvedProvJson);
     const pruned = this.pruneMemories(targetActor);
     const resolvedScope = targetActor === GLOBAL_ACTOR ? 'global' : targetActor.startsWith('chat:') ? 'chat' : 'actor';
-    return { key: targetKey, scope: resolvedScope, merged: Boolean(duplicate), pruned, kind: safeKind, importance: safeImportance, pinned: Boolean(pinned) };
+    return { key: targetKey, scope: resolvedScope, merged: Boolean(duplicate), pruned, kind: safeKind, importance: safeImportance, pinned: Boolean(pinned), trustLevel: resolvedTrust, memoryClass: resolvedClass };
   }
 
   // Controlled memory budget: keep pinned, preference, rule, and high-importance records intact while pruning stale low-value noise.
@@ -1988,7 +2007,7 @@ export class Store {
       return [p, p];
     });
     let rows;
-    const baseColQuery = 'SELECT actor_id AS actorId,memory_key AS key,content,kind,importance,pinned,source,updated_at AS updatedAt,last_used_at AS lastUsedAt,use_count AS useCount FROM agent_memory';
+    const baseColQuery = 'SELECT actor_id AS actorId,memory_key AS key,content,kind,importance,pinned,source,updated_at AS updatedAt,last_used_at AS lastUsedAt,use_count AS useCount,trust_level AS trustLevel,memory_class AS memoryClass,provenance_json AS provenanceJson FROM agent_memory';
     if (scope === 'chat') {
       rows = chatActor ? this.db.prepare(`${baseColQuery} WHERE actor_id=?`).all(chatActor) : [];
     } else if (scope === 'actor') {
@@ -2014,12 +2033,22 @@ export class Store {
       const placeholders = actors.map(() => '?').join(',');
       rows = this.db.prepare(`${baseColQuery} WHERE actor_id IN (${placeholders})`).all(...actors);
     }
-    return rows.map(row => ({
-      ...row,
-      pinned: Boolean(row.pinned),
-      scope: row.actorId === GLOBAL_ACTOR ? 'global' : row.actorId.startsWith('chat:') ? 'chat' : 'actor',
-      conversationId: row.actorId.startsWith('chat:') ? row.actorId.slice(5) : null
-    }));
+    return rows.map(row => {
+      let provenance = null;
+      if (row.provenanceJson) {
+        try { provenance = JSON.parse(row.provenanceJson); } catch { provenance = null; }
+      }
+      return {
+        ...row,
+        provenanceJson: undefined,
+        provenance,
+        trustLevel: row.trustLevel || 'external_content',
+        memoryClass: row.memoryClass || 'observed_fact',
+        pinned: Boolean(row.pinned),
+        scope: row.actorId === GLOBAL_ACTOR ? 'global' : row.actorId.startsWith('chat:') ? 'chat' : 'actor',
+        conversationId: row.actorId.startsWith('chat:') ? row.actorId.slice(5) : null
+      };
+    });
   }
 
   searchMemorySync(actorId, query = '', opts = {}) { return this.searchMemory(actorId, query, opts); }
@@ -2030,9 +2059,16 @@ export class Store {
   coreMemoriesSync(actorId, limit = 16, conversationId = null) { return this.coreMemories(actorId, limit, conversationId); }
 
   // Standing preferences, rules, pinned items and important lessons: injected into every task whether or not the words overlap the request.
+  // Excludes untrusted/external instructions and unverified claims to prevent memory poisoning from entering core standing context.
   coreMemories(actorId, limit = 16, conversationId = null) {
     return this.memoryRows(actorId, conversationId)
-      .filter(row => row.pinned || row.kind === 'preference' || row.kind === 'rule' || (row.kind === 'lesson' && row.importance >= 4))
+      .filter(row => {
+        const src = String(row.source || '').toLowerCase();
+        if (src.startsWith('screening_untrusted') || src.startsWith('external') || src.startsWith('tool:')) return false;
+        if (row.trustLevel === 'untrusted_instruction') return false;
+        if (row.memoryClass === 'external_instruction' || row.memoryClass === 'unverified_claim') return false;
+        return row.pinned || row.kind === 'preference' || row.kind === 'rule' || (row.kind === 'lesson' && row.importance >= 4);
+      })
       .sort((a, b) => Number(b.pinned) - Number(a.pinned) || b.importance - a.importance || (Date.parse(b.updatedAt) || 0) - (Date.parse(a.updatedAt) || 0))
       .slice(0, limit);
   }
