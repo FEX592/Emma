@@ -410,7 +410,7 @@ export function describeHumanToolAction(toolName, args = {}) {
     return `searching memory${q}`;
   }
   if (tool === 'manage_chat_access') return `updating chat access (${obj.action || 'policy'})`;
-  if (tool === 'manage_whatsapp_triggers') return `updating trigger (${obj.name || obj.action || ''})`.trim();
+  if (tool === 'manage_whatsapp_modules') return `managing WhatsApp module (${obj.id || obj.name || obj.action || ''})`.trim();
   if (tool === 'manage_scheduled_task') return `updating schedule (${obj.action || ''})`.trim();
   return '';
 }

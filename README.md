@@ -193,7 +193,7 @@ cd ~/emma && ./run.sh
 ## Architecture & Key Features
 
 - **Autonomous Agent + Tools:** Shell (`run_command`), Python (`run_python`), workspace files, SQLite semantic/episodic memory (`save_memory`, `search_memory`), diagnostics/self-repair (`diagnose`, `repair`), and live Baileys socket actions (`whatsapp_operation`) with mandatory post-action verification.
-- **Standalone Triggers (`manage_whatsapp_triggers`):** Event/message automations such as **antilink** run outside the agent loop (`bypassAgent: true`) and can inspect untagged group messages even under `tagged_only` or `random` read modes (`bypassReadMode: true`).
+- **Self-Programmable WhatsApp Event Modules (`manage_whatsapp_modules`):** EMMA authors, tests, hot-reloads, and operates real JS/ESM modules (`<EMMA_HOME>/whatsapp-modules/`) with universal Baileys event ingress, reconnect-safe live `ctx.sock` access, persistent `ctx.kv`, inter-module `ctx.emit`/`ctx.modules`, error isolation, and `bypassReadMode`/`bypassAgent` control (`docs/whatsapp-event-runtime.md`).
 - **1-Shot `/commands` & Cron Scheduling:** Standalone quick actions (`quick_action`) and persistent one-time/recurring schedules (`manage_scheduled_task`) with IANA time zones.
 - **Access Policies & Read Modes:** Owner-configured DM policy (`all`, `allowlist`, `owners_only`), group policy (`all`, `allowlist`, `disabled`), group read modes (`adaptive`, `continuous`, `random`, `tagged_only`), per-chat mutes, and `chat`/`full` non-owner tool scoping.
 - **WhatsApp Identity Separation:** Distinguishes EMMA's paired account (`selfIdentity`) from owner numbers (`whatsapp.allowedNumbers`) and supports quoted replies, reactions, voice notes, view-once media unwrapping, and multi-participant `@mentions`.

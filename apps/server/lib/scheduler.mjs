@@ -3,7 +3,7 @@ import { DEFAULT_CHAT_ACCESS, normalizeGroupJid, validateChatAccess } from './se
 import { isGroupJid, phoneNumberFromJid } from '../../agent/chat-selector.mjs';
 import { inferScheduleExecution, executeFastScheduledAction } from '../../agent/fast-dispatch.mjs';
 import { getDefaultHardwareCoordinator } from './hardware-parallel.mjs';
-import { deterministicTriggerCheck, executeStandaloneTriggerTool } from './trigger-engine.mjs';
+import { deterministicStandaloneToolCheck, executeStandaloneBotTool } from './standalone-tools.mjs';
 
 const MAX_GOAL_LENGTH = 4000;
 const MAX_FUTURE_MS = 5 * 366 * 24 * 60 * 60 * 1000;
@@ -213,7 +213,7 @@ export class ScheduledTaskService {
 
       const resolvedExecuteTool = this.executeTool || (async (toolName, toolArgs, opts) => {
         if (!this.agent) {
-          return executeStandaloneTriggerTool(toolName, toolArgs, { ...opts, hardware: this.hardware });
+          return executeStandaloneBotTool(toolName, toolArgs, { ...opts, hardware: this.hardware });
         }
         const mod = await import('../../agent/engine.mjs');
         return mod.executeTool(toolName, toolArgs, opts);
@@ -225,7 +225,7 @@ export class ScheduledTaskService {
             screeningContext: { fastDirectOwnerAction: true }
           });
         }
-        return deterministicTriggerCheck(toolName, toolArgs, {
+        return deterministicStandaloneToolCheck(toolName, toolArgs, {
           actorRole: ctx?.actorRole || 'owner',
           gateway: this.gateway
         });

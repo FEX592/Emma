@@ -171,7 +171,6 @@ export async function runDiagnostics(args = {}, {
     const rawAccess = store?.getSetting?.('whatsapp.chatAccess') || DEFAULT_CHAT_ACCESS;
     const access = validateChatAccess(rawAccess);
     const ownerNumbers = store?.getSetting?.('whatsapp.allowedNumbers') || [];
-    const triggers = store?.listWhatsAppTriggers?.({ includeDisabled: true }) || [];
     const recentEvents = store?.listWhatsAppEvents?.({ limit: Math.min(limit, 20) }) || [];
     const stats = store?.systemStats?.();
     const gatewayLogs = logger?.recent?.({ tag: 'GATEWAY', limit: 15 }) || [];
@@ -191,11 +190,14 @@ export async function runDiagnostics(args = {}, {
         customGlobalSet: Boolean(access.customPolicies?.global),
         customChatOverrides: Object.keys(access.customPolicies?.chats || {}).length
       },
-      triggers: {
-        total: triggers.length,
-        enabled: triggers.filter(t => t.enabled).length,
-        global: triggers.filter(t => t.scope === 'global').length
-      },
+      waModules: (() => {
+        const mods = store?.listWaModules?.() || [];
+        return {
+          total: mods.length,
+          enabled: mods.filter(m => m.enabled).length,
+          failing: mods.filter(m => m.consecutiveErrors > 0 || Boolean(m.lastError)).length
+        };
+      })(),
       inboundQueue: {
         statuses: stats?.inboundMessages || {},
         wedgedInbound: stats?.wedgedInbound || 0,
@@ -344,27 +346,28 @@ export async function runDiagnostics(args = {}, {
   }
 
   if (scope === 'automation') {
-    const triggers = store?.listWhatsAppTriggers?.({ includeDisabled: true }) || [];
     const schedules = store?.db
       ? store.db.prepare('SELECT id,owner_actor_id AS ownerActorId,conversation_id AS conversationId,goal,cron_expression AS cronExpression,next_run_at AS nextRunAt,status,last_run_at AS lastRunAt,last_error AS lastError FROM scheduled_tasks ORDER BY updated_at DESC LIMIT 30').all()
       : [];
     const qaHealth = inspectQuickActions(workspace || repoRoot);
     const qaStats = store?.listQuickActionStats?.() || [];
     const recentQuickActionRuns = store?.listQuickActionRuns?.({ limit: 15 }) || [];
-    const recentTriggerEvents = store?.listWhatsAppEvents?.({ event: 'trigger.executed', limit: 15 }) || [];
     const recentQuickActionEvents = store?.listWhatsAppEvents?.({ event: 'quick_action.executed', limit: 15 }) || [];
     const capState = await capabilityStatus({ repoRoot, home: home || workspace || repoRoot });
     return {
-      triggers: {
-        executionMode: 'standalone',
-        total: triggers.length,
-        enabled: triggers.filter(t => t.enabled).length,
-        global: triggers.filter(t => t.scope === 'global').length,
-        items: triggers.slice(0, 20).map(t => ({
-          id: t.id, name: t.name, scope: t.scope, conversationId: t.conversationId, eventType: t.eventType, enabled: t.enabled, bypassAgent: t.bypassAgent
-        })),
-        recentExecutions: recentTriggerEvents
-      },
+      waModules: (() => {
+        const mods = store?.listWaModules?.() || [];
+        return {
+          executionMode: 'programmable_esm_runtime',
+          total: mods.length,
+          enabled: mods.filter(m => m.enabled).length,
+          failing: mods.filter(m => m.consecutiveErrors > 0 || Boolean(m.lastError)).length,
+          items: mods.slice(0, 30).map(m => ({
+            id: m.id, name: m.name, entry: m.entry, enabled: m.enabled, bypassReadMode: m.bypassReadMode, consecutiveErrors: m.consecutiveErrors, lastError: m.lastError
+          })),
+          recentLogs: store?.listWaModuleLogs?.({ limit: 20 }) || []
+        };
+      })(),
       schedules: {
         total: schedules.length,
         failing: schedules.filter(s => Boolean(s.lastError)),
@@ -510,7 +513,7 @@ export function runSystemSelfTest({
     'apps/server/lib/store.mjs',
     'apps/server/lib/hardware-parallel.mjs',
     'apps/server/lib/standalone-tools.mjs',
-    'apps/server/lib/trigger-engine.mjs',
+    'apps/server/lib/wa-event-runtime.mjs',
     'apps/server/lib/quick-action-engine.mjs',
     'apps/server/lib/diagnostics.mjs',
     'apps/agent/engine.mjs',

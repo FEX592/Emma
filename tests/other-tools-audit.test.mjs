@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { Store } from '../apps/server/lib/store.mjs';
 import { executeTool, validateProposal } from '../apps/agent/engine.mjs';
 import { executeStandaloneBotTool, deterministicStandaloneToolCheck } from '../apps/server/lib/standalone-tools.mjs';
-import { GLOBAL_TRIGGER_SCOPE } from '../apps/server/lib/whatsapp-triggers.mjs';
+import { createWhatsAppEventRuntime } from '../apps/server/lib/wa-event-runtime.mjs';
 
 async function makeTempEnv(t) {
   const root = await mkdtemp(join(tmpdir(), 'emma-tools-audit-'));
@@ -192,7 +192,7 @@ test('manage_sticker_packs confines paths to workspace/media roots and blocks tr
   );
 });
 
-test('manage_tasks, manage_scheduled_task, and manage_whatsapp_triggers handle null fields and coerce types properly', async t => {
+test('manage_tasks, manage_scheduled_task, and manage_whatsapp_modules handle null fields and coerce types properly', async t => {
   const { workspace, store } = await makeTempEnv(t);
   const ctx = { workspace, store, taskId: 'tools-mgmt', actorId: 'local-owner', actorRole: 'owner', conversationId: '120363000111222333@g.us' };
 
@@ -217,31 +217,35 @@ test('manage_tasks, manage_scheduled_task, and manage_whatsapp_triggers handle n
     err => err?.code === 'MODEL_PROPOSAL_INVALID'
   );
 
-  // manage_whatsapp_triggers: string boolean enabled="false", bypassReadMode, and scope changes in standalone
-  const trig = await executeStandaloneBotTool('manage_whatsapp_triggers', {
+  // manage_whatsapp_modules: string boolean enabled="false", bypassReadMode, and update coercion in standalone
+  const waEventRuntime = createWhatsAppEventRuntime({ store, modulesDir: join(workspace, 'wa-mods') });
+  await waEventRuntime.startEnabled();
+  const modCtx = { ...ctx, waEventRuntime };
+  const mod = await executeStandaloneBotTool('manage_whatsapp_modules', {
     action: 'create',
+    id: 'greet-mod',
     name: 'greet',
     enabled: 'false',
     bypassReadMode: 'true',
-    conditions: [{ type: 'text_contains', value: 'hi' }],
-    actions: [{ type: 'send_text', text: 'hello' }]
-  }, ctx);
-  assert.equal(trig.enabled, false);
-  assert.equal(trig.bypassReadMode, true);
+    code: `export function setup(c) { c.on('messages.upsert', async () => ({ handled: true })); }`
+  }, modCtx);
+  assert.equal(mod.enabled, false);
+  assert.equal(mod.bypassReadMode, true);
 
-  const updatedTrig = await executeStandaloneBotTool('manage_whatsapp_triggers', {
+  const updatedMod = await executeStandaloneBotTool('manage_whatsapp_modules', {
     action: 'update',
-    id: trig.id,
-    scope: 'global',
-    bypassReadMode: 'false'
-  }, ctx);
-  assert.equal(updatedTrig.bypassReadMode, false);
-  assert.equal(updatedTrig.conversationId, GLOBAL_TRIGGER_SCOPE);
+    id: mod.id,
+    bypassReadMode: 'false',
+    timeoutMs: '5000'
+  }, modCtx);
+  assert.equal(updatedMod.bypassReadMode, false);
+  assert.equal(updatedMod.timeoutMs, 5000);
 
   await assert.rejects(
-    executeStandaloneBotTool('manage_whatsapp_triggers', { action: 'bogus_op', id: trig.id }, ctx),
+    executeStandaloneBotTool('manage_whatsapp_modules', { action: 'bogus_op', id: mod.id }, modCtx),
     err => err?.code === 'MODEL_PROPOSAL_INVALID'
   );
+  await waEventRuntime.close();
 });
 
 test('manage_system_update, quick_action, memory, diagnose, capabilities, and whatsapp_operation handle nulls and aliases cleanly', async t => {

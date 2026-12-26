@@ -623,8 +623,8 @@ export function recommendExecutionStrategy({
   if (/\b(?:quick[\s_-]?action|\/[a-z0-9_-]+|trigger|automation|schedule|cron|remind)\b/.test(text)) {
     strategies.push({
       pathway: 'reusable_automation',
-      tool: toolSet.has('manage_whatsapp_triggers') ? 'manage_whatsapp_triggers' : 'quick_action',
-      reason: 'Prefer existing standalone triggers, quick actions, and schedules for repeatable event/time-driven workflows.'
+      tool: toolSet.has('manage_whatsapp_modules') ? 'manage_whatsapp_modules' : 'quick_action',
+      reason: 'Prefer self-programmable WhatsApp event modules (manage_whatsapp_modules), quick actions, and schedules for repeatable event/time-driven workflows.'
     });
   }
   if (strategies.length === 0) {

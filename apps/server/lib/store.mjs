@@ -632,7 +632,42 @@ export class Store {
       );
       CREATE INDEX IF NOT EXISTS system_repair_notifications_created ON system_repair_notifications(created_at DESC);
       CREATE INDEX IF NOT EXISTS system_repair_notifications_status ON system_repair_notifications(repair_status, category, created_at DESC);
-      CREATE INDEX IF NOT EXISTS whatsapp_events_type_created ON whatsapp_events(event_type, created_at DESC);
+      CREATE TABLE IF NOT EXISTS wa_modules (
+        id TEXT PRIMARY KEY,
+        owner_actor_id TEXT NOT NULL DEFAULT 'local-owner',
+        name TEXT NOT NULL,
+        entry TEXT NOT NULL,
+        dir TEXT NOT NULL DEFAULT '.',
+        description TEXT NOT NULL DEFAULT '',
+        enabled INTEGER NOT NULL DEFAULT 1,
+        bypass_read_mode INTEGER NOT NULL DEFAULT 0,
+        timeout_ms INTEGER NOT NULL DEFAULT 15000,
+        max_consecutive_errors INTEGER NOT NULL DEFAULT 10,
+        version INTEGER NOT NULL DEFAULT 1,
+        last_error TEXT,
+        last_error_at TEXT,
+        consecutive_errors INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS wa_module_state (
+        module_id TEXT NOT NULL REFERENCES wa_modules(id) ON DELETE CASCADE,
+        key TEXT NOT NULL,
+        value_json TEXT NOT NULL DEFAULT 'null',
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY(module_id, key)
+      );
+      CREATE TABLE IF NOT EXISTS wa_module_logs (
+        id TEXT PRIMARY KEY,
+        module_id TEXT NOT NULL,
+        level TEXT NOT NULL DEFAULT 'info',
+        event_name TEXT,
+        message TEXT NOT NULL DEFAULT '',
+        data_json TEXT,
+        created_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS wa_module_logs_mod_created ON wa_module_logs(module_id, created_at DESC);
+      CREATE INDEX IF NOT EXISTS wa_module_logs_created ON wa_module_logs(created_at DESC);
     `);
     this.ensureColumns('agent_lessons', {
       confidence_tier: "TEXT NOT NULL DEFAULT 'likely'",
@@ -3387,6 +3422,9 @@ export class Store {
     const triggersTotal = scalar('SELECT COUNT(*) AS c FROM whatsapp_triggers');
     const triggersEnabled = scalar('SELECT COUNT(*) AS c FROM whatsapp_triggers WHERE enabled=1');
     const triggersGlobal = scalar("SELECT COUNT(*) AS c FROM whatsapp_triggers WHERE conversation_id='*'");
+    const waModulesTotal = scalar('SELECT COUNT(*) AS c FROM wa_modules');
+    const waModulesEnabled = scalar('SELECT COUNT(*) AS c FROM wa_modules WHERE enabled=1');
+    const waModulesFailing = scalar('SELECT COUNT(*) AS c FROM wa_modules WHERE consecutive_errors > 0 OR (last_error IS NOT NULL AND last_error != \'\')');
     return {
       journalMode,
       tuning: { journalMode, synchronous, tempStore, cacheSize, mmapSize, preparedStatements: this.#stmtCache.size },
@@ -3396,6 +3434,7 @@ export class Store {
       wedgedInbound,
       whatsappEvents: scalar('SELECT COUNT(*) AS c FROM whatsapp_events'),
       unhandledEvents: scalar('SELECT COUNT(*) AS c FROM whatsapp_events WHERE handled=0'),
+      waModules: { total: waModulesTotal, enabled: waModulesEnabled, failing: waModulesFailing },
       triggers: { total: triggersTotal, enabled: triggersEnabled, global: triggersGlobal },
       schedules: {
         byStatus: Object.fromEntries(scheduled.map(r => [r.status, r.c])),
@@ -3956,6 +3995,183 @@ export class Store {
     return { id: row.id, ownerActorId: row.owner_actor_id, scope: row.conversation_id === '*' ? 'global' : 'chat', conversationId: row.conversation_id, name: row.name,
       description: row.description || '', eventType: row.event_type || '*', conditions: parse(row.conditions_json, []), actions: parse(row.actions_json, []),
       enabled: Boolean(row.enabled), bypassAgent: Boolean(row.bypass_agent), bypassReadMode: Boolean(row.bypass_read_mode), createdAt: row.created_at, updatedAt: row.updated_at };
+  }
+
+  // --- Self-programmable WhatsApp event module persistence ---
+  #formatWaModule(row) {
+    if (!row) return null;
+    return {
+      id: row.id,
+      ownerActorId: row.owner_actor_id,
+      name: row.name,
+      entry: row.entry,
+      dir: row.dir || '.',
+      description: row.description || '',
+      enabled: Boolean(row.enabled),
+      bypassReadMode: Boolean(row.bypass_read_mode),
+      timeoutMs: Number(row.timeout_ms) || 15_000,
+      maxConsecutiveErrors: Number(row.max_consecutive_errors) || 10,
+      version: Number(row.version) || 1,
+      lastError: row.last_error || null,
+      lastErrorAt: row.last_error_at || null,
+      consecutiveErrors: Number(row.consecutive_errors) || 0,
+      createdAt: row.created_at,
+      updatedAt: row.updated_at
+    };
+  }
+
+  upsertWaModule(record = {}) {
+    if (!this.db || !record?.id) throw new Error('wa_module id is required');
+    const id = String(record.id).trim();
+    const existing = this.getWaModule(id);
+    const now = new Date().toISOString();
+    const createdAt = record.createdAt || existing?.createdAt || now;
+    const updatedAt = record.updatedAt || now;
+    const ownerActorId = String(record.ownerActorId ?? existing?.ownerActorId ?? 'local-owner');
+    const name = String(record.name ?? existing?.name ?? id).slice(0, 120);
+    const entry = String(record.entry ?? existing?.entry ?? `${id}.mjs`).slice(0, 260);
+    const dir = String(record.dir ?? existing?.dir ?? '.').slice(0, 260);
+    const description = String(record.description ?? existing?.description ?? '').slice(0, 500);
+    const enabled = (record.enabled ?? existing?.enabled ?? true) ? 1 : 0;
+    const bypassReadMode = (record.bypassReadMode ?? existing?.bypassReadMode ?? false) ? 1 : 0;
+    const timeoutMs = Math.max(250, Math.min(120_000, Number(record.timeoutMs ?? existing?.timeoutMs ?? 15_000) || 15_000));
+    const maxConsecutiveErrors = Math.max(1, Math.min(200, Number(record.maxConsecutiveErrors ?? existing?.maxConsecutiveErrors ?? 10) || 10));
+    const version = Math.max(1, Number(record.version ?? existing?.version ?? 1) || 1);
+    const lastError = record.lastError !== undefined ? (record.lastError ? String(record.lastError).slice(0, 2000) : null) : (existing?.lastError || null);
+    const lastErrorAt = record.lastErrorAt !== undefined ? (record.lastErrorAt || null) : (existing?.lastErrorAt || null);
+    const consecutiveErrors = Number.isFinite(record.consecutiveErrors) ? Math.max(0, Math.floor(record.consecutiveErrors)) : (existing?.consecutiveErrors || 0);
+    this.stmt(`
+      INSERT INTO wa_modules(
+        id, owner_actor_id, name, entry, dir, description, enabled, bypass_read_mode,
+        timeout_ms, max_consecutive_errors, version, last_error, last_error_at, consecutive_errors,
+        created_at, updated_at
+      ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+      ON CONFLICT(id) DO UPDATE SET
+        owner_actor_id=excluded.owner_actor_id,
+        name=excluded.name,
+        entry=excluded.entry,
+        dir=excluded.dir,
+        description=excluded.description,
+        enabled=excluded.enabled,
+        bypass_read_mode=excluded.bypass_read_mode,
+        timeout_ms=excluded.timeout_ms,
+        max_consecutive_errors=excluded.max_consecutive_errors,
+        version=excluded.version,
+        last_error=excluded.last_error,
+        last_error_at=excluded.last_error_at,
+        consecutive_errors=excluded.consecutive_errors,
+        updated_at=excluded.updated_at
+    `).run(id, ownerActorId, name, entry, dir, description, enabled, bypassReadMode, timeoutMs, maxConsecutiveErrors, version, lastError, lastErrorAt, consecutiveErrors, createdAt, updatedAt);
+    const saved = this.getWaModule(id);
+    this.#emitChange('wa_modules', { action: existing ? 'update' : 'create', id });
+    return saved;
+  }
+
+  getWaModule(id) {
+    if (!this.db || !id) return null;
+    const row = this.stmt('SELECT * FROM wa_modules WHERE id=?').get(String(id));
+    return this.#formatWaModule(row);
+  }
+
+  listWaModules() {
+    if (!this.db) return [];
+    return this.stmt('SELECT * FROM wa_modules ORDER BY created_at ASC, id ASC').all().map(r => this.#formatWaModule(r));
+  }
+
+  deleteWaModule(id) {
+    if (!this.db || !id) return false;
+    const deleted = Boolean(this.stmt('DELETE FROM wa_modules WHERE id=?').run(String(id)).changes);
+    if (deleted) {
+      try { this.stmt('DELETE FROM wa_module_logs WHERE module_id=?').run(String(id)); } catch {}
+      this.#emitChange('wa_modules', { action: 'delete', id: String(id) });
+    }
+    return deleted;
+  }
+
+  getWaModuleState(moduleId, key) {
+    if (!this.db || !moduleId || key === undefined) return undefined;
+    const row = this.stmt('SELECT value_json FROM wa_module_state WHERE module_id=? AND key=?').get(String(moduleId), String(key));
+    if (!row) return undefined;
+    try { return JSON.parse(row.value_json); } catch { return undefined; }
+  }
+
+  setWaModuleState(moduleId, key, value) {
+    if (!this.db || !moduleId || key === undefined) return false;
+    const modId = String(moduleId);
+    const k = String(key).slice(0, 200);
+    const serialized = JSON.stringify(value === undefined ? null : value);
+    if (serialized.length > 256_000) throw new Error('Module state value exceeds 256KB limit.');
+    this.stmt(`
+      INSERT INTO wa_module_state(module_id, key, value_json, updated_at)
+      VALUES(?,?,?,?)
+      ON CONFLICT(module_id, key) DO UPDATE SET value_json=excluded.value_json, updated_at=excluded.updated_at
+    `).run(modId, k, serialized, new Date().toISOString());
+    return true;
+  }
+
+  deleteWaModuleState(moduleId, key) {
+    if (!this.db || !moduleId || key === undefined) return false;
+    return Boolean(this.stmt('DELETE FROM wa_module_state WHERE module_id=? AND key=?').run(String(moduleId), String(key)).changes);
+  }
+
+  listWaModuleState(moduleId) {
+    if (!this.db || !moduleId) return {};
+    const rows = this.stmt('SELECT key, value_json FROM wa_module_state WHERE module_id=? ORDER BY key ASC').all(String(moduleId));
+    const out = {};
+    for (const row of rows) {
+      try { out[row.key] = JSON.parse(row.value_json); } catch { out[row.key] = null; }
+    }
+    return out;
+  }
+
+  recordWaModuleLog(entry = {}) {
+    if (!this.db || !entry?.moduleId) return false;
+    const id = entry.id ? String(entry.id) : crypto.randomUUID();
+    const moduleId = String(entry.moduleId);
+    const level = String(entry.level || 'info').slice(0, 16);
+    const eventName = entry.eventName ? String(entry.eventName).slice(0, 120) : null;
+    const message = String(entry.message || '').slice(0, 1000);
+    let dataJson = null;
+    if (entry.data !== undefined && entry.data !== null) {
+      try { dataJson = JSON.stringify(entry.data).slice(0, 8000); } catch { dataJson = String(entry.data).slice(0, 2000); }
+    }
+    const createdAt = entry.createdAt || new Date().toISOString();
+    this.stmt(`
+      INSERT OR REPLACE INTO wa_module_logs(id, module_id, level, event_name, message, data_json, created_at)
+      VALUES(?,?,?,?,?,?,?)
+    `).run(id, moduleId, level, eventName, message, dataJson, createdAt);
+    try {
+      this.stmt(`
+        DELETE FROM wa_module_logs
+        WHERE module_id=? AND id NOT IN (
+          SELECT id FROM wa_module_logs WHERE module_id=? ORDER BY created_at DESC LIMIT 500
+        )
+      `).run(moduleId, moduleId);
+    } catch {}
+    return true;
+  }
+
+  listWaModuleLogs({ moduleId = null, limit = 80 } = {}) {
+    if (!this.db) return [];
+    const cap = Math.max(1, Math.min(500, Number(limit) || 80));
+    const rows = moduleId
+      ? this.stmt('SELECT * FROM wa_module_logs WHERE module_id=? ORDER BY created_at DESC LIMIT ?').all(String(moduleId), cap)
+      : this.stmt('SELECT * FROM wa_module_logs ORDER BY created_at DESC LIMIT ?').all(cap);
+    return rows.map(row => {
+      let data = null;
+      if (row.data_json) {
+        try { data = JSON.parse(row.data_json); } catch { data = row.data_json; }
+      }
+      return {
+        id: row.id,
+        moduleId: row.module_id,
+        level: row.level,
+        eventName: row.event_name || null,
+        message: row.message,
+        data,
+        createdAt: row.created_at
+      };
+    });
   }
 
   // --- Centralized API Traffic & Rate Regulation persistence ---

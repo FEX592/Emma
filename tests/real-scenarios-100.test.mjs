@@ -12,8 +12,7 @@ import { createLogger } from '../apps/server/lib/logger.mjs';
 import { WarmPythonPool } from '../apps/server/lib/worker-pool.mjs';
 import { DEFAULT_CHAT_ACCESS } from '../apps/server/lib/settings.mjs';
 import { createQuickActionEngine } from '../apps/server/lib/quick-action-engine.mjs';
-import { createTriggerEngine } from '../apps/server/lib/trigger-engine.mjs';
-import { compileWhatsAppTrigger, normalizeTriggerEvent } from '../apps/server/lib/whatsapp-triggers.mjs';
+import { createWhatsAppEventRuntime } from '../apps/server/lib/wa-event-runtime.mjs';
 import {
   AgentError,
   AgentRuntime,
@@ -1275,44 +1274,51 @@ test('S082: Cancel scheduled task prevents it from being claimed', async t => {
   assert.equal(due.some(s => s.id === created.id), false);
 });
 
-test('S083: Trigger matches exact keyword text cleanly', () => {
-  const compiled = compileWhatsAppTrigger({
-    id: 'tr1',
-    name: 'Ping Trigger',
-    enabled: true,
-    conversationId: GROUP_JID,
-    eventType: '*',
-    conditions: [{ path: 'text', contains: 'deploy now' }]
+test('S083: Programmable module matches exact keyword text cleanly', async t => {
+  const { home, store } = await makeTempEnv(t);
+  const runtime = createWhatsAppEventRuntime({ store, modulesDir: join(home, 'whatsapp-modules') });
+  t.after(() => runtime.close());
+  await runtime.create({
+    id: 's083-ping',
+    name: 'Ping Module',
+    code: 'export const events = ["messages.upsert"]; export async function handle(ev) { if (ev.text.toLowerCase().includes("deploy now")) return { matched: true, bypassAgent: true }; }'
   });
-  const ev = normalizeTriggerEvent({ message: { messageId: 'M1', chatId: GROUP_JID, senderJid: OWNER_DM, text: 'Please deploy now!' } });
-  assert.equal(compiled.match(ev), true);
+  const res = await runtime.dispatch({ message: { messageId: 'M1', chatId: GROUP_JID, senderJid: OWNER_DM, text: 'Please deploy now!' }, eventName: 'messages.upsert' });
+  assert.equal(res.bypassedAgent, true);
+  assert.deepEqual(res.matched, ['s083-ping']);
 });
 
-test('S084: Trigger matches media type image', () => {
-  const compiled = compileWhatsAppTrigger({
-    id: 'tr2',
-    name: 'Image Trigger',
-    enabled: true,
-    conversationId: GROUP_JID,
-    eventType: '*',
-    conditions: [{ path: 'mediaKind', equals: 'image' }]
+test('S084: Programmable module matches media type image', async t => {
+  const { home, store } = await makeTempEnv(t);
+  const runtime = createWhatsAppEventRuntime({ store, modulesDir: join(home, 'whatsapp-modules') });
+  t.after(() => runtime.close());
+  await runtime.create({
+    id: 's084-image',
+    name: 'Image Module',
+    code: 'export const events = ["messages.upsert"]; export async function handle(ev) { if (ev.mediaKind === "image") return { matched: true, bypassAgent: true }; }'
   });
-  const ev = normalizeTriggerEvent({ message: { messageId: 'M2', chatId: GROUP_JID, senderJid: OWNER_DM, text: '', meta: { mediaKind: 'image' } } });
-  assert.equal(compiled.match(ev), true);
+  const res = await runtime.dispatch({ message: { messageId: 'M2', chatId: GROUP_JID, senderJid: OWNER_DM, text: '', meta: { mediaKind: 'image' } }, eventName: 'messages.upsert' });
+  assert.equal(res.bypassedAgent, true);
+  assert.deepEqual(res.matched, ['s084-image']);
 });
 
-test('S085: Trigger engine enforces mute/block rules even with bypassReadMode', async t => {
-  const { workspace, store } = await makeTempEnv(t);
+test('S085: Programmable module policy handle enforces mute/block rules even with bypassReadMode', async t => {
+  const { home, store } = await makeTempEnv(t);
   store.setSetting('whatsapp.allowedNumbers', [OWNER]);
   store.setSetting('whatsapp.chatAccess', ownerAccess({ blockedGroupJids: [GROUP_JID] }));
-  const engine = createTriggerEngine({ store, workspace });
-  t.after(() => engine.close());
-  const out = await engine.run({
-    message: { messageId: 'M3', chatId: GROUP_JID, senderJid: OWNER_DM, text: 'deploy now' },
-    isOwner: true,
-    senderNumber: OWNER
+  const runtime = createWhatsAppEventRuntime({ store, modulesDir: join(home, 'whatsapp-modules') });
+  t.after(() => runtime.close());
+  await runtime.create({
+    id: 's085-blocked',
+    name: 'Blocked Group Module',
+    bypassReadMode: true,
+    code: 'export const events = ["messages.upsert"]; export async function handle(ev, ctx) { const p = ctx.policy.evaluateInbound(ev); if (!p.allowed || p.filtered) return; return { bypassAgent: true }; }'
   });
-  assert.equal(out?.matched?.length || 0, 0);
+  const out = await runtime.dispatch({
+    message: { messageId: 'M3', chatId: GROUP_JID, senderJid: OWNER_DM, text: 'deploy now' },
+    eventName: 'messages.upsert'
+  });
+  assert.equal(out.bypassedAgent, false);
 });
 
 test('S086: QuickActionEngine works offline without AgentRuntime instance', async t => {

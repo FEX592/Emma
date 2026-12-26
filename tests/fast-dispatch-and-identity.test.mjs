@@ -244,6 +244,31 @@ test('fast WhatsApp triggers run direct quick_action, send_media, tool, and bypa
     async sendTyping() {}
     async sendText(chatId, text) { ops.push({ operation: 'send_text', jid: chatId, text }); return { ok: true, messageId: `txt-${ops.length}` }; }
     async executeOperation(payload) { ops.push(payload); return { ok: true, operation: payload.operation, messageId: `op-${ops.length}` }; }
+    getRuntimeHandle() {
+      return {
+        sock: new Proxy({}, {
+          get: (_target, prop) => {
+            if (prop === 'logout') {
+              throw Object.assign(new Error('logout is blocked for pairing safety'), { code: 'PAIRING_LIFECYCLE_BLOCKED' });
+            }
+            if (prop === 'sendMessage') {
+              return async (jid, content) => {
+                ops.push({ operation: 'send_text', jid, text: content?.text || '' });
+                return { key: { id: `sock-${ops.length}`, remoteJid: jid, fromMe: true } };
+              };
+            }
+            return undefined;
+          }
+        }),
+        isConnected: () => true,
+        state: () => ({ state: 'paired' }),
+        getOwnJid: () => '15559990002@s.whatsapp.net',
+        getOwnNumber: () => '15559990002',
+        normalizeJid: (jid, fb = null) => jid || fb || null,
+        executeOperation: payload => this.executeOperation(payload),
+        availableEvents: () => ['messages.upsert', 'group-participants.update']
+      };
+    }
     isSelfMessage(msg) { return msg?.senderJid?.startsWith('15559990002'); }
     getChatParticipants() { return []; }
   }
@@ -280,38 +305,49 @@ test('fast WhatsApp triggers run direct quick_action, send_media, tool, and bypa
   const ctx = {
     workspace,
     store: app.store,
+    waEventRuntime: app.waEventRuntime,
     actorId: `whatsapp:${ownerNumber}`,
     actorRole: 'owner',
     conversationId: groupJid
   };
 
-  // Validate safety rejections on blocked trigger tools / pairing operations
+  // Validate safety rejections: pairing lifecycle logout is blocked, participant access is denied
+  await executeTool('manage_whatsapp_modules', {
+    action: 'create',
+    name: 'bad-op',
+    code: 'export const events = ["messages.upsert"]; export async function handle(_ev, ctx) { return ctx.sock.logout(); }'
+  }, ctx);
+  const badOpTest = await app.waEventRuntime.test({ id: 'bad-op', eventName: 'messages.upsert', payload: { text: 'hi' } });
+  assert.equal(badOpTest.ok, false);
+  assert.match(badOpTest.outcomes[0]?.error || '', /blocked/i);
+  await executeTool('manage_whatsapp_modules', { action: 'delete', id: 'bad-op' }, ctx);
+
   await assert.rejects(
-    executeTool('manage_whatsapp_triggers', {
+    executeTool('manage_whatsapp_modules', {
       action: 'create',
-      name: 'bad-tool',
-      actions: [{ type: 'tool', tool: 'run_command', arguments: { command: 'whoami' } }]
-    }, ctx),
-    /Trigger tool "run_command" is not allowed/
-  );
-  await assert.rejects(
-    executeTool('manage_whatsapp_triggers', {
-      action: 'create',
-      name: 'bad-op',
-      actions: [{ type: 'operation', operation: 'logout' }]
-    }, ctx),
-    /blocked/i
+      name: 'unauth-mod',
+      code: 'export default () => {};'
+    }, { ...ctx, actorRole: 'participant' }),
+    { code: 'ACCESS_DENIED' }
   );
 
-  // 1. Antilink preset defaults bypassAgent=true and deletes+warns without agent loop
-  const antilink = await executeTool('manage_whatsapp_triggers', {
+  // 1. Antilink module with bypassReadMode=true deletes + warns without waking selector or agent loop
+  const antilink = await executeTool('manage_whatsapp_modules', {
     action: 'create',
     name: 'group-antilink',
-    preset: 'antilink',
-    conditions: [{ path: 'isGroup', equals: true }]
+    bypassReadMode: true,
+    code: `
+      export const events = ['messages.upsert'];
+      export async function handle(ev, ctx) {
+        if (!ev.isGroup || !/https?:\\/\\//i.test(ev.text)) return;
+        await ctx.baileys.executeOperation({ operation: 'delete_message', jid: ev.chatId, messageId: ev.id });
+        await ctx.sendText(ev.chatId, 'Links are not allowed here.');
+        return { bypassAgent: true };
+      }
+    `
   }, ctx);
-  assert.equal(antilink.bypassAgent, true);
   assert.equal(antilink.bypassReadMode, true);
+  assert.equal(antilink.running, true);
 
   await adapter.onMessage({
     messageId: 'MSG-LINK-1',
@@ -326,18 +362,20 @@ test('fast WhatsApp triggers run direct quick_action, send_media, tool, and bypa
   assert.equal(llmCalls, 0);
   assert.equal(app.store.listTasks().length, 0);
 
-  // 2. Direct quick_action + send_media + bounded save_memory tool trigger with bypassAgent=true
-  await executeTool('manage_whatsapp_triggers', {
+  // 2. Programmable group-participants.update welcome module using send_text + send_media + kv persistence
+  await executeTool('manage_whatsapp_modules', {
     action: 'create',
     name: 'welcome-member',
-    eventType: 'group-participants.update',
-    conditions: [{ path: 'action', equals: 'add' }],
-    bypassAgent: true,
-    actions: [
-      { type: 'quick_action', command: '/greet-fast emoji=🔥' },
-      { type: 'send_media', mediaType: 'image', path: welcomeImg, caption: 'Welcome banner' },
-      { type: 'tool', tool: 'save_memory', arguments: { key: 'last.joiner', content: '{{actorNumber}}', scope: 'chat', kind: 'fact' } }
-    ]
+    code: `
+      export const events = ['group-participants.update'];
+      export async function handle(ev, ctx) {
+        if (ev.event?.action !== 'add') return;
+        await ctx.sendText(ev.chatId, 'Welcome ' + ev.actorNumber + ' 🔥');
+        await ctx.baileys.executeOperation({ operation: 'send_media', jid: ev.chatId, mediaType: 'image', path: ${JSON.stringify(welcomeImg)}, caption: 'Welcome banner' });
+        ctx.kv.set('last.joiner', ev.actorNumber);
+        return { bypassAgent: true };
+      }
+    `
   }, ctx);
 
   await adapter.onEvent({
@@ -355,11 +393,7 @@ test('fast WhatsApp triggers run direct quick_action, send_media, tool, and bypa
 
   assert.equal(ops.some(o => o.operation === 'send_text' && o.text === 'Welcome 15554445555 🔥'), true);
   assert.equal(ops.some(o => o.operation === 'send_media' && o.path === welcomeImg && o.caption === 'Welcome banner'), true);
-  assert.equal(
-    app.store.searchMemory(`whatsapp:${ownerNumber}`, '15554445555', { scope: 'chat', conversationId: groupJid })
-      .some(m => m.key === 'last.joiner' && m.content === '15554445555'),
-    true
-  );
+  assert.equal(app.store.getWaModuleState('welcome-member', 'last.joiner'), '15554445555');
   assert.equal(selectorCalls, 0);
   assert.equal(llmCalls, 0);
   assert.equal(app.store.listTasks().length, 0);

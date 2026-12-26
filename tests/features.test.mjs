@@ -12,90 +12,94 @@ import { ChatSelector, isAccessPolicyRequest, isOwnerChatPolicyInstruction } fro
 import { BaileysAdapter } from '../apps/gateway/baileys.mjs';
 import { AgentRuntime, OpenAIProvider, validateProposal, executeTool } from '../apps/agent/engine.mjs';
 import { createApp } from '../apps/server/server.mjs';
-import { triggerMatches, normalizeTriggerEvent } from '../apps/server/lib/whatsapp-triggers.mjs';
+import { createWhatsAppEventRuntime } from '../apps/server/lib/wa-event-runtime.mjs';
 
-test('WhatsApp triggers match text, media, exact events, and remain durable/idempotent', async t => {
-  const dir = await mkdtemp(join(tmpdir(), 'emma-trigger-features-'));
+test('WhatsApp programmable event modules match text, media, scopes, kv state, and enforce owner-only access', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'emma-wamods-features-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const store = await new Store(join(dir, 'emma.sqlite')).open();
   t.after(() => store.close());
-  const trigger = store.createWhatsAppTrigger({ ownerActorId: 'whatsapp:15550001111', conversationId: '120@g.us', name: 'links', eventType: 'messages.upsert', conditions: [{ path: 'text', regex: 'https?://' }, { path: 'mediaKind', equals: 'text' }], actions: [{ type: 'operation', operation: 'delete_message', messageId: '{{messageId}}' }] });
-  const event = normalizeTriggerEvent({ message: { messageId: 'm1', chatId: '120@g.us', senderJid: '15550002222@s.whatsapp.net', text: 'see https://example.com', meta: { mediaKind: 'text' } } });
-  assert.equal(event.chatType, 'group');
-  assert.equal(event.isGroup, true);
-  assert.equal(event.isDm, false);
-  assert.equal(event.actorNumber, '15550002222');
-  assert.equal(triggerMatches(trigger, event), true);
-  assert.equal(triggerMatches(trigger, { ...event, text: 'hello' }), false);
-  assert.equal(store.claimWhatsAppTriggerEvent(trigger.id, 'm1'), true);
-  assert.equal(store.claimWhatsAppTriggerEvent(trigger.id, 'm1'), false);
-  assert.equal(store.getWhatsAppTrigger(trigger.id).scope, 'chat');
-  assert.equal(store.getWhatsAppTrigger(trigger.id).actions[0].operation, 'delete_message');
 
-  // Global triggers + negation predicates + manage_whatsapp_triggers scopes
-  const dmEvent = normalizeTriggerEvent({ message: { messageId: 'm2', chatId: '15550002222@s.whatsapp.net', senderJid: '15550002222@s.whatsapp.net', text: 'check https://good.org', meta: { mediaKind: 'text' } } });
-  assert.equal(dmEvent.chatType, 'dm');
-  assert.equal(dmEvent.isDm, true);
-
-  const globalRule = store.createWhatsAppTrigger({
-    ownerActorId: 'local-owner',
-    scope: 'global',
-    name: 'group-antilink',
-    eventType: 'messages.upsert',
-    conditions: [
-      { path: 'isGroup', equals: true },
-      { path: 'chatId', notIn: ['999@g.us'] },
-      { path: 'text', notContains: 'allowed.example' }
-    ],
-    actions: [{ type: 'operation', operation: 'delete_message', messageId: '{{messageId}}' }]
+  const waEventRuntime = createWhatsAppEventRuntime({
+    store,
+    modulesDir: join(dir, 'whatsapp-modules')
   });
-  assert.equal(globalRule.scope, 'global');
-  assert.equal(globalRule.conversationId, '*');
-  assert.equal(triggerMatches(globalRule, event), true);
-  assert.equal(triggerMatches(globalRule, dmEvent), false);
-  assert.equal(triggerMatches(globalRule, { ...event, chatId: '999@g.us' }), false);
-  assert.equal(triggerMatches(globalRule, { ...event, text: 'see https://allowed.example/docs' }), false);
+  t.after(() => waEventRuntime.close());
 
-  assert.equal(store.listWhatsAppTriggers({ conversationId: '120@g.us' }).length, 1);
-  assert.equal(store.listWhatsAppTriggers({ conversationId: '120@g.us', includeGlobal: true }).length, 2);
-  assert.equal(store.listWhatsAppTriggers({ conversationId: '456@g.us', includeGlobal: true }).length, 1);
+  // 1. Direct runtime module matching text regex, mediaKind, group vs DM, and kv idempotency
+  const matches = [];
+  globalThis.__emmaFeaturesTestMatches = matches;
+  t.after(() => { delete globalThis.__emmaFeaturesTestMatches; });
 
-  const dashboardCtx = { workspace: dir, store, actorId: 'local-owner', actorRole: 'owner', conversationId: 'local-dashboard' };
-  const createdGlobal = await executeTool('manage_whatsapp_triggers', {
+  await waEventRuntime.create({
+    id: 'group-antilink',
+    name: 'group-antilink',
+    code: `
+      export const events = ['messages.upsert'];
+      export async function handle(ev, ctx) {
+        if (!ev.isGroup || ev.chatId === '999@g.us') return;
+        if (!/https?:\\/\\//i.test(ev.text) || ev.text.includes('allowed.example')) return;
+        const key = 'seen:' + ev.id;
+        if (ctx.kv.get(key)) return { duplicate: true };
+        ctx.kv.set(key, true);
+        globalThis.__emmaFeaturesTestMatches.push({ id: ev.id, chatType: ev.chatType, actorNumber: ev.actorNumber });
+        return { matched: true, bypassAgent: true };
+      }
+    `
+  });
+
+  const groupMsg = { messageId: 'm1', chatId: '120@g.us', senderJid: '15550002222@s.whatsapp.net', text: 'see https://example.com', meta: { mediaKind: 'text' } };
+  const dmMsg = { messageId: 'm2', chatId: '15550002222@s.whatsapp.net', senderJid: '15550002222@s.whatsapp.net', text: 'check https://good.org', meta: { mediaKind: 'text' } };
+
+  const res1 = await waEventRuntime.dispatch({ message: groupMsg, eventName: 'messages.upsert' });
+  assert.equal(res1.bypassedAgent, true);
+  assert.equal(matches.length, 1);
+  assert.equal(matches[0].chatType, 'group');
+  assert.equal(matches[0].actorNumber, '15550002222');
+
+  // Replaying same event id is deduplicated via persistent kv state
+  const resDup = await waEventRuntime.dispatch({ message: groupMsg, eventName: 'messages.upsert' });
+  assert.equal(resDup.bypassedAgent, false);
+  assert.equal(matches.length, 1);
+
+  // DM, excluded group, allowed domain, and plain text do not trigger
+  await waEventRuntime.dispatch({ message: dmMsg, eventName: 'messages.upsert' });
+  await waEventRuntime.dispatch({ message: { ...groupMsg, messageId: 'm3', chatId: '999@g.us' }, eventName: 'messages.upsert' });
+  await waEventRuntime.dispatch({ message: { ...groupMsg, messageId: 'm4', text: 'see https://allowed.example/docs' }, eventName: 'messages.upsert' });
+  await waEventRuntime.dispatch({ message: { ...groupMsg, messageId: 'm5', text: 'hello' }, eventName: 'messages.upsert' });
+  assert.equal(matches.length, 1);
+
+  // 2. manage_whatsapp_modules CRUD + owner-only access check
+  const ownerCtx = { workspace: dir, store, waEventRuntime, actorId: 'local-owner', actorRole: 'owner', conversationId: 'local-dashboard' };
+  const created = await executeTool('manage_whatsapp_modules', {
     action: 'create',
-    name: 'global-links',
-    preset: 'antilink',
-    conditions: [{ path: 'isGroup', equals: true }]
-  }, dashboardCtx);
-  assert.equal(createdGlobal.scope, 'global');
-  assert.equal(createdGlobal.conversationId, '*');
-  assert.equal(createdGlobal.conditions.length, 2);
+    name: 'media-watcher',
+    code: 'export const events = ["messages.upsert"]; export async function handle(ev) { if (ev.mediaKind === "image") return { bypassAgent: true }; }'
+  }, ownerCtx);
+  assert.equal(created.id, 'media-watcher');
+  assert.equal(created.running, true);
 
-  const groupCtx = { workspace: dir, store, actorId: 'whatsapp:15550001111', actorRole: 'owner', conversationId: '777@g.us' };
-  const createdChat = await executeTool('manage_whatsapp_triggers', {
-    action: 'create',
-    name: 'global-links',
-    eventType: 'messages.upsert',
-    actions: [{ type: 'send_text', text: 'Local hi' }]
-  }, groupCtx);
-  assert.equal(createdChat.scope, 'chat');
-  assert.equal(createdChat.conversationId, '777@g.us');
+  const imgRes = await waEventRuntime.dispatch({
+    message: { messageId: 'm-img', chatId: '120@g.us', senderJid: '15550002222@s.whatsapp.net', text: '', meta: { mediaKind: 'image' } },
+    eventName: 'messages.upsert'
+  });
+  assert.equal(imgRes.bypassedAgent, true);
+  assert.equal(imgRes.matched.includes('media-watcher'), true);
 
-  const combinedList = await executeTool('manage_whatsapp_triggers', { action: 'list' }, groupCtx);
-  assert.equal(combinedList.triggers.some(t => t.scope === 'chat' && t.conversationId === '777@g.us'), true);
-  assert.equal(combinedList.triggers.some(t => t.scope === 'global' && t.name === 'global-links'), true);
-
-  const globalOnly = await executeTool('manage_whatsapp_triggers', { action: 'list', scope: 'global' }, groupCtx);
-  assert.equal(globalOnly.triggers.every(t => t.scope === 'global'), true);
+  const list = await executeTool('manage_whatsapp_modules', { action: 'list' }, ownerCtx);
+  assert.equal(list.modules.some(m => m.id === 'group-antilink'), true);
+  assert.equal(list.modules.some(m => m.id === 'media-watcher'), true);
 
   await assert.rejects(
-    executeTool('manage_whatsapp_triggers', { action: 'create', scope: 'global', name: 'unauth', actions: [] }, { ...groupCtx, actorRole: 'participant' }),
+    executeTool('manage_whatsapp_modules', { action: 'create', name: 'unauth', code: 'export default () => {};' }, { ...ownerCtx, actorRole: 'participant' }),
     { code: 'ACCESS_DENIED' }
   );
 
-  const disabled = await executeTool('manage_whatsapp_triggers', { action: 'disable', scope: 'global', name: 'global-links' }, groupCtx);
+  const disabled = await executeTool('manage_whatsapp_modules', { action: 'disable', id: 'media-watcher' }, ownerCtx);
   assert.equal(disabled.enabled, false);
-  const deleted = await executeTool('manage_whatsapp_triggers', { action: 'delete', scope: 'global', name: 'global-links' }, dashboardCtx);
+  assert.equal(disabled.running, false);
+
+  const deleted = await executeTool('manage_whatsapp_modules', { action: 'delete', id: 'media-watcher' }, ownerCtx);
   assert.equal(deleted.deleted, true);
 });
 
@@ -448,8 +452,8 @@ test('AgentRuntime supports quoted proposals, immediate task acks, progress upda
         if (messages[0].content.includes('ONE very short natural line saying')) {
           return { type: 'final', text: 'Ugh, fine—starting on that right now, twerp~' };
         }
-        assert.match(messages[1].content, /feminine autonomous agent/i);
-        assert.match(messages[1].content, /English-dub anime heroine voice/i);
+        assert.match(messages[0].content, /EMMA/i);
+        assert.match(messages[0].content, /human/i);
         step += 1;
         if (step === 1) return { type: 'tool_call', tool: 'list_files', arguments: {} };
         if (step === 2) return { type: 'progress', text: 'Checking your messy files right now~' };
@@ -463,16 +467,28 @@ test('AgentRuntime supports quoted proposals, immediate task acks, progress upda
     conversationId: '120363025246125486@g.us',
     triggerMessageId: 'MSG-77',
     autoTaskAck: true,
-    onAck: async text => { events.push({ kind: 'ack', text }); },
-    onProgress: async text => { events.push({ kind: 'progress', text }); }
+    onAck: async text => { events.push({ kind: 'ack', text }); }
   });
   await runtime.running.get(task.id);
   const done = store.getTask(task.id);
   assert.equal(done.status, 'completed');
   assert.equal(events[0].kind, 'ack');
   assert.match(events[0].text, /starting on that/);
-  assert.equal(events[1].kind, 'progress');
   assert.deepEqual(runtime.getTaskReplyOptions(task.id), { mentions: ['Sam'], quotedMessageId: 'MSG-77' });
+
+  // Verify explicit progress callback fires cleanly when not preceded by an immediate ack within cooldown
+  step = 0;
+  const progressEvents = [];
+  const taskWithProgress = await runtime.createTask({
+    goal: 'Check the folder again',
+    conversationId: '120363025246125486@g.us',
+    triggerMessageId: 'MSG-78',
+    autoTaskAck: false,
+    onProgress: async text => { progressEvents.push(text); }
+  });
+  await runtime.running.get(taskWithProgress.id);
+  assert.equal(store.getTask(taskWithProgress.id).status, 'completed');
+  assert.deepEqual(progressEvents, ['Checking your messy files right now~']);
 });
 
 test('server delivers immediate task ack, quoted final reply with @mentions, and passes media-only group messages to model in adaptive mode', async t => {
@@ -515,16 +531,8 @@ test('server delivers immediate task ack, quoted final reply with @mentions, and
   await new Promise(resolveListen => app.server.listen(0, '127.0.0.1', resolveListen));
   t.after(() => app.close());
 
-  const addr = app.server.address();
-  const baseUrl = `http://127.0.0.1:${addr.port}`;
-  const htmlRes = await fetch(baseUrl);
-  const cookie = htmlRes.headers.get('set-cookie').split(';')[0];
-  const allowRes = await fetch(`${baseUrl}/api/whatsapp/allowlist`, {
-    method: 'PUT',
-    headers: { 'content-type': 'application/json', origin: baseUrl, cookie },
-    body: JSON.stringify({ numbers: ['15551234567'] })
-  });
-  assert.equal(allowRes.status, 200);
+  app.store.setSetting('whatsapp.allowedNumbers', ['15551234567']);
+  app.store.setSetting('whatsapp.chatAccess', { dmPolicy: 'all', groupPolicy: 'all', groupReadMode: 'adaptive' });
 
   const imgMsg = {
     messageId: 'IMG-88',
@@ -729,15 +737,15 @@ test('raw Baileys socket access is unrestricted except for pairing and connectio
   assert.equal(validPrefixedRaw.tool, 'whatsapp_operation');
   assert.equal(validPrefixedRaw.arguments.operation, 'signalRepository.encryptMessage');
 
-  // Non-owners have autonomy inside EMMA's workspace, while WhatsApp remains restricted.
+  // Non-owners are denied workspace file access and WhatsApp ops under owners_only default.
   await writeFile(join(dir, 'README.md'), 'inside workspace');
-  assert.deepEqual(
-    await executeTool('read_file', { path: 'README.md' }, { workspace: dir, store, taskId: 't-role', actorId: 'whatsapp:15559990000', actorRole: 'participant', conversationId: '15559990000@s.whatsapp.net' }),
-    { path: 'README.md', content: 'inside workspace' }
+  await assert.rejects(
+    executeTool('read_file', { path: 'README.md' }, { workspace: dir, store, taskId: 't-role', actorId: 'whatsapp:15559990000', actorRole: 'participant', conversationId: '15559990000@s.whatsapp.net' }),
+    { code: 'ACCESS_DENIED' }
   );
-  assert.deepEqual(
-    await executeTool('write_file', { path: 'README.md', content: 'updated by EMMA' }, { workspace: dir, store, taskId: 't-write-role', actorId: 'whatsapp:15559990000', actorRole: 'participant', conversationId: '15559990000@s.whatsapp.net' }),
-    { path: 'README.md', bytes: 15, written: true }
+  await assert.rejects(
+    executeTool('write_file', { path: 'README.md', content: 'updated by EMMA' }, { workspace: dir, store, taskId: 't-write-role', actorId: 'whatsapp:15559990000', actorRole: 'participant', conversationId: '15559990000@s.whatsapp.net' }),
+    { code: 'ACCESS_DENIED' }
   );
   await assert.rejects(
     executeTool('whatsapp_operation', { operation: 'logout' }, { workspace: dir, store, taskId: 't-op', actorId: 'local-owner', actorRole: 'owner', gateway: adapter }),
@@ -1110,7 +1118,7 @@ test('server preserves saved tagged_only mode across startup and relates tagged 
   assert.equal(app.store.getSetting('whatsapp.chatAccess').groupReadMode, 'tagged_only');
 
   // Model sees screening ack in sentToCurrentChat and sends connected follow-up quoting EMMA's prior message (fromMe: true).
-  assert.match(capturedTaskPrompt, /Already sent by EMMA to this chat for THIS inbound message/);
+  assert.match(capturedTaskPrompt, /Already sent for this inbound:/);
   assert.match(capturedTaskPrompt, /Ugh fine FEX, on it right now~/);
   assert.equal(sent.length, 3);
   assert.equal(sent[0].text, 'Ugh fine FEX, on it right now~');

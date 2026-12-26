@@ -69,7 +69,7 @@ test('agent retries one malformed or empty model response with a schema correcti
   assert.equal(store.getTask(created.id).status, 'completed');
   assert.equal(store.getTask(created.id).result, 'Recovered response.');
   assert.equal(calls, 2);
-  assert.match(correctionPrompt, /MUST include a non-empty string in text/);
+  assert.match(correctionPrompt, /MUST include non-empty text/);
   assert.equal(store.listTaskTraces(created.id).some(trace => trace.event === 'proposal.repair'), true);
 });
 
@@ -137,7 +137,7 @@ test('agent executes a read-only tool then returns a verified final response and
   assert.equal(modelLogs.some(([, title, fields]) => title === 'Agent step proposal' && fields.type === 'final'), true);
 });
 
-test('default non-owner tasks can navigate, read, and operate workspace files', async t => {
+test('default non-owner tasks obey owners_only tool policy and receive no workspace or shell tools', async t => {
   const { home, store } = await setup(); t.after(async () => { store.close(); await rm(home, { recursive: true, force: true }); });
   const workspace = join(home, 'workspace');
   await mkdir(workspace, { recursive: true });
@@ -146,22 +146,18 @@ test('default non-owner tasks can navigate, read, and operate workspace files', 
   const provider = { calls: 0, async complete(_messages, tools) {
     offeredNames.push(tools.map(tool => tool.name));
     this.calls += 1;
-    if (this.calls === 1) return { type: 'tool_call', tool: 'list_files', arguments: { path: '.' } };
-    if (this.calls === 2) return { type: 'tool_call', tool: 'read_file', arguments: { path: 'notes.txt' } };
-    return { type: 'final', text: 'I found and read the workspace file.' };
+    return { type: 'final', text: 'I cannot access workspace files for non-owners.' };
   } };
   const agent = new AgentRuntime({ store, settings, workspace, provider });
   const created = await agent.createTask({ goal: 'Find and read notes.txt.', actorId: 'whatsapp:15551234567', actorRole: 'participant' });
   for (let i = 0; i < 100 && !['completed', 'failed'].includes(store.getTask(created.id).status); i += 1) await new Promise(resolve => setTimeout(resolve, 10));
   assert.equal(store.getTask(created.id).status, 'completed');
-  assert.equal(store.getTask(created.id).result, 'I found and read the workspace file.');
-  assert.equal(offeredNames.length, 3);
-  for (const names of offeredNames) {
-    assert.equal(names.includes('list_files'), true);
-    assert.equal(names.includes('read_file'), true);
-    assert.equal(names.includes('write_file'), true);
-    assert.equal(names.includes('run_command'), true);
-  }
+  assert.equal(offeredNames.length, 1);
+  assert.deepEqual(offeredNames[0], []);
+  await assert.rejects(
+    executeTool('read_file', { path: 'notes.txt' }, { workspace, store, actorId: 'whatsapp:15551234567', actorRole: 'participant' }),
+    { code: 'ACCESS_DENIED' }
+  );
 });
 
 test('voice-delivery requests keep and log all role-authorized tools for required source reading', async t => {
@@ -189,7 +185,7 @@ test('voice-delivery requests keep and log all role-authorized tools for require
   assert.match(requests[1].user, /The project brief says the launch is Friday/);
   const toolsLog = logs.find(([, title]) => title === 'Available tools for task');
   assert.equal(toolsLog[2].voiceDeliveryRequested, true);
-  assert.equal(toolsLog[2].toolCount, 21);
+  assert.equal(toolsLog[2].toolCount, 24);
   assert.ok(toolsLog[2].tools.includes('whatsapp_operation'));
 });
 
@@ -261,11 +257,11 @@ test('triage can decline an ordinary DM and logs a concise decision instead of p
   assert.equal(decision.decision, 'ignore');
   assert.match(systemPrompt, /A DM, tag, greeting, or conversational remark is not by itself a command to answer/);
   assert.match(systemPrompt, /NEVER (?:imitate|copy|mirror)[^.]*pidgin/i);
-  assert.equal(logs.length, 1);
-  assert.equal(logs[0][0], 'MODEL');
-  assert.equal(logs[0][1], 'Inbound triage decision');
-  assert.equal(logs[0][2].shouldReply, false);
-  assert.equal(logs[0][2].reason, 'Only a greeting; no useful reply is needed.');
+  const decisionLog = logs.find(entry => entry[1] === 'Inbound triage decision');
+  assert.ok(decisionLog, 'expected an Inbound triage decision log entry');
+  assert.equal(decisionLog[0], 'MODEL');
+  assert.equal(decisionLog[2].shouldReply, false);
+  assert.equal(decisionLog[2].reason, 'Only a greeting; no useful reply is needed.');
   assert.doesNotMatch(JSON.stringify(logs), /private chain of thought/);
 });
 
@@ -273,8 +269,10 @@ test('memory tools persist actor-scoped facts across tasks and reject credential
   const home = await mkdtemp(join(tmpdir(), 'emma-agent-memory-'));
   let store = await new Store(join(home, 'data', 'emma.sqlite')).open();
   t.after(async () => { store.close(); await rm(home, { recursive: true, force: true }); });
-  const context = { workspace: join(home, 'workspace'), store, taskId: 'memory-test', actorId: 'whatsapp:15551234567', actorRole: 'unknown-user' };
-  assert.equal(toolsFor('unknown-user').some(tool => tool.name === 'save_memory'), true);
+  store.setSetting('whatsapp.chatAccess', { nonOwnerTools: 'chat' });
+  const context = { workspace: join(home, 'workspace'), store, taskId: 'memory-test', actorId: 'whatsapp:15551234567', actorRole: 'participant' };
+  assert.equal(toolsFor('participant', { nonOwnerTools: 'chat' }).some(tool => tool.name === 'save_memory'), true);
+  assert.equal(toolsFor('unknown-user').some(tool => tool.name === 'save_memory'), false);
   await executeTool('save_memory', { key: 'reply-style', content: 'Prefers concise English answers.' }, context);
   assert.deepEqual((await executeTool('search_memory', { query: 'concise' }, context)).memories.map(memory => memory.key), ['reply-style']);
   assert.deepEqual(store.searchMemory('another-actor'), []);
@@ -315,7 +313,7 @@ test('plan-review proposals continue automatically and writes need no approval i
   for (let i = 0; i < 30 && !['completed', 'failed'].includes(store.getTask(created.id).status); i += 1) await new Promise(resolve => setTimeout(resolve, 10));
   assert.equal(store.getTask(created.id).status, 'completed'); assert.equal(await readFile(join(home, 'workspace', 'notes.txt'), 'utf8'), 'hello');
   assert.equal(store.listTaskTraces(created.id).some(trace => trace.event === 'proposal.plan_review'), true);
-  assert.match(provider.prompts[1], /Current execution plan.*Write a file/);
+  assert.match(provider.prompts[1], /Defined execution plan.*Write a file/);
   assert.equal(store.listTaskTraces(created.id).some(trace => trace.event === 'agent.plan_set'), true);
 });
 
@@ -440,6 +438,8 @@ test('provider requests ask for maximum supported reasoning and retry unsupporte
     }
   });
   await nim.complete([{ role: 'user', content: 'Solve this carefully.' }], []);
+  assert.ok(['low', 'medium', 'high'].includes(nimBody.reasoning_effort));
+  await nim.complete([{ role: 'user', content: 'Solve this carefully.' }], [], { effort: 'high' });
   assert.equal(nimBody.reasoning_effort, 'high');
 
   let openAiBody;
@@ -451,7 +451,7 @@ test('provider requests ask for maximum supported reasoning and retry unsupporte
       return new Response(JSON.stringify({ choices: [{ message: { content: '{"type":"final","text":"ok"}' } }] }), { status: 200 });
     }
   });
-  await openai.complete([{ role: 'user', content: 'Solve this carefully.' }], []);
+  await openai.complete([{ role: 'user', content: 'Solve this carefully.' }], [], { effort: 'max' });
   assert.equal(openAiBody.reasoning_effort, 'max');
 
   let anthropicBody;
@@ -463,7 +463,7 @@ test('provider requests ask for maximum supported reasoning and retry unsupporte
       return new Response(JSON.stringify({ content: [{ type: 'text', text: '{"type":"final","text":"ok"}' }] }), { status: 200 });
     }
   });
-  await anthropic.complete([{ role: 'user', content: 'Solve this carefully.' }], []);
+  await anthropic.complete([{ role: 'user', content: 'Solve this carefully.' }], [], { effort: 'max' });
   assert.deepEqual(anthropicBody.thinking, { type: 'adaptive' });
   assert.deepEqual(anthropicBody.output_config, { effort: 'max' });
 
@@ -615,12 +615,14 @@ test('store keeps the failure cause and details for diagnostics', async () => {
   assert.equal(store.getTaskFailure('missing'), null);
 });
 
-test('owners receive full runtime tools while non-owners receive memory and skill lookup only', async t => {
+test('owners receive full runtime tools while non-owners default to none and get memory/skill lookup only when chat mode enabled', async t => {
   const { home, store } = await setup(); t.after(async () => { store.close(); await rm(home, { recursive: true, force: true }); });
-  assert.deepEqual(toolsFor('unknown-user').map(tool => tool.name), ['save_memory', 'search_memory', 'delete_memory', 'search_episodes', 'load_skill']);
-  assert.equal(toolsFor('unknown-user').some(tool => tool.name === 'write_file'), false);
-  assert.equal(toolsFor('unknown-user').some(tool => tool.name === 'run_command'), false);
-  assert.equal(toolsFor('unknown-user').some(tool => tool.name === 'whatsapp_operation'), false);
+  assert.deepEqual(toolsFor('unknown-user').map(tool => tool.name), []);
+  assert.deepEqual(toolsFor('participant').map(tool => tool.name), []);
+  assert.deepEqual(toolsFor('participant', { nonOwnerTools: 'chat' }).map(tool => tool.name), ['save_memory', 'search_memory', 'delete_memory', 'search_episodes', 'load_skill']);
+  assert.equal(toolsFor('participant', { nonOwnerTools: 'chat' }).some(tool => tool.name === 'write_file'), false);
+  assert.equal(toolsFor('participant', { nonOwnerTools: 'chat' }).some(tool => tool.name === 'run_command'), false);
+  assert.equal(toolsFor('participant', { nonOwnerTools: 'chat' }).some(tool => tool.name === 'whatsapp_operation'), false);
   assert.equal(toolsFor('unknown-user', { nonOwnerTools: 'full' }).some(tool => tool.name === 'write_file'), false);
   assert.equal(toolsFor('unknown-user', { nonOwnerTools: 'full' }).some(tool => tool.name === 'manage_chat_access'), false);
   assert.equal(toolsFor('owner').some(tool => tool.name === 'run_python'), true);
@@ -642,9 +644,9 @@ test('owners receive full runtime tools while non-owners receive memory and skil
   const created = await agent.createTask({ goal: 'Create notes.txt', actorId, actorRole: 'owner' });
   for (let i = 0; i < 20 && store.getTask(created.id).status !== 'completed'; i += 1) await new Promise(resolve => setTimeout(resolve, 10));
   assert.equal(store.getTask(created.id).status, 'completed');
-  assert.deepEqual(offered.sort(), ['delete_memory', 'diagnose', 'list_files', 'load_skill', 'manage_capabilities', 'manage_chat_access', 'manage_memory_links', 'manage_resources', 'manage_sandbox', 'manage_scheduled_task', 'manage_sticker_packs', 'manage_system_update', 'manage_tasks', 'manage_whatsapp_triggers', 'quick_action', 'read_file', 'repair', 'run_command', 'run_python', 'save_memory', 'search_episodes', 'search_memory', 'whatsapp_operation', 'write_file']);
-  assert.match(prompt, /Use tools iteratively/);
-  assert.match(prompt, /Authoritative saved chat settings for this task/);
+  assert.deepEqual(offered.sort(), ['delete_memory', 'diagnose', 'list_files', 'load_skill', 'manage_capabilities', 'manage_chat_access', 'manage_memory_links', 'manage_resources', 'manage_sandbox', 'manage_scheduled_task', 'manage_sticker_packs', 'manage_system_update', 'manage_tasks', 'manage_whatsapp_modules', 'quick_action', 'read_file', 'repair', 'run_command', 'run_python', 'save_memory', 'search_episodes', 'search_memory', 'whatsapp_operation', 'write_file']);
+  assert.match(prompt, /Pre-action rethink & strict chat boundaries/);
+  assert.match(prompt, /Chat access policy:/);
   assert.match(systemPrompt, new RegExp(join(home, 'workspace').replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
   assert.equal(await readFile(join(home, 'workspace', 'notes.txt'), 'utf8'), 'shared');
   await assert.rejects(executeTool('write_file', { path: '../another-agent/notes.txt', content: 'escape' }, {
@@ -653,13 +655,13 @@ test('owners receive full runtime tools while non-owners receive memory and skil
   assert.equal(calls, 2);
 });
 
-test('non-owner workspace autonomy permits edits inside the configured root', async t => {
+test('non-owner participants cannot write workspace files or run whatsapp_operation under owners_only default', async t => {
   const { home, store } = await setup(); t.after(async () => { store.close(); await rm(home, { recursive: true, force: true }); });
   const workspace = join(home, 'workspace');
   await mkdir(workspace, { recursive: true });
   const context = { workspace, store, taskId: 'non-owner-workspace', actorId: 'whatsapp:15551112222', actorRole: 'participant', conversationId: '15551112222@s.whatsapp.net' };
-  assert.equal((await executeTool('write_file', { path: 'notes.txt', content: 'editable' }, context)).path, 'notes.txt');
-  assert.deepEqual(await executeTool('read_file', { path: 'notes.txt' }, context), { path: 'notes.txt', content: 'editable' });
+  await assert.rejects(executeTool('write_file', { path: 'notes.txt', content: 'blocked' }, context), { code: 'ACCESS_DENIED' });
+  await assert.rejects(executeTool('read_file', { path: 'notes.txt' }, context), { code: 'ACCESS_DENIED' });
   await assert.rejects(executeTool('whatsapp_operation', { operation: 'list_groups' }, context), { code: 'ACCESS_DENIED' });
 });
 
@@ -691,6 +693,7 @@ test('plain-text OpenAI provider responses do not throw ReferenceError and trunc
 
 test('3-tier memory scopes isolate actor facts, share chat facts, and restrict global writes to owners', async t => {
   const { home, store } = await setup(); t.after(async () => { store.close(); await rm(home, { recursive: true, force: true }); });
+  store.setSetting('whatsapp.chatAccess', { nonOwnerTools: 'chat' });
   const group = '120363025246125486@g.us';
   const aliceCtx = { workspace: home, store, taskId: 't1', actorId: 'whatsapp:15551111111', actorRole: 'participant', conversationId: group };
   const bobCtx = { workspace: home, store, taskId: 't2', actorId: 'whatsapp:15552222222', actorRole: 'participant', conversationId: group };
@@ -702,7 +705,7 @@ test('3-tier memory scopes isolate actor facts, share chat facts, and restrict g
   await executeTool('save_memory', { key: 'org.rule', content: 'Always greet warmly', scope: 'global', kind: 'rule', pinned: true }, ownerCtx);
 
   const bobContext = store.memoryContext({ actorId: bobCtx.actorId, conversationId: group, goal: 'Friday meetup' });
-  assert.equal(bobContext.some(item => item.key === 'group.topic'), false, 'chat memories are not automatically preloaded');
+  assert.equal(bobContext.some(item => item.key === 'group.topic'), true, 'pinned chat memories are preloaded within the same chat');
   assert.equal(store.searchMemory(bobCtx.actorId, 'Friday meetup', { conversationId: group, scope: 'chat' }).some(item => item.key === 'group.topic'), true, 'specific shared-chat memory can be searched explicitly');
   assert.equal(bobContext.some(item => item.key === 'org.rule'), true, 'Bob sees global rule');
   assert.equal(bobContext.some(item => item.key === 'alice.drink'), false, 'Bob does not see Alice personal actor memory');
@@ -850,9 +853,7 @@ test('completed tasks become durable episodes and relevant episodes preload next
   const two = await agent.createTask({ goal: 'What forecast did I prepare for London?', actorId: 'shared-user' });
   for (let i=0; i<30 && !['completed','failed'].includes(store.getTask(two.id).status); i++) await new Promise(resolve => setTimeout(resolve,10));
   assert.equal(store.searchEpisodes('shared-user', 'weather')[0].taskId, one.id);
-  assert.match(prompts[1], /Relevant learning from this actor's prior tasks only/);
-  assert.match(prompts[1], /Successful and failed episodes both inform planning/);
-  assert.match(prompts[1], /Forecast saved for London/);
+  assert.match(prompts[1], /Relevant episodes:.*Forecast saved for London/);
 });
 
 
@@ -1130,7 +1131,7 @@ test('provider supports multi-tool-call OpenAI responses, Anthropic tool_use blo
     [{ role: 'system', content: 'sys' }, { role: 'user', content: 'read a.txt' }],
     [{ name: 'read_file', description: 'Read file', arguments: { type: 'object', properties: { path: { type: 'string' } } } }]
   );
-  assert.equal(anthropicRequest.max_tokens, 4096);
+  assert.equal(anthropicRequest.max_tokens, 8192);
   assert.equal(anthropicRequest.tools[0].name, 'read_file');
   assert.deepEqual(anthropicRes, { type: 'tool_call', tool: 'read_file', arguments: { path: 'a.txt' } });
 
@@ -1176,7 +1177,7 @@ test('provider supports multi-tool-call OpenAI responses, Anthropic tool_use blo
   assert.equal(store.listTaskTraces(created.id).some(tr => tr.event === 'proposal.deferred_nudge'), true);
   assert.match(prompts[2], /"path":"a\.txt"/);
   assert.match(prompts[2], /"path":"b\.txt"/);
-  assert.match(prompts[2], /Current date\/time:/);
+  assert.match(prompts[2], /\nNow: \d{4}-\d{2}-\d{2}T/);
 });
 
 test('system prompt preloads index_tools.md, skills/index.md, sockets/index.md, and quick-actions/index.md and reflects workspace edits live', async t => {
@@ -1202,24 +1203,21 @@ test('system prompt preloads index_tools.md, skills/index.md, sockets/index.md, 
   for (let i = 0; i < 30 && !['completed', 'failed'].includes(store.getTask(created.id).status); i += 1) await new Promise(resolve => setTimeout(resolve, 10));
 
   assert.equal(store.getTask(created.id).status, 'completed');
-  assert.match(capturedSystem, /## Preloaded tool index \(index_tools\.md\)/);
-  assert.match(capturedSystem, /EMMA is accountable for everything that happens within her system/);
-  assert.match(capturedSystem, /EMMA Tool Index/);
+  assert.match(capturedSystem, /## Reference indexes \(use load_skill on demand\)/);
+  assert.match(capturedSystem, /index_tools\.md/);
   assert.match(capturedSystem, /### skills\/index\.md/);
   assert.match(capturedSystem, /### sockets\/index\.md/);
   assert.match(capturedSystem, /### quick-actions\/index\.md/);
-  assert.match(capturedSystem, /CUSTOM_TOOL_MARKER/);
   assert.match(capturedSystem, /CUSTOM_SKILL_MARKER/);
   assert.match(capturedSystem, /CUSTOM_SOCKET_MARKER/);
-  assert.match(capturedSystem, /CUSTOM_QUICK_ACTION_MARKER/);
-  assert.ok(capturedSystem.indexOf('### skills/index.md') < capturedSystem.indexOf('### skills/memory-protocol.md'));
-  assert.ok(capturedSystem.indexOf('### sockets/index.md') < capturedSystem.indexOf('### sockets/bailey/README.md'));
-  assert.ok(capturedSystem.indexOf('### quick-actions/index.md') < capturedSystem.indexOf('### quick-actions/pull-media.md'));
+  assert.doesNotMatch(capturedSystem, /### skills\/memory-protocol\.md/);
+  assert.doesNotMatch(capturedSystem, /### sockets\/bailey\/README\.md/);
+  assert.doesNotMatch(capturedSystem, /### quick-actions\/pull-media\.md/);
 });
 
 test('validateProposal routes WhatsApp sub-ops, prefixes, and action replies cleanly while enforcing role restrictions', () => {
   const ownerTools = toolsFor('owner');
-  const participantTools = toolsFor('participant');
+  const participantTools = toolsFor('participant', { nonOwnerTools: 'chat' });
 
   assert.deepEqual(
     validateProposal({ type: 'tool_call', tool: 'find_group', arguments: { query: 'Family' } }, 't', 's', ownerTools),
@@ -1260,13 +1258,13 @@ test('validateProposal routes WhatsApp sub-ops, prefixes, and action replies cle
       && error.details.tool === 'find_group'
       && error.details.availableTools.includes('save_memory')
   );
-  assert.deepEqual(
-    validateProposal({ type: 'tool_call', tool: 'read_file', arguments: { path: 'README.md' } }, 't', 's', participantTools),
-    { taskId: 't', stepId: 's', type: 'tool_call', intent: '', tool: 'read_file', arguments: { path: 'README.md' } }
+  assert.throws(
+    () => validateProposal({ type: 'tool_call', tool: 'read_file', arguments: { path: 'README.md' } }, 't', 's', participantTools),
+    error => error.code === 'CAPABILITY_UNSUPPORTED'
   );
-  assert.deepEqual(
-    validateProposal({ type: 'tool_call', tool: 'write_file', arguments: { path: 'README.md', content: 'yes' } }, 't', 's', participantTools),
-    { taskId: 't', stepId: 's', type: 'tool_call', intent: '', tool: 'write_file', arguments: { path: 'README.md', content: 'yes' } }
+  assert.throws(
+    () => validateProposal({ type: 'tool_call', tool: 'write_file', arguments: { path: 'README.md', content: 'yes' } }, 't', 's', participantTools),
+    error => error.code === 'CAPABILITY_UNSUPPORTED'
   );
 });
 
@@ -1289,16 +1287,14 @@ test('AgentRuntime scopes active callable tools in prompts by actor role and kee
   for (let i = 0; i < 30 && !['completed', 'failed'].includes(store.getTask(guestTask.id).status); i += 1) await new Promise(resolve => setTimeout(resolve, 10));
 
   assert.equal(seen.length, 2);
-  assert.match(seen[0].system, /## Active callable tools for this task \(21\)/);
-  assert.match(seen[0].user, /Allowed tool names ONLY \(21\):/);
+  assert.match(seen[0].system, /## Active callable tools \(24\)/);
+  assert.match(seen[0].user, /Allowed tools \(24\):/);
   const whatsappTool = seen[0].tools.find(tool => tool.name === 'whatsapp_operation');
-  assert.equal(whatsappTool.arguments.properties.socketArgs.items.type, 'string');
+  assert.equal(whatsappTool.arguments.properties.socketArgs.type, 'array');
   assert.equal(whatsappTool.arguments.properties.operation.enum, undefined);
 
-  assert.match(seen[1].system, /## Active callable tools for this task \(11\)/);
-  assert.match(seen[1].user, /Allowed tool names ONLY \(11\):/);
-  assert.match(seen[1].user, /WORKSPACE AUTONOMY: You have full autonomy inside the configured agent workspace/);
-  assert.doesNotMatch(seen[1].user, /workspace capabilities are read-only/);
+  assert.match(seen[1].system, /## Active callable tools \(0\)/);
+  assert.match(seen[1].user, /Allowed tools \(0\): \(none\)/);
 });
 
 test('owner agent can save a custom chat policy, read a file, and save memory in one task', async t => {

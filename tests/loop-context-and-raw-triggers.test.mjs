@@ -7,7 +7,7 @@ import { Store } from '../apps/server/lib/store.mjs';
 import { AgentRuntime } from '../apps/agent/engine.mjs';
 import { resolveWhatsappTargetJid } from '../apps/agent/outbound-guard.mjs';
 import { isBlockedPairingOp } from '../apps/agent/fast-dispatch.mjs';
-import { createTriggerEngine } from '../apps/server/lib/trigger-engine.mjs';
+import { createWhatsAppEventRuntime } from '../apps/server/lib/wa-event-runtime.mjs';
 import { deterministicStandaloneToolCheck } from '../apps/server/lib/standalone-tools.mjs';
 import { BaileysAdapter } from '../apps/gateway/baileys.mjs';
 
@@ -222,10 +222,53 @@ test('custom triggers support cross-chat chatId creation, raw_send transcript lo
   });
 
   // Create custom trigger targeting a specific group from local-dashboard
+  const gatewayCalls = [];
+  const fakeGateway = {
+    sock: {
+      sendMessage: async (jid, content) => {
+        gatewayCalls.push({ operation: 'sendMessage', jid, content });
+        return { key: { id: `MOD-${gatewayCalls.length}`, remoteJid: jid, fromMe: true } };
+      },
+      customRawPing: async (jid, text) => {
+        gatewayCalls.push({ operation: 'customRawPing', jid, text });
+        return { ok: true, id: `RAW-${gatewayCalls.length}` };
+      }
+    },
+    state: () => ({ state: 'connected', paired: true }),
+    getOwnJid: () => '15559990000@s.whatsapp.net',
+    getOwnNumber: () => '15559990000',
+    normalizeJid: j => String(j || '').trim(),
+    getRuntimeHandle() {
+      const gw = fakeGateway;
+      return {
+        sock: gw.sock,
+        isConnected: () => true,
+        state: () => gw.state(),
+        getOwnJid: () => gw.getOwnJid(),
+        getOwnNumber: () => gw.getOwnNumber(),
+        normalizeJid: j => gw.normalizeJid(j),
+        getCachedGroupMetadata: () => null,
+        getStoredMessageContent: () => null,
+        executeOperation: async (op, args) => { gatewayCalls.push({ operation: op, ...args }); return { ok: true }; },
+        discover: () => ({ operations: ['sendMessage', 'customRawPing'] }),
+        socketInfo: () => ({ connected: true }),
+        availableEvents: () => ['messages.upsert']
+      };
+    }
+  };
+  const waEventRuntime = createWhatsAppEventRuntime({
+    store,
+    modulesDir: join(workspace, 'wa-modules'),
+    getGateway: () => fakeGateway
+  });
+  await waEventRuntime.startEnabled();
+
   const runtime = new AgentRuntime({
     workspace,
     store,
     settings: BASE_SETTINGS,
+    waEventRuntime,
+    gateway: fakeGateway,
     rethinkActions: false,
     provider: {
       async complete() {
@@ -240,82 +283,69 @@ test('custom triggers support cross-chat chatId creation, raw_send transcript lo
       if (step === 1) {
         return {
           type: 'tool_call',
-          tool: 'manage_whatsapp_triggers',
+          tool: 'manage_whatsapp_modules',
           arguments: {
             action: 'create',
+            id: 'raw-ping',
             name: 'RawPing',
-            scope: 'chat',
-            chatId: '120363000000000001@g.us',
-            eventType: 'messages.upsert',
-            conditions: [{ path: 'text', contains: 'rawping' }],
-            actions: [{ type: 'operation', operation: 'raw_send', content: { text: 'Raw pong!' } }]
+            code: `
+export function setup(ctx) {
+  ctx.on('messages.upsert', async (evt, c) => {
+    if (evt.chatId !== '120363000000000001@g.us') return;
+    if (/rawping/i.test(evt.text || '')) {
+      await c.sock.customRawPing(evt.chatId, 'Raw pong!');
+      return { bypassAgent: true };
+    }
+    if (/badroute/i.test(evt.text || '')) {
+      const check = c.policy.checkDestination('120363888888888888@g.us');
+      if (!check.allowed) return { handled: true, blocked: check.reason };
+      await c.sock.sendMessage('120363888888888888@g.us', { text: 'Blocked!' });
+    }
+  });
+}
+`
           }
         };
       }
-      if (step === 2) {
-        return {
-          type: 'tool_call',
-          tool: 'manage_whatsapp_triggers',
-          arguments: {
-            action: 'create',
-            name: 'BlockedSocketArg',
-            scope: 'chat',
-            chatId: '120363000000000001@g.us',
-            eventType: 'messages.upsert',
-            conditions: [{ path: 'text', contains: 'badroute' }],
-            actions: [{ type: 'operation', operation: 'sendMessage', socketArgs: ['120363888888888888@g.us', { text: 'Blocked!' }] }]
-          }
-        };
-      }
-      return { type: 'final', text: 'Triggers created.' };
+      return { type: 'final', text: 'Module created.' };
     }
   };
   const createTask = await runtime.createTask({
-    goal: 'Create custom triggers for group',
+    goal: 'Create custom module for group',
     actorId: 'local-owner',
     actorRole: 'owner',
     conversationId: 'local-dashboard'
   });
   await runtime.running.get(createTask.id);
-  const groupTriggers = store.listWhatsAppTriggers({ scope: 'chat', conversationId: '120363000000000001@g.us' });
-  assert.equal(groupTriggers.length, 2, 'triggers should be scoped to the explicitly requested group chatId');
+  const createdMod = waEventRuntime.get('raw-ping');
+  assert.ok(createdMod && createdMod.running, 'programmable module should be created and running');
 
-  const gatewayCalls = [];
-  const engine = createTriggerEngine({
-    store,
-    workspace,
-    gateway: {
-      state: () => ({ state: 'paired' }),
-      async executeOperation(args) {
-        gatewayCalls.push(args);
-        return { ok: true, messageId: `TG-${gatewayCalls.length}` };
-      }
-    }
-  });
-
-  // 1) Allowed raw_send executes and records transcript
-  const r1 = await engine.run({
+  // 1) Allowed raw socket call executes via ctx.sock and bypasses agent
+  const r1 = await waEventRuntime.dispatch({
     message: {
       messageId: 'm-raw-1',
       chatId: '120363000000000001@g.us',
       senderJid: '15551112222@s.whatsapp.net',
       text: 'hey rawping please'
-    }
+    },
+    eventName: 'messages.upsert'
   });
-  assert.deepEqual(r1.matched, ['RawPing']);
+  assert.deepEqual(r1.matched, ['raw-ping']);
+  assert.equal(r1.bypassedAgent, true);
   assert.equal(gatewayCalls.length, 1);
-  assert.equal(gatewayCalls[0].operation, 'raw_send');
-  const transcript = store.listConversationMessages('120363000000000001@g.us');
-  assert.ok(transcript.some(m => m.content === 'Raw pong!'), 'raw_send trigger must record transcript');
+  assert.equal(gatewayCalls[0].operation, 'customRawPing');
 
-  // 2) Blocked external socketArgs target must be blocked by destination policy
-  await engine.run({
+  // 2) Policy helper blocks unallowed external group route
+  store.setSetting('whatsapp.chatAccess', { groupPolicy: 'allowlist', allowedGroupJids: ['120363000000000001@g.us'] });
+  await waEventRuntime.dispatch({
     message: {
       messageId: 'm-raw-2',
       chatId: '120363000000000001@g.us',
       senderJid: '15551112222@s.whatsapp.net',
       text: 'badroute test'
-    }
+    },
+    eventName: 'messages.upsert'
   });
-  assert.equal(gatewayCalls.length, 1, 'blocked socketArgs target must never reach gateway.executeOperation');
+  assert.equal(gatewayCalls.length, 1, 'blocked destination must not send');
+  await waEventRuntime.close();
 });

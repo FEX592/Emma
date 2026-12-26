@@ -194,10 +194,10 @@ function classifyMutation(entry) {
     }
     return null;
   }
-  if (tool === 'manage_whatsapp_triggers') {
+  if (tool === 'manage_whatsapp_modules') {
     const action = String(args.action || '').toLowerCase();
-    if (['create', 'update', 'enable', 'disable', 'delete'].includes(action)) {
-      return { kind: 'trigger', verifiedInline: hasInlineVerification(entry) };
+    if (['create', 'update', 'write_file', 'delete_file', 'start', 'stop', 'reload', 'enable', 'disable', 'delete'].includes(action)) {
+      return { kind: 'wa_module', verifiedInline: hasInlineVerification(entry) };
     }
     return null;
   }
@@ -245,7 +245,7 @@ function isVerificationCall(entry) {
   const args = entry.args && typeof entry.args === 'object' ? entry.args : {};
   if (['run_command', 'run_python', 'diagnose', 'read_file', 'list_files', 'search_memory', 'search_episodes'].includes(tool)) return true;
   if (tool === 'quick_action' && ['run', 'inspect', 'list', 'find'].includes(String(args.action || '').toLowerCase())) return true;
-  if (tool === 'manage_whatsapp_triggers' && ['list', 'get'].includes(String(args.action || '').toLowerCase())) return true;
+  if (tool === 'manage_whatsapp_modules' && ['status', 'list', 'get', 'logs', 'test', 'read_file'].includes(String(args.action || '').toLowerCase())) return true;
   if (tool === 'manage_scheduled_task' && ['list', 'get', 'status'].includes(String(args.action || '').toLowerCase())) return true;
   if (tool === 'manage_tasks' && ['list', 'get', 'status', 'inspect', 'todo_list', 'plan_get', 'outbound_list'].includes(String(args.action || '').toLowerCase())) return true;
   if (tool === 'manage_system_update' && ['status', 'check'].includes(String(args.action || '').toLowerCase())) return true;
@@ -270,7 +270,7 @@ function verificationHintFor(mutations) {
   if (kinds.has('whatsapp') || kinds.has('whatsapp_delivery') || kinds.has('whatsapp_policy')) {
     return 'Verify the live/saved WhatsApp state (e.g. group_metadata, get_reading_priorities, list_events, read_chat_history, or diagnose scope="whatsapp") before confirming.';
   }
-  if (kinds.has('trigger')) return 'Verify with manage_whatsapp_triggers(action="list"|"get") before confirming.';
+  if (kinds.has('wa_module')) return 'Verify with manage_whatsapp_modules(action="get"|"test"|"logs") before confirming.';
   if (kinds.has('schedule')) return 'Verify with manage_scheduled_task(action="list") before confirming.';
   if (kinds.has('task')) return 'Verify with manage_tasks(action="get"|"list") before confirming.';
   if (kinds.has('memory')) return 'Verify with search_memory before confirming.';

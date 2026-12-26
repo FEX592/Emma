@@ -33,7 +33,6 @@ import {
   isGroupJid,
   phoneNumberFromJid
 } from '../../agent/chat-selector.mjs';
-import { GLOBAL_TRIGGER_SCOPE, makeAntilinkTrigger } from './whatsapp-triggers.mjs';
 import { runDiagnostics } from './diagnostics.mjs';
 import { getDefaultHardwareCoordinator } from './hardware-parallel.mjs';
 import { DEFAULT_CHAT_ACCESS, normalizeGroupJid, policyForConversation, validateChatAccess } from './settings.mjs';
@@ -55,7 +54,7 @@ export const STANDALONE_OWNER_TOOLS = new Set([
   'diagnose',
   'repair',
   'manage_system_update',
-  'manage_whatsapp_triggers',
+  'manage_whatsapp_modules',
   'list_files',
   'read_file',
   'write_file',
@@ -119,7 +118,12 @@ const VALID_REPAIR_ACTIONS = new Set([
 const VALID_MEMORY_SCOPES = new Set(['actor', 'chat', 'global', 'all', 'chats']);
 const VALID_MEMORY_KINDS = new Set(['preference', 'rule', 'fact', 'person', 'project', 'lesson']);
 const VALID_SYSTEM_UPDATE_ACTIONS = new Set(['status', 'check', 'update', 'restart']);
-const VALID_TRIGGER_ACTIONS = new Set(['list', 'get', 'create', 'update', 'enable', 'disable', 'delete']);
+const VALID_MODULE_ACTIONS = new Set([
+  'status', 'list', 'get', 'create', 'update',
+  'write_file', 'read_file', 'delete_file',
+  'start', 'stop', 'reload', 'enable', 'disable', 'delete',
+  'test', 'logs'
+]);
 const VALID_STICKER_PACK_ACTIONS = new Set(['list', 'save', 'add', 'use', 'send', 'delete']);
 const SECRET_MEMORY_RE = /\b(password|api[_ -]?key|access[_ -]?token|refresh[_ -]?token|secret|private key)\b/i;
 
@@ -923,15 +927,51 @@ function normalizeStandaloneToolArgs(toolName, rawArgs) {
     if (typeof args.action === 'string') args.action = args.action.trim().toLowerCase();
     if (args.allowDirty !== undefined) args.allowDirty = coerceBool(args.allowDirty, false);
     if (args.restart !== undefined) args.restart = coerceBool(args.restart, true);
-  } else if (toolName === 'manage_whatsapp_triggers') {
-    if ((args.bypassAgent === undefined || args.bypassAgent === null) && args.bypass_agent !== undefined && args.bypass_agent !== null) args.bypassAgent = args.bypass_agent;
+  } else if (toolName === 'manage_whatsapp_modules') {
     if ((args.bypassReadMode === undefined || args.bypassReadMode === null) && args.bypass_read_mode !== undefined && args.bypass_read_mode !== null) args.bypassReadMode = args.bypass_read_mode;
-    deleteStandaloneNullKeys(args, ['action', 'id', 'name', 'scope', 'description', 'eventType', 'preset', 'conditions', 'actions', 'enabled', 'bypassAgent', 'bypassReadMode']);
+    if ((args.timeoutMs === undefined || args.timeoutMs === null) && args.timeout_ms !== undefined && args.timeout_ms !== null) args.timeoutMs = args.timeout_ms;
+    if ((args.maxConsecutiveErrors === undefined || args.maxConsecutiveErrors === null) && args.max_consecutive_errors !== undefined && args.max_consecutive_errors !== null) args.maxConsecutiveErrors = args.max_consecutive_errors;
+    if ((args.liveSocket === undefined || args.liveSocket === null) && args.live_socket !== undefined && args.live_socket !== null) args.liveSocket = args.live_socket;
+    if ((args.eventName === undefined || args.eventName === null) && args.event_name !== undefined && args.event_name !== null) args.eventName = args.event_name;
+    deleteStandaloneNullKeys(args, [
+      'action', 'id', 'name', 'code', 'entry', 'path', 'content', 'files',
+      'description', 'enabled', 'bypassReadMode', 'timeoutMs', 'maxConsecutiveErrors',
+      'eventName', 'payload', 'message', 'event', 'raw', 'liveSocket', 'limit', 'start'
+    ]);
     if (typeof args.action === 'string') args.action = args.action.trim().toLowerCase();
-    if (typeof args.scope === 'string') args.scope = args.scope.trim().toLowerCase();
-    if (args.bypassAgent !== undefined) args.bypassAgent = coerceBool(args.bypassAgent, false);
-    if (args.bypassReadMode !== undefined) args.bypassReadMode = coerceBool(args.bypassReadMode, false);
     if (args.enabled !== undefined) args.enabled = coerceBool(args.enabled, true);
+    if (args.bypassReadMode !== undefined) args.bypassReadMode = coerceBool(args.bypassReadMode, false);
+    if (args.raw !== undefined) args.raw = coerceBool(args.raw, false);
+    if (args.liveSocket !== undefined) args.liveSocket = coerceBool(args.liveSocket, false);
+    if (args.start !== undefined) args.start = coerceBool(args.start, true);
+    if (typeof args.files === 'string') {
+      const parsed = tryParseStandaloneJsonObject(args.files);
+      if (parsed) args.files = parsed;
+    }
+    if (typeof args.message === 'string') {
+      const parsed = tryParseStandaloneJsonObject(args.message);
+      if (parsed) args.message = parsed;
+    }
+    if (typeof args.event === 'string') {
+      const parsed = tryParseStandaloneJsonObject(args.event);
+      if (parsed) args.event = parsed;
+    }
+    if (typeof args.payload === 'string') {
+      const parsed = tryParseStandaloneJsonObject(args.payload);
+      if (parsed) args.payload = parsed;
+    }
+    if (args.timeoutMs !== undefined) {
+      const n = Number(args.timeoutMs);
+      if (Number.isFinite(n)) args.timeoutMs = n;
+    }
+    if (args.maxConsecutiveErrors !== undefined) {
+      const n = Number(args.maxConsecutiveErrors);
+      if (Number.isFinite(n)) args.maxConsecutiveErrors = n;
+    }
+    if (args.limit !== undefined) {
+      const n = Number(args.limit);
+      if (Number.isFinite(n)) args.limit = n;
+    }
   } else if (toolName === 'quick_action') {
     if (args.action === null || (typeof args.action === 'string' && !args.action.trim())) delete args.action;
     if (typeof args.action === 'string') args.action = args.action.trim().toLowerCase();
@@ -1230,6 +1270,119 @@ async function runStandaloneCommand(args, { workspace, store, correlationId = nu
   });
 }
 
+export async function executeManageWhatsAppModulesTool(rawArgs = {}, {
+  actorId = 'local-owner',
+  actorRole = 'owner',
+  waEventRuntime = null
+} = {}) {
+  if (!['owner', 'local-owner'].includes(actorRole)) {
+    throw makeStandaloneError('ACCESS_DENIED', 'Only the owner can create or manage WhatsApp event modules.');
+  }
+  if (!waEventRuntime) {
+    throw makeStandaloneError('WA_MODULES_UNAVAILABLE', 'WhatsApp programmable event runtime is not available.');
+  }
+  const args = normalizeStandaloneToolArgs('manage_whatsapp_modules', rawArgs);
+  const action = String(args.action || 'list').trim().toLowerCase();
+  if (!VALID_MODULE_ACTIONS.has(action)) {
+    throw makeStandaloneError(
+      'MODEL_PROPOSAL_INVALID',
+      `Unsupported manage_whatsapp_modules action "${action}". Use status, list, get, create, update, write_file, read_file, delete_file, start, stop, reload, enable, disable, delete, test, or logs.`
+    );
+  }
+  const id = args.id || args.name || null;
+  const requireId = () => {
+    if (!id || !String(id).trim()) {
+      throw makeStandaloneError('MODEL_PROPOSAL_INVALID', `Action "${action}" requires id (or name).`);
+    }
+    return String(id).trim();
+  };
+  try {
+    switch (action) {
+      case 'status':
+        return waEventRuntime.status();
+      case 'list':
+        return {
+          rootDir: waEventRuntime.rootDir,
+          status: waEventRuntime.status(),
+          modules: waEventRuntime.list()
+        };
+      case 'get': {
+        const mod = waEventRuntime.get(requireId());
+        if (!mod) throw makeStandaloneError('WA_MODULE_NOT_FOUND', `No WhatsApp module "${id}" exists.`);
+        return mod;
+      }
+      case 'create':
+        return await waEventRuntime.create({
+          id: args.id || args.name,
+          name: args.name || args.id,
+          code: args.code ?? '',
+          files: args.files || null,
+          entry: args.entry || null,
+          description: args.description || '',
+          enabled: args.enabled !== false,
+          bypassReadMode: Boolean(args.bypassReadMode),
+          timeoutMs: args.timeoutMs,
+          maxConsecutiveErrors: args.maxConsecutiveErrors,
+          ownerActorId: actorId || 'local-owner',
+          start: args.start !== false && args.enabled !== false
+        });
+      case 'update':
+        return await waEventRuntime.update({
+          id: requireId(),
+          name: args.name || null,
+          code: args.code !== undefined ? args.code : undefined,
+          files: args.files || null,
+          description: args.description !== undefined ? args.description : undefined,
+          enabled: args.enabled !== undefined ? Boolean(args.enabled) : undefined,
+          bypassReadMode: args.bypassReadMode !== undefined ? Boolean(args.bypassReadMode) : undefined,
+          timeoutMs: args.timeoutMs,
+          maxConsecutiveErrors: args.maxConsecutiveErrors,
+          reload: args.start !== false
+        });
+      case 'write_file':
+        if (!args.path) throw makeStandaloneError('MODEL_PROPOSAL_INVALID', 'write_file requires path.');
+        return await waEventRuntime.writeFile({ id: requireId(), path: args.path, content: args.content ?? args.code ?? '' });
+      case 'read_file':
+        if (!args.path) throw makeStandaloneError('MODEL_PROPOSAL_INVALID', 'read_file requires path.');
+        return await waEventRuntime.readFile({ id: requireId(), path: args.path });
+      case 'delete_file':
+        if (!args.path) throw makeStandaloneError('MODEL_PROPOSAL_INVALID', 'delete_file requires path.');
+        return await waEventRuntime.deleteFile({ id: requireId(), path: args.path });
+      case 'start':
+      case 'reload':
+        return await waEventRuntime.reload(requireId());
+      case 'stop':
+        return await waEventRuntime.stop(requireId());
+      case 'enable':
+        return await waEventRuntime.update({ id: requireId(), enabled: true, reload: true });
+      case 'disable':
+        return await waEventRuntime.update({ id: requireId(), enabled: false, reload: false });
+      case 'delete':
+        return await waEventRuntime.delete(requireId());
+      case 'test':
+        return await waEventRuntime.test({
+          id: requireId(),
+          eventName: args.eventName || null,
+          payload: args.payload,
+          message: args.message || null,
+          event: args.event || null,
+          raw: Boolean(args.raw),
+          liveSocket: Boolean(args.liveSocket)
+        });
+      case 'logs':
+        return {
+          moduleId: id ? String(id).trim() : null,
+          logs: waEventRuntime.logs({ moduleId: id ? String(id).trim() : null, limit: args.limit || 80 })
+        };
+      default:
+        throw makeStandaloneError('MODEL_PROPOSAL_INVALID', `Unsupported manage_whatsapp_modules action "${action}".`);
+    }
+  } catch (error) {
+    if (error?.code && !String(error.code).startsWith('ERR_')) throw error;
+    throw makeStandaloneError('WA_MODULE_ERROR', error?.message || String(error));
+  }
+}
+
 export async function executeStandaloneBotTool(name, rawArgs = {}, ctx = {}) {
   const {
     workspace = null,
@@ -1253,6 +1406,7 @@ export async function executeStandaloneBotTool(name, rawArgs = {}, ctx = {}) {
     hardware = null,
     sandbox = null,
     resources = null,
+    waEventRuntime = null,
     triggerMode = false
   } = ctx;
 
@@ -1559,141 +1713,8 @@ export async function executeStandaloneBotTool(name, rawArgs = {}, ctx = {}) {
     }
   }
 
-  if (cleanName === 'manage_whatsapp_triggers') {
-    if (!['owner', 'local-owner'].includes(actorRole)) {
-      throw makeStandaloneError('ACCESS_DENIED', 'Only the owner can create or manage WhatsApp triggers.');
-    }
-    if (!store?.listWhatsAppTriggers) throw makeStandaloneError('TRIGGERS_UNAVAILABLE', 'WhatsApp trigger storage is not available.');
-    const ownerActorId = actorId || 'local-owner';
-    const explicitTargetChat = String(args.chatId || args.conversationId || args.jid || '').trim();
-    const chatId = explicitTargetChat || conversationId || 'local-dashboard';
-    const isWhatsAppChat = chatId !== 'local-dashboard' && chatId.includes('@');
-    const action = String(args.action || 'list').trim().toLowerCase();
-    if (!VALID_TRIGGER_ACTIONS.has(action)) {
-      throw makeStandaloneError('MODEL_PROPOSAL_INVALID', 'Use list, get, create, update, enable, disable, or delete for manage_whatsapp_triggers.');
-    }
-    let requestedScope = null;
-    if (args.scope !== undefined && args.scope !== '') {
-      requestedScope = String(args.scope).trim().toLowerCase();
-      if (!new Set(['chat', 'global', 'all']).has(requestedScope)) {
-        throw makeStandaloneError('MODEL_PROPOSAL_INVALID', 'Use chat, global, or all for trigger scope.');
-      }
-      if (action !== 'list' && requestedScope === 'all') {
-        throw makeStandaloneError('MODEL_PROPOSAL_INVALID', 'Use scope="chat" or scope="global" for single-trigger operations.');
-      }
-    }
-    const effectiveScope = requestedScope || (isWhatsAppChat ? 'chat' : 'global');
-    if (['get', 'update', 'enable', 'disable', 'delete'].includes(action) && !(args.id || args.name)) {
-      throw makeStandaloneError('MODEL_PROPOSAL_INVALID', `Trigger action ${action} requires id or name.`);
-    }
-    if (action === 'create' && (!args.name || !String(args.name).trim())) {
-      throw makeStandaloneError('MODEL_PROPOSAL_INVALID', 'A trigger name is required.');
-    }
-    if (args.conditions !== undefined && !Array.isArray(args.conditions)) {
-      throw makeStandaloneError('MODEL_PROPOSAL_INVALID', 'Trigger conditions must be an array.');
-    }
-    if (args.actions !== undefined) {
-      if (!Array.isArray(args.actions)) throw makeStandaloneError('MODEL_PROPOSAL_INVALID', 'Trigger actions must be an array.');
-      const allowedActionTypes = new Set(['send_text', 'send_media', 'operation', 'quick_action', 'tool']);
-      for (const act of args.actions) {
-        if (!act || typeof act !== 'object' || Array.isArray(act)) {
-          throw makeStandaloneError('MODEL_PROPOSAL_INVALID', 'Each trigger action must be an object.');
-        }
-        const aType = String(act.type || '').trim().toLowerCase();
-        if (aType === 'agent' || aType === 'create_task') {
-          throw makeStandaloneError('CAPABILITY_UNSUPPORTED', `Trigger action type "${act.type}" is disabled in standalone trigger execution.`);
-        }
-        if (!allowedActionTypes.has(aType)) {
-          throw makeStandaloneError('MODEL_PROPOSAL_INVALID', `Unsupported trigger action type "${act.type}".`);
-        }
-        if (aType === 'operation' && isBlockedPairingOp(act.operation)) {
-          throw makeStandaloneError('CAPABILITY_UNSUPPORTED', `Trigger operation "${act.operation}" is blocked for pairing/connection safety.`);
-        }
-        if (aType === 'tool' && !SAFE_STANDALONE_TRIGGER_TOOLS.has(String(act.tool || '').trim())) {
-          throw makeStandaloneError('CAPABILITY_UNSUPPORTED', `Trigger tool "${act.tool}" is not allowed in direct trigger execution.`);
-        }
-      }
-    }
-    const listForLookup = () => {
-      if (requestedScope === 'global') return store.listWhatsAppTriggers({ scope: 'global' });
-      if (requestedScope === 'chat') return store.listWhatsAppTriggers({ scope: 'chat', conversationId: chatId });
-      if (requestedScope === 'all') return store.listWhatsAppTriggers({ scope: 'all' });
-      return isWhatsAppChat
-        ? [
-            ...store.listWhatsAppTriggers({ scope: 'chat', conversationId: chatId }),
-            ...store.listWhatsAppTriggers({ scope: 'global' })
-          ]
-        : store.listWhatsAppTriggers({ scope: 'all' });
-    };
-    const listVisibleTriggers = () => (isWhatsAppChat
-      ? [
-          ...store.listWhatsAppTriggers({ scope: 'chat', conversationId: chatId }),
-          ...store.listWhatsAppTriggers({ scope: 'global' })
-        ]
-      : store.listWhatsAppTriggers({ scope: 'all' }));
-    const find = () => {
-      const scoped = listForLookup();
-      const match = scoped.find(item =>
-        (args.id && item.id === args.id)
-        || (args.name && item.name.toLowerCase() === String(args.name).toLowerCase())
-      );
-      if (match || action !== 'update' || !args.id) return match;
-      return listVisibleTriggers().find(item => item.id === args.id);
-    };
-    if (action === 'list') return { triggers: listForLookup() };
-    if (action === 'get') {
-      const found = find();
-      if (!found) throw makeStandaloneError('TRIGGER_NOT_FOUND', 'No trigger with that id or name exists in this scope.');
-      return found;
-    }
-    if (action === 'create') {
-      const targetConvId = effectiveScope === 'global' ? GLOBAL_TRIGGER_SCOPE : chatId;
-      let eventType = args.eventType || '*';
-      let conditions = args.conditions || [];
-      let actions = args.actions || [];
-      let description = args.description || '';
-      let bypassAgent = args.bypassAgent !== undefined ? Boolean(args.bypassAgent) : false;
-      let bypassReadMode = args.bypassReadMode !== undefined ? Boolean(args.bypassReadMode) : false;
-      if (args.preset === 'antilink') {
-        const antilink = makeAntilinkTrigger();
-        eventType = antilink.eventType;
-        conditions = [...antilink.conditions, ...conditions];
-        actions = actions.length ? actions : antilink.actions;
-        description ||= antilink.description;
-        if (args.bypassAgent === undefined) bypassAgent = Boolean(antilink.bypassAgent);
-        if (args.bypassReadMode === undefined) bypassReadMode = Boolean(antilink.bypassReadMode);
-      }
-      const existingInTarget = store.listWhatsAppTriggers({ conversationId: targetConvId });
-      if (existingInTarget.some(item => item.name.toLowerCase() === String(args.name).toLowerCase())) {
-        throw makeStandaloneError('TRIGGER_EXISTS', `A ${effectiveScope} trigger named "${args.name}" already exists.`);
-      }
-      return store.createWhatsAppTrigger({ ownerActorId, conversationId: targetConvId, scope: effectiveScope, name: args.name, description, eventType, conditions, actions, enabled: args.enabled !== false, bypassAgent, bypassReadMode });
-    }
-    const found = find();
-    if (!found) throw makeStandaloneError('TRIGGER_NOT_FOUND', 'No trigger with that id or name exists in this scope.');
-    if (action === 'delete') return { deleted: store.deleteWhatsAppTrigger(found.id), id: found.id };
-    if (action === 'enable' || action === 'disable') return store.updateWhatsAppTrigger(found.id, { enabled: action === 'enable' });
-    const nextConvId = requestedScope === 'global'
-      ? GLOBAL_TRIGGER_SCOPE
-      : (requestedScope === 'chat' ? chatId : found.conversationId);
-    const nextName = args.name || found.name;
-    if (nextConvId !== found.conversationId || nextName.toLowerCase() !== found.name.toLowerCase()) {
-      const targetSiblings = store.listWhatsAppTriggers({ conversationId: nextConvId }).filter(item => item.id !== found.id);
-      if (targetSiblings.some(item => item.name.toLowerCase() === nextName.toLowerCase())) {
-        throw makeStandaloneError('TRIGGER_EXISTS', `A trigger named "${nextName}" already exists in the target scope.`);
-      }
-    }
-    return store.updateWhatsAppTrigger(found.id, {
-      conversationId: nextConvId,
-      name: nextName,
-      description: args.description ?? found.description,
-      eventType: args.eventType || found.eventType,
-      conditions: args.conditions ?? found.conditions,
-      actions: args.actions ?? found.actions,
-      enabled: args.enabled ?? found.enabled,
-      bypassAgent: args.bypassAgent !== undefined ? Boolean(args.bypassAgent) : found.bypassAgent,
-      bypassReadMode: args.bypassReadMode !== undefined ? Boolean(args.bypassReadMode) : Boolean(found.bypassReadMode)
-    });
+  if (cleanName === 'manage_whatsapp_modules') {
+    return executeManageWhatsAppModulesTool(args, { actorId, actorRole, waEventRuntime });
   }
 
   if (cleanName === 'quick_action') {

@@ -18,7 +18,7 @@ import { ScheduledTaskService } from './lib/scheduler.mjs';
 import { SystemUpdater } from './lib/updater.mjs';
 import { activateCapabilities } from './lib/capabilities.mjs';
 import { createHardwareCoordinator } from './lib/hardware-parallel.mjs';
-import { createTriggerEngine } from './lib/trigger-engine.mjs';
+import { createWhatsAppEventRuntime } from './lib/wa-event-runtime.mjs';
 import { createQuickActionEngine } from './lib/quick-action-engine.mjs';
 import { evaluateStandaloneInboundPolicy, isReadModeOnlyFilter } from './lib/standalone-tools.mjs';
 import { createReplyBreaker } from './lib/reply-breaker.mjs';
@@ -129,12 +129,12 @@ function send(res, code, body, headers = {}) {
   res.end(data);
 }
 
-async function bodyJson(req) {
+async function bodyJson(req, { maxBytes = MAX_BODY } = {}) {
   const parts = [];
   let size = 0;
   for await (const part of req) {
     size += part.length;
-    if (size > MAX_BODY) throw Object.assign(new Error('Request body is too large.'), { status: 413, code: 'BODY_TOO_LARGE' });
+    if (size > maxBytes) throw Object.assign(new Error('Request body is too large.'), { status: 413, code: 'BODY_TOO_LARGE' });
     parts.push(part);
   }
   if (size === 0) return {};
@@ -504,16 +504,11 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
   let shuttingDown = false;
   let closingPromise = null;
 
-  const triggerEngine = createTriggerEngine({
+  const waEventRuntime = createWhatsAppEventRuntime({
     store,
-    getGateway: () => selectedAdapter,
-    getScheduler: () => scheduler,
-    getUpdater: () => updater,
-    getSettings: () => settings,
-    getCapabilities: () => capabilityTools,
-    workspace: actualAgentRoot,
     home: actualHome,
-    repoRoot,
+    getGateway: () => selectedAdapter,
+    getSettings: () => settings,
     hardware,
     logger: appLogger
   });
@@ -753,22 +748,22 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
     const policyBlocksStandalone = Boolean(!inboundPolicy.allowed || (inboundPolicy.filtered && !inboundPolicy.ownerPolicyInstruction));
     const readModeOnlyFilter = isReadModeOnlyFilter(inboundPolicy);
 
-    // Execute WhatsApp triggers independently in their own dedicated parallel lane when admitted by access policies
-    // (read-mode-only filters still allow triggers flagged bypassReadMode: true such as antilink).
-    const triggerResult = policyBlocksStandalone && !readModeOnlyFilter
-      ? { matched: [], bypassedAgent: false, policyBlocked: true, policyReason: inboundPolicy.reason, policySource: inboundPolicy.source }
-      : await triggerEngine.run({ message });
-    if (triggerResult?.bypassedAgent) {
+    // Execute EMMA-owned programmable WhatsApp event modules independently in their parallel lane
+    // (read-mode-only filters still allow modules flagged bypassReadMode: true).
+    const moduleResult = policyBlocksStandalone && !readModeOnlyFilter
+      ? { handled: false, matched: [], bypassedAgent: false, policyBlocked: true, policyReason: inboundPolicy.reason, policySource: inboundPolicy.source }
+      : await waEventRuntime.dispatch({ message, eventName: 'messages.upsert' });
+    if (moduleResult?.bypassedAgent) {
       updateInbound('completed');
       selector.noteProcessedMessage(message.messageId);
-      appLogger.route('Bypassed chat screening and agent loop after standalone trigger execution', { chat: message.chatId, triggers: triggerResult.matched });
-      return { skip: true, triggerResult };
+      appLogger.route('Bypassed chat screening and agent loop after WhatsApp module execution', { chat: message.chatId, modules: moduleResult.matched });
+      return { skip: true, moduleResult };
     }
-    if (readModeOnlyFilter && triggerResult?.matched?.length) {
+    if (readModeOnlyFilter && moduleResult?.matched?.length) {
       updateInbound('completed');
       selector.noteProcessedMessage(message.messageId);
-      appLogger.route('Executed read-mode-bypass standalone trigger without waking agent loop', { chat: message.chatId, triggers: triggerResult.matched, reason: inboundPolicy.reason });
-      return { skip: true, triggerResult };
+      appLogger.route('Executed read-mode-bypass WhatsApp module without waking agent loop', { chat: message.chatId, modules: moduleResult.matched, reason: inboundPolicy.reason });
+      return { skip: true, moduleResult };
     }
     if (readModeOnlyFilter) {
       updateInbound('ignored', null, inboundPolicy.reason || 'read_mode_filtered');
@@ -780,7 +775,7 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
         reason: inboundPolicy.reason,
         messageId: message?.messageId || undefined
       });
-      return { skip: true, policyFiltered: true, reason: inboundPolicy.reason, triggerResult };
+      return { skip: true, policyFiltered: true, reason: inboundPolicy.reason, moduleResult };
     }
 
     // Execute slash quick-actions completely standalone (generic WhatsApp bot style) BEFORE chatQueues and WITHOUT AgentRuntime.
@@ -795,7 +790,7 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
           source: inboundPolicy.source,
           reason: inboundPolicy.reason
         });
-        return { skip: true, policyFiltered: true, reason: inboundPolicy.reason, triggerResult };
+        return { skip: true, policyFiltered: true, reason: inboundPolicy.reason, moduleResult };
       }
       const quickActionResult = await quickActionEngine.run({
         message,
@@ -814,12 +809,12 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
         command: qaMatch.command,
         ok: Boolean(quickActionResult?.ok)
       });
-      return { skip: true, triggerResult, quickActionResult };
+      return { skip: true, moduleResult, quickActionResult };
     }
 
     if (!agent || !selectedAdapter?.sendText) {
-      updateInbound(triggerResult?.matched?.length ? 'completed' : 'ignored');
-      return { skip: true, triggerResult };
+      updateInbound(moduleResult?.matched?.length ? 'completed' : 'ignored');
+      return { skip: true, moduleResult };
     }
 
     return {
@@ -836,7 +831,7 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
       effectiveQuotedText,
       transcriptContent,
       inboundMessageEvent,
-      triggerResult
+      moduleResult
     };
   };
 
@@ -1514,8 +1509,17 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
       store.recordWhatsAppEvent?.(event);
     } catch {}
     if (shuttingDown || event.fromSelf || !event.chatId) return { skip: true };
-    if (!event.actionable && !triggerEngine.hasMatchingTrigger({ event })) {
-      return { skip: true };
+    const hasReadBypass = waEventRuntime.hasReadModeBypassModule({ event });
+    // Always deliver normalized inbound events to EMMA-owned modules (even non-actionable events).
+    const preflightModuleResult = await waEventRuntime.dispatch({ event }).catch(() => ({ handled: false, matched: [], bypassedAgent: false }));
+    if (preflightModuleResult?.bypassedAgent) {
+      if (event.eventId) store.markWhatsAppEventHandled?.(event.eventId, true);
+      appLogger.route('Bypassed event screening and agent loop after WhatsApp module execution', { chat: event.chatId, event: event.event, modules: preflightModuleResult.matched });
+      return { skip: true, moduleResult: preflightModuleResult };
+    }
+    if (!event.actionable) {
+      if (preflightModuleResult?.matched?.length && event.eventId) store.markWhatsAppEventHandled?.(event.eventId, true);
+      return { skip: true, moduleResult: preflightModuleResult };
     }
     const updateEventInbound = (status, taskId = null, error = null) => {
       if (!event.eventId) return;
@@ -1531,7 +1535,7 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
     if (!auth.allowed) {
       appLogger.route('Ignored unauthorized inbound WhatsApp event', { chat: event.chatId, event: event.event, reason: auth.reason });
       store.markWhatsAppEventHandled?.(event.eventId, true);
-      return { skip: true };
+      return { skip: true, moduleResult: preflightModuleResult };
     }
 
     const eventPolicy = evaluateStandaloneInboundPolicy({
@@ -1552,37 +1556,24 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
         reason: eventPolicy.reason
       });
       if (event.eventId) store.markWhatsAppEventHandled?.(event.eventId, true);
-      return { skip: true, policyFiltered: true, reason: eventPolicy.reason };
+      return { skip: true, policyFiltered: true, reason: eventPolicy.reason, moduleResult: preflightModuleResult };
     }
-    if (readModeOnlyEventFilter && !triggerEngine.hasMatchingTrigger({ event })) {
+    if (readModeOnlyEventFilter) {
       if (event.eventId) store.markWhatsAppEventHandled?.(event.eventId, true);
-      return { skip: true, policyFiltered: true, reason: eventPolicy.reason };
+      return { skip: true, policyFiltered: !(hasReadBypass && preflightModuleResult?.matched?.length), reason: eventPolicy.reason, moduleResult: preflightModuleResult };
     }
 
     if (event.eventId) {
       const claim = store.claimInboundMessage?.({ conversationId: event.chatId, messageId: event.eventId });
       if (claim && !claim.claimed) {
         appLogger.route('Ignored duplicate inbound WhatsApp event', { chat: event.chatId, event: event.event, eventId: event.eventId });
-        return { skip: true };
+        return { skip: true, moduleResult: preflightModuleResult };
       }
     }
 
-    // Run event triggers independently on their dedicated lane, without waiting on chatQueues/agent.
-    const triggerResult = await triggerEngine.run({ event });
-    if (readModeOnlyEventFilter) {
-      updateEventInbound(triggerResult?.matched?.length ? 'completed' : 'ignored', null, triggerResult?.matched?.length ? null : eventPolicy.reason);
-      return { skip: true, policyFiltered: !triggerResult?.matched?.length, reason: eventPolicy.reason, triggerResult };
-    }
-    if (triggerResult?.bypassedAgent || !event.actionable) {
-      updateEventInbound('completed');
-      if (triggerResult?.bypassedAgent) {
-        appLogger.route('Bypassed event screening and agent loop after standalone trigger execution', { chat: event.chatId, event: event.event, triggers: triggerResult.matched });
-      }
-      return { skip: true, triggerResult };
-    }
     if (!agent || !selectedAdapter?.sendText) {
-      updateEventInbound(triggerResult?.matched?.length ? 'completed' : 'ignored');
-      return { skip: true, triggerResult };
+      updateEventInbound(preflightModuleResult?.matched?.length ? 'completed' : 'ignored');
+      return { skip: true, moduleResult: preflightModuleResult };
     }
     return {
       skip: false,
@@ -1591,7 +1582,7 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
       senderNumber,
       auth,
       updateEventInbound,
-      triggerResult
+      moduleResult: preflightModuleResult
     };
   };
   const processInboundEvent = async (event, preflight = null) => {
@@ -2059,8 +2050,8 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
           const policyBlocksStandalone = Boolean(!inboundPolicy.allowed || (inboundPolicy.filtered && !inboundPolicy.ownerPolicyInstruction));
           const readModeOnlyFilter = isReadModeOnlyFilter(inboundPolicy);
           if (!policyBlocksStandalone || readModeOnlyFilter) {
-            const triggerResult = await triggerEngine.run({ message: msg }).catch(() => ({ matched: [] }));
-            triggerMatchedCount = Array.isArray(triggerResult?.matched) ? triggerResult.matched.length : 0;
+            const moduleResult = await waEventRuntime.dispatch({ message: msg, eventName: 'messages.upsert' }).catch(() => ({ matched: [] }));
+            triggerMatchedCount = Array.isArray(moduleResult?.matched) ? moduleResult.matched.length : 0;
             if (triggerMatchedCount > 0) triggersMatched += triggerMatchedCount;
           }
         }
@@ -2351,7 +2342,8 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
   await resources.init().catch(err => {
     appLogger.warn('RESOURCES', 'Resource intelligence initialization degraded', { error: err?.message || String(err) });
   });
-  agent = new AgentRuntime({ store, settings, workspace: actualAgentRoot, provider: agentProvider, gateway: selectedAdapter, updater, hardware, rateRegulator, sandbox, resources, repoRoot, home: actualHome, capabilities: capabilityActivation.tools, reviewResponses, logger: appLogger, onCapabilityNotification: deliverCapabilityNotification, onRepairNotification: deliverRepairNotification });
+  agent = new AgentRuntime({ store, settings, workspace: actualAgentRoot, provider: agentProvider, gateway: selectedAdapter, waEventRuntime, updater, hardware, rateRegulator, sandbox, resources, repoRoot, home: actualHome, capabilities: capabilityActivation.tools, reviewResponses, logger: appLogger, onCapabilityNotification: deliverCapabilityNotification, onRepairNotification: deliverRepairNotification });
+  await waEventRuntime.startEnabled().catch(err => appLogger.warn?.('WA_MOD', `Startup module recovery error: ${err?.message || err}`));
   agent.recordGatewayConnectionState?.(selectedAdapter.state?.().state);
   scheduler = new ScheduledTaskService({
     store,
@@ -2567,6 +2559,84 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
         const rawLimit = Number.parseInt(url.searchParams.get('limit') || '30', 10);
         const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(100, rawLimit)) : 30;
         return send(res, 200, { events: store.listWhatsAppEvents({ event: eventFilter, direction: directionFilter, conversationId: chatFilter, actionableOnly, limit }) });
+      }
+      if (isApi && req.method === 'GET' && url.pathname === '/api/whatsapp/modules') {
+        return send(res, 200, { rootDir: waEventRuntime.rootDir, status: waEventRuntime.status(), modules: waEventRuntime.list() });
+      }
+      if (isApi && req.method === 'POST' && url.pathname === '/api/whatsapp/modules') {
+        const body = await bodyJson(req, { maxBytes: 256 * 1024 });
+        const created = await waEventRuntime.create({
+          id: body.id || body.name,
+          name: body.name || body.id,
+          code: body.code ?? '',
+          files: body.files || null,
+          entry: body.entry || null,
+          description: body.description || '',
+          enabled: body.enabled !== false,
+          bypassReadMode: Boolean(body.bypassReadMode),
+          timeoutMs: body.timeoutMs,
+          maxConsecutiveErrors: body.maxConsecutiveErrors,
+          ownerActorId: 'local-owner',
+          start: body.start !== false && body.enabled !== false
+        });
+        store.audit({ action: 'whatsapp.module.create', correlationId, details: { id: created.id } });
+        return send(res, 201, created);
+      }
+      if (isApi && url.pathname.startsWith('/api/whatsapp/modules/')) {
+        const rest = url.pathname.slice('/api/whatsapp/modules/'.length).split('/').filter(Boolean);
+        const modId = rest[0] ? decodeURIComponent(rest[0]) : '';
+        const subAction = rest[1] ? decodeURIComponent(rest[1]).toLowerCase() : '';
+        if (!modId) return send(res, 400, { error: { code: 'INVALID_MODULE_ID', summary: 'Provide a module id.' } });
+        if (req.method === 'GET' && !subAction) {
+          const mod = waEventRuntime.get(modId);
+          if (!mod) return send(res, 404, { error: { code: 'WA_MODULE_NOT_FOUND', summary: `No WhatsApp module "${modId}" exists.` } });
+          return send(res, 200, mod);
+        }
+        if (req.method === 'GET' && subAction === 'logs') {
+          const limit = Number.parseInt(url.searchParams.get('limit') || '80', 10) || 80;
+          return send(res, 200, { moduleId: modId, logs: waEventRuntime.logs({ moduleId: modId, limit }) });
+        }
+        if (req.method === 'PUT' && !subAction) {
+          const body = await bodyJson(req, { maxBytes: 256 * 1024 });
+          const updated = await waEventRuntime.update({
+            id: modId,
+            name: body.name || null,
+            code: body.code !== undefined ? body.code : undefined,
+            files: body.files || null,
+            description: body.description !== undefined ? body.description : undefined,
+            enabled: body.enabled !== undefined ? Boolean(body.enabled) : undefined,
+            bypassReadMode: body.bypassReadMode !== undefined ? Boolean(body.bypassReadMode) : undefined,
+            timeoutMs: body.timeoutMs,
+            maxConsecutiveErrors: body.maxConsecutiveErrors,
+            reload: body.start !== false
+          });
+          store.audit({ action: 'whatsapp.module.update', correlationId, details: { id: modId } });
+          return send(res, 200, updated);
+        }
+        if (req.method === 'DELETE' && !subAction) {
+          const deleted = await waEventRuntime.delete(modId);
+          store.audit({ action: 'whatsapp.module.delete', correlationId, details: { id: modId } });
+          return send(res, 200, deleted);
+        }
+        if (req.method === 'POST' && ['start', 'stop', 'reload', 'enable', 'disable', 'test'].includes(subAction)) {
+          const body = await bodyJson(req, { maxBytes: 256 * 1024 });
+          let out;
+          if (subAction === 'start' || subAction === 'reload') out = await waEventRuntime.reload(modId);
+          else if (subAction === 'stop') out = await waEventRuntime.stop(modId);
+          else if (subAction === 'enable') out = await waEventRuntime.update({ id: modId, enabled: true, reload: true });
+          else if (subAction === 'disable') out = await waEventRuntime.update({ id: modId, enabled: false, reload: false });
+          else if (subAction === 'test') out = await waEventRuntime.test({
+            id: modId,
+            eventName: body.eventName || null,
+            payload: body.payload,
+            message: body.message || null,
+            event: body.event || null,
+            raw: Boolean(body.raw),
+            liveSocket: Boolean(body.liveSocket)
+          });
+          store.audit({ action: `whatsapp.module.${subAction}`, correlationId, details: { id: modId } });
+          return send(res, 200, out);
+        }
       }
       if (isApi && req.method === 'GET' && url.pathname === '/api/whatsapp/sessions') {
         const sessions = await pairing.listSessions();
@@ -2980,7 +3050,7 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
 
       await closeServer;
       await Promise.allSettled([
-        triggerEngine.close({ timeoutMs: Math.min(800, Math.max(100, forceTimeoutMs)) }),
+        waEventRuntime.close({ timeoutMs: Math.min(1200, Math.max(100, forceTimeoutMs)) }),
         quickActionEngine.close({ timeoutMs: Math.min(800, Math.max(100, forceTimeoutMs)) })
       ]);
       await scheduler.close();
@@ -3012,5 +3082,5 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
     return closingPromise;
   };
 
-  return { server, store, pairing, agent, scheduler, triggerEngine, quickActionEngine, updater, hardware, rateRegulator, sandbox, resources, chatSelector: selector, host, port, remote, agentRoot: actualAgentRoot, close };
+  return { server, store, pairing, agent, scheduler, waEventRuntime, quickActionEngine, updater, hardware, rateRegulator, sandbox, resources, chatSelector: selector, host, port, remote, agentRoot: actualAgentRoot, close };
 }

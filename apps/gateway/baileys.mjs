@@ -859,7 +859,7 @@ const ACTIVE_AUTH_DIR_OWNERS = new Map();
 
 export class BaileysAdapter {
   constructor({ home, onMessage = null, onEvent = null, onState = null, onHistorySync = null, getHistorySyncAnchors = null, historySync = undefined, historySyncProcessor = undefined, logger = undefined, appLogger = null, socketFactory = makeWASocket, authStateLoader = useMultiFileAuthState, mediaDownloader = undefined, versionFetcher = fetchLatestWaWebVersion, antiBan = undefined, browser = undefined, browserProfile = undefined } = {}) {
-    this.kind = 'baileys'; this.liveIntegration = true; this.home = resolve(home); this.authDir = resolve(this.home, 'auth', 'baileys'); this.mediaDir = resolve(this.home, 'media', 'inbound'); this.onMessage = onMessage; this.onEvent = onEvent; this.onState = onState; this.onHistorySync = onHistorySync; this.getHistorySyncAnchors = getHistorySyncAnchors; this.historySyncProcessor = typeof historySyncProcessor === 'function' ? historySyncProcessor : null; this.appLogger = appLogger; this.logger = createSafeLogger(logger || appLogger?.asBaileysLogger?.()); this.socketFactory = socketFactory; this.versionFetcher = versionFetcher; this.waVersion = null; this.versionRefreshPromise = null; this.lastVersionCheckAt = 0; this.browserOverridden = browser !== undefined; this.browserProfile = browserProfile || (String(process.env.EMMA_WA_BROWSER || 'android').trim().toLowerCase() === 'ubuntu' ? 'desktop' : 'android'); this.browser = browser || browserForProfile(this.browserProfile); this.authStateLoader = authStateLoader; this.customMediaDownloader = typeof mediaDownloader === 'function' ? mediaDownloader : null; this.mediaDownloader = this.customMediaDownloader || downloadMediaMessage; this.sock = null; this.authState = null; this.saveCreds = null; this.pendingCredSaves = new Set(); this.status = 'unpaired'; this.lastErrorCode = null; this.pendingPairing = null; this.connecting = null; this.reconnectTimer = null; this.reconnectAttempt = 0; this.pairingRetries = 0; this.hasConnectedOnce = false; this.preferIPv4 = process.env.EMMA_WA_FORCE_IPV4 === '1' || process.env.EMMA_WA_FORCE_IPV4 === 'true'; this.lidToPhone = new Map(); this.phoneToLid = new Map(); this.jidNames = new Map(); this.groupParticipants = new Map(); this.groupMetadataCache = new Map(); this.recentMessages = new Map(); this.pollVotes = new Map(); this.sentMessageIds = new Set(); this.readMessageIds = new Set(); this.recentEventKeys = new Map(); this.connectionWaiters = new Set(); this.stopped = false;
+    this.kind = 'baileys'; this.liveIntegration = true; this.home = resolve(home); this.authDir = resolve(this.home, 'auth', 'baileys'); this.mediaDir = resolve(this.home, 'media', 'inbound'); this.onMessage = onMessage; this.onEvent = onEvent; this.onState = onState; this.onHistorySync = onHistorySync; this.getHistorySyncAnchors = getHistorySyncAnchors; this.historySyncProcessor = typeof historySyncProcessor === 'function' ? historySyncProcessor : null; this.appLogger = appLogger; this.logger = createSafeLogger(logger || appLogger?.asBaileysLogger?.()); this.socketFactory = socketFactory; this.versionFetcher = versionFetcher; this.waVersion = null; this.versionRefreshPromise = null; this.lastVersionCheckAt = 0; this.browserOverridden = browser !== undefined; this.browserProfile = browserProfile || (String(process.env.EMMA_WA_BROWSER || 'android').trim().toLowerCase() === 'ubuntu' ? 'desktop' : 'android'); this.browser = browser || browserForProfile(this.browserProfile); this.authStateLoader = authStateLoader; this.customMediaDownloader = typeof mediaDownloader === 'function' ? mediaDownloader : null; this.mediaDownloader = this.customMediaDownloader || downloadMediaMessage; this.sock = null; this.authState = null; this.saveCreds = null; this.pendingCredSaves = new Set(); this.status = 'unpaired'; this.lastErrorCode = null; this.pendingPairing = null; this.connecting = null; this.reconnectTimer = null; this.reconnectAttempt = 0; this.pairingRetries = 0; this.hasConnectedOnce = false; this.preferIPv4 = process.env.EMMA_WA_FORCE_IPV4 === '1' || process.env.EMMA_WA_FORCE_IPV4 === 'true'; this.lidToPhone = new Map(); this.phoneToLid = new Map(); this.jidNames = new Map(); this.groupParticipants = new Map(); this.groupMetadataCache = new Map(); this.recentMessages = new Map(); this.pollVotes = new Map(); this.sentMessageIds = new Set(); this.readMessageIds = new Set(); this.recentEventKeys = new Map(); this.connectionWaiters = new Set(); this.rawEventListeners = new Set(); this.observedEventNames = new Set(ALL_WHATSAPP_INBOUND_EVENTS); this.stopped = false;
     this.antiBan = antiBan instanceof WhatsAppAntiBanRegulator
       ? antiBan
       : new WhatsAppAntiBanRegulator({ logger: appLogger, ...(antiBan && typeof antiBan === 'object' ? antiBan : {}) });
@@ -2120,6 +2120,23 @@ export class BaileysAdapter {
         sock.ev.on(eventName, payload => {
           if (sock === this.sock) return this.handleInboundSocketEvent(eventName, payload);
         });
+      }
+      // Universal raw event ingress: intercept sock.ev.emit so unknown/future Baileys events
+      // reach EMMA's programmable modules verbatim (never expose creds.update auth payloads).
+      if (sock?.ev && typeof sock.ev.emit === 'function' && !sock.ev.__emmaUniversalTap) {
+        const originalEmit = sock.ev.emit.bind(sock.ev);
+        const adapterRef = this;
+        sock.ev.emit = function emmaUniversalEmit(eventName, ...args) {
+          const emitted = originalEmit(eventName, ...args);
+          if (sock === adapterRef.sock && typeof eventName === 'string') {
+            adapterRef.observedEventNames.add(eventName);
+            if (eventName !== 'creds.update' && adapterRef.rawEventListeners.size > 0) {
+              adapterRef.emitRawSocketEvent(eventName, args[0], args.slice(1));
+            }
+          }
+          return emitted;
+        };
+        Object.defineProperty(sock.ev, '__emmaUniversalTap', { value: true, enumerable: false });
       }
       this.status = this.pendingPairing ? 'pairing' : 'reconnecting';
       return this.state();
@@ -3705,9 +3722,110 @@ export class BaileysAdapter {
     }
   }
 
+  addRawEventListener(listener) {
+    if (typeof listener !== 'function') return () => {};
+    this.rawEventListeners.add(listener);
+    return () => { this.rawEventListeners.delete(listener); };
+  }
+
+  emitRawSocketEvent(eventName, payload, extraArgs = []) {
+    if (!eventName || eventName === 'creds.update' || this.rawEventListeners.size === 0) return;
+    const envelope = {
+      eventName: String(eventName),
+      socketEvent: String(eventName),
+      raw: true,
+      payload,
+      ...(extraArgs.length ? { extraArgs } : {}),
+      timestamp: new Date().toISOString()
+    };
+    for (const listener of [...this.rawEventListeners]) {
+      try {
+        Promise.resolve(listener(envelope)).catch(err => {
+          this.logger?.error?.({ errorCode: err?.code || 'RAW_EVENT_LISTENER_FAILED', event: eventName, message: err?.message }, 'Raw event listener failed');
+        });
+      } catch (err) {
+        this.logger?.error?.({ errorCode: err?.code || 'RAW_EVENT_LISTENER_FAILED', event: eventName, message: err?.message }, 'Raw event listener threw');
+      }
+    }
+  }
+
+  getRuntimeHandle() {
+    const adapterRef = this;
+    const sockProxy = new Proxy({}, {
+      get(_target, prop) {
+        if (typeof prop === 'symbol') return undefined;
+        const propName = String(prop);
+        if (propName === 'then' || propName === 'toJSON') return undefined;
+        if (isPairingConnectionSocketMethodBlocked(propName)) {
+          throw Object.assign(
+            new Error(`Socket property/method "${propName}" is blocked for pairing, auth, and connection lifecycle safety.`),
+            { code: 'PAIRING_LIFECYCLE_BLOCKED' }
+          );
+        }
+        const liveSock = adapterRef.sock;
+        if (!liveSock) return undefined;
+        const value = liveSock[prop];
+        if (typeof value === 'function') {
+          return (...args) => value.apply(liveSock, args);
+        }
+        return value;
+      },
+      set(_target, prop, value) {
+        const propName = String(prop);
+        if (isPairingConnectionSocketMethodBlocked(propName)) {
+          throw Object.assign(
+            new Error(`Cannot mutate blocked socket property "${propName}".`),
+            { code: 'PAIRING_LIFECYCLE_BLOCKED' }
+          );
+        }
+        throw Object.assign(
+          new Error(`Direct mutation of live socket property "${propName}" is not allowed. Use socket methods or module ctx.`),
+          { code: 'SOCKET_MUTATION_BLOCKED' }
+        );
+      },
+      has(_target, prop) {
+        if (typeof prop === 'symbol') return false;
+        if (isPairingConnectionSocketMethodBlocked(String(prop))) return false;
+        return Boolean(adapterRef.sock && prop in adapterRef.sock);
+      },
+      ownKeys() {
+        if (!adapterRef.sock) return [];
+        return Reflect.ownKeys(adapterRef.sock).filter(k => typeof k === 'string' && !isPairingConnectionSocketMethodBlocked(k));
+      },
+      getOwnPropertyDescriptor(_target, prop) {
+        if (!adapterRef.sock || typeof prop === 'symbol' || isPairingConnectionSocketMethodBlocked(String(prop))) return undefined;
+        const desc = Object.getOwnPropertyDescriptor(adapterRef.sock, prop);
+        if (!desc) return undefined;
+        return { ...desc, configurable: true };
+      }
+    });
+
+    return {
+      sock: sockProxy,
+      isConnected: () => Boolean(adapterRef.sock && adapterRef.status === 'paired'),
+      state: () => adapterRef.state(),
+      getOwnJid: () => adapterRef.sock?.user?.id || null,
+      getOwnNumber: () => {
+        const id = adapterRef.sock?.user?.id || '';
+        return id ? String(id).split('@')[0].split(':')[0].replace(/\D/g, '') : null;
+      },
+      normalizeJid: (jid, fallback = null) => adapterRef.normalizeJid?.(jid, fallback) || jid || fallback || null,
+      getCachedGroupMetadata: jid => adapterRef.getCachedGroupMetadata?.(jid) || null,
+      getStoredMessageContent: key => adapterRef.getStoredMessageContent?.(key) || null,
+      executeOperation: args => adapterRef.executeOperation(args),
+      discover: () => adapterRef.socketInfo?.() || { connected: Boolean(adapterRef.sock && adapterRef.status === 'paired') },
+      socketInfo: () => adapterRef.socketInfo?.() || { connected: Boolean(adapterRef.sock && adapterRef.status === 'paired') },
+      availableEvents: () => [...adapterRef.observedEventNames]
+    };
+  }
+
   async handleInboundSocketEvent(eventName, rawPayload) {
+    this.observedEventNames.add(String(eventName));
     if (eventName === 'messages.update' || eventName === 'poll.vote' || eventName === 'newsletter.live-update') {
       this.applyInboundPollUpdates(eventName, rawPayload);
+    }
+    if (eventName !== 'creds.update' && this.rawEventListeners.size > 0 && !(this.sock?.ev?.__emmaUniversalTap)) {
+      this.emitRawSocketEvent(eventName, rawPayload);
     }
     if (!this.onEvent || typeof this.onEvent !== 'function') return null;
     try {
@@ -4849,7 +4967,7 @@ export class BaileysAdapter {
         mutatingMethods
       },
       blockedPairingLifecycleMethods: [...PAIRING_CONNECTION_BLOCKED_SOCKET_METHODS].sort(),
-      eventBoundary: 'Direct ev.on listener attachment stays owned by BaileysAdapter; inspect inbound/outbound events via operation="list_events" or subscribe via manage_whatsapp_triggers.'
+      eventBoundary: 'All inbound Baileys events stream through the universal event runtime (manage_whatsapp_modules). Create executable JS/MJS modules with ctx.on(eventName, handler) and direct ctx.sock access; pairing/auth lifecycle stays owned by BaileysAdapter.'
     };
   }
 

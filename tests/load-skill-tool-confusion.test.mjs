@@ -5,7 +5,7 @@ import { executeTool, toolsFor } from '../apps/agent/engine.mjs';
 test('load_skill loads root index_tools.md with or without .md extension', async () => {
   const withExt = await executeTool('load_skill', { name: 'index_tools.md' }, { actorRole: 'owner' });
   assert.equal(withExt.name, 'index_tools.md');
-  assert.ok(withExt.content.includes('manage_whatsapp_triggers'));
+  assert.ok(withExt.content.includes('manage_whatsapp_modules'));
 
   const noExt = await executeTool('load_skill', { name: 'index_tools' }, { actorRole: 'owner' });
   assert.equal(noExt.name, 'index_tools.md');
@@ -14,11 +14,11 @@ test('load_skill loads root index_tools.md with or without .md extension', async
 
 test('load_skill redirects owners cleanly when a callable tool name is passed instead of a doc path', async () => {
   await assert.rejects(
-    () => executeTool('load_skill', { name: 'manage_whatsapp_triggers' }, { actorRole: 'owner' }),
+    () => executeTool('load_skill', { name: 'manage_whatsapp_modules' }, { actorRole: 'owner' }),
     err => {
       assert.equal(err.code, 'SKILL_PATH_INVALID');
       assert.match(err.message, /callable tool/i);
-      assert.match(err.message, /Call "manage_whatsapp_triggers" directly/i);
+      assert.match(err.message, /Call "manage_whatsapp_modules" directly/i);
       assert.match(err.message, /required args: action/i);
       assert.match(err.message, /index_tools\.md/i);
       return true;
@@ -31,11 +31,11 @@ test('load_skill does not leak privileged tool schemas to non-owners and keeps p
     getSetting: key => (key === 'whatsapp.chatAccess' ? { nonOwnerTools: 'chat' } : null)
   };
   await assert.rejects(
-    () => executeTool('load_skill', { name: 'manage_whatsapp_triggers' }, { actorRole: 'participant', store: chatStore }),
+    () => executeTool('load_skill', { name: 'manage_whatsapp_modules' }, { actorRole: 'participant', store: chatStore }),
     err => {
       assert.equal(err.code, 'SKILL_PATH_INVALID');
       assert.doesNotMatch(err.message, /required args/i);
-      assert.doesNotMatch(err.message, /Call "manage_whatsapp_triggers" directly/i);
+      assert.doesNotMatch(err.message, /Call "manage_whatsapp_modules" directly/i);
       return true;
     }
   );
