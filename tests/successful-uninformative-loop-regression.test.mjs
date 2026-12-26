@@ -4,7 +4,7 @@ import { mkdtemp, mkdir, rm, writeFile, readFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Store } from '../apps/server/lib/store.mjs';
-import { AgentRuntime, AgentError } from '../apps/agent/engine.mjs';
+import { AgentRuntime } from '../apps/agent/engine.mjs';
 
 const BASE_SETTINGS = {
   provider: 'custom',
@@ -44,11 +44,7 @@ test('AgentRuntime trips AGENT_LOOP_STUCK on repeated identical successful read_
   const provider = {
     async complete() {
       step += 1;
-      return {
-        type: 'tool_call',
-        tool: 'read_file',
-        arguments: { path: 'same.txt' }
-      };
+      return { type: 'tool_call', tool: 'read_file', arguments: { path: 'same.txt' } };
     }
   };
 
@@ -69,11 +65,7 @@ test('AgentRuntime trips AGENT_LOOP_STUCK on repeated identical successful list_
   const provider = {
     async complete() {
       step += 1;
-      return {
-        type: 'tool_call',
-        tool: 'list_files',
-        arguments: { path: '.' }
-      };
+      return { type: 'tool_call', tool: 'list_files', arguments: { path: '.' } };
     }
   };
 
@@ -120,11 +112,7 @@ test('AgentRuntime trips AGENT_LOOP_STUCK on repeated identical successful run_c
   const provider = {
     async complete() {
       step += 1;
-      return {
-        type: 'tool_call',
-        tool: 'run_command',
-        arguments: { command: 'echo same-output' }
-      };
+      return { type: 'tool_call', tool: 'run_command', arguments: { command: 'echo same-output' } };
     }
   };
 
@@ -144,7 +132,7 @@ test('Successful same-target write_file that does NOT change content is not subs
   const provider = {
     async complete() {
       step += 1;
-      if (step <= 5) {
+      if (step <= 9) {
         return { type: 'tool_call', tool: 'write_file', arguments: { path: 'same.txt', content: 'identical content' } };
       }
       return { type: 'final', text: 'Stopped writing identical content.' };
