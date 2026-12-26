@@ -653,9 +653,10 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
     };
   };
 
-  const preflightInboundMessage = async message => {
+  const preflightInboundMessage = async (message, options = {}) => {
     if (shuttingDown) return { skip: true };
-    const details = await resolveInboundMessageDetails(message);
+    const fromHistorySync = Boolean(options?.fromHistorySync);
+    const details = options?.preflightDetails || await resolveInboundMessageDetails(message);
     if (!details.valid) return { skip: true };
     const {
       senderNumber,
@@ -675,18 +676,22 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
     } = details;
 
     if (isSelfSender) {
-      appLogger.route('Ignored self/echo inbound message', {
-        chat: message.chatId,
-        sender: senderNumber || message.senderJid,
-        messageId: message?.messageId || undefined
-      });
+      if (!fromHistorySync) {
+        appLogger.route('Ignored self/echo inbound message', {
+          chat: message.chatId,
+          sender: senderNumber || message.senderJid,
+          messageId: message?.messageId || undefined
+        });
+      }
       return { skip: true };
     }
 
     if (!validDestination) return { skip: true };
 
     if (!auth.allowed) {
-      appLogger.route('Ignored unauthorized inbound message', { chat: message.chatId, sender: senderNumber || message.senderJid, reason: auth.reason });
+      if (!fromHistorySync) {
+        appLogger.route('Ignored unauthorized inbound message', { chat: message.chatId, sender: senderNumber || message.senderJid, reason: auth.reason });
+      }
       return { skip: true };
     }
 
@@ -694,7 +699,10 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
       const claim = store.claimInboundMessage?.({ conversationId: message.chatId, messageId: message.messageId });
       const alreadyStored = Boolean(store.getConversationMessageById?.(message.chatId, message.messageId));
       if ((claim && !claim.claimed) || (!claim && alreadyStored)) {
-        appLogger.route('Ignored duplicate inbound message', { chat: message.chatId, sender: senderNumber || message.senderJid, messageId: message.messageId });
+        if (!fromHistorySync) {
+          appLogger.route('Ignored duplicate inbound message', { chat: message.chatId, sender: senderNumber || message.senderJid, messageId: message.messageId });
+        }
+        options?.onPreflightOutcome?.({ duplicate: true, inserted: false, triggersMatched: 0 });
         return { skip: true };
       }
     }
@@ -702,8 +710,11 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
       if (message?.messageId) store.updateInboundMessage?.({ conversationId: message.chatId, messageId: message.messageId, status, taskId, error });
     };
 
+    const effectiveCreatedAt = options?.createdAt || new Date().toISOString();
     appLogger.waIn(
-      message?.meta?.viewOnceUnavailable ? 'Inbound WhatsApp view-once (media withheld)' : 'Inbound WhatsApp message',
+      message?.meta?.viewOnceUnavailable
+        ? 'Inbound WhatsApp view-once (media withheld)'
+        : (fromHistorySync ? 'Inbound WhatsApp message (sync)' : 'Inbound WhatsApp message'),
       {
         chat: message.chatId,
         sender: `${senderName} (${auth.role})`,
@@ -718,7 +729,7 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
       transcriptContent
     );
 
-    store.addConversationMessage({
+    const storedId = store.addConversationMessage({
       conversationId: message.chatId,
       senderId: actorId,
       senderName,
@@ -733,13 +744,23 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
         isVoiceNote: inboundMessageEvent.isVoiceNote,
         isViewOnce: inboundMessageEvent.isViewOnce,
         ...(inboundMessageEvent.viewOnceUnavailable ? { viewOnceUnavailable: true } : {}),
-        quotedMessageId: message?.meta?.quotedMessageId || null
+        quotedMessageId: message?.meta?.quotedMessageId || null,
+        ...(options?.extraMetadata && typeof options.extraMetadata === 'object' ? options.extraMetadata : {})
       },
       attachments: message?.meta?.attachments || [],
-      messageId: message.messageId
+      messageId: message.messageId,
+      createdAt: effectiveCreatedAt
     });
     persistInboundAttachments(message, { actorId, senderName, isOwner: auth.role === 'owner' });
-    store.setChatPriority?.(message.chatId, { lastMessageAt: new Date().toISOString(), incrementUnread: true });
+    const existingPriority = store.getChatPriority?.(message.chatId);
+    const nextLastMessageAt = !existingPriority?.lastMessageAt || effectiveCreatedAt > existingPriority.lastMessageAt
+      ? effectiveCreatedAt
+      : existingPriority.lastMessageAt;
+    if (options?.incrementUnread === false) {
+      store.setChatPriority?.(message.chatId, { lastMessageAt: nextLastMessageAt });
+    } else {
+      store.setChatPriority?.(message.chatId, { lastMessageAt: nextLastMessageAt, incrementUnread: true });
+    }
 
     const inboundPolicy = evaluateStandaloneInboundPolicy({
       store,
@@ -758,6 +779,11 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
     const moduleResult = policyBlocksStandalone && !readModeOnlyFilter
       ? { handled: false, matched: [], bypassedAgent: false, policyBlocked: true, policyReason: inboundPolicy.reason, policySource: inboundPolicy.source }
       : await waEventRuntime.dispatch({ message, eventName: 'messages.upsert' });
+    options?.onPreflightOutcome?.({
+      inserted: Boolean(storedId),
+      duplicate: false,
+      triggersMatched: Array.isArray(moduleResult?.matched) ? moduleResult.matched.length : 0
+    });
     if (moduleResult?.bypassedAgent) {
       updateInbound('completed');
       selector.noteProcessedMessage(message.messageId);
@@ -1288,7 +1314,15 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
           }
           if (current?.status === 'cancelled' || current?.status === 'paused') {
             const pausedPhase = current.checkpoint?.pausedAtPhase;
-            if (current.status === 'paused' && (pausedPhase === 'loop_guard' || pausedPhase === 'model_decision')) {
+            const tState = current.taskState || '';
+            const needsUserAttention = current.status === 'paused' && (
+              pausedPhase === 'loop_guard'
+              || pausedPhase === 'model_decision'
+              || pausedPhase === 'dependency_wait'
+              || tState === 'awaiting_user_input'
+              || tState === 'waiting_external_dependency'
+            );
+            if (needsUserAttention) {
               const warningNote = String(current.result || '').trim();
               const warningNorm = warningNote.toLowerCase().replace(/\s+/g, ' ');
               const alreadySentNorms = sentTextsForInbound
@@ -1308,13 +1342,15 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
               }
               selector.noteProcessedMessage(message.messageId);
               const detail = pausedPhase === 'loop_guard'
-                ? `Task paused by loop guard (${current.checkpoint?.loopWarning?.code || 'AGENT_LOOP_STUCK'}).`
-                : 'Task paused by model decision to inform the user.';
+                ? `Task stopped after exhausting autonomous loop recovery (${current.checkpoint?.loopWarning?.code || 'AGENT_LOOP_STUCK'}); awaiting user guidance.`
+                : (tState === 'waiting_external_dependency' || pausedPhase === 'dependency_wait'
+                  ? 'Task waiting on an unavailable external dependency.'
+                  : 'Task paused to request user input or confirmation.');
               updateInbound('needs_attention', task.id, detail);
               return;
             }
             selector.noteProcessedMessage(message.messageId);
-            updateInbound('completed', task.id, current.status === 'cancelled' ? 'Task cancelled cooperatively.' : 'Task paused cooperatively.');
+            updateInbound('completed', task.id, current.status === 'cancelled' ? 'Task cancelled cooperatively.' : 'Task paused cooperatively by user.');
             return;
           }
           if (current?.status === 'failed') {
@@ -1382,9 +1418,9 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
       }
     }
   };
-  const handleInbound = async message => {
+  const handleInbound = async (message, options = {}) => {
     if (shuttingDown) return;
-    const preflight = await preflightInboundMessage(message);
+    const preflight = await preflightInboundMessage(message, options);
     if (!preflight || preflight.skip || shuttingDown) return;
     const key = String(message?.chatId || 'default');
     let queue = chatQueues.get(key);
@@ -1910,10 +1946,15 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
     store.setPairing({ state: snapshot.state, mode: snapshot.adapter, sessionHint: hint, lastErrorCode: snapshot.lastErrorCode || null });
     if (snapshot.state === 'paired') {
       maybeSendRestartCompletionNotice().catch(() => {});
+      agent?.taskComm?.flushPendingDeliveries?.().catch(() => {});
     }
   };
   if (process.env.EMMA_WHATSAPP_MODE && process.env.EMMA_WHATSAPP_MODE !== 'live') throw new Error('Unsupported EMMA_WHATSAPP_MODE; remove it and use the live WhatsApp adapter.');
   const savedPairingSettings = pairingSettingsForStore(store);
+  const rawSyncInboundWindowMs = Number(process.env.EMMA_SYNC_INBOUND_MAX_AGE_MS);
+  const syncInboundWindowMs = Number.isFinite(rawSyncInboundWindowMs) && rawSyncInboundWindowMs > 0
+    ? rawSyncInboundWindowMs
+    : 6 * 60 * 60_000;
   const handleHistorySyncBatch = async batch => {
     const rawMessages = Array.isArray(batch?.messages) ? batch.messages : [];
     const sortedMessages = [...rawMessages]
@@ -1927,9 +1968,10 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
     let inserted = 0;
     let skippedDuplicate = 0;
     let triggersMatched = 0;
-    const touchedChats = new Map();
+    const touchedChats = new Set();
+    const touchedPriority = new Map();
+    const inboundByChat = new Map();
     const isAppendBatch = batch?.trigger === 'socket_append';
-    const syncFreshWindowMs = 5 * 60_000;
 
     for (const msg of sortedMessages) {
       if (shuttingDown) break;
@@ -1949,9 +1991,35 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
         ? parsedIso
         : (Number(msg.timestampSec || 0) > 0 ? Number(msg.timestampSec) * 1000 : Date.now());
       const createdAt = new Date(tsMs).toISOString();
-      const isRecentNonSelf = !details.isSelfSender && (Date.now() - tsMs) <= syncFreshWindowMs;
       const effectiveIsAppend = isAppendBatch || msg?.rawType === 'append';
+      const syncType = String(msg?.syncType || batch?.syncType || 'RECENT');
+      const isFreshSyncInbound = !details.isSelfSender && (Date.now() - tsMs) <= syncInboundWindowMs;
+      const extraMetadata = {
+        rawType: msg?.rawType || (effectiveIsAppend ? 'append' : 'history'),
+        ...(msg?.meta?.mentionedSelf ? { mentionedSelf: true } : {}),
+        ...(details.repliedToSelf ? { repliedToSelf: true } : {}),
+        fromSelf: details.isSelfSender,
+        historySync: true,
+        lightweight: true,
+        syncType,
+        timestampSec: Number(msg?.timestampSec || 0) > 0 ? Number(msg.timestampSec) : Math.floor(tsMs / 1000)
+      };
 
+      // Route fresh, authorized, non-self synced messages through EMMA's full normal inbound pipeline.
+      if (isFreshSyncInbound && details.validDestination && details.auth.allowed && !shuttingDown) {
+        touchedChats.add(conv);
+        if (!inboundByChat.has(conv)) inboundByChat.set(conv, []);
+        inboundByChat.get(conv).push({
+          msg,
+          details,
+          createdAt,
+          extraMetadata,
+          incrementUnread: true
+        });
+        continue;
+      }
+
+      // Self echoes and older historical backfill are stored silently as context without waking EMMA or flooding logs.
       if (!details.isSelfSender && msg.messageId) {
         const claim = store.claimInboundMessage?.({ conversationId: conv, messageId: msg.messageId });
         if (claim && !claim.claimed) {
@@ -1959,25 +2027,6 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
           continue;
         }
       }
-
-      const syncType = String(msg?.syncType || batch?.syncType || 'RECENT');
-      const metadata = {
-        rawType: msg?.rawType || (effectiveIsAppend ? 'append' : 'history'),
-        socketEvent: details.inboundMessageEvent.socketEvent,
-        protocolType: details.inboundMessageEvent.protocolType,
-        isVoiceNote: details.inboundMessageEvent.isVoiceNote,
-        isViewOnce: details.inboundMessageEvent.isViewOnce,
-        ...(details.inboundMessageEvent.viewOnceUnavailable ? { viewOnceUnavailable: true } : {}),
-        quotedMessageId: msg?.meta?.quotedMessageId || null,
-        ...(msg?.meta?.mentionedSelf ? { mentionedSelf: true } : {}),
-        ...(details.repliedToSelf ? { repliedToSelf: true } : {}),
-        mediaKind: details.effectiveMediaKind,
-        fromSelf: details.isSelfSender,
-        historySync: true,
-        lightweight: true,
-        syncType,
-        timestampSec: Number(msg?.timestampSec || 0) > 0 ? Number(msg.timestampSec) : Math.floor(tsMs / 1000)
-      };
 
       const storedId = store.addConversationMessage({
         conversationId: conv,
@@ -1987,7 +2036,16 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
         role: details.isSelfSender ? 'assistant' : 'user',
         content: details.transcriptContent,
         messageType: details.effectiveMediaKind || (msg?.text ? 'text' : 'history'),
-        metadata,
+        metadata: {
+          ...extraMetadata,
+          socketEvent: details.inboundMessageEvent.socketEvent,
+          protocolType: details.inboundMessageEvent.protocolType,
+          isVoiceNote: details.inboundMessageEvent.isVoiceNote,
+          isViewOnce: details.inboundMessageEvent.isViewOnce,
+          ...(details.inboundMessageEvent.viewOnceUnavailable ? { viewOnceUnavailable: true } : {}),
+          quotedMessageId: msg?.meta?.quotedMessageId || null,
+          mediaKind: details.effectiveMediaKind
+        },
         attachments: [],
         messageId: msg.messageId || null,
         createdAt
@@ -2001,69 +2059,44 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
       }
 
       inserted += 1;
-      const prevTouch = touchedChats.get(conv) || { lastAt: '', unreadAdds: 0 };
-      const nextLastAt = !prevTouch.lastAt || createdAt > prevTouch.lastAt ? createdAt : prevTouch.lastAt;
-      const nextUnreadAdds = prevTouch.unreadAdds + (effectiveIsAppend && isRecentNonSelf ? 1 : 0);
-      touchedChats.set(conv, { lastAt: nextLastAt, unreadAdds: nextUnreadAdds });
+      touchedChats.add(conv);
+      const prevTouch = touchedPriority.get(conv) || '';
+      if (!prevTouch || createdAt > prevTouch) touchedPriority.set(conv, createdAt);
 
-      if (!details.isSelfSender) {
-        if (effectiveIsAppend && sortedMessages.length <= 5) {
-          appLogger.waIn(
-            'Inbound WhatsApp message (sync)',
-            {
-              chat: conv,
-              sender: `${details.senderName} (${details.auth.role || 'participant'})`,
-              type: details.isGroup ? 'group' : 'dm',
-              media: details.effectiveMediaKind || undefined,
-              quoted: msg?.meta?.quotedMessageId || undefined,
-              repliedToSelf: details.repliedToSelf || undefined,
-              messageId: msg?.messageId || undefined
-            },
-            details.transcriptContent
-          );
-        }
-
-        let triggerMatchedCount = 0;
-        if (isRecentNonSelf && details.validDestination && details.auth.allowed && !shuttingDown) {
-          const inboundPolicy = evaluateStandaloneInboundPolicy({
-            store,
-            message: msg,
-            text: msg.text || '',
-            senderNumber: details.senderNumber,
-            chatId: conv,
-            actorId: details.actorId,
-            auth: details.auth
-          });
-          const policyBlocksStandalone = Boolean(!inboundPolicy.allowed || (inboundPolicy.filtered && !inboundPolicy.ownerPolicyInstruction));
-          const readModeOnlyFilter = isReadModeOnlyFilter(inboundPolicy);
-          if (!policyBlocksStandalone || readModeOnlyFilter) {
-            const moduleResult = await waEventRuntime.dispatch({ message: msg, eventName: 'messages.upsert' }).catch(() => ({ matched: [] }));
-            triggerMatchedCount = Array.isArray(moduleResult?.matched) ? moduleResult.matched.length : 0;
-            if (triggerMatchedCount > 0) triggersMatched += triggerMatchedCount;
-          }
-        }
-        if (msg.messageId) {
-          store.updateInboundMessage?.({
-            conversationId: conv,
-            messageId: msg.messageId,
-            status: triggerMatchedCount > 0 ? 'completed' : 'ignored',
-            error: null
-          });
-        }
+      if (!details.isSelfSender && msg.messageId) {
+        store.updateInboundMessage?.({
+          conversationId: conv,
+          messageId: msg.messageId,
+          status: 'ignored',
+          error: null
+        });
       }
     }
 
-    for (const [conv, touch] of touchedChats.entries()) {
+    for (const [conv, lastAt] of touchedPriority.entries()) {
       const existing = store.getChatPriority?.(conv);
-      const nextLast = !existing?.lastMessageAt || touch.lastAt > existing.lastMessageAt ? touch.lastAt : existing.lastMessageAt;
-      if (touch.unreadAdds > 0) {
-        for (let i = 0; i < touch.unreadAdds; i += 1) {
-          store.setChatPriority?.(conv, { lastMessageAt: nextLast, incrementUnread: true });
-        }
-      } else {
-        store.setChatPriority?.(conv, { lastMessageAt: nextLast });
-      }
+      const nextLast = !existing?.lastMessageAt || lastAt > existing.lastMessageAt ? lastAt : existing.lastMessageAt;
+      store.setChatPriority?.(conv, { lastMessageAt: nextLast });
     }
+
+    // Run distinct chats concurrently while preserving strict chronological order inside each chat.
+    await Promise.all([...inboundByChat.values()].map(async entries => {
+      for (const entry of entries) {
+        if (shuttingDown) break;
+        await handleInbound(entry.msg, {
+          fromHistorySync: true,
+          preflightDetails: entry.details,
+          createdAt: entry.createdAt,
+          extraMetadata: entry.extraMetadata,
+          incrementUnread: entry.incrementUnread,
+          onPreflightOutcome: outcome => {
+            if (outcome?.duplicate) skippedDuplicate += 1;
+            if (outcome?.inserted) inserted += 1;
+            if (outcome?.triggersMatched > 0) triggersMatched += outcome.triggersMatched;
+          }
+        });
+      }
+    }));
 
     const res = {
       inserted,
@@ -2074,15 +2107,6 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
     if (res.inserted > 0) {
       broadcastSse?.('activity', { topic: 'history_sync', inserted: res.inserted, chatsTouched: res.chatsTouched });
     }
-    appLogger.gateway('WhatsApp history sync batch stored', {
-      trigger: batch?.trigger || 'unknown',
-      syncType: batch?.syncType ?? null,
-      ingested: rawMessages.length,
-      inserted: res.inserted,
-      skippedDuplicate: res.skippedDuplicate,
-      chatsTouched: res.chatsTouched,
-      ...(triggersMatched > 0 ? { triggersMatched } : {})
-    });
     return res;
   };
   const getHistorySyncAnchors = ({ limit } = {}) => store.listHistorySyncAnchors ? store.listHistorySyncAnchors({ limit }) : [];
@@ -2330,8 +2354,21 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
     appLogger.warn('RESOURCES', 'Resource intelligence initialization degraded', { error: err?.message || String(err) });
   });
   agent = new AgentRuntime({ store, settings, workspace: actualAgentRoot, provider: agentProvider, gateway: selectedAdapter, waEventRuntime, updater, hardware, rateRegulator, sandbox, resources, repoRoot, home: actualHome, capabilities: capabilityActivation.tools, reviewResponses, logger: appLogger, onCapabilityNotification: deliverCapabilityNotification, onRepairNotification: deliverRepairNotification });
+  agent.taskComm?.setDeliverFn?.(async ({ conversationId, text, quoteMessageId, fromMe, dedupeKey, taskId, eventType }) =>
+    sendSafeReply(conversationId, text, taskId || 'task-comm', {
+      quotedMessageId: quoteMessageId || null,
+      fromMe: Boolean(fromMe),
+      dedupeKey,
+      taskId,
+      kind: eventType === 'task_completed' ? 'final' : 'progress',
+      allowAcceptedInbound: true
+    })
+  );
   await waEventRuntime.startEnabled().catch(err => appLogger.warn?.('WA_MOD', `Startup module recovery error: ${err?.message || err}`));
   agent.recordGatewayConnectionState?.(selectedAdapter.state?.().state);
+  if (selectedAdapter.state?.().state === 'paired') {
+    agent.taskComm?.flushPendingDeliveries?.().catch(() => {});
+  }
   scheduler = new ScheduledTaskService({
     store,
     agent,
@@ -3069,5 +3106,5 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
     return closingPromise;
   };
 
-  return { server, store, pairing, agent, scheduler, waEventRuntime, quickActionEngine, updater, hardware, rateRegulator, sandbox, resources, chatSelector: selector, host, port, remote, agentRoot: actualAgentRoot, close };
+  return { server, store, pairing, agent, taskComm: agent?.taskComm, scheduler, waEventRuntime, quickActionEngine, updater, hardware, rateRegulator, sandbox, resources, chatSelector: selector, host, port, remote, agentRoot: actualAgentRoot, close };
 }

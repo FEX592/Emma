@@ -15,7 +15,9 @@ export const VALID_OUTBOUND_STATUSES = new Set(['pending', 'sent', 'failed', 'bl
 
 export const VALID_TASK_TRANSITIONS = Object.freeze({
   queued: new Set(['queued', 'running', 'paused', 'completed', 'failed', 'cancelled']),
-  running: new Set(['running', 'paused', 'completed', 'failed', 'cancelled']),
+  running: new Set(['running', 'reasoning_intervention', 'recovering', 'paused', 'completed', 'failed', 'cancelled']),
+  reasoning_intervention: new Set(['reasoning_intervention', 'recovering', 'running', 'paused', 'completed', 'failed', 'cancelled']),
+  recovering: new Set(['recovering', 'reasoning_intervention', 'running', 'paused', 'completed', 'failed', 'cancelled']),
   paused: new Set(['paused', 'queued', 'running', 'completed', 'failed', 'cancelled']),
   failed: new Set(['failed', 'queued', 'completed', 'cancelled']),
   cancelled: new Set(['cancelled', 'queued']),

@@ -4588,13 +4588,6 @@ export class BaileysAdapter {
         this.historySyncState.lastTrigger = trigger;
         this.historySyncState.lastMode = mode;
         this.historySyncState.totalSyncRuns += 1;
-        this.appLogger?.gateway?.('Lightweight WhatsApp message history sync ran', {
-          trigger,
-          mode,
-          onDemandRequested,
-          anchorFetchesRequested,
-          durationMs: completedAtMs - startedAt
-        });
         return {
           ok: true,
           lightweight: true,

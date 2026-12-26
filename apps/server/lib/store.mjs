@@ -31,6 +31,11 @@ import {
   recordTaskMemoryProcess,
   queryTaskMemory
 } from '../../agent/task-memory.mjs';
+import {
+  TASK_STATES,
+  VALID_TASK_STATES,
+  deriveTaskState
+} from '../../agent/loop-intervention.mjs';
 
 const STOP_WORDS = new Set(['the','and','for','with','that','this','from','into','then','please','emma','about','what','when','where','how','can','could','would','should','have','has','was','are','you','your','why','did','does','not','but','all','any','get','got','just','also']);
 // Light stemming so "groups"/"grouped"/"grouping" all match "group".
@@ -392,7 +397,8 @@ export class Store {
       outbound_log_json: "TEXT NOT NULL DEFAULT '[]'",
       retry_count: 'INTEGER NOT NULL DEFAULT 0',
       pause_reason: 'TEXT',
-      task_memory_json: 'TEXT'
+      task_memory_json: 'TEXT',
+      task_state: 'TEXT'
     });
     this.ensureColumns('agent_episodes', { status: "TEXT NOT NULL DEFAULT 'completed'", error_code: 'TEXT', conversation_id: 'TEXT' });
     this.ensureColumns('api_rate_profiles', { cooldown_source: "TEXT NOT NULL DEFAULT 'unknown'" });
@@ -676,6 +682,27 @@ export class Store {
       );
       CREATE INDEX IF NOT EXISTS wa_module_logs_mod_created ON wa_module_logs(module_id, created_at DESC);
       CREATE INDEX IF NOT EXISTS wa_module_logs_created ON wa_module_logs(created_at DESC);
+      CREATE TABLE IF NOT EXISTS task_comm_queue (
+        dedupe_key TEXT PRIMARY KEY,
+        task_id TEXT NOT NULL,
+        conversation_id TEXT NOT NULL,
+        channel TEXT NOT NULL DEFAULT 'whatsapp',
+        event_type TEXT NOT NULL DEFAULT 'progress',
+        text TEXT NOT NULL,
+        quote_message_id TEXT,
+        from_me INTEGER NOT NULL DEFAULT 0,
+        status TEXT NOT NULL DEFAULT 'pending',
+        attempts INTEGER NOT NULL DEFAULT 0,
+        max_attempts INTEGER NOT NULL DEFAULT 4,
+        next_attempt_at TEXT NOT NULL,
+        sent_message_id TEXT,
+        last_error TEXT,
+        metadata_json TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS task_comm_queue_due ON task_comm_queue(status, next_attempt_at);
+      CREATE INDEX IF NOT EXISTS task_comm_queue_task ON task_comm_queue(task_id, created_at DESC);
     `);
     this.ensureColumns('wa_modules', {
       scope: "TEXT NOT NULL DEFAULT 'global'",
@@ -787,6 +814,10 @@ export class Store {
 
   formatTaskRow(row, { includeCheckpoint = true } = {}) {
     if (!row) return null;
+    let parsedCp = null;
+    if (row.checkpointJson) {
+      try { parsedCp = JSON.parse(row.checkpointJson); } catch { parsedCp = null; }
+    }
     const out = {
       id: row.id,
       ref: String(row.id).slice(0, 8),
@@ -796,6 +827,7 @@ export class Store {
       title: row.title || this.deriveTaskTitle(row.goal),
       goal: row.goal,
       status: row.status,
+      taskState: deriveTaskState({ ...row, checkpoint: parsedCp }),
       priority: row.priority || 'normal',
       parentTaskId: row.parentTaskId || null,
       progressPct: Number.isFinite(Number(row.progressPct)) ? Math.max(0, Math.min(100, Number(row.progressPct))) : 0,
@@ -835,7 +867,7 @@ export class Store {
     out.planSummary = summarizeExecutionPlan(out.executionPlan);
     out.outboundSummary = summarizeOutboundLedger(out.outboundLog);
     if (includeCheckpoint) {
-      out.checkpoint = row.checkpointJson ? JSON.parse(row.checkpointJson) : null;
+      out.checkpoint = parsedCp;
     }
     return out;
   }
@@ -875,7 +907,7 @@ export class Store {
   getTask(id) {
     const row = this.stmt(`
       SELECT id,conversation_id AS conversationId,actor_id AS actorId,actor_role AS actorRole,goal,status,
-             title,priority,parent_task_id AS parentTaskId,progress_pct AS progressPct,progress_note AS progressNote,
+             task_state AS taskState,title,priority,parent_task_id AS parentTaskId,progress_pct AS progressPct,progress_note AS progressNote,
              tags_json AS tagsJson,notes_json AS notesJson,todo_json AS todoJson,
              execution_plan_json AS executionPlanJson,outbound_log_json AS outboundLogJson,
              task_memory_json AS taskMemoryJson,
@@ -912,13 +944,17 @@ export class Store {
       where.push('status=?');
       params.push(opts.status.trim().toLowerCase());
     } else if (Array.isArray(opts.statuses) && opts.statuses.length) {
-      const list = opts.statuses.map(s => String(s || '').trim().toLowerCase()).filter(Boolean).slice(0, 6);
+      const list = opts.statuses.map(s => String(s || '').trim().toLowerCase()).filter(Boolean).slice(0, 8);
       if (list.length) {
         where.push(`status IN (${list.map(() => '?').join(',')})`);
         params.push(...list);
       }
     } else if (opts.includeCompleted === false) {
-      where.push("status IN ('queued','running','paused')");
+      where.push("status IN ('queued','running','reasoning_intervention','recovering','paused')");
+    }
+    if (opts.taskState && typeof opts.taskState === 'string') {
+      where.push('task_state=?');
+      params.push(opts.taskState.trim().toLowerCase());
     }
     if (opts.actorId) {
       where.push('actor_id=?');
@@ -943,12 +979,12 @@ export class Store {
     }
     const orderSql = opts.legacyOrder
       ? 'ORDER BY updated_at DESC'
-      : `ORDER BY CASE status WHEN 'running' THEN 0 WHEN 'queued' THEN 1 WHEN 'paused' THEN 2 WHEN 'failed' THEN 3 WHEN 'completed' THEN 4 ELSE 5 END,
+      : `ORDER BY CASE status WHEN 'running' THEN 0 WHEN 'recovering' THEN 0 WHEN 'reasoning_intervention' THEN 0 WHEN 'queued' THEN 1 WHEN 'paused' THEN 2 WHEN 'failed' THEN 3 WHEN 'completed' THEN 4 ELSE 5 END,
                   CASE priority WHEN 'urgent' THEN 0 WHEN 'high' THEN 1 WHEN 'normal' THEN 2 ELSE 3 END,
                   updated_at DESC`;
     const rows = this.db.prepare(`
       SELECT id,conversation_id AS conversationId,actor_id AS actorId,actor_role AS actorRole,goal,status,
-             title,priority,parent_task_id AS parentTaskId,progress_pct AS progressPct,progress_note AS progressNote,
+             task_state AS taskState,title,priority,parent_task_id AS parentTaskId,progress_pct AS progressPct,progress_note AS progressNote,
              tags_json AS tagsJson,notes_json AS notesJson,todo_json AS todoJson,
              execution_plan_json AS executionPlanJson,outbound_log_json AS outboundLogJson,
              task_memory_json AS taskMemoryJson,
@@ -1048,6 +1084,7 @@ export class Store {
     const now = new Date().toISOString();
     const map = {
       status: 'status',
+      taskState: 'task_state',
       checkpoint: 'checkpoint_json',
       approvedPlanHash: 'approved_plan_hash',
       result: 'result',
@@ -1073,17 +1110,27 @@ export class Store {
       goal: 'goal'
     };
     const nextPatch = { ...patch };
-    if (nextPatch.status === 'running' && !Object.hasOwn(nextPatch, 'startedAt')) {
+    if (['running', 'reasoning_intervention', 'recovering'].includes(nextPatch.status) && !Object.hasOwn(nextPatch, 'startedAt')) {
       const existing = this.stmt('SELECT started_at AS startedAt FROM tasks WHERE id=?').get(id);
       if (existing && !existing.startedAt) nextPatch.startedAt = now;
     }
-    if (nextPatch.status === 'running' && !Object.hasOwn(nextPatch, 'pauseReason')) {
+    if (['running', 'recovering'].includes(nextPatch.status) && !Object.hasOwn(nextPatch, 'pauseReason')) {
       nextPatch.pauseReason = null;
     }
     if (['completed', 'failed', 'cancelled'].includes(nextPatch.status) && !Object.hasOwn(nextPatch, 'completedAt')) {
       nextPatch.completedAt = now;
       if (!Object.hasOwn(nextPatch, 'controlSignal')) nextPatch.controlSignal = 'none';
       if (!Object.hasOwn(nextPatch, 'pauseReason')) nextPatch.pauseReason = null;
+    }
+    if (Object.hasOwn(nextPatch, 'taskState')) {
+      nextPatch.taskState = VALID_TASK_STATES.has(nextPatch.taskState) ? nextPatch.taskState : deriveTaskState(nextPatch);
+    } else if (Object.hasOwn(nextPatch, 'status')) {
+      if (nextPatch.status === 'running') nextPatch.taskState = TASK_STATES.RUNNING;
+      else if (nextPatch.status === 'reasoning_intervention') nextPatch.taskState = TASK_STATES.REASONING_INTERVENTION;
+      else if (nextPatch.status === 'recovering') nextPatch.taskState = TASK_STATES.RECOVERING;
+      else if (nextPatch.status === 'completed') nextPatch.taskState = TASK_STATES.COMPLETED;
+      else if (nextPatch.status === 'failed' || nextPatch.status === 'cancelled') nextPatch.taskState = TASK_STATES.FAILED;
+      else if (nextPatch.status === 'paused') nextPatch.taskState = deriveTaskState(nextPatch);
     }
     if (Object.hasOwn(nextPatch, 'priority')) nextPatch.priority = this.normalizeTaskPriority(nextPatch.priority);
     if (Object.hasOwn(nextPatch, 'progressPct')) {
@@ -1108,7 +1155,7 @@ export class Store {
     if (!fields.length) return this.getTask(id);
     fields.push('updated_at=?'); values.push(now, id);
     this.stmt(`UPDATE tasks SET ${fields.join(',')} WHERE id=?`).run(...values);
-    this.#emitChange('task', { id, status: nextPatch.status });
+    this.#emitChange('task', { id, status: nextPatch.status, taskState: nextPatch.taskState });
     return this.getTask(id);
   }
 
@@ -1176,6 +1223,8 @@ export class Store {
     const now = new Date().toISOString();
     const prevCp = task.checkpoint && typeof task.checkpoint === 'object' ? task.checkpoint : {};
     const shouldForce = Boolean(force || isLive === false);
+    const activeStatuses = new Set(['running', 'reasoning_intervention', 'recovering']);
+    const isTaskActive = activeStatuses.has(task.status);
     if (act === 'pause') {
       if (['completed', 'failed', 'cancelled'].includes(task.status)) {
         throw Object.assign(new Error(`Cannot pause a task that is already ${task.status}.`), { code: 'TASK_INVALID_STATE' });
@@ -1184,6 +1233,7 @@ export class Store {
       if (task.status === 'paused') {
         if (nextReason && nextReason !== task.pauseReason) {
           const updated = this.updateTask(task.id, {
+            taskState: TASK_STATES.PAUSED_BY_USER,
             pauseReason: nextReason,
             progressNote: nextReason,
             checkpoint: { ...prevCp, pauseReasonUpdatedAt: now }
@@ -1195,7 +1245,7 @@ export class Store {
       }
       let subtasksPaused = 0;
       if (cascade !== false) {
-        const activeSubtasks = this.db.prepare("SELECT id, status FROM tasks WHERE parent_task_id=? AND status IN ('queued','running')").all(task.id);
+        const activeSubtasks = this.db.prepare("SELECT id, status FROM tasks WHERE parent_task_id=? AND status IN ('queued','running','reasoning_intervention','recovering')").all(task.id);
         for (const sub of activeSubtasks) {
           try {
             const subRes = this.controlTask(sub.id, {
@@ -1211,7 +1261,7 @@ export class Store {
           } catch {}
         }
       }
-      if (task.status === 'running' && !shouldForce) {
+      if (isTaskActive && !shouldForce) {
         if (task.controlSignal === 'pause') {
           if (nextReason && nextReason !== task.pauseReason) {
             const updated = this.updateTask(task.id, {
@@ -1234,21 +1284,22 @@ export class Store {
         return { changed: true, cooperative: true, subtasksPaused, task: updated };
       }
       assertValidTaskTransition(task.status, 'paused', { action: act });
-      const reason = nextReason || (shouldForce && task.status === 'running' ? 'Paused forcibly (task not actively running).' : 'Paused via task manager.');
+      const reason = nextReason || (shouldForce && isTaskActive ? 'Paused forcibly (task not actively running).' : 'Paused via task manager.');
       const updated = this.updateTask(task.id, {
         status: 'paused',
+        taskState: TASK_STATES.PAUSED_BY_USER,
         controlSignal: 'none',
         pauseReason: reason,
         progressNote: note !== undefined ? reason : reason,
-        checkpoint: { ...prevCp, pausedAt: now, pausedAtPhase: shouldForce && task.status === 'running' ? 'forced' : (prevCp.pausedAtPhase || 'queued') }
+        checkpoint: { ...prevCp, pausedAt: now, pausedAtPhase: shouldForce && isTaskActive ? 'forced' : (prevCp.pausedAtPhase || 'queued') }
       });
-      this.addTaskTrace({ taskId: task.id, event: 'task.paused', details: { by: actorId || 'agent', forced: Boolean(shouldForce && task.status === 'running'), subtasksPaused } });
-      return { changed: true, cooperative: false, forced: Boolean(shouldForce && task.status === 'running'), subtasksPaused, task: updated };
+      this.addTaskTrace({ taskId: task.id, event: 'task.paused', details: { by: actorId || 'agent', forced: Boolean(shouldForce && isTaskActive), subtasksPaused } });
+      return { changed: true, cooperative: false, forced: Boolean(shouldForce && isTaskActive), subtasksPaused, task: updated };
     }
     if (act === 'resume' || act === 'retry') {
-      if (task.status === 'running' && !shouldForce) return { changed: false, alreadyRunning: true, task };
-      if (task.status === 'running' && shouldForce && act === 'resume') {
-        // Recover an orphaned running task by re-queuing it cleanly with its checkpoint intact.
+      if (isTaskActive && !shouldForce) return { changed: false, alreadyRunning: true, task };
+      if (isTaskActive && shouldForce && act === 'resume') {
+        // Recover an orphaned active task by re-queuing it cleanly with its checkpoint intact.
       } else {
         if (act === 'resume' && task.status === 'completed') {
           throw Object.assign(new Error('This task is already completed.'), { code: 'TASK_INVALID_STATE' });
@@ -1268,6 +1319,7 @@ export class Store {
       const nextRetryCount = act === 'retry' ? (Number(task.retryCount || 0) + 1) : Number(task.retryCount || 0);
       const updated = this.updateTask(task.id, {
         status: 'queued',
+        taskState: TASK_STATES.RUNNING,
         controlSignal: 'none',
         pauseReason: null,
         errorCode: null,
@@ -1312,7 +1364,7 @@ export class Store {
         }
       }
 
-      if (task.status === 'running' && !shouldForce) {
+      if (isTaskActive && !shouldForce) {
         if (task.controlSignal === 'cancel') {
           return { changed: false, alreadyRequested: true, cooperative: true, subtasksCancelled, task };
         }
@@ -1326,14 +1378,15 @@ export class Store {
       }
       const updated = this.updateTask(task.id, {
         status: 'cancelled',
+        taskState: TASK_STATES.FAILED,
         controlSignal: 'none',
         pauseReason: null,
         completedAt: now,
-        progressNote: note !== undefined ? note : (shouldForce && task.status === 'running' ? 'Cancelled forcibly (task not actively running).' : 'Cancelled by task manager.'),
+        progressNote: note !== undefined ? note : (shouldForce && isTaskActive ? 'Cancelled forcibly (task not actively running).' : 'Cancelled by task manager.'),
         checkpoint: { ...prevCp, cancelledAt: now }
       });
-      this.addTaskTrace({ taskId: task.id, event: 'task.cancelled', details: { by: actorId || 'agent', forced: Boolean(shouldForce && task.status === 'running'), subtasksCancelled } });
-      return { changed: true, cooperative: false, forced: Boolean(shouldForce && task.status === 'running'), subtasksCancelled, task: updated };
+      this.addTaskTrace({ taskId: task.id, event: 'task.cancelled', details: { by: actorId || 'agent', forced: Boolean(shouldForce && isTaskActive), subtasksCancelled } });
+      return { changed: true, cooperative: false, forced: Boolean(shouldForce && isTaskActive), subtasksCancelled, task: updated };
     }
     if (act === 'steer') {
       if (['completed', 'failed', 'cancelled'].includes(task.status)) {
@@ -1807,12 +1860,13 @@ export class Store {
     if (current && ['cancelled', 'paused'].includes(current.status)) {
       return current;
     }
-    if (current && current.status === 'running' && ['pause', 'cancel'].includes(current.controlSignal)) {
+    if (current && ['running', 'reasoning_intervention', 'recovering'].includes(current.status) && ['pause', 'cancel'].includes(current.controlSignal)) {
       const now = new Date().toISOString();
       const prevCp = current.checkpoint && typeof current.checkpoint === 'object' ? current.checkpoint : {};
       if (current.controlSignal === 'cancel') {
         const cancelled = this.updateTask(id, {
           status: 'cancelled',
+          taskState: TASK_STATES.FAILED,
           controlSignal: 'none',
           pauseReason: null,
           completedAt: now,
@@ -1823,6 +1877,7 @@ export class Store {
       }
       const paused = this.updateTask(id, {
         status: 'paused',
+        taskState: TASK_STATES.PAUSED_BY_USER,
         controlSignal: 'none',
         checkpoint: { ...prevCp, pausedAt: now, pausedAtPhase: 'before_complete', pendingFinalDraft: redact(String(result || '')).slice(0, 800) }
       });
@@ -1831,6 +1886,7 @@ export class Store {
     }
     return this.updateTask(id, {
       status: 'completed',
+      taskState: TASK_STATES.COMPLETED,
       result: String(result),
       resultType,
       errorCode: null,
@@ -1845,12 +1901,13 @@ export class Store {
     if (current && ['completed', 'cancelled', 'paused'].includes(current.status)) {
       return current;
     }
-    if (current && current.status === 'running' && ['pause', 'cancel'].includes(current.controlSignal)) {
+    if (current && ['running', 'reasoning_intervention', 'recovering'].includes(current.status) && ['pause', 'cancel'].includes(current.controlSignal)) {
       const now = new Date().toISOString();
       const prevCp = current.checkpoint && typeof current.checkpoint === 'object' ? current.checkpoint : {};
       if (current.controlSignal === 'cancel') {
         const cancelled = this.updateTask(id, {
           status: 'cancelled',
+          taskState: TASK_STATES.FAILED,
           controlSignal: 'none',
           pauseReason: null,
           completedAt: now,
@@ -1861,6 +1918,7 @@ export class Store {
       }
       const paused = this.updateTask(id, {
         status: 'paused',
+        taskState: TASK_STATES.PAUSED_BY_USER,
         controlSignal: 'none',
         checkpoint: { ...prevCp, pausedAt: now, pausedAtPhase: 'error_guard' }
       });
@@ -3134,6 +3192,77 @@ export class Store {
       .run(next, sentMessageId ? String(sentMessageId).slice(0, 120) : null, error ? redact(String(error).slice(0, 300)) : null, new Date().toISOString(), String(dedupeKey).slice(0, 300));
   }
 
+  enqueueTaskComm(item = {}) {
+    if (!this.db || !item?.dedupeKey || !item?.taskId || !item?.conversationId) return null;
+    const now = new Date().toISOString();
+    const key = String(item.dedupeKey).slice(0, 320);
+    const insert = this.stmt(`INSERT OR IGNORE INTO task_comm_queue(
+      dedupe_key,task_id,conversation_id,channel,event_type,text,quote_message_id,from_me,
+      status,attempts,max_attempts,next_attempt_at,sent_message_id,last_error,metadata_json,created_at,updated_at
+    ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(
+      key,
+      String(item.taskId).slice(0, 120),
+      String(item.conversationId).slice(0, 200),
+      String(item.channel || 'whatsapp').slice(0, 40),
+      String(item.eventType || 'progress').slice(0, 64),
+      String(item.text || ''),
+      item.quoteMessageId ? String(item.quoteMessageId).slice(0, 160) : null,
+      item.fromMe ? 1 : 0,
+      String(item.status || 'pending').slice(0, 24),
+      Math.max(0, Number(item.attempts || 0)),
+      Math.max(1, Number(item.maxAttempts || 4)),
+      item.nextAttemptAt || now,
+      item.sentMessageId ? String(item.sentMessageId).slice(0, 160) : null,
+      item.lastError ? redact(String(item.lastError).slice(0, 300)) : null,
+      item.metadata ? JSON.stringify(item.metadata) : null,
+      item.createdAt || now,
+      item.updatedAt || now
+    );
+    const row = this.stmt(`SELECT dedupe_key AS dedupeKey,task_id AS taskId,conversation_id AS conversationId,channel,event_type AS eventType,text,quote_message_id AS quoteMessageId,from_me AS fromMe,status,attempts,max_attempts AS maxAttempts,next_attempt_at AS nextAttemptAt,sent_message_id AS sentMessageId,last_error AS lastError,metadata_json AS metadataJson,created_at AS createdAt,updated_at AS updatedAt FROM task_comm_queue WHERE dedupe_key=?`).get(key);
+    if (!row) return null;
+    return {
+      ...row,
+      fromMe: Boolean(row.fromMe),
+      metadata: row.metadataJson ? (() => { try { return JSON.parse(row.metadataJson); } catch { return null; } })() : null,
+      inserted: insert.changes === 1
+    };
+  }
+
+  updateTaskCommDelivery(item = {}) {
+    if (!this.db || !item?.dedupeKey) return null;
+    const now = new Date().toISOString();
+    return this.stmt(`UPDATE task_comm_queue
+      SET status=?,attempts=?,next_attempt_at=?,sent_message_id=COALESCE(?,sent_message_id),last_error=?,updated_at=?
+      WHERE dedupe_key=?`).run(
+      String(item.status || 'retrying').slice(0, 24),
+      Math.max(0, Number(item.attempts || 0)),
+      item.nextAttemptAt || now,
+      item.sentMessageId ? String(item.sentMessageId).slice(0, 160) : null,
+      item.lastError ? redact(String(item.lastError).slice(0, 300)) : null,
+      item.updatedAt || now,
+      String(item.dedupeKey).slice(0, 320)
+    );
+  }
+
+  listPendingTaskComms({ taskId = null, nowIso = null, limit = 25 } = {}) {
+    if (!this.db) return [];
+    const cap = Math.max(1, Math.min(200, Number(limit) || 25));
+    let rows;
+    if (taskId) {
+      rows = this.stmt(`SELECT dedupe_key AS dedupeKey,task_id AS taskId,conversation_id AS conversationId,channel,event_type AS eventType,text,quote_message_id AS quoteMessageId,from_me AS fromMe,status,attempts,max_attempts AS maxAttempts,next_attempt_at AS nextAttemptAt,sent_message_id AS sentMessageId,last_error AS lastError,metadata_json AS metadataJson,created_at AS createdAt,updated_at AS updatedAt
+        FROM task_comm_queue WHERE task_id=? AND status IN ('pending','retrying') ORDER BY created_at ASC LIMIT ?`).all(String(taskId), cap);
+    } else {
+      const cutoff = nowIso || new Date().toISOString();
+      rows = this.stmt(`SELECT dedupe_key AS dedupeKey,task_id AS taskId,conversation_id AS conversationId,channel,event_type AS eventType,text,quote_message_id AS quoteMessageId,from_me AS fromMe,status,attempts,max_attempts AS maxAttempts,next_attempt_at AS nextAttemptAt,sent_message_id AS sentMessageId,last_error AS lastError,metadata_json AS metadataJson,created_at AS createdAt,updated_at AS updatedAt
+        FROM task_comm_queue WHERE status IN ('pending','retrying') AND next_attempt_at <= ? ORDER BY created_at ASC LIMIT ?`).all(cutoff, cap);
+    }
+    return rows.map(row => ({
+      ...row,
+      fromMe: Boolean(row.fromMe),
+      metadata: row.metadataJson ? (() => { try { return JSON.parse(row.metadataJson); } catch { return null; } })() : null
+    }));
+  }
+
   listConversationMessages(conversationId, { limit = 20, maxChars = 6000 } = {}) {
     if (!conversationId) return [];
     const rows = this.stmt(`SELECT sender_id AS senderId,sender_name AS senderName,sender_role AS senderRole,role,content,message_type AS messageType,metadata_json AS metadataJson,message_id AS messageId,created_at AS createdAt
@@ -3385,7 +3514,7 @@ export class Store {
   // Tasks left queued/running by a crash cannot resume safely in-place. Paused/cancelled tasks remain preserved!
   // Return claims with no completed tool action to redelivery; quarantine possibly side-effecting tasks instead.
   sweepStuckTasks() {
-    const stuck = this.db.prepare(`SELECT id FROM tasks WHERE status IN ('queued','running')`).all();
+    const stuck = this.db.prepare(`SELECT id FROM tasks WHERE status IN ('queued','running','reasoning_intervention','recovering')`).all();
     this.db.exec('BEGIN IMMEDIATE');
     try {
       for (const { id } of stuck) {
@@ -3393,18 +3522,68 @@ export class Store {
         const reason = mayHaveSideEffects
           ? 'Interrupted after a tool completed; preserved for review to prevent repeating possible side effects.'
           : 'Interrupted before any tool completed; safe to retry from the original inbound event.';
+        const interruptedAt = new Date().toISOString();
+        const existingRow = this.db.prepare('SELECT checkpoint_json AS cp FROM tasks WHERE id=?').get(id);
+        let prevAwareness = null;
+        try {
+          const parsedCp = existingRow?.cp ? JSON.parse(existingRow.cp) : null;
+          if (parsedCp?.communicationAwareness && typeof parsedCp.communicationAwareness === 'object') {
+            prevAwareness = parsedCp.communicationAwareness;
+          }
+        } catch {}
+        const updatedAwareness = prevAwareness
+          ? {
+              ...prevAwareness,
+              executionStatus: 'interrupted',
+              pauseReason: 'process_termination',
+              pauseMeta: {
+                reason: 'process_termination',
+                stillRunning: false,
+                recoverable: !mayHaveSideEffects,
+                requiresUserAction: mayHaveSideEffects,
+                expectedResumeCondition: mayHaveSideEffects
+                  ? 'Interrupted after actions may have taken effect; waiting for review before resuming.'
+                  : 'Safe to resume from the saved checkpoint once the service is ready.',
+                pausedAt: interruptedAt,
+                phase: 'process_termination'
+              },
+              resumeConditions: mayHaveSideEffects
+                ? 'Interrupted after actions may have taken effect; waiting for review before resuming.'
+                : 'Safe to resume from the saved checkpoint once the service is ready.',
+              updatedAt: interruptedAt
+            }
+          : {
+              taskId: id,
+              executionStatus: 'interrupted',
+              pauseReason: 'process_termination',
+              pauseMeta: {
+                reason: 'process_termination',
+                stillRunning: false,
+                recoverable: !mayHaveSideEffects,
+                requiresUserAction: mayHaveSideEffects,
+                expectedResumeCondition: reason,
+                pausedAt: interruptedAt,
+                phase: 'process_termination'
+              },
+              resumeConditions: reason,
+              completedMilestones: [],
+              previousUpdates: [],
+              errorsAndRecoveries: [],
+              updatedAt: interruptedAt
+            };
         const lastPlan = this.db.prepare("SELECT details_json AS d FROM task_traces WHERE task_id=? AND event='agent.plan_set' ORDER BY created_at DESC LIMIT 1").get(id);
         const lastTool = this.db.prepare("SELECT details_json AS d FROM task_traces WHERE task_id=? AND event='tool.result' ORDER BY created_at DESC LIMIT 1").get(id);
         this.checkpointTask(id, {
-          interruptedAt: new Date().toISOString(),
+          interruptedAt,
           recovery: mayHaveSideEffects ? 'needs_attention' : 'retryable',
           reason,
+          communicationAwareness: updatedAwareness,
           ...(lastTool?.d ? { lastCompletedTool: JSON.parse(lastTool.d)?.tool || null } : {}),
           ...(lastPlan?.d ? { lastPlanSteps: JSON.parse(lastPlan.d)?.steps?.length || 0 } : {})
         });
         this.failTask(id, Object.assign(new Error('EMMA restarted or crashed before this task finished.'), { code: 'TASK_INTERRUPTED', details: { recovery: mayHaveSideEffects ? 'needs_attention' : 'retryable' } }));
         this.db.prepare("UPDATE inbound_messages SET status=?,last_error=?,updated_at=? WHERE task_id=? AND status IN ('processing','task_created')")
-          .run(mayHaveSideEffects ? 'needs_attention' : 'retryable', reason, new Date().toISOString(), id);
+          .run(mayHaveSideEffects ? 'needs_attention' : 'retryable', reason, interruptedAt, id);
         this.db.prepare('UPDATE whatsapp_events SET handled=? WHERE id IN (SELECT message_id FROM inbound_messages WHERE task_id=?)')
           .run(mayHaveSideEffects ? 1 : 0, id);
       }

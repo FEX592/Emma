@@ -654,12 +654,26 @@ test('BaileysAdapter intercepts syncType 9 (RECENT_CONVERSATIONS_ON_DEMAND) noti
   assert.equal(onMessageCalls.length, 0, 'Protocol history sync notifications must never invoke inbound LLM triage');
 });
 
-test('Server runs synced/append messages through lightweight actual inbound pipeline without media downloads or LLM triage', async t => {
-  const dir = await mkdtemp(join(tmpdir(), 'emma-sync-lightweight-inbound-'));
+test('Server runs synced/append messages through normal inbound pipeline silently with only synced inbound logged', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'emma-sync-full-inbound-'));
   t.after(async () => rm(dir, { recursive: true, force: true }));
 
   const socks = [];
   const sentMessages = [];
+  const capturedLogs = [];
+  const captureLogger = {
+    level: 'info',
+    isEnabled: () => true,
+    waIn: (title, fields, body) => capturedLogs.push({ tag: 'WA_IN', title, fields, body }),
+    waOut: (title, fields, body) => capturedLogs.push({ tag: 'WA_OUT', title, fields, body }),
+    gateway: (title, fields) => capturedLogs.push({ tag: 'GATEWAY', title, fields }),
+    route: (title, fields) => capturedLogs.push({ tag: 'ROUTE', title, fields }),
+    info: (tag, title, fields, body) => capturedLogs.push({ tag, title, fields, body }),
+    warn: (tag, title, fields, body) => capturedLogs.push({ tag, title, fields, body }),
+    error: (tag, title, fields, body) => capturedLogs.push({ tag, title, fields, body }),
+    debug: () => {}
+  };
+
   let mediaDownloadCalls = 0;
   let modelCalls = 0;
 
@@ -684,6 +698,7 @@ test('Server runs synced/append messages through lightweight actual inbound pipe
 
   const adapter = new BaileysAdapter({
     home: dir,
+    appLogger: captureLogger,
     historySync: { cooldownMs: 0 },
     authStateLoader: async () => ({
       state: { creds: { registered: true, me: { id: '15550001111@s.whatsapp.net', lid: '111222333@lid' } }, keys: {} },
@@ -704,6 +719,7 @@ test('Server runs synced/append messages through lightweight actual inbound pipe
     home: dir,
     agentRoot: dir,
     adapter,
+    logger: captureLogger,
     agentProvider: {
       async complete() {
         modelCalls += 1;
@@ -740,29 +756,45 @@ test('Server runs synced/append messages through lightweight actual inbound pipe
     createdAt: new Date(Date.now() - 120_000).toISOString()
   });
 
-  // Install a deterministic standalone trigger for invite links
-  app.store.createWhatsAppTrigger({
-    ownerActorId: `whatsapp:${ownerNum}`,
-    conversationId: groupJid,
-    name: 'Sync Antilink Trigger',
-    eventType: 'messages.upsert',
-    conditions: [{ path: 'text', contains: 'chat.whatsapp.com' }],
-    actions: [{ type: 'send_text', text: 'Invite links are blocked here.', quotedMessageId: '{{messageId}}' }],
-    enabled: true,
-    bypassAgent: true,
-    bypassReadMode: true
+  // Install a real programmable module for invite links
+  await app.waEventRuntime.create({
+    id: 'sync-antilink',
+    name: 'Sync Antilink',
+    bypassReadMode: true,
+    code: `
+export function setup(ctx) {
+  ctx.on('messages.upsert', async (evt, c) => {
+    if (evt.text && /chat\\.whatsapp\\.com/i.test(evt.text) && !c.policy.isOwner(evt.actorJid)) {
+      await c.reply(evt, c.format.warning('Invite links are blocked here.'));
+      return { bypassAgent: true };
+    }
+  }, { bypassReadMode: true });
+}
+`
   });
 
   if (!socks.length) await adapter.connect();
   const sock = socks[socks.length - 1];
   sock.ev.emit('connection.update', { connection: 'open' });
-  await new Promise(r => setTimeout(r, 20));
+  await new Promise(r => setTimeout(r, 30));
 
   const nowSec = Math.floor(Date.now() / 1000) - 10;
-  // Simulate missed offline messages delivered via messages.upsert(type='append')
+  const staleSec = Math.floor(Date.now() / 1000) - (3 * 24 * 60 * 60); // 3 days old backfill
+  // Simulate missed offline messages + stale backfill delivered via messages.upsert(type='append')
   sock.ev.emit('messages.upsert', {
     type: 'append',
     messages: [
+      {
+        key: {
+          remoteJid: groupJid,
+          id: 'APP-STALE-0',
+          fromMe: false,
+          participant: '15553334444@s.whatsapp.net'
+        },
+        pushName: 'Bob',
+        messageTimestamp: staleSec,
+        message: { conversation: 'Old message from 3 days ago' }
+      },
       {
         key: {
           remoteJid: groupJid,
@@ -814,13 +846,27 @@ test('Server runs synced/append messages through lightweight actual inbound pipe
   });
 
   const deadline = Date.now() + 2500;
-  while (sentMessages.length === 0 && Date.now() < deadline) {
+  while ((sentMessages.length === 0 || modelCalls === 0) && Date.now() < deadline) {
     await new Promise(r => setTimeout(r, 25));
   }
+  await new Promise(r => setTimeout(r, 80));
 
   assert.equal(mediaDownloadCalls, 0, 'Synced append messages must never download media blobs');
-  assert.equal(modelCalls, 0, 'Synced append messages must never invoke LLM triage');
-  assert.equal(app.store.listTasks({ limit: 10 }).length, 0, 'Synced append messages must never spawn LLM agent tasks');
+  assert.ok(modelCalls >= 1, 'Fresh synced inbound messages must flow through normal EMMA inbound screening');
+
+  // Verify NO background resync chatter was logged
+  assert.equal(
+    capturedLogs.some(l => /history sync|resync/i.test(String(l.title || ''))),
+    false,
+    `Unexpected resync log found: ${JSON.stringify(capturedLogs.filter(l => /history sync|resync/i.test(String(l.title || ''))))}`
+  );
+
+  // Verify ONLY the fresh synced inbound messages were logged via WA_IN (not stale backfill)
+  const loggedIds = capturedLogs.filter(l => l.tag === 'WA_IN').map(l => l.fields?.messageId);
+  assert.ok(loggedIds.includes('APP-MENTION-QUOTE-1'));
+  assert.ok(loggedIds.includes('APP-PTT-2'));
+  assert.ok(loggedIds.includes('APP-LINK-3'));
+  assert.equal(loggedIds.includes('APP-STALE-0'), false, 'Stale historical backfill must stay silent in background');
 
   const storedMsgs = app.store.listConversationMessages(groupJid, { limit: 10 });
   const mentionMsg = storedMsgs.find(m => m.messageId === 'APP-MENTION-QUOTE-1');
@@ -833,16 +879,21 @@ test('Server runs synced/append messages through lightweight actual inbound pipe
   assert.equal(mentionMsg.metadata?.rawType, 'append');
   assert.equal(mentionMsg.metadata?.lightweight, true);
 
+  const staleMsg = storedMsgs.find(m => m.messageId === 'APP-STALE-0');
+  assert.ok(staleMsg, 'Stale backfill must still be persisted silently as context');
+
   const pttMsg = storedMsgs.find(m => m.messageId === 'APP-PTT-2');
   assert.equal(pttMsg.content, '[Voice note]');
   assert.equal(pttMsg.metadata?.isVoiceNote, true);
 
-  // Fresh append message matched deterministic trigger without LLM!
+  // Fresh append message matched module inside full inbound pipeline and sent styled box reply
   assert.equal(sentMessages.length, 1);
   assert.equal(sentMessages[0].jid, groupJid);
-  assert.equal(sentMessages[0].content.text, 'Invite links are blocked here.');
+  assert.match(sentMessages[0].content.text, /Invite links are blocked here\./);
+  assert.match(sentMessages[0].content.text, /^╭─ ⚠️ \*WARNING\*/m);
 
   // Replay of exact same messageId via notify must be deduplicated cleanly via inbound_messages
+  const callsBeforeReplay = modelCalls;
   sock.ev.emit('messages.upsert', {
     type: 'notify',
     messages: [
@@ -859,7 +910,8 @@ test('Server runs synced/append messages through lightweight actual inbound pipe
       }
     ]
   });
-  await new Promise(r => setTimeout(r, 60));
-  assert.equal(modelCalls, 0, 'Duplicate replay via notify after sync must stay deduplicated');
+  await new Promise(r => setTimeout(r, 80));
+  assert.equal(modelCalls, callsBeforeReplay, 'Duplicate replay via notify after sync must stay deduplicated');
 });
+
 
