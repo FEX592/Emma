@@ -193,3 +193,77 @@ No live WhatsApp account or real credentials used in testing.
 - `emma-loop-root-cause-investigation` branch (loop fix) remains as baseline
 - Rollback: restore `engine.mjs` tool-calling path if V2 native execution proves unstable
 
+
+---
+
+## Phase 4 — Remove Legacy Model Tool-Calling (PLANNED — not yet implemented)
+
+### What Must Be Removed
+
+1. **Tool declarations** sent to the model with every request (`TOOL_DEFINITIONS`, `STANDARD_AGENT_TOOLS`, `FILE_TOOL_DEFINITIONS`, etc.)
+2. **`validateProposal`** — model response parsing as tool proposals
+3. **`executeToolCall` / `executeTool` dispatch** — the tool-call mediation layer
+4. **Tool-call argument parsing** (`normalizeToolCallFields`, `extractToolKeyedCall`, `unwrapProposalContainer`, etc.)
+5. **Tool-call-specific retry/repair** (`MODEL_RESPONSE_INVALID` repair loops, proposal repair)
+6. **Any orchestration requiring valid tool-call response before execution**
+
+### What Must Be Preserved
+
+- Model response handling, streaming, provider compatibility (OpenAI/Anthropic/custom)
+- `executeTool` remains as the **native execution entry point** — but called directly by the native engine, not via model tool declarations
+- Security enforcement via `authorizeExecution` at the native boundary (already in place)
+- Context management, compression, memory
+- Loop detection (AdaptiveLoopTracker) — now driven by execution results
+
+### Implementation Approach (incremental, reversible)
+
+**Step 4a**: Introduce an "intent envelope" — the model responds with a JSON intent object `{ intent: "shell", command: "..." }` or `{ intent: "baileys", operation: "send_text", ... }` instead of tool calls. The native execution engine parses this.
+
+**Step 4b**: Route model requests through the native engine first; fall back to tool declarations only if the intent can't be parsed (dual-mode transition).
+
+**Step 4c**: Once intent-based execution is stable across regression tests, remove tool declarations entirely.
+
+**Step 4d**: Remove `validateProposal`, `executeToolCall`, and tool-call parsing. Keep `executeTool` as native execution dispatcher.
+
+### Rollback
+
+Restore `engine.mjs` from branch `emma-loop-root-cause-investigation` (which has the loop fix but full tool-calling). The V2 branch keeps `executeTool` as a native dispatcher, so rollback = revert `executeTool` to call the old inline handlers.
+
+---
+
+## Phase 5 — Orchestration Redesign (PLANNED)
+
+Three clean logical boundaries:
+
+1. **Reasoning Engine** (model) — intent + strategy selection, proportional effort
+2. **Execution Engine** (native, implemented in Phase 3) — `execution-engine.mjs`
+3. **Task State Engine** (store + task memory) — progress, history, completion
+
+Key simplification: remove `rethinkAction` model-based pre-action checks (replace with deterministic authorization at the native boundary already enforced by `authorizeExecution` in `execution-engine.mjs`).
+
+---
+
+## Phase 6 — Integration (PLANNED)
+
+Skills, quick actions, modules, sockets remain as **optional resources** invoked through the native execution engine, not as model-callable tools. Security enforced at the native boundary.
+
+---
+
+## Phase 7 — Regression Tests (PLANNED)
+
+15 acceptance tests (offline, mocked execution) as listed in the architecture doc.
+
+---
+
+## Migration & Rollback Guide
+
+| From | To | How |
+|------|-----|-----|
+| `emma-loop-root-cause-investigation` (loop fix, full tool-calling) | `emma-agent-architecture-v2` (loop fix + native execution foundation) | Merge V2 branch; `executeTool` now dispatches to native engine |
+| Model tool declarations | Native intent envelope | Phase 4 (future, incremental) |
+| `executeTool` inline handlers | `execution-engine.mjs` | Done in Phase 3 |
+
+**Rollback**: `git checkout emma-loop-root-cause-investigation` restores the pre-V2 working state with the loop fix intact. All 12 task-loop-fixes tests pass on both branches.
+
+**Current status**: V2 branch has Phase 1-3 complete and tested. Phase 4-7 are documented and ready for implementation when battery/resources allow.
+
