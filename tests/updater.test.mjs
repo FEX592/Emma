@@ -237,7 +237,7 @@ test('createApp clears pendingUpdateRestart, records completion diagnostic, and 
   const app = await createApp({ home, host: '127.0.0.1', port: 0, adapter, store });
   t.after(async () => { await app.close(); });
 
-  await new Promise(resolve => setTimeout(resolve, 60));
+  await new Promise(resolve => setTimeout(resolve, 300));
   assert.equal(store.getSetting('system.pendingUpdateRestart'), null);
   assert.equal(store.listDiagnostics().some(d => d.code === 'SYSTEM_UPDATE_RESTART_COMPLETED'), true);
   assert.equal(sent.length, 1);

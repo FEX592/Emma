@@ -1908,7 +1908,7 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
         taskId: `restart-${Date.now()}`,
         allowOwnerPolicyChange: true,
         allowAcceptedInbound: true,
-        allowSuppress: true,
+        allowSuppress: false,
         allowVoice: false,
         allowReaction: false,
         fallbackText: fallback
