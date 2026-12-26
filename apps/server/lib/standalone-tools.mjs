@@ -13,7 +13,12 @@ import {
   isInteractMessageReadOnly,
   isPairingConnectionSocketMethodBlocked,
   resolveWhatsappTargetJid,
-  isValidSocketMethodPath
+  isValidSocketMethodPath,
+  resolveSupportedWhatsAppOperation,
+  normalizeWhatsAppOperationArgs,
+  TOOL_ALIASES,
+  WHATSAPP_OPERATION_ALIASES,
+  normalizeToolKeyName
 } from '../../agent/outbound-guard.mjs';
 import { isBlockedPairingOp, SAFE_DIRECT_TRIGGER_TOOLS } from '../../agent/fast-dispatch.mjs';
 import {
@@ -928,6 +933,15 @@ function normalizeStandaloneToolArgs(toolName, rawArgs) {
     if (args.allowDirty !== undefined) args.allowDirty = coerceBool(args.allowDirty, false);
     if (args.restart !== undefined) args.restart = coerceBool(args.restart, true);
   } else if (toolName === 'manage_whatsapp_modules') {
+    if ((args.id === undefined || args.id === null || (typeof args.id === 'string' && !args.id.trim())) && typeof (args.moduleId ?? args.module_id ?? args.module) === 'string') {
+      args.id = (args.moduleId ?? args.module_id ?? args.module).trim();
+    }
+    if ((args.path === undefined || args.path === null || (typeof args.path === 'string' && !args.path.trim())) && typeof (args.filePath ?? args.file_path ?? args.file) === 'string') {
+      args.path = (args.filePath ?? args.file_path ?? args.file).trim();
+    }
+    if ((args.code === undefined || args.code === null) && typeof (args.source ?? args.script) === 'string') {
+      args.code = args.source ?? args.script;
+    }
     if ((args.bypassReadMode === undefined || args.bypassReadMode === null) && args.bypass_read_mode !== undefined && args.bypass_read_mode !== null) args.bypassReadMode = args.bypass_read_mode;
     if ((args.timeoutMs === undefined || args.timeoutMs === null) && args.timeout_ms !== undefined && args.timeout_ms !== null) args.timeoutMs = args.timeout_ms;
     if ((args.maxConsecutiveErrors === undefined || args.maxConsecutiveErrors === null) && args.max_consecutive_errors !== undefined && args.max_consecutive_errors !== null) args.maxConsecutiveErrors = args.max_consecutive_errors;
@@ -985,24 +999,14 @@ function normalizeStandaloneToolArgs(toolName, rawArgs) {
       if (parsed) args.definition = parsed;
     }
   } else if (toolName === 'whatsapp_operation') {
-    if (args.jid === undefined || args.jid === null) {
-      const jidCand = args.to ?? args.chat ?? args.chatId ?? args.recipient ?? args.target;
-      if (typeof jidCand === 'string') args.jid = jidCand;
+    const normalizedWa = normalizeWhatsAppOperationArgs(args);
+    for (const key of Object.keys(args)) {
+      if (!(key in normalizedWa)) delete args[key];
     }
-    deleteStandaloneNullKeys(args, [
-      'jid', 'target', 'targetJid', 'sourceJid', 'priority', 'mediaType', 'kind',
-      'participantAction', 'groupAction', 'setting', 'state', 'action',
-      'messageId', 'quotedMessageId', 'query', 'keywords', 'event', 'direction', 'reason', 'emoji'
-    ]);
+    Object.assign(args, normalizedWa);
+    deleteStandaloneNullKeys(args, ['keywords']);
     if (typeof args.keywords === 'string' && args.keywords.trim()) {
       args.keywords = args.keywords.split(/[,;\n]+/).map(k => k.trim()).filter(Boolean).slice(0, 12);
-    }
-    if (args.socketArgs === null || args.socketArgs === '') delete args.socketArgs;
-    else if (typeof args.socketArgs === 'string' && args.socketArgs.trim().startsWith('[')) {
-      try {
-        const parsed = JSON.parse(args.socketArgs);
-        if (Array.isArray(parsed)) args.socketArgs = parsed;
-      } catch {}
     }
     for (const numKey of ['limit', 'count']) {
       if (args[numKey] === null || args[numKey] === '') delete args[numKey];
@@ -1412,8 +1416,19 @@ export async function executeStandaloneBotTool(name, rawArgs = {}, ctx = {}) {
 
   const hasExplicitRepoRoot = Boolean(ctx && Object.prototype.hasOwnProperty.call(ctx, 'repoRoot') && ctx.repoRoot);
   const hw = hardware || getDefaultHardwareCoordinator();
-  const cleanName = String(name || '').trim();
-  const args = normalizeStandaloneToolArgs(cleanName, rawArgs);
+  const rawName = normalizeToolKeyName(String(name || '').trim());
+  const rawLower = rawName.toLowerCase();
+  const baseObjArgs = rawArgs && typeof rawArgs === 'object' && !Array.isArray(rawArgs) ? rawArgs : {};
+  let cleanName = TOOL_ALIASES.get(rawLower) || rawName;
+  let effectiveRawArgs = rawArgs;
+  const waPrefixed = rawName.match(/^(?:whatsapp_operation|whatsapp|wa|baileys|sock)[.:/]([a-zA-Z0-9_.$]+)$/i);
+  const waOpCandidate = waPrefixed ? waPrefixed[1] : rawName;
+  if (!STANDALONE_OWNER_TOOLS.has(cleanName) && (waPrefixed || WHATSAPP_OPERATION_ALIASES.has(waOpCandidate.toLowerCase()))) {
+    cleanName = 'whatsapp_operation';
+    const opAlias = WHATSAPP_OPERATION_ALIASES.get(waOpCandidate.toLowerCase()) || waOpCandidate;
+    effectiveRawArgs = normalizeWhatsAppOperationArgs({ operation: opAlias, ...baseObjArgs }, waOpCandidate);
+  }
+  const args = normalizeStandaloneToolArgs(cleanName, effectiveRawArgs);
   const chatAccess = validateChatAccess(store?.getSetting?.('whatsapp.chatAccess') || DEFAULT_CHAT_ACCESS);
   const nonOwnerTools = chatAccess.nonOwnerTools || DEFAULT_CHAT_ACCESS.nonOwnerTools;
 
@@ -1851,15 +1866,14 @@ export async function executeStandaloneBotTool(name, rawArgs = {}, ctx = {}) {
   }
 
   if (cleanName === 'whatsapp_operation') {
-    const operationArgs = { ...args };
-    if (operationArgs.jid === undefined) {
-      const cand = operationArgs.to ?? operationArgs.chat ?? operationArgs.chatId ?? operationArgs.recipient ?? operationArgs.target;
-      if (typeof cand === 'string') operationArgs.jid = cand;
+    const operationArgs = normalizeWhatsAppOperationArgs(args);
+    const rawOp = String(operationArgs.operation || '').trim();
+    if (!rawOp || isPairingConnectionSocketMethodBlocked(rawOp) || isBlockedPairingOp(rawOp)) {
+      throw makeStandaloneError('CAPABILITY_UNSUPPORTED', `WhatsApp operation "${rawOp}" is blocked for safety.`);
     }
-    const op = String(operationArgs.operation || '').trim();
-    if (!op || isPairingConnectionSocketMethodBlocked(op) || isBlockedPairingOp(op)) {
-      throw makeStandaloneError('CAPABILITY_UNSUPPORTED', `WhatsApp operation "${op}" is blocked for safety.`);
-    }
+    const resolvedOp = resolveSupportedWhatsAppOperation(rawOp);
+    const op = resolvedOp.ok ? resolvedOp.operation : rawOp;
+    operationArgs.operation = op;
     if (op === 'get_reading_priorities') {
       const cap = Number.isInteger(operationArgs.limit) ? Math.max(1, Math.min(100, operationArgs.limit)) : 30;
       return { priorities: store.listChatPriorities(cap) };

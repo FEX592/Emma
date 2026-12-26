@@ -524,6 +524,30 @@ export const WHATSAPP_OPERATION_ALIASES = new Map([
   ['group_participants', 'group_participants'],
   ['update_participants', 'group_participants'],
   ['groupparticipantsupdate', 'group_participants'],
+  ['add_participant', 'group_participants'],
+  ['add_participants', 'group_participants'],
+  ['add_member', 'group_participants'],
+  ['add_members', 'group_participants'],
+  ['invite_participant', 'group_participants'],
+  ['invite_participants', 'group_participants'],
+  ['remove_participant', 'group_participants'],
+  ['remove_participants', 'group_participants'],
+  ['kick_participant', 'group_participants'],
+  ['kick_participants', 'group_participants'],
+  ['kick_member', 'group_participants'],
+  ['kick_members', 'group_participants'],
+  ['remove_member', 'group_participants'],
+  ['remove_members', 'group_participants'],
+  ['ban_participant', 'group_participants'],
+  ['ban_participants', 'group_participants'],
+  ['promote_participant', 'group_participants'],
+  ['promote_participants', 'group_participants'],
+  ['make_admin', 'group_participants'],
+  ['grant_admin', 'group_participants'],
+  ['demote_participant', 'group_participants'],
+  ['demote_participants', 'group_participants'],
+  ['remove_admin', 'group_participants'],
+  ['revoke_admin', 'group_participants'],
   ['react', 'react'],
   ['send_reaction', 'react'],
   ['reaction', 'react'],
@@ -550,6 +574,20 @@ export const WHATSAPP_OPERATION_ALIASES = new Map([
   ['send_presence', 'send_presence'],
   ['presence', 'send_presence'],
   ['group_update', 'group_update'],
+  ['group_subject', 'group_update'],
+  ['groupupdatesubject', 'group_update'],
+  ['group_description', 'group_update'],
+  ['groupupdatedescription', 'group_update'],
+  ['group_setting', 'group_update'],
+  ['group_settings', 'group_update'],
+  ['groupsettingupdate', 'group_update'],
+  ['group_ephemeral', 'group_update'],
+  ['group_leave', 'group_update'],
+  ['groupleave', 'group_update'],
+  ['group_invite_code', 'group_update'],
+  ['groupinvitecode', 'group_update'],
+  ['group_revoke_invite', 'group_update'],
+  ['grouprevokeinvite', 'group_update'],
   ['block_contact', 'block_contact'],
   ['unblock_contact', 'unblock_contact'],
   ['list_media', 'list_media'],
@@ -750,12 +788,272 @@ export function isKnownToolOrOperationKey(rawName) {
   if (WHATSAPP_OPERATION_ALIASES.has(lower)) return true;
   if (SUPPORTED_WHATSAPP_OPERATIONS.has(name) || SUPPORTED_WHATSAPP_OPERATIONS_LOWER.has(lower)) return true;
   if (lower === 'shell' || lower === 'whatsapp' || lower === 'wa') return true;
-  const prefixed = name.match(/^whatsapp_operation[.:/]([a-zA-Z0-9_.$]+)$/i);
+  const prefixed = name.match(/^(?:whatsapp_operation|whatsapp|wa|baileys|sock)[.:/]([a-zA-Z0-9_.$]+)$/i);
   if (prefixed) {
     const sub = prefixed[1];
     return !isPairingConnectionSocketMethodBlocked(sub) && isValidSocketMethodPath(sub);
   }
   return false;
+}
+
+const PARTICIPANT_ACTION_SYNONYMS = new Map([
+  ['add', 'add'], ['invite', 'add'], ['append', 'add'], ['add_member', 'add'], ['add_members', 'add'], ['add_participant', 'add'], ['add_participants', 'add'],
+  ['remove', 'remove'], ['kick', 'remove'], ['ban', 'remove'], ['drop', 'remove'], ['delete', 'remove'], ['rm', 'remove'], ['evict', 'remove'], ['expel', 'remove'],
+  ['remove_member', 'remove'], ['remove_members', 'remove'], ['remove_participant', 'remove'], ['remove_participants', 'remove'],
+  ['kick_member', 'remove'], ['kick_members', 'remove'], ['kick_participant', 'remove'], ['kick_participants', 'remove'], ['ban_participant', 'remove'], ['ban_participants', 'remove'],
+  ['promote', 'promote'], ['admin', 'promote'], ['make_admin', 'promote'], ['grant_admin', 'promote'], ['op', 'promote'], ['upgrade', 'promote'], ['promote_participant', 'promote'], ['promote_participants', 'promote'],
+  ['demote', 'demote'], ['unadmin', 'demote'], ['remove_admin', 'demote'], ['revoke_admin', 'demote'], ['deop', 'demote'], ['downgrade', 'demote'], ['demote_participant', 'demote'], ['demote_participants', 'demote']
+]);
+
+const GROUP_ACTION_SYNONYMS = new Map([
+  ['settings', 'setting'], ['setting', 'setting'],
+  ['revoke', 'revoke_invite'], ['revoke_invite', 'revoke_invite'],
+  ['invite', 'invite_code'], ['invite_code', 'invite_code'],
+  ['name', 'subject'], ['title', 'subject'], ['subject', 'subject'],
+  ['desc', 'description'], ['topic', 'description'], ['description', 'description'],
+  ['disappearing', 'ephemeral'], ['ephemeral', 'ephemeral'],
+  ['approval', 'approval_mode'], ['approval_mode', 'approval_mode']
+]);
+
+const GROUP_SETTING_SYNONYMS = new Map([
+  ['announcement', 'announcement'], ['announce', 'announcement'], ['admins_only', 'announcement'], ['admin_only', 'announcement'],
+  ['not_announcement', 'not_announcement'], ['not_announce', 'not_announcement'], ['unannounce', 'not_announcement'], ['open', 'not_announcement'], ['everyone', 'not_announcement'],
+  ['locked', 'locked'], ['lock', 'locked'],
+  ['unlocked', 'unlocked'], ['unlock', 'unlocked']
+]);
+
+const PRESENCE_STATE_SYNONYMS = new Map([
+  ['available', 'available'], ['online', 'available'],
+  ['unavailable', 'unavailable'], ['offline', 'unavailable'],
+  ['composing', 'composing'], ['typing', 'composing'],
+  ['recording', 'recording'], ['voice', 'recording'],
+  ['paused', 'paused'], ['idle', 'paused']
+]);
+
+function coerceParticipantEntry(item) {
+  if (typeof item === 'string') return item.trim();
+  if (typeof item === 'number' && Number.isFinite(item)) return String(item);
+  if (item && typeof item === 'object') {
+    const val = item.jid ?? item.id ?? item.phoneNumber ?? item.phone ?? item.number ?? item.userJid ?? item.targetJid;
+    if (typeof val === 'string' && val.trim()) return val.trim();
+    if (typeof val === 'number' && Number.isFinite(val)) return String(val);
+  }
+  return '';
+}
+
+function normalizeParticipantArray(raw) {
+  if (Array.isArray(raw)) {
+    return raw.map(coerceParticipantEntry).filter(Boolean);
+  }
+  if (typeof raw === 'string' && raw.trim()) {
+    return raw.split(/[,\n]+/).map(s => s.trim()).filter(Boolean);
+  }
+  const single = coerceParticipantEntry(raw);
+  return single ? [single] : [];
+}
+
+export function normalizeWhatsAppOperationArgs(rawArgs, sourceAlias = '') {
+  if (!rawArgs || typeof rawArgs !== 'object' || Array.isArray(rawArgs)) return rawArgs;
+  const args = { ...rawArgs };
+  const rawOpInput = typeof args.operation === 'string' ? args.operation.trim() : '';
+  const rawAliasInput = typeof sourceAlias === 'string' ? sourceAlias.trim() : '';
+  const rawOpLower = (rawOpInput || rawAliasInput).toLowerCase();
+  const aliasLower = rawAliasInput.toLowerCase();
+  const canonicalOp = WHATSAPP_OPERATION_ALIASES.get(rawOpLower)
+    || SUPPORTED_WHATSAPP_OPERATIONS_LOWER.get(rawOpLower)
+    || rawOpInput
+    || WHATSAPP_OPERATION_ALIASES.get(aliasLower)
+    || '';
+
+  for (const key of [
+    'jid', 'target', 'targetJid', 'sourceJid', 'groupJid', 'participant', 'priority', 'mediaType', 'kind',
+    'participantAction', 'groupAction', 'setting', 'state', 'action',
+    'messageId', 'quotedMessageId', 'query', 'event', 'direction', 'reason', 'emoji'
+  ]) {
+    if (key in args && (args[key] === undefined || args[key] === null || (typeof args[key] === 'string' && !args[key].trim()))) {
+      delete args[key];
+    }
+  }
+
+  if (args.socketArgs === null || args.socketArgs === '') delete args.socketArgs;
+  else if (typeof args.socketArgs === 'string' && args.socketArgs.trim().startsWith('[')) {
+    try {
+      const parsed = JSON.parse(args.socketArgs);
+      if (Array.isArray(parsed)) args.socketArgs = parsed;
+    } catch {}
+  }
+
+  if (args.jid === undefined) {
+    const jidCandidate = args.to ?? args.chat ?? args.chatId ?? args.recipient ?? args.target
+      ?? (['group_participants', 'group_update', 'group_metadata', 'group_online', 'group_requests'].includes(canonicalOp) ? args.groupJid : undefined);
+    if (typeof jidCandidate === 'string' && jidCandidate.trim()) args.jid = jidCandidate.trim();
+  }
+
+  if (args.selectedOptions === undefined && (Array.isArray(args.choices) || Array.isArray(args.selections))) {
+    args.selectedOptions = args.choices ?? args.selections;
+  }
+
+  if (canonicalOp === 'group_participants') {
+    if (Array.isArray(args.socketArgs) && args.socketArgs.length > 0) {
+      if (args.jid === undefined && typeof args.socketArgs[0] === 'string' && args.socketArgs[0].trim()) {
+        args.jid = args.socketArgs[0].trim();
+      }
+      if (args.participants === undefined && args.numbers === undefined && args.socketArgs[1] !== undefined) {
+        const list = normalizeParticipantArray(args.socketArgs[1]);
+        if (list.length) args.participants = list;
+      }
+      if (args.participantAction === undefined && typeof args.socketArgs[2] === 'string' && args.socketArgs[2].trim()) {
+        args.participantAction = args.socketArgs[2].trim();
+      }
+    }
+    if (args.participants === undefined && args.numbers === undefined) {
+      const cand = args.members ?? args.users ?? args.targets ?? args.phones ?? args.jids
+        ?? args.participant ?? args.member ?? args.user ?? args.userJid ?? args.targetJid;
+      if (cand !== undefined) {
+        const list = normalizeParticipantArray(cand);
+        if (list.length) args.participants = list;
+      }
+    } else {
+      if (args.participants !== undefined) args.participants = normalizeParticipantArray(args.participants);
+      if (args.numbers !== undefined) args.numbers = normalizeParticipantArray(args.numbers);
+    }
+    if (args.participantAction === undefined) {
+      const paCand = args.participantsAction ?? args.participant_action ?? args.subAction ?? args.sub_action
+        ?? args.action ?? args.mode ?? args.type ?? args.command;
+      if (typeof paCand === 'string' && paCand.trim()) {
+        args.participantAction = paCand.trim();
+      } else {
+        const hintToken = [aliasLower, rawOpLower].find(t => PARTICIPANT_ACTION_SYNONYMS.has(t))
+          || ([aliasLower, rawOpLower].find(t => /^(add|invite)_/.test(t)) ? 'add'
+            : [aliasLower, rawOpLower].find(t => /^(remove|kick|ban)_/.test(t)) ? 'remove'
+              : [aliasLower, rawOpLower].find(t => /^(promote|make_admin|grant_admin)/.test(t)) ? 'promote'
+                : [aliasLower, rawOpLower].find(t => /^(demote|remove_admin|revoke_admin)/.test(t)) ? 'demote'
+                  : '');
+        if (hintToken) args.participantAction = PARTICIPANT_ACTION_SYNONYMS.get(hintToken) || hintToken;
+      }
+    }
+    if (typeof args.participantAction === 'string') {
+      const lowered = args.participantAction.trim().toLowerCase();
+      args.participantAction = PARTICIPANT_ACTION_SYNONYMS.get(lowered) || lowered;
+    }
+  } else if (args.participantAction !== undefined) {
+    const lowered = String(args.participantAction).trim().toLowerCase();
+    args.participantAction = PARTICIPANT_ACTION_SYNONYMS.get(lowered) || lowered;
+  }
+
+  if (canonicalOp === 'group_update') {
+    if (Array.isArray(args.socketArgs) && args.socketArgs.length > 0) {
+      if (args.jid === undefined && typeof args.socketArgs[0] === 'string' && args.socketArgs[0].trim()) {
+        args.jid = args.socketArgs[0].trim();
+      }
+      const opHint = aliasLower || rawOpLower;
+      if ((opHint === 'groupupdatesubject' || opHint === 'group_subject') && args.socketArgs[1] !== undefined) {
+        args.groupAction ||= 'subject';
+        if (args.subject === undefined) args.subject = String(args.socketArgs[1]);
+      } else if ((opHint === 'groupupdatedescription' || opHint === 'group_description') && args.socketArgs[1] !== undefined) {
+        args.groupAction ||= 'description';
+        if (args.description === undefined) args.description = String(args.socketArgs[1]);
+      } else if ((opHint === 'groupsettingupdate' || opHint === 'group_setting' || opHint === 'group_settings') && args.socketArgs[1] !== undefined) {
+        args.groupAction ||= 'setting';
+        if (args.setting === undefined) args.setting = String(args.socketArgs[1]);
+      } else if (opHint === 'groupleave' || opHint === 'group_leave') {
+        args.groupAction ||= 'leave';
+      } else if (opHint === 'groupinvitecode' || opHint === 'group_invite_code') {
+        args.groupAction ||= 'invite_code';
+      } else if (opHint === 'grouprevokeinvite' || opHint === 'group_revoke_invite') {
+        args.groupAction ||= 'revoke_invite';
+      }
+    }
+    if (args.groupAction === undefined) {
+      const gaCand = args.group_action ?? args.subAction ?? args.sub_action ?? args.action ?? args.type;
+      if (typeof gaCand === 'string' && gaCand.trim()) {
+        args.groupAction = gaCand.trim();
+      } else {
+        const opHint = aliasLower || rawOpLower;
+        if (opHint === 'group_subject' || opHint === 'groupupdatesubject') args.groupAction = 'subject';
+        else if (opHint === 'group_description' || opHint === 'groupupdatedescription') args.groupAction = 'description';
+        else if (opHint === 'group_setting' || opHint === 'group_settings' || opHint === 'groupsettingupdate') args.groupAction = 'setting';
+        else if (opHint === 'group_ephemeral') args.groupAction = 'ephemeral';
+        else if (opHint === 'group_leave' || opHint === 'groupleave') args.groupAction = 'leave';
+        else if (opHint === 'group_invite_code' || opHint === 'groupinvitecode') args.groupAction = 'invite_code';
+        else if (opHint === 'group_revoke_invite' || opHint === 'grouprevokeinvite') args.groupAction = 'revoke_invite';
+        else if (args.setting !== undefined) args.groupAction = 'setting';
+        else if (args.subject !== undefined) args.groupAction = 'subject';
+        else if (args.description !== undefined) args.groupAction = 'description';
+        else if (args.duration !== undefined) args.groupAction = 'ephemeral';
+        else if (args.label !== undefined) args.groupAction = 'member_label';
+      }
+    }
+    if (typeof args.groupAction === 'string') {
+      const loweredGa = args.groupAction.trim().toLowerCase();
+      if (loweredGa === 'lock' && args.setting === undefined) args.groupAction = 'lock_all';
+      else if (loweredGa === 'unlock' && args.setting === undefined) args.groupAction = 'unlock_all';
+      else args.groupAction = GROUP_ACTION_SYNONYMS.get(loweredGa) || loweredGa;
+    }
+    if (args.groupAction === 'setting' && args.setting === undefined) {
+      const setCand = args.value ?? args.mode;
+      if (typeof setCand === 'string' && setCand.trim()) args.setting = setCand.trim();
+    }
+    if (typeof args.setting === 'string') {
+      const loweredSet = args.setting.trim().toLowerCase();
+      args.setting = GROUP_SETTING_SYNONYMS.get(loweredSet) || loweredSet;
+    }
+  }
+
+  if (canonicalOp === 'send_presence' || rawOpLower === 'sendpresenceupdate') {
+    if (args.state === undefined && !Array.isArray(args.socketArgs)) {
+      const stCand = args.presence ?? args.status ?? args.action ?? args.type;
+      if (typeof stCand === 'string' && stCand.trim()) args.state = stCand.trim();
+    }
+    if (typeof args.state === 'string') {
+      const loweredSt = args.state.trim().toLowerCase();
+      args.state = PRESENCE_STATE_SYNONYMS.get(loweredSt) || loweredSt;
+    }
+  }
+
+  if (canonicalOp === 'send_media' || canonicalOp === 'send_file') {
+    if (args.path === undefined) {
+      const pathCand = args.filePath ?? args.file_path ?? args.mediaPath ?? args.file;
+      if (typeof pathCand === 'string' && pathCand.trim()) args.path = pathCand.trim();
+    }
+    if (args.mediaType === undefined) {
+      const mtCand = args.type ?? args.kind;
+      if (typeof mtCand === 'string' && mtCand.trim()) args.mediaType = mtCand.trim();
+    }
+    if (typeof args.mediaType === 'string') {
+      const mtLower = args.mediaType.trim().toLowerCase();
+      if (['photo', 'pic', 'img'].includes(mtLower)) args.mediaType = 'image';
+      else if (mtLower === 'voice' || mtLower === 'ptt') { args.mediaType = 'audio'; args.ptt = args.ptt ?? true; }
+      else if (mtLower === 'doc' || mtLower === 'file' || mtLower === 'pdf') { args.mediaType = 'document'; args.asDocument = args.asDocument ?? true; }
+      else if (mtLower === 'gif') { args.mediaType = 'video'; args.gifPlayback = args.gifPlayback ?? true; }
+      else args.mediaType = mtLower;
+    }
+  }
+
+  if (canonicalOp === 'send_text' && args.text === undefined) {
+    const textCand = typeof args.body === 'string' ? args.body
+      : (typeof args.message === 'string' ? args.message
+        : (typeof args.content === 'string' ? args.content : undefined));
+    if (textCand !== undefined) args.text = textCand;
+  }
+
+  if (canonicalOp === 'set_reading_priority' && args.priority === undefined) {
+    const prioCand = args.level ?? args.value;
+    if (typeof prioCand === 'string' && prioCand.trim()) args.priority = prioCand.trim().toLowerCase();
+  }
+
+  if (aliasLower) {
+    if (aliasLower === 'send_image' || aliasLower === 'send_photo') args.mediaType ||= 'image';
+    else if (aliasLower === 'send_video') args.mediaType ||= 'video';
+    else if (aliasLower === 'send_voice' || aliasLower === 'send_ptt') { args.mediaType ||= 'audio'; args.ptt = args.ptt ?? true; }
+    else if (aliasLower === 'send_audio') args.mediaType ||= 'audio';
+    else if (aliasLower === 'send_sticker') args.mediaType ||= 'sticker';
+    else if (aliasLower === 'send_document') { args.mediaType ||= 'document'; args.asDocument = args.asDocument ?? true; }
+    else if (aliasLower === 'reply_message' || aliasLower === 'quote_message') { args.action ||= 'reply'; }
+    else if (aliasLower === 'poll_snapshot') { args.publish = args.publish ?? true; }
+  }
+
+  return args;
 }
 
 export function stripPrivateReasoning(value) {
@@ -928,20 +1226,29 @@ export function extractXmlToolCalls(text) {
   return extracted;
 }
 
+const TOOL_KEYED_META_KEYS = new Set(['intent', 'reason', 'comment', 'thought', 'userupdate', 'statusupdate', 'progressnote']);
+const TOOL_KEYED_WRAPPER_KEYS = new Set([
+  'function', 'call', 'tool', 'tool_call', 'function_call', 'proposal', 'data', 'response',
+  'message', 'delta', 'choice', 'choices', 'arguments', 'args', 'parameters', 'params', 'input', 'tool_input', 'payload'
+]);
+const TOOL_KEYED_ARG_HINT_KEYS = new Set([
+  'path', 'file_path', 'filePath', 'filepath', 'command', 'cmd', 'operation', 'query', 'jid', 'key', 'scope', 'action',
+  'participants', 'participantAction', 'groupAction', 'socketArgs', 'envId', 'text', 'code', 'id', 'content',
+  'to', 'url', 'repo', 'steps', 'items', 'taskId', 'note', 'goal', 'pack', 'numbers', 'mediaType', 'state'
+]);
+
 export function extractToolKeyedCall(obj) {
   if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return null;
   const keys = Object.keys(obj);
-  if (keys.length === 0 || keys.length > 2) return null;
-  if (keys.length === 2 && !keys.some(k => ['intent', 'reason', 'comment', 'thought'].includes(k.toLowerCase()))) {
-    return null;
-  }
-  for (const key of keys) {
-    if (['intent', 'reason', 'comment', 'thought'].includes(key.toLowerCase()) && keys.length === 2) continue;
-    const val = obj[key];
-    if (val && typeof val === 'object' && !Array.isArray(val)) {
-      if (isKnownToolOrOperationKey(key) || 'path' in val || 'command' in val || 'cmd' in val || 'operation' in val || 'query' in val || 'jid' in val || 'key' in val || 'scope' in val || 'action' in val) {
-        return { toolName: key, rawArgs: val };
-      }
+  if (keys.length === 0 || keys.length > 3) return null;
+  const nonMetaKeys = keys.filter(k => !TOOL_KEYED_META_KEYS.has(k.toLowerCase()));
+  if (nonMetaKeys.length !== 1) return null;
+  const key = nonMetaKeys[0];
+  if (TOOL_KEYED_WRAPPER_KEYS.has(key.toLowerCase())) return null;
+  const val = obj[key];
+  if (val && typeof val === 'object' && !Array.isArray(val)) {
+    if (isKnownToolOrOperationKey(key) || Object.keys(val).some(vk => TOOL_KEYED_ARG_HINT_KEYS.has(vk))) {
+      return { toolName: key, rawArgs: val };
     }
   }
   return null;

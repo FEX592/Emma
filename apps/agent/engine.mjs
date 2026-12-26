@@ -116,6 +116,7 @@ import {
   resolveWhatsappTargetJid,
   isValidSocketMethodPath,
   resolveSupportedWhatsAppOperation,
+  normalizeWhatsAppOperationArgs,
   PROPOSAL_TYPE_SET,
   normalizeToolKeyName,
   stripPrivateReasoning,
@@ -968,42 +969,17 @@ function normalizeToolArguments(toolName, rawArgs, sourceAlias = '') {
     deleteNullOrEmptyKeys(args, ['name']);
     if (typeof args.name === 'string') args.name = stripOuterMatchingQuotes(args.name);
   } else if (toolName === 'whatsapp_operation') {
-    if (args.jid === undefined || args.jid === null) {
-      const jidCandidate = args.to ?? args.chat ?? args.chatId ?? args.recipient ?? args.target;
-      if (typeof jidCandidate === 'string') args.jid = jidCandidate;
+    const normalizedWa = normalizeWhatsAppOperationArgs(args, sourceAlias);
+    for (const key of Object.keys(args)) {
+      if (!(key in normalizedWa)) delete args[key];
     }
-    if (args.selectedOptions === undefined && (Array.isArray(args.choices) || Array.isArray(args.selections))) {
-      args.selectedOptions = args.choices ?? args.selections;
-    }
-    deleteNullOrEmptyKeys(args, [
-      'jid', 'target', 'targetJid', 'sourceJid', 'priority', 'mediaType', 'kind',
-      'participantAction', 'groupAction', 'setting', 'state', 'action',
-      'messageId', 'quotedMessageId', 'query', 'event', 'direction', 'reason', 'emoji'
-    ]);
-    if (args.socketArgs === null || args.socketArgs === '') delete args.socketArgs;
-    else if (typeof args.socketArgs === 'string' && args.socketArgs.trim().startsWith('[')) {
-      try {
-        const parsed = JSON.parse(args.socketArgs);
-        if (Array.isArray(parsed)) args.socketArgs = parsed;
-      } catch {}
-    }
+    Object.assign(args, normalizedWa);
     for (const numKey of ['limit', 'count']) {
       if (args[numKey] === null || args[numKey] === '') delete args[numKey];
       else if (args[numKey] !== undefined) {
         const coerced = coerceOptionalLineInt(args[numKey]);
         if (coerced !== undefined) args[numKey] = coerced;
       }
-    }
-    if (sourceAlias) {
-      const lowerAlias = sourceAlias.toLowerCase();
-      if (lowerAlias === 'send_image' || lowerAlias === 'send_photo') args.mediaType ||= 'image';
-      else if (lowerAlias === 'send_video') args.mediaType ||= 'video';
-      else if (lowerAlias === 'send_voice' || lowerAlias === 'send_ptt') { args.mediaType ||= 'audio'; args.ptt = args.ptt ?? true; }
-      else if (lowerAlias === 'send_audio') args.mediaType ||= 'audio';
-      else if (lowerAlias === 'send_sticker') args.mediaType ||= 'sticker';
-      else if (lowerAlias === 'send_document') { args.mediaType ||= 'document'; args.asDocument = args.asDocument ?? true; }
-      else if (lowerAlias === 'reply_message' || lowerAlias === 'quote_message') { args.action ||= 'reply'; }
-      else if (lowerAlias === 'poll_snapshot') { args.publish = args.publish ?? true; }
     }
   } else if (toolName === 'save_memory' || toolName === 'search_memory' || toolName === 'delete_memory' || toolName === 'search_episodes') {
     deleteNullOrEmptyKeys(args, ['scope', 'kind', 'about', 'query', 'importance', 'pinned', 'keywords', 'includeMessages', 'includeEpisodes', 'includeTriggers', 'limit']);
@@ -1220,6 +1196,15 @@ function normalizeToolArguments(toolName, rawArgs, sourceAlias = '') {
       if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) args.actionPayload = parsed;
     }
   } else if (toolName === 'manage_whatsapp_modules') {
+    if ((args.id === undefined || args.id === null || (typeof args.id === 'string' && !args.id.trim())) && typeof (args.moduleId ?? args.module_id ?? args.module) === 'string') {
+      args.id = (args.moduleId ?? args.module_id ?? args.module).trim();
+    }
+    if ((args.path === undefined || args.path === null || (typeof args.path === 'string' && !args.path.trim())) && typeof (args.filePath ?? args.file_path ?? args.file) === 'string') {
+      args.path = (args.filePath ?? args.file_path ?? args.file).trim();
+    }
+    if ((args.code === undefined || args.code === null) && typeof (args.source ?? args.script) === 'string') {
+      args.code = args.source ?? args.script;
+    }
     if ((args.bypassReadMode === undefined || args.bypassReadMode === null) && args.bypass_read_mode !== undefined && args.bypass_read_mode !== null) args.bypassReadMode = args.bypass_read_mode;
     if ((args.timeoutMs === undefined || args.timeoutMs === null) && args.timeout_ms !== undefined && args.timeout_ms !== null) args.timeoutMs = args.timeout_ms;
     if ((args.maxConsecutiveErrors === undefined || args.maxConsecutiveErrors === null) && args.max_consecutive_errors !== undefined && args.max_consecutive_errors !== null) args.maxConsecutiveErrors = args.max_consecutive_errors;
@@ -1238,6 +1223,21 @@ function normalizeToolArguments(toolName, rawArgs, sourceAlias = '') {
         if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) args[objKey] = parsed;
       }
     }
+  } else if (toolName === 'manage_sandbox') {
+    if ((args.envId === undefined || args.envId === null) && typeof (args.id ?? args.env_id ?? args.env) === 'string') {
+      args.envId = (args.id ?? args.env_id ?? args.env).trim();
+    }
+    if ((args.procId === undefined || args.procId === null) && typeof args.proc_id === 'string') {
+      args.procId = args.proc_id.trim();
+    }
+    if ((args.command === undefined || args.command === null) && typeof args.cmd === 'string') {
+      args.command = args.cmd;
+    }
+    deleteNullOrEmptyKeys(args, ['action', 'envId', 'procId', 'command', 'script', 'runtime', 'networkMode', 'cwd', 'op', 'path', 'manager']);
+    if (typeof args.action === 'string') args.action = args.action.trim().toLowerCase();
+  } else if (toolName === 'manage_resources') {
+    deleteNullOrEmptyKeys(args, ['action', 'id', 'query', 'repo', 'ref', 'skillPath', 'method', 'command', 'category', 'domain', 'ecosystem', 'name', 'version', 'url', 'slug', 'envId']);
+    if (typeof args.action === 'string') args.action = args.action.trim().toLowerCase();
   } else if (toolName === 'manage_memory_links') {
     deleteNullOrEmptyKeys(args, ['action', 'label', 'personActorId']);
     if (typeof args.action === 'string') args.action = args.action.trim().toLowerCase();
@@ -1245,8 +1245,26 @@ function normalizeToolArguments(toolName, rawArgs, sourceAlias = '') {
   return args;
 }
 
-function resolveRequestedTool(rawName, rawArgs, availableTools = TOOL_DEFINITIONS) {
+const TOOL_ENVELOPE_KEYS = new Set([
+  'type', 'tool', 'tool_name', 'recipient_name', 'name', 'call', 'function',
+  'intent', 'reason', 'id', 'taskId', 'stepId', 'userUpdate', 'statusUpdate', 'progressNote', 'update',
+  'arguments', 'args', 'parameters', 'params', 'tool_input', 'input'
+]);
+
+function extractFlatToolArgs(obj, toolName, actionUsedAsToolName = false) {
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return null;
+  const flat = {};
+  for (const [k, v] of Object.entries(obj)) {
+    if (TOOL_ENVELOPE_KEYS.has(k)) continue;
+    if (actionUsedAsToolName && k === 'action' && v === toolName) continue;
+    flat[k] = v;
+  }
+  return Object.keys(flat).length > 0 ? flat : null;
+}
+
+function resolveRequestedTool(rawName, rawArgs, availableTools = TOOL_DEFINITIONS, options = {}) {
   const allowedNames = new Set(availableTools.map(tool => tool.name));
+  const liveCaps = options?.liveWhatsappCapabilities instanceof Set ? options.liveWhatsappCapabilities : null;
   const trimmed = String(rawName || '').trim();
   const baseArgs = rawArgs && typeof rawArgs === 'object' && !Array.isArray(rawArgs) ? rawArgs : null;
   if (!trimmed) return { toolName: '', resolvedArgs: rawArgs };
@@ -1275,7 +1293,7 @@ function resolveRequestedTool(rawName, rawArgs, availableTools = TOOL_DEFINITION
   }
 
   if (allowedNames.has('whatsapp_operation')) {
-    const prefixedOp = stripped.match(/^whatsapp_operation[.:/]([a-zA-Z0-9_.$]+)$/i);
+    const prefixedOp = stripped.match(/^(?:whatsapp_operation|whatsapp|wa|baileys|sock)[.:/]([a-zA-Z0-9_.$]+)$/i);
     const opCandidate = prefixedOp ? prefixedOp[1] : stripped;
     const opLower = opCandidate.toLowerCase();
     const mappedOp = WHATSAPP_DIRECT_OPS.get(opLower) || WHATSAPP_DIRECT_OPS.get(opCandidate);
@@ -1310,8 +1328,14 @@ function resolveRequestedTool(rawName, rawArgs, availableTools = TOOL_DEFINITION
     const isKnownWhatsappOp = SUPPORTED_WHATSAPP_OPERATIONS.has(opCandidate)
       || WHATSAPP_OPERATION_ALIASES.has(opLower)
       || [...SUPPORTED_WHATSAPP_OPERATIONS].some(known => known.toLowerCase() === opLower);
-    if (prefixedOp || isKnownWhatsappOp || (Array.isArray(baseArgs?.socketArgs) && isValidSocketMethodPath(opCandidate))) {
-      const supportedDirect = resolveSupportedWhatsAppOperation(opCandidate);
+    const isLiveSocketCap = Boolean(
+      liveCaps
+      && liveCaps.size > 0
+      && !isPairingConnectionSocketMethodBlocked(opCandidate)
+      && (liveCaps.has(opCandidate) || [...liveCaps].some(cap => cap.toLowerCase() === opLower))
+    );
+    if (prefixedOp || isKnownWhatsappOp || isLiveSocketCap || (Array.isArray(baseArgs?.socketArgs) && isValidSocketMethodPath(opCandidate))) {
+      const supportedDirect = resolveSupportedWhatsAppOperation(opCandidate, liveCaps);
       if (supportedDirect.ok) {
         return {
           toolName: 'whatsapp_operation',
@@ -1358,21 +1382,26 @@ function normalizeToolCallFields(value) {
   const fnObj = value?.function && typeof value.function === 'object' ? value.function : null;
   const rawAction = typeof value?.action === 'string' ? value.action.trim() : '';
   const actionIsProposalType = Boolean(!value?.type && rawAction && PROPOSAL_ACTION_TYPES.has(rawAction.toLowerCase()));
-  const toolName = typeof value?.tool === 'string' ? value.tool.trim()
+  const explicitToolName = typeof value?.tool === 'string' ? value.tool.trim()
     : typeof value?.tool_name === 'string' ? value.tool_name.trim()
     : typeof value?.recipient_name === 'string' ? value.recipient_name.trim()
     : typeof value?.name === 'string' ? value.name.trim()
     : typeof value?.call === 'string' ? value.call.trim()
     : typeof fnObj?.name === 'string' ? fnObj.name.trim()
     : typeof value?.function === 'string' ? value.function.trim()
-    : (!actionIsProposalType && rawAction ? rawAction : '');
+    : '';
+  const actionUsedAsToolName = Boolean(!explicitToolName && !actionIsProposalType && rawAction);
+  const toolName = explicitToolName || (actionUsedAsToolName ? rawAction : '');
   let rawArgs = value?.arguments !== undefined ? value.arguments
     : value?.args !== undefined ? value.args
     : value?.parameters !== undefined ? value.parameters
     : value?.params !== undefined ? value.params
     : value?.tool_input !== undefined ? value.tool_input
     : value?.input !== undefined ? value.input
-    : fnObj?.arguments;
+    : fnObj?.arguments !== undefined ? fnObj.arguments
+    : fnObj?.parameters !== undefined ? fnObj.parameters
+    : fnObj?.args !== undefined ? fnObj.args
+    : (value?.payload && typeof value.payload === 'object' && !Array.isArray(value.payload) ? value.payload : undefined);
   if (typeof rawArgs === 'string') {
     const trimmed = rawArgs.trim();
     if (!trimmed) rawArgs = {};
@@ -1381,7 +1410,10 @@ function normalizeToolCallFields(value) {
       if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) rawArgs = parsed;
     }
   } else if (rawArgs === undefined || rawArgs === null) {
-    if (toolName && (EMMA_CORE_TOOLS.has(toolName) || TOOL_ALIASES.has(toolName.toLowerCase()) || WHATSAPP_DIRECT_OPS.has(toolName.toLowerCase()) || REPAIR_DIRECT_ACTIONS.has(toolName) || ACCESS_DIRECT_ACTIONS.has(toolName))) {
+    const flatArgs = toolName ? extractFlatToolArgs(value, toolName, actionUsedAsToolName) : null;
+    if (flatArgs) {
+      rawArgs = flatArgs;
+    } else if (toolName && (EMMA_CORE_TOOLS.has(toolName) || TOOL_ALIASES.has(toolName.toLowerCase()) || WHATSAPP_DIRECT_OPS.has(toolName.toLowerCase()) || REPAIR_DIRECT_ACTIONS.has(toolName) || ACCESS_DIRECT_ACTIONS.has(toolName))) {
       rawArgs = {};
     }
   }
@@ -2053,7 +2085,7 @@ export function validateProposal(rawValue, taskId, stepId, availableTools = TOOL
     if (unwrappedProposal) {
       return validateProposal(unwrappedProposal, taskId, stepId, availableTools, nextOptions);
     }
-    const resolved = resolveRequestedTool(toolName, rawArgs, availableTools);
+    const resolved = resolveRequestedTool(toolName, rawArgs, availableTools, options);
     const allowedNames = availableTools.map(tool => tool.name);
     if (!resolved.toolName || !allowedNames.includes(resolved.toolName)) {
       throw new AgentError(
@@ -5619,6 +5651,7 @@ function buildProviderHttpError(response, payload, target, base) {
 
 function createSSEAccumulator({ onToken = null, onStreamEvent = null, onStreamMeta = null } = {}) {
   const contentParts = [];
+  const geminiFunctionCalls = [];
   const toolMap = new Map();
   let lastError = null;
   let lastUsage = null;
@@ -5670,6 +5703,9 @@ function createSSEAccumulator({ onToken = null, onStreamEvent = null, onStreamMe
           if (part.text && typeof onToken === 'function') {
             try { onToken(part.text); } catch {}
           }
+        }
+        if (part?.functionCall && typeof part.functionCall === 'object' && part.functionCall.name) {
+          geminiFunctionCalls.push({ functionCall: part.functionCall });
         }
       }
       return;
@@ -5772,8 +5808,13 @@ function createSSEAccumulator({ onToken = null, onStreamEvent = null, onStreamMe
     if (!sawEvent) return null;
     if (lastError) return { error: lastError, ...(lastUsage ? { usage: lastUsage } : {}), ...(lastUsageMetadata ? { usageMetadata: lastUsageMetadata } : {}) };
     if (sawGemini) {
+      const parts = [];
+      const text = contentParts.join('');
+      if (text) parts.push({ text });
+      if (geminiFunctionCalls.length > 0) parts.push(...geminiFunctionCalls);
+      if (parts.length === 0) parts.push({ text: '' });
       return {
-        candidates: [{ content: { role: 'model', parts: [{ text: contentParts.join('') }] }, ...(finishReason ? { finishReason } : {}) }],
+        candidates: [{ content: { role: 'model', parts }, ...(finishReason ? { finishReason } : {}) }],
         ...(lastUsageMetadata ? { usageMetadata: lastUsageMetadata } : {})
       };
     }
@@ -6005,9 +6046,9 @@ function parseToolCallObject(call) {
   const keyed = extractToolKeyedCall(call);
   if (keyed) return unwrapProposalToolCall(keyed.toolName, keyed.rawArgs) || { type: 'tool_call', tool: keyed.toolName, arguments: keyed.rawArgs };
   const name = call?.function?.name || call?.name || call?.tool_name || call?.tool;
-  const argsRaw = call?.function?.arguments ?? call?.arguments ?? call?.args ?? call?.parameters ?? call?.tool_input ?? call?.input;
+  const argsRaw = call?.function?.arguments ?? call?.function?.parameters ?? call?.function?.args ?? call?.arguments ?? call?.args ?? call?.parameters ?? call?.params ?? call?.tool_input ?? call?.input;
   if (!name && argsRaw === undefined) return null;
-  const parsed = parseToolArguments(argsRaw);
+  const parsed = argsRaw !== undefined ? parseToolArguments(argsRaw) : (extractFlatToolArgs(call, name) || {});
   if (name) {
     const unwrapped = unwrapProposalToolCall(name, parsed);
     if (unwrapped) return unwrapped;
@@ -6028,29 +6069,31 @@ function extractOpenAIMessage(payload) {
   if (root?.message) return { message: root.message, fallbackText: root.response };
   if (typeof root?.output_text === 'string') return { message: { content: root.output_text } };
   if (Array.isArray(root?.output)) {
-    const toolItems = root.output.filter(item => item?.type === 'function_call');
+    const toolItems = root.output.filter(item => item?.type === 'function_call' || item?.type === 'custom_tool_call');
+    const msgItem = root.output.find(item => item?.type === 'message' || Array.isArray(item?.content));
     if (toolItems.length > 0) {
       return {
         message: {
-          tool_calls: toolItems.map(item => ({ function: { name: item.name, arguments: item.arguments } }))
+          ...(msgItem ? { content: msgItem.content } : {}),
+          tool_calls: toolItems.map(item => ({ function: { name: item.name, arguments: item.arguments ?? item.input ?? {} } }))
         }
       };
     }
-    const msgItem = root.output.find(item => item?.type === 'message' || Array.isArray(item?.content));
     if (msgItem) return { message: { content: msgItem.content } };
   }
   if (Array.isArray(root?.candidates)) {
     const cand = root.candidates[0];
     const parts = Array.isArray(cand?.content?.parts) ? cand.content.parts : [];
-    const fnPart = parts.find(p => p?.functionCall);
-    if (fnPart?.functionCall?.name) {
+    const fnParts = parts.filter(p => p?.functionCall?.name);
+    const text = parts.filter(p => typeof p?.text === 'string' && !p.thought).map(p => p.text).join('').trim();
+    if (fnParts.length > 0) {
       return {
         message: {
-          tool_calls: [{ function: { name: fnPart.functionCall.name, arguments: fnPart.functionCall.args || {} } }]
+          ...(text ? { content: text } : {}),
+          tool_calls: fnParts.map(p => ({ function: { name: p.functionCall.name, arguments: p.functionCall.args || {} } }))
         }
       };
     }
-    const text = parts.filter(p => typeof p?.text === 'string' && !p.thought).map(p => p.text).join('').trim();
     if (text) return { message: { content: text } };
   }
   if (typeof root?.response === 'string') return { message: { content: root.response } };
@@ -6062,14 +6105,27 @@ function parseOpenAIProposal(payload) {
   const inlineContent = normalizeContent(message.content) || normalizeContent(fallbackText);
   if (Array.isArray(message.tool_calls) && message.tool_calls.length > 1) {
     const parsedCalls = message.tool_calls.map(tc => parseToolCallObject(tc));
-    if (parsedCalls.some(call => !call || call.type !== 'tool_call')) {
+    if (parsedCalls.some(call => !call || !['tool_call', 'progress', 'pause', 'final', 'clarification', 'plan_review', 'no_reply'].includes(call.type))) {
       throw new AgentError('MODEL_RESPONSE_INVALID', 'The provider returned a multi-tool response containing an invalid or non-tool entry.');
     }
     const realToolCalls = parsedCalls.filter(call => call.type === 'tool_call');
+    const pairedUpdateText = parsedCalls
+      .filter(call => call.type === 'progress' || call.type === 'pause')
+      .map(call => proposalText(call))
+      .find(Boolean) || '';
     if (realToolCalls.length > 1) {
-      return { type: 'tool_calls', calls: realToolCalls };
+      return {
+        type: 'tool_calls',
+        calls: realToolCalls,
+        ...(pairedUpdateText ? { userUpdate: pairedUpdateText.slice(0, 240) } : {})
+      };
     }
-    if (realToolCalls.length === 1) return realToolCalls[0];
+    if (realToolCalls.length === 1) {
+      return {
+        ...realToolCalls[0],
+        ...(pairedUpdateText ? { userUpdate: pairedUpdateText.slice(0, 240) } : {})
+      };
+    }
     if (parsedCalls.length > 0) {
       const first = parsedCalls[0];
       if ((first.type === 'final' || first.type === 'clarification') && !proposalText(first) && inlineContent) {

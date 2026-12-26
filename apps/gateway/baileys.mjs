@@ -5719,15 +5719,23 @@ export class BaileysAdapter {
       return { url, ...(url && isDownload ? { path: await cacheWhatsAppImage(url, this.mediaDir) } : {}) };
     }
     if (op === 'group_participants') {
-      requireJid();
-      const rawInputs = Array.isArray(numbers) && numbers.length ? numbers : (Array.isArray(participantList) && participantList.length ? participantList : (typeof numbers === 'string' && numbers.trim() ? [numbers] : []));
+      const effectiveGroupJid = typeof jid === 'string' && jid.includes('@') ? jid : groupJid;
+      if (typeof effectiveGroupJid !== 'string' || !effectiveGroupJid.includes('@')) {
+        throw Object.assign(new Error('A WhatsApp JID is required.'), { code: 'WHATSAPP_JID_INVALID' });
+      }
+      const rawInputs = Array.isArray(numbers) && numbers.length ? numbers
+        : (Array.isArray(participantList) && participantList.length ? participantList
+          : (Array.isArray(jids) && jids.length ? jids
+            : (typeof numbers === 'string' && numbers.trim() ? [numbers]
+              : (typeof participantList === 'string' && participantList.trim() ? [participantList]
+                : (typeof participant === 'string' && participant.trim() ? [participant] : [])))));
       if (!rawInputs.length) throw Object.assign(new Error('Provide participant phone numbers or JIDs.'), { code: 'WHATSAPP_CONTACTS_REQUIRED' });
       if (!['add', 'remove', 'promote', 'demote'].includes(participantAction)) throw Object.assign(new Error('Unsupported participant action.'), { code: 'WHATSAPP_GROUP_ACTION_INVALID' });
-      const cleanNumbers = await resolveUserList(rawInputs, jid);
+      const cleanNumbers = await resolveUserList(rawInputs, effectiveGroupJid);
       if (!cleanNumbers.length) throw Object.assign(new Error('Could not resolve valid WhatsApp participant phone numbers or JIDs.'), { code: 'WHATSAPP_CONTACTS_REQUIRED' });
       const gpResult = await this.antiBan.schedule(
-        { chatId: jid, kind: 'control' },
-        async () => this.sock.groupParticipantsUpdate(jid, cleanNumbers, participantAction)
+        { chatId: effectiveGroupJid, kind: 'control' },
+        async () => this.sock.groupParticipantsUpdate(effectiveGroupJid, cleanNumbers, participantAction)
       );
       this.emitOutboundEvent({
         event: 'outbound.group_participants',
@@ -5735,7 +5743,7 @@ export class BaileysAdapter {
         protocolType: `group-participants.${participantAction}`,
         operation: 'group_participants',
         action: participantAction,
-        chatId: jid,
+        chatId: effectiveGroupJid,
         participants: cleanNumbers.map(n => ({ phoneNumber: n.replace(/\D/g, ''), name: this.lookupName(n.includes('@') ? n : `${n}@s.whatsapp.net`) || `+${n.replace(/\D/g, '')}` })),
         summary: `Updated group participants (${participantAction}) for ${cleanNumbers.length} member(s)`,
         data: { participantAction, count: cleanNumbers.length }
@@ -7321,8 +7329,9 @@ export class BaileysAdapter {
     }
     const callable = !GATEWAY_CONVENIENCE_OPERATIONS.has(op) ? this.resolveSocketCallable(op) : null;
     if (callable) {
-      if (!Array.isArray(socketArgs)) throw Object.assign(new Error('socketArgs must be an array.'), { code: 'WHATSAPP_SOCKET_ARGUMENTS_INVALID' });
-      const parsedArgs = parseSocketCallArgs(socketArgs);
+      const effectiveSocketArgs = socketArgs === undefined ? [] : socketArgs;
+      if (!Array.isArray(effectiveSocketArgs)) throw Object.assign(new Error('socketArgs must be an array.'), { code: 'WHATSAPP_SOCKET_ARGUMENTS_INVALID' });
+      const parsedArgs = parseSocketCallArgs(effectiveSocketArgs);
       const readOnlyOp = isReadOnlySocketMethod(callable.path);
       if (!readOnlyOp && ['sendMessage', 'relayMessage'].includes(callable.path)) {
         const rawTarget = parsedArgs[0];
