@@ -7,7 +7,7 @@ import { getDefaultHardwareCoordinator } from './hardware-parallel.mjs';
 import { formatCleanWhatsAppText, guardOutboundText, isPairingConnectionSocketMethodBlocked } from '../../agent/outbound-guard.mjs';
 import { checkStandaloneDestinationPolicy, evaluateStandaloneInboundPolicy } from './standalone-tools.mjs';
 import { DEFAULT_CHAT_ACCESS, validateChatAccess } from './settings.mjs';
-import { formatModuleOutput, success as fmtSuccess, error as fmtError, warning as fmtWarning, info as fmtInfo } from '../../agent/module-output.mjs';
+import { formatModuleOutput, ensureModuleOutput, isFormattedModuleOutput, success as fmtSuccess, error as fmtError, warning as fmtWarning, info as fmtInfo } from '../../agent/module-output.mjs';
 import { checkOutboundDisclosure, deriveChildTaskAuthority } from '../../agent/security/execution-guard.mjs';
 import { INPUT_CHANNELS } from '../../agent/security/trust-boundary.mjs';
 
@@ -88,6 +88,97 @@ function buildMockTestSocket() {
 
 function createGuardedRuntimeError(code, message, details = {}) {
   return Object.assign(new Error(message), { code, ...details });
+}
+
+const NON_TEXT_SEND_KEYS = new Set([
+  'image', 'video', 'audio', 'sticker', 'document', 'delete', 'react',
+  'forward', 'poll', 'location', 'contacts', 'edit', 'pin', 'product',
+  'listMessage', 'buttonsMessage', 'templateMessage', 'interactiveMessage',
+  'groupInviteMessage', 'viewOnceMessage', 'viewOnceMessageV2', 'ptv', 'event'
+]);
+
+const MODULE_FORMAT_OPT_KEYS = ['rawText', 'status', 'level', 'maxWidth', 'footer', 'title'];
+
+function isPlainTextSendPayload(content) {
+  if (!content || typeof content !== 'object' || Array.isArray(content)) return false;
+  if (typeof content.text !== 'string') return false;
+  for (const key of Object.keys(content)) {
+    if (NON_TEXT_SEND_KEYS.has(key) && content[key] !== undefined && content[key] !== null) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function stripFormatterOptions(opts) {
+  if (!opts || typeof opts !== 'object' || Array.isArray(opts)) return opts;
+  let copied = null;
+  for (const key of MODULE_FORMAT_OPT_KEYS) {
+    if (key in opts) {
+      if (!copied) copied = { ...opts };
+      delete copied[key];
+    }
+  }
+  return copied || opts;
+}
+
+function formatAndGuardModuleText(moduleLabel, rawText, opts = {}) {
+  const guarded = guardOutboundText(String(rawText ?? ''), { preserveParagraphs: true });
+  if (!guarded.ok) {
+    throw createGuardedRuntimeError('OUTBOUND_LEAK_BLOCKED', `Blocked unsafe outbound text (${guarded.reason}).`);
+  }
+  const disclosure = checkOutboundDisclosure(guarded.text);
+  if (!disclosure.ok) {
+    throw createGuardedRuntimeError('OUTBOUND_LEAK_BLOCKED', `Blocked sensitive disclosure (${disclosure.reason}).`);
+  }
+  if (!String(guarded.text || '').trim()) {
+    throw createGuardedRuntimeError('OUTBOUND_EMPTY', 'Cannot send empty text.');
+  }
+  if (opts?.rawText === true) {
+    const rawClean = formatCleanWhatsAppText(guarded.text);
+    if (!rawClean) throw createGuardedRuntimeError('OUTBOUND_EMPTY', 'Cannot send empty text.');
+    return rawClean;
+  }
+  if (isFormattedModuleOutput(guarded.text)) {
+    return guarded.text.trim();
+  }
+  const clean = formatCleanWhatsAppText(guarded.text);
+  if (!clean) throw createGuardedRuntimeError('OUTBOUND_EMPTY', 'Cannot send empty text.');
+  return ensureModuleOutput(moduleLabel, clean, {
+    level: opts?.status || opts?.level,
+    maxWidth: opts?.maxWidth,
+    footer: opts?.footer,
+    title: opts?.title
+  });
+}
+
+function wrapModuleSocketForStyleBox(rawSock, moduleLabel) {
+  if (!rawSock) return null;
+  return new Proxy(rawSock, {
+    get(target, prop) {
+      if (prop === 'sendMessage') {
+        const origSend = Reflect.get(target, prop);
+        if (typeof origSend !== 'function') return origSend;
+        return async (jid, content, opts) => {
+          if (isPlainTextSendPayload(content)) {
+            const formatted = formatAndGuardModuleText(moduleLabel, content.text, opts || {});
+            const nextContent = { ...content, text: formatted };
+            const cleanOpts = stripFormatterOptions(opts);
+            return opts !== undefined
+              ? origSend.call(target, jid, nextContent, cleanOpts)
+              : origSend.call(target, jid, nextContent);
+          }
+          return opts !== undefined
+            ? origSend.call(target, jid, content, opts)
+            : origSend.call(target, jid, content);
+        };
+      }
+      return Reflect.get(target, prop);
+    },
+    set(target, prop, value) {
+      return Reflect.set(target, prop, value);
+    }
+  });
 }
 
 function normalizeIncomingEnvelope(input = {}) {
@@ -466,6 +557,23 @@ export function createWhatsAppEventRuntime({
   const buildModuleContext = (instance, { testMode = false, testSocket = null, testLogs = null } = {}) => {
     const rt = getRuntimeHandleForModule({ testMode, testSocket });
     const moduleId = instance.meta.id;
+    const moduleLabel = instance.meta.name || moduleId;
+    const styledSock = wrapModuleSocketForStyleBox(rt.sock, moduleLabel);
+    const styledBaileys = {
+      ...rt,
+      sock: styledSock,
+      executeOperation: async (...args) => {
+        if (args.length === 1 && args[0] && typeof args[0] === 'object') {
+          const opObj = args[0];
+          const op = String(opObj.operation || opObj.op || '').toLowerCase();
+          if ((op === 'send_text' || op === 'reply') && typeof opObj.text === 'string') {
+            const formatted = formatAndGuardModuleText(moduleLabel, opObj.text, opObj);
+            return rt.executeOperation(stripFormatterOptions({ ...opObj, text: formatted }));
+          }
+        }
+        return rt.executeOperation(...args);
+      }
+    };
     const modDirAbs = resolveSafeInside(rootDir, instance.meta.dir || '.');
 
     const logFn = level => (msg, data = null) => {
@@ -500,25 +608,17 @@ export function createWhatsAppEventRuntime({
     };
 
     const sendText = async (jid, text, opts = {}) => {
-      const guarded = guardOutboundText(String(text || ''), { preserveParagraphs: true });
-      if (!guarded.ok) {
-        throw createGuardedRuntimeError('OUTBOUND_LEAK_BLOCKED', `Blocked unsafe outbound text (${guarded.reason}).`);
-      }
-      const disclosure = checkOutboundDisclosure(guarded.text);
-      if (!disclosure.ok) {
-        throw createGuardedRuntimeError('OUTBOUND_LEAK_BLOCKED', `Blocked sensitive disclosure (${disclosure.reason}).`);
-      }
-      const clean = formatCleanWhatsAppText(guarded.text);
-      if (!clean) throw createGuardedRuntimeError('OUTBOUND_EMPTY', 'Cannot send empty text.');
+      const formatted = formatAndGuardModuleText(moduleLabel, text, opts);
+      const cleanOpts = stripFormatterOptions(opts);
       if (testMode && testSocket) {
-        return testSocket.sendMessage(jid, { text: clean }, opts);
+        return testSocket.sendMessage(jid, { text: formatted }, cleanOpts);
       }
       const gw = resolveGateway();
       if (gw && typeof gw.sendText === 'function') {
-        return gw.sendText(jid, clean, opts);
+        return gw.sendText(jid, formatted, cleanOpts);
       }
-      if (rt.sock && typeof rt.sock.sendMessage === 'function') {
-        return rt.sock.sendMessage(jid, { text: clean }, opts);
+      if (styledSock && typeof styledSock.sendMessage === 'function') {
+        return styledSock.sendMessage(jid, { text: formatted }, cleanOpts);
       }
       throw createGuardedRuntimeError('GATEWAY_UNAVAILABLE', 'WhatsApp socket is not connected.');
     };
@@ -584,17 +684,21 @@ export function createWhatsAppEventRuntime({
         description: instance.meta.description,
         bypassReadMode: Boolean(instance.meta.bypassReadMode)
       },
-      sock: rt.sock,
-      baileys: rt,
+      sock: styledSock,
+      baileys: styledBaileys,
       askEmma,
-      // Shared formatter so every module (and Emma, writing new ones) renders
-      // success/error/warning/info the same WhatsApp-native way. See
-      // apps/agent/module-output.mjs — no module should hand-roll a box.
+      // Shared enforced formatter so every module renders success/error/warning/info
+      // inside the same mobile-safe WhatsApp-native style box (see
+      // apps/agent/module-output.mjs). Plain text sent via ctx.sendText, ctx.reply,
+      // or text-only ctx.sock.sendMessage is auto-boxed idempotently.
       format: {
-        success: (message, extra) => fmtSuccess(instance.meta.name || moduleId, message, extra),
-        error: (message, extra) => fmtError(instance.meta.name || moduleId, message, extra),
-        warning: (message, extra) => fmtWarning(instance.meta.name || moduleId, message, extra),
-        info: (message, extra) => fmtInfo(instance.meta.name || moduleId, message, extra)
+        success: (message, extra, options) => fmtSuccess(moduleLabel, message, extra, options),
+        error: (message, extra, options) => fmtError(moduleLabel, message, extra, options),
+        warning: (message, extra, options) => fmtWarning(moduleLabel, message, extra, options),
+        info: (message, extra, options) => fmtInfo(moduleLabel, message, extra, options),
+        box: (level, message, extra, options) => formatModuleOutput(moduleLabel, level, message, extra, options),
+        ensure: (text, options) => ensureModuleOutput(moduleLabel, text, options),
+        isFormatted: text => isFormattedModuleOutput(text)
       },
       on: (pattern, handler, opts) => addListener(pattern, handler, opts, false),
       once: (pattern, handler, opts) => addListener(pattern, handler, opts, true),

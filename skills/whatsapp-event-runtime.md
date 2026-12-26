@@ -36,13 +36,30 @@ export async function setup(ctx) {
 - `ctx.kv`: persistent SQLite key-value store (`get`, `set`, `delete`, `all`) scoped to this module.
 - `ctx.emit(name, payload)` & `ctx.export(name, fn)` / `ctx.modules.call(id, name, ...args)`: cooperate across multiple modules (loop depth capped at 8).
 - `ctx.setTimeout` / `ctx.setInterval` / `ctx.clearTimer`: automatically cleaned up on stop/hot-reload.
-- `ctx.sendText(jid, text, opts)` / `ctx.reply(evt, text, opts)`: guarded + formatted helpers.
+- `ctx.sendText(jid, text, opts)` / `ctx.reply(evt, text, opts)`: guarded + **automatically wrapped** in the enforced WhatsApp-native style box (text-only `ctx.sock.sendMessage(jid, { text })` is auto-boxed as well, while non-text media/delete/react calls pass through untouched). Pass `rawText: true` only when intentionally opting out.
+- `ctx.format`: `{ success, error, warning, info, box, ensure, isFormatted }` — renders the unified mobile-safe style box (`╭─`, `┃`, `╰─`, auto-wrapped for phone widths with compact footer, idempotent so it is never double-boxed). Never hand-roll closed ASCII/Unicode boxes (`┌───┐`, `+---+`).
 - `ctx.policy`: `{ isOwner, evaluateInbound, checkDestination, getChatAccess, getOwnerNumbers }`.
+
+## Enforced Style Box Output Example
+```js
+await ctx.reply(evt, ctx.format.warning('Group invite link blocked.', {
+  action: 'delete',
+  sender: evt.actorNumber || 'unknown'
+}));
+// Renders:
+// ╭─ ⚠️ *WARNING*
+// ┃ Group invite link blocked.
+// ┃
+// ┃ action: delete
+// ┃ sender: 15552223333
+// ╰─ _Anti Link_
+```
 
 ## Best Practices
 1. Prefer `test` with a synthetic event before leaving a new module active.
 2. Always use `ctx.setTimeout` / `ctx.setInterval` instead of global timers so hot-reloads never leak.
-3. Return `{ bypassAgent: true }` only when the module completely handled the event and the chat should skip the LLM loop.
-4. Set `bypassReadMode: true` on moderation/safety modules that must observe untagged group messages under `tagged_only` or `random` read modes.
-5. Check `manage_whatsapp_modules(action="logs", id="...")` if a module auto-stops after repeated errors, patch the root cause with `update`, and `reload`.
-6. Never call pairing/auth methods (`logout`, `end`, `connect`, `reconnect`, `requestPairingCode`, `fetchQRCode`) or try to mutate `sock.ws` / `sock.ev` / auth files.
+3. Always use `ctx.format.success/error/warning/info(message, extra, options)` for module messages — never hand-roll closed terminal boxes. Plain text sent via `ctx.sendText`, `ctx.reply`, or text-only `ctx.sock.sendMessage` is auto-boxed automatically.
+4. Return `{ bypassAgent: true }` only when the module completely handled the event and the chat should skip the LLM loop.
+5. Set `bypassReadMode: true` on moderation/safety modules that must observe untagged group messages under `tagged_only` or `random` read modes.
+6. Check `manage_whatsapp_modules(action="logs", id="...")` if a module auto-stops after repeated errors, patch the root cause with `update`, and `reload`.
+7. Never call pairing/auth methods (`logout`, `end`, `connect`, `reconnect`, `requestPairingCode`, `fetchQRCode`) or try to mutate `sock.ws` / `sock.ev` / auth files.

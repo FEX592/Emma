@@ -391,7 +391,7 @@ test('fast WhatsApp triggers run direct quick_action, send_media, tool, and bypa
     participants: [{ jid: '15554445555@s.whatsapp.net', phoneNumber: '15554445555' }]
   });
 
-  assert.equal(ops.some(o => o.operation === 'send_text' && o.text === 'Welcome 15554445555 🔥'), true);
+  assert.equal(ops.some(o => o.operation === 'send_text' && /^╭─ ℹ️ \*INFO\*/m.test(o.text) && /┃ Welcome 15554445555 🔥/.test(o.text) && /╰─ _welcome-member_$/.test(o.text)), true);
   assert.equal(ops.some(o => o.operation === 'send_media' && o.path === welcomeImg && o.caption === 'Welcome banner'), true);
   assert.equal(app.store.getWaModuleState('welcome-member', 'last.joiner'), '15554445555');
   assert.equal(selectorCalls, 0);

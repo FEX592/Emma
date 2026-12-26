@@ -10,6 +10,14 @@ import { executeStandaloneBotTool } from '../apps/server/lib/standalone-tools.mj
 import { executeTool, validateProposal } from '../apps/agent/engine.mjs';
 import { BaileysAdapter } from '../apps/gateway/baileys.mjs';
 import { createApp } from '../apps/server/server.mjs';
+import {
+  formatModuleOutput,
+  ensureModuleOutput,
+  isFormattedModuleOutput,
+  stripLegacyTerminalBox,
+  inferModuleStatus,
+  normalizeModuleStatus
+} from '../apps/agent/module-output.mjs';
 
 async function withTempEnv(fn) {
   const dir = await mkdtemp(join(tmpdir(), 'emma-wa-rt-'));
@@ -196,7 +204,11 @@ export async function setup(ctx) {
     });
     assert.equal(res1.bypassedAgent, true);
     assert.equal(gateway.sent.at(-1).gen, 2);
-    assert.equal(gateway.sent.at(-1).content.text, 'Link blocked by module');
+    const blockedMsg = gateway.sent.at(-1).content.text;
+    assert.equal(isFormattedModuleOutput(blockedMsg), true, `expected style box, got:\n${blockedMsg}`);
+    assert.match(blockedMsg, /^╭─ ⚠️ \*WARNING\*/m);
+    assert.match(blockedMsg, /┃ Link blocked by module/);
+    assert.match(blockedMsg, /╰─ _Smart Router_$/);
 
     // 4. Verify bypassReadMode detection works
     assert.equal(rt.hasReadModeBypassModule({ message: { chatId: '123@g.us', text: 'hello' } }), true);
@@ -446,4 +458,146 @@ test('validateProposal preserves id and name on flat manage_whatsapp_modules too
     err => err.code === 'MODEL_PROPOSAL_INVALID' && /top-level "read_file" tool/i.test(err.message)
   );
 });
+
+test('module-output formatter wraps cleanly for narrow mobile widths, normalizes statuses, and strips legacy boxes', () => {
+  assert.equal(normalizeModuleStatus('ok'), 'SUCCESS');
+  assert.equal(normalizeModuleStatus('fatal'), 'ERROR');
+  assert.equal(normalizeModuleStatus('warn'), 'WARNING');
+  assert.equal(normalizeModuleStatus('note'), 'INFO');
+
+  assert.equal(inferModuleStatus('Database connection failed due to timeout'), 'ERROR');
+  assert.equal(inferModuleStatus('Link blocked by anti-spam rule'), 'WARNING');
+  assert.equal(inferModuleStatus('Rule updated successfully'), 'SUCCESS');
+  assert.equal(inferModuleStatus('Current active rules count is 4'), 'INFO');
+
+  const narrow = formatModuleOutput(
+    'Super Long Moderation Module Name',
+    'SUCCESS',
+    'Blocked spam invite https://chat.whatsapp.com/ABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890 cleanly in the group.',
+    { action: 'delete', sender: '15552223333' },
+    { maxWidth: 32 }
+  );
+  assert.equal(isFormattedModuleOutput(narrow), true);
+  const lines = narrow.split('\n');
+  assert.match(lines[0], /^╭─ ✅ \*SUCCESS\*$/);
+  assert.match(lines.at(-1), /^╰─ _.*_$/);
+  for (const line of lines.slice(1, -1)) {
+    assert.ok(line.startsWith('┃'), `body line must start with ┃: ${line}`);
+    assert.ok(line.length <= 32, `line exceeds narrow width (${line.length} > 32): ${line}`);
+  }
+  assert.ok(lines.at(-1).length <= 32, `footer exceeds narrow width: ${lines.at(-1)}`);
+
+  // Legacy closed Unicode box is stripped and re-wrapped into the unified style box
+  const legacyUnicode = [
+    '┌──────────────────────────────┐',
+    '│ ERROR: Rule check crashed    │',
+    '└──────────────────────────────┘'
+  ].join('\n');
+  assert.equal(stripLegacyTerminalBox(legacyUnicode), 'ERROR: Rule check crashed');
+  const upgraded = ensureModuleOutput('Legacy Mod', legacyUnicode, { maxWidth: 32 });
+  assert.equal(isFormattedModuleOutput(upgraded), true);
+  assert.match(upgraded, /^╭─ ❌ \*ERROR\*/m);
+  assert.doesNotMatch(upgraded, /[┌┐└┘]/);
+
+  // Legacy ASCII box is stripped cleanly too
+  const legacyAscii = [
+    '+------------+',
+    '| All good!  |',
+    '+------------+'
+  ].join('\n');
+  assert.equal(stripLegacyTerminalBox(legacyAscii), 'All good!');
+
+  // Idempotent: already-formatted style box is never double-boxed
+  const once = formatModuleOutput('My Mod', 'INFO', 'Ready');
+  const twice = ensureModuleOutput('My Mod', once);
+  assert.equal(twice, once);
+  assert.equal((twice.match(/╭─/g) || []).length, 1);
+});
+
+test('runtime enforces style box across sendText, reply, and text-only sock.sendMessage while leaving non-text calls untouched', async () => {
+  await withTempEnv(async ({ store, modulesDir }) => {
+    const gateway = makeFakeGateway();
+    const rt = createWhatsAppEventRuntime({ store, modulesDir, getGateway: () => gateway });
+    await rt.startEnabled();
+
+    await rt.create({
+      id: 'style-check',
+      name: 'Style Check',
+      code: `
+export function setup(ctx) {
+  ctx.on('style.test', async (evt, c) => {
+    const mode = evt.payload?.mode;
+    if (mode === 'sendText') {
+      await c.sendText('123@g.us', 'Saved filter settings successfully');
+    } else if (mode === 'reply') {
+      await c.reply({ chatId: '123@g.us', id: 'm1' }, 'Permission denied for that action');
+    } else if (mode === 'alreadyFormatted') {
+      await c.sendText('123@g.us', c.format.info('Already boxed note', { code: 200 }));
+    } else if (mode === 'sockText') {
+      await c.sock.sendMessage('123@g.us', { text: '┌──────┐\\n│ Hi!  │\\n└──────┘' });
+    } else if (mode === 'sockRaw') {
+      await c.sock.sendMessage('123@g.us', { text: 'plain raw text' }, { rawText: true });
+    } else if (mode === 'sockDelete') {
+      await c.sock.sendMessage('123@g.us', { delete: { id: 'x1', remoteJid: '123@g.us', fromMe: false } });
+    } else if (mode === 'sockReact') {
+      await c.sock.sendMessage('123@g.us', { react: { text: '👍', key: { id: 'x2', remoteJid: '123@g.us' } } });
+    } else if (mode === 'sockImage') {
+      await c.sock.sendMessage('123@g.us', { image: Buffer.from('img'), caption: 'photo' });
+    } else if (mode === 'baileysExecText') {
+      const res = await c.baileys.executeOperation({ operation: 'send_text', jid: '123@g.us', text: 'Warning: cooldown active' });
+      c.kv.set('execTextOut', res?.args?.[0]?.text || res?.text || (res?.op?.text ?? ''));
+    }
+    return { handled: true };
+  }, { raw: true });
+}
+`
+    });
+
+    await rt.dispatch({ eventName: 'style.test', payload: { mode: 'sendText' }, raw: true });
+    const sendTextOut = gateway.sent.at(-1).text;
+    assert.equal(isFormattedModuleOutput(sendTextOut), true);
+    assert.match(sendTextOut, /^╭─ ✅ \*SUCCESS\*/m);
+    assert.match(sendTextOut, /╰─ _Style Check_$/);
+
+    await rt.dispatch({ eventName: 'style.test', payload: { mode: 'reply' }, raw: true });
+    const replyOut = gateway.sent.at(-1).text;
+    assert.equal(isFormattedModuleOutput(replyOut), true);
+    assert.match(replyOut, /^╭─ ❌ \*ERROR\*/m);
+
+    await rt.dispatch({ eventName: 'style.test', payload: { mode: 'alreadyFormatted' }, raw: true });
+    const alreadyOut = gateway.sent.at(-1).text;
+    assert.equal(isFormattedModuleOutput(alreadyOut), true);
+    assert.equal((alreadyOut.match(/╭─/g) || []).length, 1, 'must never double-box ctx.format output');
+    assert.match(alreadyOut, /┃ code: 200/);
+
+    await rt.dispatch({ eventName: 'style.test', payload: { mode: 'sockText' }, raw: true });
+    const sockTextOut = gateway.sent.at(-1).content.text;
+    assert.equal(isFormattedModuleOutput(sockTextOut), true);
+    assert.doesNotMatch(sockTextOut, /[┌┐└┘]/);
+    assert.match(sockTextOut, /┃ Hi!/);
+
+    await rt.dispatch({ eventName: 'style.test', payload: { mode: 'sockRaw' }, raw: true });
+    assert.equal(gateway.sent.at(-1).content.text, 'plain raw text');
+    assert.equal(gateway.sent.at(-1).opts?.rawText, undefined, 'rawText option must be stripped before calling Baileys');
+
+    await rt.dispatch({ eventName: 'style.test', payload: { mode: 'sockDelete' }, raw: true });
+    assert.deepEqual(gateway.sent.at(-1).content, { delete: { id: 'x1', remoteJid: '123@g.us', fromMe: false } });
+
+    await rt.dispatch({ eventName: 'style.test', payload: { mode: 'sockReact' }, raw: true });
+    assert.deepEqual(gateway.sent.at(-1).content, { react: { text: '👍', key: { id: 'x2', remoteJid: '123@g.us' } } });
+
+    await rt.dispatch({ eventName: 'style.test', payload: { mode: 'sockImage' }, raw: true });
+    assert.equal(Buffer.isBuffer(gateway.sent.at(-1).content.image), true);
+    assert.equal(gateway.sent.at(-1).content.caption, 'photo');
+
+    await rt.dispatch({ eventName: 'style.test', payload: { mode: 'baileysExecText' }, raw: true });
+    const execTextOut = store.getWaModuleState('style-check', 'execTextOut');
+    assert.equal(isFormattedModuleOutput(execTextOut), true);
+    assert.match(execTextOut, /^╭─ ⚠️ \*WARNING\*/m);
+    assert.match(execTextOut, /┃ Warning: cooldown active/);
+
+    await rt.close();
+  });
+});
+
 
