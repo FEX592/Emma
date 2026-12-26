@@ -93,13 +93,16 @@ import {
 } from './task-memory.mjs';
 import {
   TASK_STATES,
+  LOOP_CAUSES,
   DEFAULT_LOOP_INTERVENTION_POLICY,
   AdaptiveLoopTracker,
   evaluateAlternativeStrategy,
   buildLoopInterventionPrompt,
   extractStructuredInterventionResponse,
   classifyExhaustionOutcome,
-  computeSemanticSignature
+  computeSemanticSignature,
+  comparePlansSimilarity,
+  diagnoseLoopCause
 } from './loop-intervention.mjs';
 import {
   formatQuickActionSummary,
@@ -4044,7 +4047,9 @@ export async function executeTool(name, args, options = {}) {
           },
           executeStep: stepRunner,
           store,
-          hardware: hw
+          hardware: hw,
+          resumeFromStepResults: options.quickActionResumeStepResults || validatedArgs.resumeFromStepResults || null,
+          onStepProgress: typeof options.onQuickActionStepProgress === 'function' ? options.onQuickActionStepProgress : null
         });
       }
     } catch (error) {
@@ -5537,6 +5542,9 @@ export class OpenAIProvider {
           } else {
             parsedResult = parseProposalText(inlineText);
           }
+          if (inlineText && parsedResult && typeof parsedResult === 'object' && !Object.prototype.hasOwnProperty.call(parsedResult, '_reasoningText')) {
+            Object.defineProperty(parsedResult, '_reasoningText', { value: inlineText, enumerable: false, configurable: true });
+          }
           this.lastRateLimitMetadata = this.extractRateLimitMetadata({ headers: respHeaders, payload, status: response.status, endpoint, model: this.settings.model });
           return {
             __regulatedEnvelope: true,
@@ -6229,6 +6237,15 @@ function extractOpenAIMessage(payload) {
 function parseOpenAIProposal(payload) {
   const { message, fallbackText } = extractOpenAIMessage(payload);
   const inlineContent = normalizeContent(message.content) || normalizeContent(fallbackText);
+  const attachReasoningText = (obj, txt) => {
+    const clean = normalizeContent(txt);
+    if (clean && obj && typeof obj === 'object' && !Object.prototype.hasOwnProperty.call(obj, '_reasoningText')) {
+      Object.defineProperty(obj, '_reasoningText', { value: clean, enumerable: false, configurable: true });
+    }
+    return obj;
+  };
+  const hiddenReasoningText = normalizeContent(message.reasoning_content) || normalizeContent(message.reasoning);
+  const metaReasoningText = inlineContent || hiddenReasoningText;
   if (Array.isArray(message.tool_calls) && message.tool_calls.length > 1) {
     const parsedCalls = message.tool_calls.map(tc => parseToolCallObject(tc));
     if (parsedCalls.some(call => !call || !['tool_call', 'progress', 'pause', 'final', 'clarification', 'plan_review', 'no_reply'].includes(call.type))) {
@@ -6240,24 +6257,24 @@ function parseOpenAIProposal(payload) {
       .map(call => proposalText(call))
       .find(Boolean) || '';
     if (realToolCalls.length > 1) {
-      return {
+      return attachReasoningText({
         type: 'tool_calls',
         calls: realToolCalls,
         ...(pairedUpdateText ? { userUpdate: pairedUpdateText.slice(0, 240) } : {})
-      };
+      }, metaReasoningText);
     }
     if (realToolCalls.length === 1) {
-      return {
+      return attachReasoningText({
         ...realToolCalls[0],
         ...(pairedUpdateText ? { userUpdate: pairedUpdateText.slice(0, 240) } : {})
-      };
+      }, metaReasoningText);
     }
     if (parsedCalls.length > 0) {
       const first = parsedCalls[0];
       if ((first.type === 'final' || first.type === 'clarification') && !proposalText(first) && inlineContent) {
-        return { ...first, text: inlineContent };
+        return attachReasoningText({ ...first, text: inlineContent }, metaReasoningText);
       }
-      return first;
+      return attachReasoningText(first, metaReasoningText);
     }
   }
   const call = Array.isArray(message.tool_calls) ? message.tool_calls[0] : message.function_call ? { function: message.function_call } : null;
@@ -6265,9 +6282,9 @@ function parseOpenAIProposal(payload) {
     const parsedCall = parseToolCallObject(call);
     if (parsedCall) {
       if ((parsedCall.type === 'final' || parsedCall.type === 'clarification') && !proposalText(parsedCall) && inlineContent) {
-        return { ...parsedCall, text: inlineContent };
+        return attachReasoningText({ ...parsedCall, text: inlineContent }, metaReasoningText);
       }
-      return parsedCall;
+      return attachReasoningText(parsedCall, metaReasoningText);
     }
   }
   // Never emit raw reasoning_content/reasoning fields as user-facing chat text; only extract structured tool calls if present.
@@ -6655,8 +6672,8 @@ function promptForTask(task, context, tools, workspace = null) {
         const tail = allMessages.slice(tailStart);
         const pinnedOlder = allMessages
           .slice(1, tailStart)
-          .filter(m => m && (m.role === 'progress' || /LOOP WARNING|PAUSED/i.test(String(m.content || ''))))
-          .slice(-3);
+          .filter(m => m && (m.role === 'progress' || /LOOP WARNING|PAUSED|REASONING INTERVENTION|RECOVERY STRATEGY ACCEPTED|Early loop warning|RESUME BRIEFING|INTERRUPTED/i.test(String(m.content || ''))))
+          .slice(-5);
         const omitted = Math.max(0, tailStart - 1 - pinnedOlder.length);
         return [
           ...allMessages.slice(0, 1),
@@ -6786,7 +6803,7 @@ function promptForTask(task, context, tools, workspace = null) {
     : '';
   const checkpointForPrompt = task.checkpoint && typeof task.checkpoint === 'object'
     ? (() => {
-        const { toolCallHistory: _tch, toolCallArchivedCounts: _tca, ...rest } = task.checkpoint;
+        const { toolCallHistory: _tch, toolCallArchivedCounts: _tca, adaptiveLoopState: _als, ...rest } = task.checkpoint;
         return Object.keys(rest).length > 0 ? rest : null;
       })()
     : null;
@@ -6880,6 +6897,12 @@ function promptForTask(task, context, tools, workspace = null) {
   if (adaptiveLessonsPayload.length) lines.push(`Adaptive lessons learned: ${JSON.stringify(adaptiveLessonsPayload)}`);
   if (context.guardrailState && context.guardrailState.loopPressure !== 'normal') {
     lines.push(`Guardrail status (STOP repeating prior failed/blocked/identical calls — change strategy, diagnose once, or wrap up): ${JSON.stringify(context.guardrailState)}`);
+  }
+  if (Array.isArray(context.failedApproachesSummary) && context.failedApproachesSummary.length > 0) {
+    lines.push(`Failed approaches ledger (NEVER repeat unchanged — choose genuinely different methods, tools, or targets):\n${JSON.stringify(context.failedApproachesSummary)}`);
+  }
+  if (context.recoveryStrategyNote) {
+    lines.push(`RECOVERY STRATEGY ACCEPTED: ${context.recoveryStrategyNote}`);
   }
   if (selfAwareness.inboundQuotedSelf || selfAwareness.lastChatMessageWasSelf || selfAwareness.whyNote) {
     lines.push(`Self-message awareness: ${JSON.stringify(selfAwarenessPayload)}`);
@@ -9465,6 +9488,13 @@ Return EXACTLY ONE JSON object:
       whatsAppIdentity: this.resolveWhatsAppIdentity(),
       voiceDeliveryFailure: this.voiceDeliveryFeedback.get(String(task.conversationId || '')) || null,
       runtimeDepth,
+      failedApproachesSummary: Array.isArray(task.checkpoint?.failedApproaches) ? task.checkpoint.failedApproaches.slice(0, 8) : [],
+      recoveryStrategyNote: task.checkpoint?.recoveryStrategy
+        ? `${task.checkpoint.recoveryDifferenceType || 'strategy_pivot'}: ${task.checkpoint.recoveryStrategy}`
+        : '',
+      quickActionPartialResults: task.checkpoint?.quickActionPartialResults && typeof task.checkpoint.quickActionPartialResults === 'object'
+        ? { ...task.checkpoint.quickActionPartialResults }
+        : null,
       guardrailState: {
         loopPressure: 'normal',
         recentRethinkCount: 0,
@@ -9482,11 +9512,14 @@ Return EXACTLY ONE JSON object:
       }
     };
     taskMemoryRef = context.taskMemory;
-    if (task.checkpoint && Object.keys(task.checkpoint).length > 0 && ['queued', 'paused'].includes(task.status)) {
-      context.messages.push({
-        role: 'system',
-        content: `Task resumed from persisted checkpoint (${task.progressPct || 0}%): ${safeJson(task.checkpoint)}. Continue cleanly without redoing already completed steps.`
-      });
+    if (task.checkpoint && Object.keys(task.checkpoint).length > 0 && ['queued', 'paused', 'running', 'recovering'].includes(task.status)) {
+      const { adaptiveLoopState: _omitLoopState, toolCallHistory: _omitHistory, toolCallArchivedCounts: _omitArchived, ...promptCheckpointSummary } = task.checkpoint;
+      if (Object.keys(promptCheckpointSummary).length > 0) {
+        context.messages.push({
+          role: 'system',
+          content: `Task resumed from persisted checkpoint (${task.progressPct || 0}%): ${safeJson(promptCheckpointSummary)}. Continue cleanly without redoing already completed steps.`
+        });
+      }
     }
     const knownGroups = new Map();
     const recordOutboundToChat = (entry) => {
@@ -10093,7 +10126,11 @@ Return EXACTLY ONE JSON object:
     let lastFailEditEpoch = -1;
     let totalEditTestFailCycles = 0;
     const blockedSigCounts = new Map();
-    const blockedSignaturesSet = new Set();
+    const blockedSignaturesSet = new Set(
+      Array.isArray(task.checkpoint?.blockedSignatures)
+        ? task.checkpoint.blockedSignatures.filter(s => typeof s === 'string' && s)
+        : []
+    );
     const earlyLoopWarnings = new Set();
     const seenPlanHashes = new Map();
     const seenPlanTitleHashes = new Map();
@@ -10103,6 +10140,15 @@ Return EXACTLY ONE JSON object:
       context.messages.push({ role: 'system', content: text });
     };
     const buildBlockedNote = (toolName, reason, feedback) => `Blocked ${toolName} (${reason || 'policy'}): ${limitText(feedback, 220)}`;
+    const maxLoopWarningRounds = Number.isInteger(this.settings?.maxLoopInterventionRounds)
+      ? Math.max(0, this.settings.maxLoopInterventionRounds)
+      : (Number.isInteger(this.settings?.maxLoopWarningRounds)
+        ? Math.max(0, this.settings.maxLoopWarningRounds)
+        : MAX_LOOP_WARNING_RECOVERY_ROUNDS);
+    const adaptiveLoop = AdaptiveLoopTracker.hydrate(task.checkpoint, {
+      maxInterventionRounds: maxLoopWarningRounds,
+      ...(this.settings?.loopIntervention && typeof this.settings.loopIntervention === 'object' ? this.settings.loopIntervention : {})
+    });
     const syncGuardrailState = () => {
       const todoSummary = summarizeTodoList(context.todoList);
       const activeTodoFocus = getActiveTodoFocus(context.todoList);
@@ -10123,6 +10169,7 @@ Return EXACTLY ONE JSON object:
         || repeated >= 6
         || totalDeterministicRethinkBlocks >= 6
         || (todoSummary.open > 0 && (stepsSinceTodoProgress >= MAX_STEPS_WITHOUT_TODO_PROGRESS - 2 || stepsSinceTodoIdleProgress >= MAX_IDLE_STEPS_WITHOUT_TODO_PROGRESS - 2));
+      context.failedApproachesSummary = adaptiveLoop.getFailedApproachesSummary(8);
       context.guardrailState = {
         loopPressure: criticalPressure ? 'critical' : (highPressure ? 'elevated' : 'normal'),
         recentRethinkCount: context.rethinkHistory.length,
@@ -10143,17 +10190,15 @@ Return EXACTLY ONE JSON object:
     let loopBreakCount = Number(task.checkpoint?.loopBreakCount || 0);
     let lastActiveStep = Number(task.checkpoint?.step || 0);
     let stepCeiling = Math.max(MAX_TASK_STEPS, lastActiveStep + 10);
-    const maxLoopWarningRounds = Number.isInteger(this.settings?.maxLoopInterventionRounds)
-      ? Math.max(0, this.settings.maxLoopInterventionRounds)
-      : (Number.isInteger(this.settings?.maxLoopWarningRounds)
-        ? Math.max(0, this.settings.maxLoopWarningRounds)
-        : MAX_LOOP_WARNING_RECOVERY_ROUNDS);
-    const adaptiveLoop = new AdaptiveLoopTracker({
-      maxInterventionRounds: maxLoopWarningRounds,
-      ...(this.settings?.loopIntervention && typeof this.settings.loopIntervention === 'object' ? this.settings.loopIntervention : {})
-    });
-    let recoveryActive = false;
-    let activeRecoveryMeta = null;
+    let recoveryActive = Boolean(task.checkpoint?.phase === 'recovering' && task.checkpoint?.recoveryStrategy);
+    let activeRecoveryMeta = task.checkpoint?.recoveryStrategy
+      ? {
+          round: loopBreakCount,
+          differenceType: task.checkpoint?.recoveryDifferenceType || 'strategy_pivot',
+          strategySummary: task.checkpoint.recoveryStrategy,
+          rootCause: task.checkpoint?.rootCause || ''
+        }
+      : null;
     const emitTaskCommLoopEvent = async (eventType, summary, data = {}, { step = lastActiveStep } = {}) => {
       if (!this.taskComm || context.screeningContext?.quietAction || pureVoiceRequest) return null;
       const hasDeliverFn = typeof this.taskComm?.delivery?.deliverFn === 'function';
@@ -10231,7 +10276,7 @@ Return EXACTLY ONE JSON object:
       totalDeterministicRethinkBlocks = preserveHistory ? Math.min(totalDeterministicRethinkBlocks, MAX_DETERMINISTIC_RETHINK_BLOCKS_TOTAL - 3) : 0;
       modelRethinkBlocksTotal = preserveHistory ? Math.min(modelRethinkBlocksTotal, MAX_MODEL_RETHINK_BLOCKS_TOTAL - 2) : 0;
       actionRethinkRounds = 0;
-      totalProposalRepairs = 0;
+      totalProposalRepairs = preserveHistory ? Math.min(totalProposalRepairs, Math.max(0, MAX_PROPOSAL_REPAIRS_TOTAL - 2)) : 0;
       lastSignature = '';
       repeated = 0;
       consecutiveProgressTurns = 0;
@@ -10250,7 +10295,7 @@ Return EXACTLY ONE JSON object:
       totalEditTestFailCycles = preserveHistory ? Math.max(0, MAX_EDIT_TEST_FAIL_CYCLES - 3) : 0;
       recentSignatures.length = 0;
       nudgedOscillations.clear();
-      // Keep bounded non-zero & signature history during intervention so previously failed approaches stay tracked!
+      // Keep bounded non-zero, signature & plan hash history during intervention so previously failed/rejected approaches stay tracked!
       if (!preserveHistory) {
         todoFlipCounts.clear();
         signatureCounts.clear();
@@ -10258,13 +10303,13 @@ Return EXACTLY ONE JSON object:
         nonZeroSinceEditCounts.clear();
         outcomeCounts.clear();
         blockedSigCounts.clear();
+        seenPlanHashes.clear();
+        seenPlanTitleHashes.clear();
       } else {
         nonZeroSinceEditCounts.clear();
         blockedSigCounts.clear();
       }
       earlyLoopWarnings.clear();
-      seenPlanHashes.clear();
-      seenPlanTitleHashes.clear();
       adaptiveLoop.stagnantOutcomeSteps = 0;
       syncGuardrailState();
     };
@@ -10281,6 +10326,9 @@ Return EXACTLY ONE JSON object:
           todoSummary: summarizeTodoList(context.todoList),
           ...(focus ? { activeTodoFocus: focus } : {}),
           failedApproaches: adaptiveLoop.getFailedApproachesSummary(8),
+          adaptiveLoopState: adaptiveLoop.serialize(),
+          blockedSignatures: [...blockedSignaturesSet].slice(-64),
+          loopBreakCount,
           stagnationReason: message.slice(0, 240),
           tokensUsed: taskTokensUsed,
           ...serializeToolCallHistoryForCheckpoint(context),
@@ -10985,6 +11033,17 @@ Return EXACTLY ONE JSON object:
             ...baseExecOpts,
             hardware: this.hardware,
             quickActionStepRunner,
+            quickActionResumeStepResults: context.quickActionPartialResults || null,
+            onQuickActionStepProgress: prog => {
+              if (!prog?.stepResults) return;
+              context.quickActionPartialResults = prog.stepResults;
+              try {
+                this.store.checkpointTask?.(taskId, {
+                  quickActionPartialResults: prog.stepResults,
+                  lastQuickActionStep: prog.alias
+                });
+              } catch {}
+            },
             controlTaskFn: (id, controlOpts) => this.controlTask(id, controlOpts),
             controlTasksBatchFn: batchOpts => this.controlTasksBatch(batchOpts)
           });
@@ -11072,6 +11131,20 @@ Return EXACTLY ONE JSON object:
             this.taskComm.persistState(taskId);
           } catch {}
         }
+        if (call.tool === 'quick_action' && error.details?.partialStepResults && typeof error.details.partialStepResults === 'object') {
+          context.quickActionPartialResults = {
+            ...(context.quickActionPartialResults || {}),
+            ...error.details.partialStepResults
+          };
+        }
+        adaptiveLoop.recordFailedApproach({
+          tool: call.tool,
+          args: effectiveArgs,
+          signature,
+          errorCode: error.code,
+          message: error.message,
+          step
+        });
         syncGuardrailState();
         const interleavedSameErr = sameErrCount >= MAX_IDENTICAL_ERROR_FAILURES && sameErrCount > consecutiveToolFailures;
         const giveUp = consecutiveToolFailures >= MAX_CONSECUTIVE_TOOL_FAILURES
@@ -11081,10 +11154,10 @@ Return EXACTLY ONE JSON object:
         this.store.addTaskTrace({ taskId, stepId, event: 'tool.error', details: { tool: call.tool, args: effectiveArgs, code: error.code, message: error.message, recoverable: !giveUp } });
         if (giveUp) {
           if (interleavedSameErr && consecutiveToolFailures < MAX_CONSECUTIVE_TOOL_FAILURES) {
-            failStuck('AGENT_LOOP_STUCK', `The same ${call.tool} call failed ${sameErrCount} times with ${error.code}: ${error.message}`);
+            failStuck('AGENT_LOOP_STUCK', `The same ${call.tool} call failed ${sameErrCount} times with ${error.code}: ${error.message}`, { indicator: 'repeated_identical_error', trippedSignature: signature });
           }
           if (totalToolFailures >= MAX_TOTAL_TOOL_FAILURES && consecutiveToolFailures < MAX_CONSECUTIVE_TOOL_FAILURES) {
-            failStuck(error.code, `${error.message} (reached ${totalToolFailures} total tool failures in this task)`);
+            failStuck(error.code, `${error.message} (reached ${totalToolFailures} total tool failures in this task)`, { indicator: 'total_tool_failures', trippedSignature: signature });
           }
           throw fail(Object.assign(error, { message: `${error.message} (last of ${consecutiveToolFailures} consecutive ${call.tool} failures)` }));
         }
@@ -11102,15 +11175,7 @@ Return EXACTLY ONE JSON object:
         const hint = recoveryLessons.length > 0
           ? `Known recovery from prior tasks: ${recoveryLessons[0].resolution}`
           : 'Fix the arguments or try a different approach; use diagnose scope=system if the cause is unclear.';
-        context.toolResults.push({ step, tool: call.tool, args: compactArgs(call.arguments), result: { ok: false, error: error.code, message: error.message, retryable: error.retryable, hint } });
-        adaptiveLoop.recordFailedApproach({
-          tool: call.tool,
-          args: effectiveArgs,
-          signature,
-          errorCode: error.code,
-          message: error.message,
-          step
-        });
+        context.toolResults.push({ step, tool: call.tool, args: compactArgs(call.arguments), result: { ok: false, error: error.code, message: error.message, retryable: error.retryable, hint, ...(error.details?.completedSteps ? { completedSteps: error.details.completedSteps, remainingSteps: error.details.remainingSteps } : {}) } });
         checkLeashAfterStep({ isTodoOnly: isTodoCall, isMetaOnly: isMetaCall, hadSubstantiveProgress: false, isNovelOutcome: false, step });
         return { executed: false, rethought: false };
       } finally {
@@ -11180,6 +11245,7 @@ Return EXACTLY ONE JSON object:
         pushEarlyLoopWarning(`out:${outcomeKey}`, `Early loop warning: ${call.tool}(${callArgHint}) returned identical output twice (${resLedger.outcomeHint || 'same result'}). Stop repeating this lookup/action; advance to the next step or answer with what you already observed.`);
       }
       let hadSubstantiveProgress = !isTodoCall && !softFailure.failed && !softFailure.nonZeroExit;
+      let singleEditEpochChanged = false;
       if (isDiscoverOp) {
         hadSubstantiveProgress = false;
       }
@@ -11190,6 +11256,7 @@ Return EXACTLY ONE JSON object:
           if (workspaceFileHashes.get(targetPath) !== contentHash) {
             workspaceFileHashes.set(targetPath, contentHash);
             workspaceEditEpoch += 1;
+            singleEditEpochChanged = true;
             nonZeroSinceEditCounts.clear();
           } else {
             hadSubstantiveProgress = false;
@@ -11228,6 +11295,14 @@ Return EXACTLY ONE JSON object:
         const errKey = `${errBaseKey}\u0000${softFailure.code}`;
         const sameErrCount = (identicalErrorCounts.get(errKey) || 0) + 1;
         identicalErrorCounts.set(errKey, sameErrCount);
+        adaptiveLoop.recordFailedApproach({
+          tool: call.tool,
+          args: effectiveArgs,
+          signature,
+          errorCode: softFailure.code,
+          message: softFailure.message,
+          step
+        });
         syncGuardrailState();
         const interleavedSameErr = sameErrCount >= MAX_IDENTICAL_ERROR_FAILURES && sameErrCount > consecutiveToolFailures;
         const giveUp = consecutiveToolFailures >= MAX_CONSECUTIVE_TOOL_FAILURES
@@ -11238,7 +11313,7 @@ Return EXACTLY ONE JSON object:
           const label = softFailure.code === 'COMMAND_TIMEOUT'
             ? `Repeated command timeouts prevented progress (${call.tool} timed out ${sameErrCount}x; ${consecutiveToolFailures} consecutive / ${totalToolFailures} total failures).`
             : `Repeated ${call.tool} failures (${softFailure.code}, ${sameErrCount}x; ${consecutiveToolFailures} consecutive / ${totalToolFailures} total failures): ${softFailure.message}`;
-          failStuck('AGENT_LOOP_STUCK', label, { indicator: 'repeated_soft_failure' });
+          failStuck('AGENT_LOOP_STUCK', label, { indicator: 'repeated_soft_failure', trippedSignature: signature });
         }
         if (sameErrCount === 2) {
           pushEarlyLoopWarning(`serr:${errKey}`, `Early loop warning: ${call.tool}(${callArgHint}) failed twice with ${softFailure.code}. Change approach or inputs before trying again.`);
@@ -11252,11 +11327,20 @@ Return EXACTLY ONE JSON object:
           lastFailEditEpoch = workspaceEditEpoch;
           totalEditTestFailCycles += 1;
         }
+        adaptiveLoop.recordFailedApproach({
+          tool: call.tool,
+          args: effectiveArgs,
+          signature,
+          errorCode: softFailure.code || 'NONZERO_EXIT',
+          message: softFailure.message || `Command exited with code ${result?.exitCode ?? 1}`,
+          step
+        });
+        syncGuardrailState();
         if (nzCount >= MAX_IDENTICAL_ERROR_FAILURES) {
-          failStuck('AGENT_LOOP_STUCK', `The same failing ${call.tool} command returned a non-zero exit code ${nzCount} times without progress.`, { indicator: 'repeated_nonzero_exit' });
+          failStuck('AGENT_LOOP_STUCK', `The same failing ${call.tool} command returned a non-zero exit code ${nzCount} times without progress.`, { indicator: 'repeated_nonzero_exit', trippedSignature: signature });
         }
         if (totalEditTestFailCycles >= MAX_EDIT_TEST_FAIL_CYCLES) {
-          failStuck('AGENT_LOOP_STUCK', `Repeated edit-then-test failure cycle (${totalEditTestFailCycles} cycles) did not fix the failing ${call.tool} command.`, { indicator: 'edit_test_failure_cycle' });
+          failStuck('AGENT_LOOP_STUCK', `Repeated edit-then-test failure cycle (${totalEditTestFailCycles} cycles) did not fix the failing ${call.tool} command.`, { indicator: 'edit_test_failure_cycle', trippedSignature: signature });
         }
         if (nzCount === 2) {
           pushEarlyLoopWarning(`nz:${cmdKey}`, `Early loop warning: ${call.tool}(${callArgHint}) exited non-zero twice without a workspace edit in between. Inspect the error or edit/change strategy instead of re-running unchanged.`);
@@ -11274,6 +11358,8 @@ Return EXACTLY ONE JSON object:
         errorCode: softFailure.code,
         errorMessage: softFailure.message,
         hadSubstantiveProgress,
+        cached: usedTaskCache,
+        editEpochChanged: singleEditEpochChanged,
         step
       });
       if (outcomeEval.adaptiveIndicators?.shouldInterveneAdaptively
@@ -11289,11 +11375,12 @@ Return EXACTLY ONE JSON object:
         failStuck(
           'AGENT_LOOP_STUCK',
           `Adaptive loop detector triggered (${outcomeEval.adaptiveIndicators.activeSignals.join(', ')})${adaptiveDetail}`,
-          { indicator: outcomeEval.adaptiveIndicators.activeSignals[0] || 'adaptive_loop_pressure' }
+          { indicator: outcomeEval.adaptiveIndicators.activeSignals[0] || 'adaptive_loop_pressure', trippedSignature: signature }
         );
       }
       applyToolSideEffects(call.tool, effectiveArgs, result);
       if (recoveryActive && hadSubstantiveProgress && !softFailure.failed && !softFailure.nonZeroExit && !isTodoCall && !isMetaCall) {
+        context.recoveryStrategyNote = '';
         await markRecoveredToRunning({ step, tool: call.tool, strategySummary: activeRecoveryMeta?.strategySummary || `${call.tool} succeeded` });
       }
       if (pendingAutoProgress) {
@@ -11311,6 +11398,10 @@ Return EXACTLY ONE JSON object:
             lastTool: call.tool,
             toolResultsCount: context.toolResults.length,
             activePlan: context.activePlan,
+            adaptiveLoopState: adaptiveLoop.serialize(),
+            failedApproaches: adaptiveLoop.getFailedApproachesSummary(8),
+            blockedSignatures: [...blockedSignaturesSet].slice(-64),
+            loopBreakCount,
             ...(context.executionPlan.length ? { planSummary: summarizeExecutionPlan(context.executionPlan) } : {}),
             ...(context.outboundLog.length ? { outboundSummary: summarizeOutboundLedger(context.outboundLog) } : {}),
             ...(sentOutboundKeys.size > 0 ? { sentOutboundKeys: [...sentOutboundKeys].slice(-120) } : {}),
@@ -11702,7 +11793,21 @@ Return EXACTLY ONE JSON object:
           try {
             const batchItemRes = await executeTool(item.call.tool, item.effectiveArgs, {
               ...baseExecOpts,
-              quickActionStepRunner
+              quickActionStepRunner,
+              quickActionResumeStepResults: context.quickActionPartialResults || null,
+              onQuickActionStepProgress: prog => {
+                if (!prog?.stepResults) return;
+                context.quickActionPartialResults = {
+                  ...(context.quickActionPartialResults || {}),
+                  ...prog.stepResults
+                };
+                try {
+                  this.store.checkpointTask?.(taskId, {
+                    quickActionPartialResults: context.quickActionPartialResults,
+                    lastQuickActionStep: prog.alias
+                  });
+                } catch {}
+              }
             });
             batchItemMeta.set(item, { cached: false, durationMs: Date.now() - itemStartMs });
             if (itemOutbound.isOutbound && itemReservation.reserved.length > 0) {
@@ -11811,6 +11916,7 @@ Return EXACTLY ONE JSON object:
             pushEarlyLoopWarning(`out:${outcomeKey}`, `Early loop warning: ${call.tool}(${callArgHint}) returned identical output twice (${resLedger.outcomeHint || 'same result'}). Stop repeating it unchanged.`);
           }
           let batchItemWriteChanged = true;
+          let batchEditEpochChanged = false;
           if (!softFailure.failed && !softFailure.nonZeroExit && call.tool === 'write_file' && result?.ok !== false) {
             const targetPath = String(result?.path || effectiveArgs?.path || '').trim();
             if (targetPath && typeof effectiveArgs?.content === 'string') {
@@ -11818,6 +11924,7 @@ Return EXACTLY ONE JSON object:
               if (workspaceFileHashes.get(targetPath) !== contentHash) {
                 workspaceFileHashes.set(targetPath, contentHash);
                 workspaceEditEpoch += 1;
+                batchEditEpochChanged = true;
                 nonZeroSinceEditCounts.clear();
               } else {
                 batchItemWriteChanged = false;
@@ -11857,6 +11964,14 @@ Return EXACTLY ONE JSON object:
             const errKey = `${errBaseKey}\u0000${softFailure.code}`;
             const sameErrCount = (identicalErrorCounts.get(errKey) || 0) + 1;
             identicalErrorCounts.set(errKey, sameErrCount);
+            adaptiveLoop.recordFailedApproach({
+              tool: call.tool,
+              args: effectiveArgs,
+              signature,
+              errorCode: softFailure.code,
+              message: softFailure.message,
+              step
+            });
             syncGuardrailState();
             const interleavedSameErr = sameErrCount >= MAX_IDENTICAL_ERROR_FAILURES && sameErrCount > consecutiveToolFailures;
             const giveUp = consecutiveToolFailures >= MAX_CONSECUTIVE_TOOL_FAILURES
@@ -11867,7 +11982,7 @@ Return EXACTLY ONE JSON object:
               const label = softFailure.code === 'COMMAND_TIMEOUT'
                 ? `Repeated command timeouts prevented progress (${call.tool} timed out ${sameErrCount}x; ${consecutiveToolFailures} consecutive / ${totalToolFailures} total failures).`
                 : `Repeated ${call.tool} failures (${softFailure.code}, ${sameErrCount}x; ${consecutiveToolFailures} consecutive / ${totalToolFailures} total failures): ${softFailure.message}`;
-              failStuck('AGENT_LOOP_STUCK', label);
+              failStuck('AGENT_LOOP_STUCK', label, { indicator: 'repeated_soft_failure', trippedSignature: signature });
             }
             if (sameErrCount === 2) {
               pushEarlyLoopWarning(`serr:${errKey}`, `Early loop warning: ${call.tool}(${callArgHint}) failed twice with ${softFailure.code}. Change approach or inputs before retrying.`);
@@ -11882,11 +11997,20 @@ Return EXACTLY ONE JSON object:
               lastFailEditEpoch = workspaceEditEpoch;
               totalEditTestFailCycles += 1;
             }
+            adaptiveLoop.recordFailedApproach({
+              tool: call.tool,
+              args: effectiveArgs,
+              signature,
+              errorCode: softFailure.code || 'NONZERO_EXIT',
+              message: softFailure.message || `Command exited with code ${result?.exitCode ?? 1}`,
+              step
+            });
+            syncGuardrailState();
             if (nzCount >= MAX_IDENTICAL_ERROR_FAILURES) {
-              failStuck('AGENT_LOOP_STUCK', `The same failing ${call.tool} command returned a non-zero exit code ${nzCount} times without progress.`);
+              failStuck('AGENT_LOOP_STUCK', `The same failing ${call.tool} command returned a non-zero exit code ${nzCount} times without progress.`, { indicator: 'repeated_nonzero_exit', trippedSignature: signature });
             }
             if (totalEditTestFailCycles >= MAX_EDIT_TEST_FAIL_CYCLES) {
-              failStuck('AGENT_LOOP_STUCK', `Repeated edit-then-test failure cycle (${totalEditTestFailCycles} cycles) did not fix the failing ${call.tool} command.`);
+              failStuck('AGENT_LOOP_STUCK', `Repeated edit-then-test failure cycle (${totalEditTestFailCycles} cycles) did not fix the failing ${call.tool} command.`, { indicator: 'edit_test_failure_cycle', trippedSignature: signature });
             }
             if (nzCount === 2) {
               pushEarlyLoopWarning(`nz:${cmdKey}`, `Early loop warning: ${call.tool}(${callArgHint}) exited non-zero twice without an edit. Inspect errors or change strategy before re-running.`);
@@ -11902,15 +12026,17 @@ Return EXACTLY ONE JSON object:
             errorCode: softFailure.code,
             errorMessage: softFailure.message,
             hadSubstantiveProgress: !callIsMeta && !softFailure.failed && !softFailure.nonZeroExit && batchItemWriteChanged,
+            cached: Boolean(itemMeta.cached),
+            editEpochChanged: batchEditEpochChanged,
             step
           });
           if (batchOutcomeEval.adaptiveIndicators?.shouldInterveneAdaptively
             && !callIsMeta
-            && (softFailure.failed || softFailure.nonZeroExit)) {
+            && (softFailure.failed || softFailure.nonZeroExit || !batchOutcomeEval.outcomeChanged)) {
             failStuck(
               'AGENT_LOOP_STUCK',
               `Adaptive loop detector triggered (${batchOutcomeEval.adaptiveIndicators.activeSignals.join(', ')})${softFailure.message ? `: ${softFailure.message}` : ' in batch execution.'}`,
-              { indicator: batchOutcomeEval.adaptiveIndicators.activeSignals[0] || 'adaptive_loop_pressure' }
+              { indicator: batchOutcomeEval.adaptiveIndicators.activeSignals[0] || 'adaptive_loop_pressure', trippedSignature: signature }
             );
           }
           applyToolSideEffects(call.tool, effectiveArgs, result);
@@ -11980,6 +12106,12 @@ Return EXACTLY ONE JSON object:
           const errKey = `${signature}\u0000${error.code}`;
           const sameErrCount = (identicalErrorCounts.get(errKey) || 0) + 1;
           identicalErrorCounts.set(errKey, sameErrCount);
+          if (call.tool === 'quick_action' && error.details?.partialStepResults && typeof error.details.partialStepResults === 'object') {
+            context.quickActionPartialResults = {
+              ...(context.quickActionPartialResults || {}),
+              ...error.details.partialStepResults
+            };
+          }
           adaptiveLoop.recordFailedApproach({
             tool: call.tool,
             args: effectiveArgs,
@@ -12026,6 +12158,7 @@ Return EXACTLY ONE JSON object:
         if (totalToolFailures > 0) taskFailureRecovered = true;
         consecutiveToolFailures = 0;
         if (recoveryActive && batchHadSubstantiveSuccess) {
+          context.recoveryStrategyNote = '';
           await markRecoveredToRunning({ step, tool: lastExecutedTool, strategySummary: activeRecoveryMeta?.strategySummary || `${lastExecutedTool} succeeded` });
         }
       }
@@ -12056,6 +12189,10 @@ Return EXACTLY ONE JSON object:
             lastTool: lastExecutedTool,
             toolResultsCount: context.toolResults.length,
             activePlan: context.activePlan,
+            adaptiveLoopState: adaptiveLoop.serialize(),
+            failedApproaches: adaptiveLoop.getFailedApproachesSummary(8),
+            blockedSignatures: [...blockedSignaturesSet].slice(-64),
+            loopBreakCount,
             ...(context.executionPlan.length ? { planSummary: summarizeExecutionPlan(context.executionPlan) } : {}),
             ...(context.outboundLog.length ? { outboundSummary: summarizeOutboundLedger(context.outboundLog) } : {}),
             ...(sentOutboundKeys.size > 0 ? { sentOutboundKeys: [...sentOutboundKeys].slice(-120) } : {}),
@@ -12166,8 +12303,18 @@ Return EXACTLY ONE JSON object:
         }
         if (repairCause) {
           totalProposalRepairs += 1;
-          if (totalProposalRepairs > MAX_PROPOSAL_REPAIRS_TOTAL) {
-            failStuck('AGENT_LOOP_STUCK', `Model returned invalid or unsupported proposals ${totalProposalRepairs} times in this task without converging.`);
+          const repairSig = `${repairCause.code}:${repairCause.details?.tool || ''}:${String(repairCause.message || '').slice(0, 80)}`;
+          const repairEventStats = adaptiveLoop.recordOrchestratorEvent('proposal_repair', {
+            detail: repairCause.message,
+            signature: repairSig,
+            step
+          });
+          if (repairEventStats.sameDetailCount >= 3 || totalProposalRepairs > MAX_PROPOSAL_REPAIRS_TOTAL) {
+            failStuck(
+              'AGENT_LOOP_STUCK',
+              `Model returned invalid or unsupported proposals (${repairCause.code}: ${repairCause.message}) ${repairEventStats.sameDetailCount}x without converging.`,
+              { indicator: 'orchestrator_proposal_repair_loop', trippedSignature: repairSig }
+            );
           }
           if (repairCause.code === 'CAPABILITY_UNSUPPORTED') unsupportedCapabilityCount += 1;
           this.store.addTaskTrace({ taskId, stepId, event: 'proposal.repair', details: { code: repairCause.code, reason: repairCause.message, tool: repairCause.details?.tool } });
@@ -12217,6 +12364,42 @@ Return EXACTLY ONE JSON object:
               checkLeashAfterStep({ isTodoOnly: false, isMetaOnly: false, hadSubstantiveProgress: false, isNovelOutcome: false, step });
               this.store.addTaskTrace({ taskId, stepId, event: 'tool.error', details: { tool: normalized.details?.tool || 'unknown', code: normalized.code, message: normalized.message, recoverable: true } });
               context.toolResults.push({ step, tool: normalized.details?.tool || 'unknown', args: {}, result: { ok: false, error: normalized.code, message: normalized.message, hint: `Use ONLY one of [${allowedList}] and ONLY verified supported whatsapp_operation values; never retry unsupported tools or operations.` } });
+              continue;
+            }
+            if (['MODEL_PROPOSAL_INVALID', 'MODEL_RESPONSE_INVALID', 'CAPABILITY_UNSUPPORTED'].includes(normalized.code)) {
+              const retryTool = normalized.details?.tool || repairCause.details?.tool || 'proposal';
+              const retrySig = `${normalized.code}:${retryTool}:${String(normalized.message || '').slice(0, 80)}`;
+              adaptiveLoop.recordFailedApproach({
+                tool: retryTool,
+                args: {},
+                signature: retrySig,
+                errorCode: normalized.code,
+                message: normalized.message,
+                step
+              });
+              const retryStats = adaptiveLoop.recordOrchestratorEvent('proposal_repair', {
+                detail: normalized.message,
+                signature: retrySig,
+                step
+              });
+              syncGuardrailState();
+              if (retryStats.sameDetailCount >= 2 || totalProposalRepairs >= 2) {
+                failStuck(
+                  'AGENT_LOOP_STUCK',
+                  `Repeated invalid model proposals during repair (${normalized.code}: ${normalized.message}).`,
+                  { indicator: 'orchestrator_proposal_repair_loop', trippedSignature: retrySig }
+                );
+              }
+              context.toolResults.push({
+                step,
+                tool: retryTool,
+                args: {},
+                result: { ok: false, error: normalized.code, message: normalized.message, hint: `Fix proposal parameters or switch to a valid tool from [${allowedList}].` }
+              });
+              context.messages.push({
+                role: 'system',
+                content: `Previous proposal repair failed (${normalized.code}: ${normalized.message}). Change approach or supply all required tool parameters.`
+              });
               continue;
             }
             throw fail(error);
@@ -12325,8 +12508,14 @@ Return EXACTLY ONE JSON object:
           sentToCurrentChat,
           subtasks: activeSubtasks
         });
-        if (!directQuickAction && taskConfirmation.hardBlockers.length > 0 && taskConfirmRounds < 2) {
+        if (!directQuickAction && taskConfirmRounds < 2 && taskConfirmation.hardBlockers.length > 0) {
           taskConfirmRounds += 1;
+          const confirmSig = taskConfirmation.hardBlockers.map(b => b.code).sort().join(',');
+          adaptiveLoop.recordOrchestratorEvent('task_confirm_reject', {
+            detail: taskConfirmation.hardBlockers[0].code,
+            signature: confirmSig,
+            step
+          });
           this.store.addTaskTrace({
             taskId,
             stepId,
@@ -12376,7 +12565,7 @@ Return EXACTLY ONE JSON object:
             || resolveSelfReplyContext({ store: this.store, gateway: this.gateway, task, context, quotedMessageId: candidateQuoted, outboundText: candidateText }).isReplyingToOwnMessage
           )
         );
-        if (!directQuickAction && hasRiskForModelReview && reviewRounds < 2) {
+        if (!directQuickAction && hasRiskForModelReview && reviewRounds <= 2) {
           context.reviewRoundsUsed = reviewRounds;
           const decision = await this.reviewResponse({
             task,
@@ -12400,6 +12589,12 @@ Return EXACTLY ONE JSON object:
           }
           if (decision.action === 'rethink') {
             reviewRounds += 1;
+            const reviewSig = String(decision.feedback || decision.reason || 'response_review').slice(0, 80);
+            adaptiveLoop.recordOrchestratorEvent('response_review_rethink', {
+              detail: decision.feedback,
+              signature: reviewSig,
+              step
+            });
             this.store.addTaskTrace({
               taskId,
               stepId,
@@ -12420,6 +12615,13 @@ Return EXACTLY ONE JSON object:
               step
             }));
             syncGuardrailState();
+            if (reviewRounds > 2) {
+              failStuck(
+                'AGENT_LOOP_STUCK',
+                `Response review repeatedly required rethink (${reviewRounds}x): ${decision.feedback}`,
+                { indicator: 'orchestrator_verification_bounce', trippedSignature: reviewSig }
+              );
+            }
             context.messages.push({ role: 'system', content: `Rethink before replying: ${decision.feedback}. Check available tools, transcript, participants, or memories and revise.` });
             continue;
           }
@@ -12611,9 +12813,27 @@ Return EXACTLY ONE JSON object:
         const titleHash = hashPlanTitles(proposal.steps);
         const planTitleSeenCount = (seenPlanTitleHashes.get(titleHash) || 0) + 1;
         seenPlanTitleHashes.set(titleHash, planTitleSeenCount);
+        const semanticPlanCheck = adaptiveLoop.recordSubmittedPlan(proposal.steps, { exactHash: proposal.planHash, step });
+        const planRepeatStats = semanticPlanCheck.unchanged
+          ? adaptiveLoop.recordOrchestratorEvent('plan_review_repeat', {
+              detail: `similarity=${semanticPlanCheck.similarity}`,
+              signature: proposal.planHash || titleHash,
+              step
+            })
+          : null;
         syncGuardrailState();
-        if (consecutivePlanReviews >= 3 || totalPlanReviews >= MAX_PLAN_REVIEWS_TOTAL || planSeenCount >= 3 || planTitleSeenCount >= 3) {
-          failStuck('AGENT_LOOP_STUCK', 'Model repeatedly submitted plans without executing steps or finishing the task.');
+        if (consecutivePlanReviews >= 3
+          || totalPlanReviews >= MAX_PLAN_REVIEWS_TOTAL
+          || planSeenCount >= 3
+          || planTitleSeenCount >= 3
+          || (semanticPlanCheck.unchanged && ((planRepeatStats?.count || 0) >= 2 || consecutivePlanReviews >= 2))) {
+          failStuck(
+            'AGENT_LOOP_STUCK',
+            semanticPlanCheck.unchanged
+              ? `Model submitted semantically unchanged execution plans (similarity ${semanticPlanCheck.similarity}) without executing work.`
+              : 'Model repeatedly submitted plans without executing steps or finishing the task.',
+            { indicator: 'repeated_plan', trippedSignature: `plan:${proposal.planHash || titleHash}` }
+          );
         }
         const isRevision = (Array.isArray(context.activePlan) && context.activePlan.length > 0) || (Array.isArray(context.executionPlan) && context.executionPlan.length > 0);
         const prevTodos = context.todoList;
@@ -12704,10 +12924,11 @@ Return EXACTLY ONE JSON object:
       }
       if (loopError.code === 'AGENT_BUDGET_EXCEEDED' || this.stopping) {
         let wrapUpResult = null;
+        const canComposeWrapUp = typeof this.provider?.complete === 'function'
+          && (this.provider.complete.length >= 2 || Boolean(this.provider?.rateRegulator) || typeof this.provider?.getRateLimitInfo === 'function');
         const shouldGenerateWrapUp = loopError.code === 'AGENT_BUDGET_EXCEEDED'
           && !this.stopping
-          && typeof this.provider?.complete === 'function'
-          && this.provider.complete.length >= 2;
+          && canComposeWrapUp;
         if (shouldGenerateWrapUp) {
           try {
             const todoSummary = summarizeTodoList(context.todoList);
@@ -12769,6 +12990,28 @@ Return EXACTLY ONE JSON object:
         round: loopBreakCount,
         at: new Date().toISOString()
       };
+      const discoveredModules = (() => {
+        try {
+          const mods = this.waEventRuntime?.listModules?.() || this.waEventRuntime?.getStatus?.()?.modules || [];
+          return Array.isArray(mods) ? mods.slice(0, 8).map(m => m?.id || m?.name).filter(Boolean) : [];
+        } catch {
+          return [];
+        }
+      })();
+      const toolSetNames = new Set(tools.map(t => t.name));
+      const availableCapabilities = {
+        tools: tools.map(t => t.name),
+        quickActions: (context.quickActions || []).slice(0, 10).map(q => q.command || q.slug),
+        ...(discoveredModules.length ? { whatsappModules: discoveredModules } : {}),
+        executionRoutes: [
+          'direct_tools',
+          ...(toolSetNames.has('run_command') || toolSetNames.has('run_python') ? ['shell_or_python'] : []),
+          ...(toolSetNames.has('quick_action') ? ['quick_actions'] : []),
+          ...(toolSetNames.has('whatsapp_operation') ? ['whatsapp_socket'] : []),
+          ...(toolSetNames.has('manage_capabilities') ? ['dynamic_tool_staging'] : []),
+          ...(this.sandbox?.status?.()?.recommended?.backend ? [`sandbox:${this.sandbox.status().recommended.backend}`] : [])
+        ]
+      };
       const interventionEvidence = adaptiveLoop.snapshotEvidence({
         goal: task.goal,
         loopWarning,
@@ -12776,10 +13019,12 @@ Return EXACTLY ONE JSON object:
         todoList: context.todoList,
         toolCallHistory: context.toolCallHistory,
         toolResults: context.toolResults,
+        rethinkHistory: context.rethinkHistory,
+        availableCapabilities,
         maxRounds: Math.max(1, maxLoopWarningRounds)
       });
 
-      const interventionNote = `REASONING INTERVENTION (round ${loopBreakCount}/${Math.max(1, maxLoopWarningRounds)}): ${loopWarning.code} — ${loopWarning.message}. Unproductive cycle interrupted; choose a genuinely different alternative strategy based on observed findings.`;
+      const interventionNote = `REASONING INTERVENTION (round ${loopBreakCount}/${Math.max(1, maxLoopWarningRounds)}): ${loopWarning.code} (${interventionEvidence.loopCause}) — ${loopWarning.message}. Unproductive cycle interrupted; choose a genuinely different alternative strategy based on observed findings.`;
       context.messages.push({ role: 'system', content: interventionNote });
       try { this.store.addTaskMessage?.({ taskId, role: 'system', content: interventionNote }); } catch {}
       this.taskMentions.delete(taskId);
@@ -12793,9 +13038,13 @@ Return EXACTLY ONE JSON object:
       const checkpointBase = {
         phase: 'reasoning_intervention',
         loopWarning,
+        loopCause: interventionEvidence.loopCause,
         loopBreakCount,
         loopEvidence: interventionEvidence,
         failedApproaches: interventionEvidence.failedApproaches,
+        adaptiveLoopState: adaptiveLoop.serialize(),
+        blockedSignatures: [...blockedSignaturesSet].slice(-64),
+        ...(context.quickActionPartialResults ? { quickActionPartialResults: context.quickActionPartialResults } : {}),
         activePlan: context.activePlan,
         ...(interventionPlanSummary.total > 0 ? { planSummary: interventionPlanSummary, ...(interventionActiveStep ? { activeStep: interventionActiveStep } : {}) } : {}),
         ...(interventionOutboundSummary.total > 0 ? { outboundSummary: interventionOutboundSummary } : {}),
@@ -12841,6 +13090,7 @@ Return EXACTLY ONE JSON object:
           phase: 'reasoning_intervention',
           code: loopWarning.code,
           indicator: loopIndicator,
+          loopCause: interventionEvidence.loopCause,
           reason: loopWarning.message,
           round: loopBreakCount,
           maxRounds: maxLoopWarningRounds
@@ -12849,6 +13099,7 @@ Return EXACTLY ONE JSON object:
       this.logger?.warn?.('AGENT', `Task ${taskId.slice(0, 8)} entered reasoning intervention`, {
         code: loopWarning.code,
         indicator: loopIndicator,
+        loopCause: interventionEvidence.loopCause,
         round: loopBreakCount,
         step: lastActiveStep
       });
@@ -12873,7 +13124,9 @@ Return EXACTLY ONE JSON object:
         let acceptedRecovery = null;
         let acceptedEval = null;
         let acceptedStructured = null;
-        const maxValidationAttempts = 1; // Reject stubborn non-alternatives promptly without burning mock/provider steps
+        const maxValidationAttempts = Number.isInteger(this.settings?.maxRecoveryValidationAttempts)
+          ? Math.max(1, Math.min(3, this.settings.maxRecoveryValidationAttempts))
+          : 2;
 
         for (let attempt = 1; attempt <= maxValidationAttempts; attempt += 1) {
           try {
@@ -12905,7 +13158,27 @@ Return EXACTLY ONE JSON object:
             const recoveryRaw = await completeModelRequest(recoveryMessages, tools, { step: lastActiveStep + 1, purpose: 'loop_warning' });
             const structured = extractStructuredInterventionResponse(recoveryRaw);
             const candidateRaw = structured.candidateProposal;
-            const recoveryProposal = validateProposal(candidateRaw, taskId, randomUUID(), tools, { liveWhatsappCapabilities: liveWhatsappCaps() });
+            let recoveryProposal;
+            let repairRejectReason = '';
+            try {
+              recoveryProposal = validateProposal(candidateRaw, taskId, randomUUID(), tools, { liveWhatsappCapabilities: liveWhatsappCaps() });
+            } catch (propErr) {
+              if (attempt < maxValidationAttempts && ['MODEL_RESPONSE_INVALID', 'MODEL_PROPOSAL_INVALID', 'CAPABILITY_UNSUPPORTED'].includes(propErr?.code)) {
+                repairRejectReason = `${propErr.code}: ${propErr.message}`;
+              } else {
+                throw propErr;
+              }
+            }
+            if (repairRejectReason) {
+              rejectionFeedback = `Your recovery action proposal was invalid (${repairRejectReason}). Propose a valid tool call from [${tools.map(t => t.name).join(', ')}], a valid plan_review, or an honest final response along with your 5-part diagnosis.`;
+              this.store.addTaskTrace({
+                taskId,
+                stepId: randomUUID(),
+                event: 'task.intervention_rejected',
+                details: { round: loopBreakCount, attempt, category: 'invalid_proposal', reason: repairRejectReason }
+              });
+              continue;
+            }
 
             const strategyEval = evaluateAlternativeStrategy({
               proposal: recoveryProposal,
@@ -12914,7 +13187,21 @@ Return EXACTLY ONE JSON object:
               failedApproaches: interventionEvidence.failedApproaches,
               tracker: adaptiveLoop,
               isTodoOnlyFn: isTodoManageTaskCall,
-              rationale: structured
+              rationale: structured,
+              loopCause: interventionEvidence.loopCause,
+              previousPlan: context.executionPlan || context.activePlan || null,
+              allowedToolNames: tools.map(t => t.name),
+              securityCheckFn: (toolName, argsObj) => authorizeExecution({
+                tool: toolName,
+                args: argsObj && typeof argsObj === 'object' ? argsObj : {},
+                actorId: task.actorId || null,
+                actorRole: task.actorRole !== undefined ? task.actorRole : null,
+                taskGoal: task.goal || '',
+                taskProvenance: context.taskProvenance || null,
+                taintedContext: context.taintedContext || null,
+                store: this.store,
+                taskId
+              })
             });
 
             adaptiveLoop.recordInterventionRound({
@@ -12922,7 +13209,7 @@ Return EXACTLY ONE JSON object:
               code: loopWarning.code,
               indicator: loopIndicator,
               message: loopWarning.message,
-              rootCause: structured.rootCause || structured.analysis,
+              rootCause: structured.whatWentWrong || structured.rootCause || structured.analysis,
               alternativeStrategy: strategyEval.strategySummary || structured.alternativeStrategy,
               accepted: strategyEval.isGenuineAlternative,
               rejectionReason: strategyEval.rejectionCategory || ''
@@ -12939,6 +13226,7 @@ Return EXACTLY ONE JSON object:
             this.logger?.warn?.('AGENT', `Task ${taskId.slice(0, 8)} intervention proposal rejected (${strategyEval.rejectionCategory})`, {
               code: loopWarning.code,
               round: loopBreakCount,
+              attempt,
               reason: strategyEval.reason
             });
             this.store.addTaskTrace({
@@ -12947,10 +13235,26 @@ Return EXACTLY ONE JSON object:
               event: 'task.intervention_rejected',
               details: {
                 round: loopBreakCount,
+                attempt,
                 category: strategyEval.rejectionCategory,
                 reason: strategyEval.reason
               }
             });
+            const nonRetryableCategories = new Set([
+              'repeated_tripped_action',
+              'repeated_blocked_action',
+              'repeated_blocked_tool',
+              'repeated_stagnant_approach',
+              'equivalent_failed_approach',
+              'meta_churn',
+              'unchanged_plan',
+              'security_boundary_violation',
+              'repeated_conclusion_without_evidence',
+              'premature_pause'
+            ]);
+            if (nonRetryableCategories.has(strategyEval.rejectionCategory)) {
+              break;
+            }
           } catch (recoveryErr) {
             if (recoveryErr?.code === 'AGENT_BUDGET_EXCEEDED' || this.stopping) {
               throw fail(recoveryErr);
@@ -12966,8 +13270,12 @@ Return EXACTLY ONE JSON object:
             round: loopBreakCount,
             differenceType: acceptedEval.differenceType,
             strategySummary: acceptedEval.strategySummary,
-            rootCause: acceptedStructured?.rootCause || acceptedStructured?.analysis || ''
+            rootCause: acceptedStructured?.whatWentWrong || acceptedStructured?.rootCause || acceptedStructured?.analysis || '',
+            whyPreviousFailed: acceptedStructured?.whyPreviousFailed || '',
+            assumptionsToReconsider: acceptedStructured?.assumptionsToReconsider || '',
+            verificationPlan: acceptedStructured?.verificationPlan || ''
           };
+          context.recoveryStrategyNote = `${acceptedEval.differenceType}: ${acceptedEval.strategySummary}${activeRecoveryMeta.verificationPlan ? ` | verify: ${activeRecoveryMeta.verificationPlan}` : ''}`;
           if (commState) {
             try {
               commState.markRecovering({
@@ -12979,10 +13287,17 @@ Return EXACTLY ONE JSON object:
               this.taskComm.persistState(taskId);
             } catch {}
           }
-          if (acceptedStructured?.rootCause || acceptedStructured?.alternativeStrategy) {
+          const diagnosisParts = [
+            activeRecoveryMeta.rootCause ? `Root cause: ${activeRecoveryMeta.rootCause}` : '',
+            activeRecoveryMeta.whyPreviousFailed ? `Why failed: ${activeRecoveryMeta.whyPreviousFailed}` : '',
+            activeRecoveryMeta.assumptionsToReconsider ? `Reconsidered: ${activeRecoveryMeta.assumptionsToReconsider}` : '',
+            `New strategy (${acceptedEval.differenceType}): ${acceptedEval.strategySummary}`,
+            activeRecoveryMeta.verificationPlan ? `Verification: ${activeRecoveryMeta.verificationPlan}` : ''
+          ].filter(Boolean);
+          if (diagnosisParts.length > 0) {
             context.messages.push({
               role: 'system',
-              content: `RECOVERY STRATEGY ACCEPTED (round ${loopBreakCount}): Root cause: ${acceptedStructured.rootCause || acceptedStructured.analysis || 'unspecified'}. New strategy (${acceptedEval.differenceType}): ${acceptedEval.strategySummary}. Execute this revised approach now.`
+              content: `RECOVERY STRATEGY ACCEPTED (round ${loopBreakCount}): ${diagnosisParts.join(' | ')}. Execute this revised approach now.`
             });
           }
           this.store.checkpointTask?.(taskId, {
@@ -12990,7 +13305,11 @@ Return EXACTLY ONE JSON object:
             phase: 'recovering',
             recoveryStrategy: acceptedEval.strategySummary,
             recoveryDifferenceType: acceptedEval.differenceType,
+            adaptiveLoopState: adaptiveLoop.serialize(),
+            failedApproaches: adaptiveLoop.getFailedApproachesSummary(8),
+            blockedSignatures: [...blockedSignaturesSet].slice(-64),
             ...(activeRecoveryMeta.rootCause ? { rootCause: activeRecoveryMeta.rootCause } : {}),
+            ...(activeRecoveryMeta.verificationPlan ? { verificationPlan: activeRecoveryMeta.verificationPlan } : {}),
             recoveryHistory: adaptiveLoop.interventionHistory.slice(-10)
           });
           this.store.updateTask(taskId, {
@@ -13006,10 +13325,12 @@ Return EXACTLY ONE JSON object:
             details: {
               reason: 'loop_intervention_recovery',
               code: loopWarning.code,
+              loopCause: interventionEvidence.loopCause,
               round: loopBreakCount,
               differenceType: acceptedEval.differenceType,
               strategy: acceptedEval.strategySummary,
-              proposalType: acceptedRecovery.type
+              proposalType: acceptedRecovery.type,
+              hasExplicitDiagnosis: Boolean(acceptedStructured?.hasExplicitDiagnosis)
             }
           });
           if (acceptedStructured?.userUpdate && typeof onProgress === 'function' && !context.screeningContext?.quietAction && !pureVoiceRequest) {
@@ -13036,15 +13357,16 @@ Return EXACTLY ONE JSON object:
       // awaiting user input/guidance, or unrecoverably failed (NEVER mislabeled as paused_by_user).
       recoveryActive = false;
       activeRecoveryMeta = null;
+      context.recoveryStrategyNote = '';
       const exhaustionOutcome = classifyExhaustionOutcome({
         loopWarning,
         failedApproaches: adaptiveLoop.getFailedApproachesSummary(10)
       });
       let exhaustedResult = `Stopped autonomous recovery (${loopWarning.code}): ${loopWarning.message}`;
       let hasModelNote = false;
-      const shouldComposeExhaustedNote = !this.stopping
-        && typeof this.provider?.complete === 'function'
-        && this.provider.complete.length >= 2;
+      const canComposeExhaustedNote = typeof this.provider?.complete === 'function'
+        && (this.provider.complete.length >= 2 || Boolean(this.provider?.rateRegulator) || typeof this.provider?.getRateLimitInfo === 'function');
+      const shouldComposeExhaustedNote = !this.stopping && canComposeExhaustedNote;
       if (shouldComposeExhaustedNote) {
         try {
           const todoSummary = summarizeTodoList(context.todoList);
@@ -13133,9 +13455,25 @@ Return EXACTLY ONE JSON object:
           taskState: exhaustionOutcome.taskState,
           pausedAtPhase: exhaustionOutcome.pausedAtPhase,
           roundsAttempted: loopBreakCount,
+          reason: loopWarning.message,
           hasModelNote
         }
       });
+      if (exhaustionOutcome.status === 'paused') {
+        this.store.addTaskTrace({
+          taskId,
+          stepId: randomUUID(),
+          event: 'task.paused',
+          details: {
+            phase: exhaustionOutcome.pausedAtPhase,
+            taskState: exhaustionOutcome.taskState,
+            code: loopWarning.code,
+            reason: loopWarning.message,
+            exhaustedResult,
+            roundsAttempted: loopBreakCount
+          }
+        });
+      }
       return this.store.updateTask(taskId, {
         status: exhaustionOutcome.status,
         taskState: exhaustionOutcome.taskState,

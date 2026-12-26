@@ -769,7 +769,9 @@ export async function runQuickAction({
   actorId = null,
   conversationId = null,
   taskId = null,
-  hardware = null
+  hardware = null,
+  resumeFromStepResults = null,
+  onStepProgress = null
 } = {}) {
   if (typeof executeStep !== 'function') {
     throw new QuickActionError('QUICK_ACTION_RUNNER_INVALID', 'An executeStep handler is required to run a quick action.');
@@ -806,6 +808,22 @@ export async function runQuickAction({
   }
   const stepResults = {};
   const stepsLog = new Array(definition.steps.length);
+  const completedAliases = new Set();
+  const priorResults = resumeFromStepResults && typeof resumeFromStepResults === 'object' && !Array.isArray(resumeFromStepResults)
+    ? resumeFromStepResults
+    : null;
+  if (priorResults) {
+    for (let idx = 0; idx < definition.steps.length; idx += 1) {
+      const step = definition.steps[idx];
+      if (!step?.alias || !Object.prototype.hasOwnProperty.call(priorResults, step.alias)) continue;
+      const cached = priorResults[step.alias];
+      if (cached !== undefined && cached !== null && !(typeof cached === 'object' && (cached.ok === false || cached.error))) {
+        stepResults[step.alias] = cached;
+        completedAliases.add(step.alias);
+        stepsLog[idx] = { alias: step.alias, tool: step.tool, ok: true, resumed: true, result: cached };
+      }
+    }
+  }
   let lastResult = null;
   let failedStep = null;
 
@@ -820,8 +838,7 @@ export async function runQuickAction({
         ? new Set([definition.steps[stepIndex - 1].alias])
         : collectStepDependencies(step, definition.steps.slice(0, stepIndex))
     }));
-    const completedAliases = new Set();
-    const pending = [...nodes];
+    const pending = nodes.filter(node => !completedAliases.has(node.step.alias));
 
     while (pending.length > 0) {
       const ready = [];
@@ -896,6 +913,18 @@ export async function runQuickAction({
           stepResults[step.alias] = result;
           completedAliases.add(step.alias);
           stepsLog[stepIndex] = { alias: step.alias, tool: step.tool, ok: true, result };
+          if (typeof onStepProgress === 'function') {
+            try {
+              onStepProgress({
+                slug: definition.slug,
+                stepIndex,
+                alias: step.alias,
+                tool: step.tool,
+                completedAliases: [...completedAliases],
+                stepResults: { ...stepResults }
+              });
+            } catch {}
+          }
         } else {
           const stepError = outcome.reason;
           if (step.optional && !stepError?._qaStepFailure) {
@@ -945,6 +974,10 @@ export async function runQuickAction({
     };
   } catch (error) {
     const durationMs = Date.now() - startedAt;
+    const completedEntries = stepsLog.filter(item => item && item.ok);
+    const remainingSteps = definition.steps
+      .filter(step => !completedAliases.has(step.alias))
+      .map(step => ({ alias: step.alias, tool: step.tool }));
     store?.recordQuickActionRun?.({
       slug: definition.slug,
       success: false,
@@ -954,6 +987,9 @@ export async function runQuickAction({
     const details = {
       ...(error?.details || {}),
       ...(failedStep || {}),
+      completedSteps: completedEntries.map(item => ({ alias: item.alias, tool: item.tool, resumed: Boolean(item.resumed) })),
+      partialStepResults: { ...stepResults },
+      remainingSteps,
       repairSuggestion: failedStep
         ? `Inspect step "${failedStep.alias}" (${failedStep.tool}) and repair its arguments or preceding output before retrying.`
         : 'Inspect the first failed tool result and update the action before retrying.'
