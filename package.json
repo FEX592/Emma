@@ -20,8 +20,8 @@
     "health": "node scripts/healthcheck.mjs"
   },
   "dependencies": {
-    "cron-parser": "^5.10.7",
-    "gitplog": "1.1.0",
+    "cron-parser": "^5.12.0",
+    "gitplog": "^1.1.0",
     "qrcode": "^1.5.4"
   }
 }
