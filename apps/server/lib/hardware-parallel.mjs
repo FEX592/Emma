@@ -914,6 +914,30 @@ export function createHardwareCoordinator({
       js: jsPool ? jsPool.stats() : { activeWorkers: 0, idleWorkers: 0, maxWorkers: snapshotSync().profile.lanes.cpu, totalExecuted: 0 }
     }),
     activeCounts: () => ({ ...activeByLane }),
+    multitaskingSummary: () => {
+      const snap = snapshotSync();
+      const totalActive = Object.values(activeByLane).reduce((sum, n) => sum + (Number(n) || 0), 0);
+      const queuedWaiters = waiters.filter(w => !w.aborted).length;
+      const pools = {
+        python: pythonPool ? pythonPool.stats() : { activeWorkers: 0, idleWorkers: 0, maxWorkers: snap.profile.lanes.cpu, totalExecuted: 0, totalWarmHits: 0 },
+        js: jsPool ? jsPool.stats() : { activeWorkers: 0, idleWorkers: 0, maxWorkers: snap.profile.lanes.cpu, totalExecuted: 0 }
+      };
+      return {
+        busyLanes: { ...activeByLane },
+        laneLimits: { ...snap.profile.lanes },
+        totalActive,
+        queuedWaiters,
+        pressure: snap.profile.pressure.level,
+        ...(snap.profile.pressure.reasons.length ? { pressureReasons: snap.profile.pressure.reasons } : {}),
+        gpuAvailable: Boolean(snap.gpu?.available),
+        pools: {
+          pythonActive: pools.python.activeWorkers || 0,
+          pythonIdle: pools.python.idleWorkers || 0,
+          jsActive: pools.js.activeWorkers || 0,
+          jsIdle: pools.js.idleWorkers || 0
+        }
+      };
+    },
     close
   };
 

@@ -11,13 +11,38 @@ const RAW_STACK_TRACE_RE = /(?:\n\s*at\s+[^\n]+:\d+:\d+|node:internal\/|file:\/\
 const FALSE_CONTINUING_RE = /\b(?:still\s+running|continuing\s+in\s+the\s+background|i(?:'m|\s+am)\s+still\s+working\s+on\s+(?:it|this)|working\s+on\s+it\s+right\s+now|will\s+keep\s+running)\b/i;
 const UNVERIFIED_FIX_RE = /\b(?:error\s+is\s+(?:now\s+)?(?:fixed|resolved|gone)|i(?:'ve|\s+have)\s+fixed\s+(?:it|the\s+(?:error|issue|bug))|issue\s+is\s+(?:now\s+)?(?:fixed|resolved)|all\s+fixed\s+now)\b/i;
 
-function tryParseJson(raw) {
-  if (raw && typeof raw === 'object') return raw;
+function tryParseJson(raw, depth = 0) {
+  if (depth > 4) return null;
+  if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+    if ('shouldSend' in raw || 'delivery' in raw || 'reactionEmoji' in raw) {
+      // Handle rare double-wrapped case where parsed.text itself is a decision JSON string.
+      if (raw.shouldSend === undefined && raw.delivery === undefined && typeof raw.text === 'string') {
+        const inner = tryParseJson(raw.text, depth + 1);
+        if (inner && ('shouldSend' in inner || 'delivery' in inner)) return inner;
+      }
+      return raw;
+    }
+    if (typeof raw.text === 'string' && raw.text.trim()) {
+      const inner = tryParseJson(raw.text, depth + 1);
+      if (inner) return inner;
+    }
+    if (typeof raw.content === 'string' && raw.content.trim()) {
+      const inner = tryParseJson(raw.content, depth + 1);
+      if (inner) return inner;
+    }
+    return raw;
+  }
   const text = String(raw || '').trim();
   if (!text) return null;
   try {
     return JSON.parse(text);
   } catch {}
+  const fenced = text.match(/```(?:json)?\s*([\s\S]*?)```/i);
+  if (fenced?.[1]) {
+    try {
+      return JSON.parse(fenced[1].trim());
+    } catch {}
+  }
   const match = text.match(/\{[\s\S]*\}/);
   if (!match) return null;
   try {
@@ -321,7 +346,8 @@ export async function composeTaskUpdate({
       return { shouldSend: Boolean(fallback), delivery: fallback ? 'text' : 'silent', text: fallback, reason: 'critical_fallback_unparseable', modelMediated: false };
     }
 
-    const shouldSend = parsed.shouldSend !== false && parsed.delivery !== 'silent';
+    const rawDelivery = String(parsed.delivery || (parsed.shouldSend === false ? 'silent' : 'text')).trim().toLowerCase();
+    const shouldSend = parsed.shouldSend !== false && !['silent', 'none', 'suppress'].includes(rawDelivery);
     if (!shouldSend) {
       if (!allowSuppress) {
         const fallback = buildFactualFallbackForCriticalEvent({ state, eventType, eventSummary });
@@ -330,7 +356,24 @@ export async function composeTaskUpdate({
       return { shouldSend: false, delivery: 'silent', text: '', reason: String(parsed.reason || 'model_suppressed').slice(0, 120), modelMediated: true };
     }
 
-    const guarded = guardOutboundText(String(parsed.text || ''), { preserveParagraphs: true });
+    const rawText = typeof parsed.text === 'string' ? parsed.text.trim() : '';
+    if (!rawText) {
+      if (allowSuppress) {
+        return { shouldSend: false, delivery: 'silent', text: '', reason: 'empty_model_text', modelMediated: true };
+      }
+      const fallback = buildFactualFallbackForCriticalEvent({ state, eventType, eventSummary });
+      return { shouldSend: Boolean(fallback), delivery: fallback ? 'text' : 'silent', text: fallback, reason: 'critical_fallback_empty_text', modelMediated: false };
+    }
+    const maybeNestedDecision = rawText.startsWith('{') ? tryParseJson(rawText) : null;
+    if (maybeNestedDecision && typeof maybeNestedDecision === 'object' && ('shouldSend' in maybeNestedDecision || ['silent', 'none', 'suppress'].includes(String(maybeNestedDecision.delivery || '').trim().toLowerCase()))) {
+      if (allowSuppress) {
+        return { shouldSend: false, delivery: 'silent', text: '', reason: String(maybeNestedDecision.reason || 'nested_decision_suppressed').slice(0, 120), modelMediated: true };
+      }
+      const fallback = buildFactualFallbackForCriticalEvent({ state, eventType, eventSummary });
+      return { shouldSend: Boolean(fallback), delivery: fallback ? 'text' : 'silent', text: fallback, reason: 'critical_fallback_nested_decision', modelMediated: false };
+    }
+
+    const guarded = guardOutboundText(rawText, { preserveParagraphs: true });
     if (!guarded.ok) {
       if (allowSuppress) return { shouldSend: false, delivery: 'silent', text: '', reason: guarded.reason || 'outbound_guard_blocked', modelMediated: true };
       const fallback = buildFactualFallbackForCriticalEvent({ state, eventType, eventSummary });

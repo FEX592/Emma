@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { redact } from '../../server/lib/security.mjs';
+import { detectLeakedInternalOutput } from '../outbound-guard.mjs';
 
 export const DEFAULT_WHATSAPP_MAX_CHARS = 3500;
 const BASE_RETRY_DELAY_MS = 2_000;
@@ -110,6 +111,15 @@ export class TaskCommDeliveryQueue {
     metadata = null
   }) {
     if (!taskId || !conversationId || !String(text || '').trim()) {
+      return [];
+    }
+    const leakCheck = detectLeakedInternalOutput(text);
+    if (leakCheck.leaked) {
+      this.logger?.warn?.('TASK_COMM', 'Blocked leaked internal output before delivery enqueue', {
+        taskId: String(taskId).slice(0, 8),
+        eventType,
+        reason: leakCheck.reason
+      });
       return [];
     }
     const baseKey = dedupeKey || `taskcomm:${taskId}:${eventType}:${eventId || randomUUID().slice(0, 10)}`;

@@ -1263,6 +1263,8 @@ export function isInternalAgentJsonObject(obj) {
   }
   if (extractToolKeyedCall(obj)) return true;
   if (typeof obj.shouldReply === 'boolean') return true;
+  if (typeof obj.shouldSend === 'boolean' && ('delivery' in obj || 'reason' in obj || 'text' in obj || 'speechText' in obj || 'reactionEmoji' in obj || 'quote' in obj || 'emotion' in obj)) return true;
+  if (typeof obj.delivery === 'string' && ['silent', 'suppress', 'none'].includes(obj.delivery.trim().toLowerCase()) && ('reason' in obj || 'text' in obj || 'shouldSend' in obj)) return true;
   if (Array.isArray(obj.tool_calls) && obj.tool_calls.length > 0) return true;
   if (typeof obj.type === 'string' && PROPOSAL_TYPE_SET.has(obj.type.trim().toLowerCase())) return true;
   if (typeof obj.action === 'string' && ['send', 'silent', 'rethink', 'reply', 'no_reply', 'tool_call'].includes(obj.action.trim().toLowerCase())) {

@@ -33,7 +33,9 @@ export const LOOP_CAUSES = Object.freeze({
   MISSING_OR_TRUNCATED_CONTEXT: 'missing_or_truncated_context',
   ORCHESTRATOR_BOUNCE: 'orchestrator_bounce',
   REPEATED_PLAN_OR_CONCLUSION: 'repeated_plan_or_conclusion',
-  PERMISSION_OR_CAPABILITY_BLOCKED: 'permission_or_capability_blocked'
+  PERMISSION_OR_CAPABILITY_BLOCKED: 'permission_or_capability_blocked',
+  MALFORMED_TOOL_CALL: 'malformed_tool_call',
+  INVALID_TOOL_ARGUMENTS: 'invalid_tool_arguments'
 });
 
 const COSMETIC_LOOP_KEYS = new Set([
@@ -368,20 +370,35 @@ export function diagnoseLoopCause({
 } = {}) {
   const ind = String(indicator || '').toLowerCase();
   const msg = String(triggerMessage || '').toLowerCase();
+  const combined = `${triggerCode} ${ind} ${msg}`.toLowerCase();
 
+  if (ind.includes('malformed_tool_call') || /model_response_invalid|malformed json|non-object tool input|invalid or non-tool entry/.test(combined)) {
+    return LOOP_CAUSES.MALFORMED_TOOL_CALL;
+  }
+  if (ind.includes('invalid_tool_arguments') || /unexpected argument|unexpected_arguments|model_proposal_invalid/.test(combined)) {
+    return LOOP_CAUSES.INVALID_TOOL_ARGUMENTS;
+  }
   if (ind.includes('orchestrator_') || ind.includes('proposal_repair') || ind.includes('verification_bounce')) {
     return LOOP_CAUSES.ORCHESTRATOR_BOUNCE;
   }
   if (ind.includes('conclusion') || ind.includes('plan') || /repeatedly submitted plans|semantically unchanged plan/.test(msg)) {
     return LOOP_CAUSES.REPEATED_PLAN_OR_CONCLUSION;
   }
-  if (/access_denied|permission|blocked|capability_unsupported|rethink/.test(`${triggerCode} ${ind} ${msg}`)) {
+  if (/access_denied|permission|blocked|capability_unsupported|rethink/.test(combined)) {
     return LOOP_CAUSES.PERMISSION_OR_CAPABILITY_BLOCKED;
+  }
+  const hasMalformedHistory = (tracker?.failedApproaches || []).some(f => /MODEL_RESPONSE_INVALID|UNEXPECTED_ARGUMENTS/i.test(String(f.lastErrorCode || '')));
+  if (hasMalformedHistory) {
+    return LOOP_CAUSES.MALFORMED_TOOL_CALL;
+  }
+  const hasSchemaHistory = (tracker?.failedApproaches || []).some(f => /MODEL_PROPOSAL_INVALID|INPUT_INVALID/i.test(String(f.lastErrorCode || '')));
+  if (hasSchemaHistory) {
+    return LOOP_CAUSES.INVALID_TOOL_ARGUMENTS;
   }
   const hasTruncatedReads = (tracker?.contextEvictionSignals > 0)
     || (Array.isArray(toolResults) && toolResults.some(r => r?.result?.truncated === true && r?.tool === 'read_file'));
   const repeatedSameReadOrMissingArg = /missing|required|truncated|not found|requires id|requires path|exact section/.test(msg)
-    || (tracker?.failedApproaches || []).some(f => /MODEL_PROPOSAL_INVALID|WORKSPACE_PATH_INVALID|INPUT_INVALID/i.test(String(f.lastErrorCode || '')));
+    || (tracker?.failedApproaches || []).some(f => /WORKSPACE_PATH_INVALID/i.test(String(f.lastErrorCode || '')));
   if (hasTruncatedReads || repeatedSameReadOrMissingArg) {
     return LOOP_CAUSES.MISSING_OR_TRUNCATED_CONTEXT;
   }
@@ -638,6 +655,39 @@ export class AdaptiveLoopTracker {
       count,
       sameDetailCount: count,
       tripped: count >= this.policy.maxOrchestratorBounces
+    };
+  }
+
+  /**
+   * Track malformed tool calls and schema validation errors distinctly from runtime errors
+   * so identical broken proposals are caught early and routed into adaptive reconsideration.
+   */
+  recordMalformedProposal({ tool = 'proposal', code = 'MODEL_PROPOSAL_INVALID', message = '', signature = '', step = 0 } = {}) {
+    const cleanTool = String(tool || 'proposal').trim() || 'proposal';
+    const cleanCode = String(code || 'MODEL_PROPOSAL_INVALID').trim().toUpperCase();
+    const cleanMsg = redact(String(message || '')).slice(0, 220);
+    const sig = signature || `${cleanCode}:${cleanTool}:${normalizeTextFingerprint(cleanMsg).slice(0, 120)}`;
+    const stage = cleanCode === 'MODEL_RESPONSE_INVALID' ? 'malformed_tool_call' : 'invalid_tool_arguments';
+    const stats = this.recordOrchestratorEvent(stage, {
+      signature: sig,
+      reason: cleanMsg || cleanCode,
+      step
+    });
+    const entry = this.recordFailedApproach({
+      tool: cleanTool,
+      args: {},
+      signature: sig,
+      errorCode: cleanCode,
+      message: cleanMsg || cleanCode,
+      step
+    });
+    if (entry) entry.errorOrigin = 'model';
+    return {
+      ...stats,
+      errorOrigin: 'model',
+      isRepeatedMalformed: stats.sameDetailCount >= 2,
+      shouldReconsiderRoute: stats.sameDetailCount >= 2 || cleanCode === 'CAPABILITY_UNSUPPORTED',
+      failedEntry: entry
     };
   }
 
@@ -1196,7 +1246,16 @@ function classifyDifference({ call, failedApproaches = [], previousSig = '', loo
     if (!failedSameTool) return 'diagnostic_investigation';
   }
   const previousTools = new Set(failedApproaches.map(f => f.tool));
-  if (['manage_whatsapp_modules', 'quick_action', 'manage_capabilities', 'manage_sandbox'].includes(tool) && !previousTools.has(tool)) {
+  const rawRouteTools = new Set(['run_command', 'run_python']);
+  const extensionRouteTools = new Set(['manage_whatsapp_modules', 'quick_action', 'manage_capabilities', 'manage_sandbox']);
+  const prevUsedRaw = [...previousTools].some(t => rawRouteTools.has(t));
+  const isCrossRouteRawPivot = rawRouteTools.has(tool) && previousTools.size > 0 && !prevUsedRaw;
+  const isCrossRouteStructuredPivot = !rawRouteTools.has(tool) && prevUsedRaw && previousTools.size > 0 && !previousTools.has(tool);
+  const isStructuredWhatsappPivot = tool === 'whatsapp_operation' && !previousTools.has(tool) && (
+    Array.isArray(call.arguments?.socketArgs)
+    || ['raw_send', 'raw_relay', 'raw_query', 'raw_node', 'socket_info'].includes(String(call.arguments?.operation || '').toLowerCase())
+  );
+  if ((extensionRouteTools.has(tool) && !previousTools.has(tool)) || isCrossRouteRawPivot || isCrossRouteStructuredPivot || isStructuredWhatsappPivot) {
     return 'route_switch';
   }
   if (previousTools.size > 0 && !previousTools.has(tool)) {
@@ -1493,6 +1552,9 @@ export function buildLoopInterventionPrompt({
       ? `Verified findings so far:\n${evidence.recentFindings.map(r => `- [s${r.step}] ${r.tool}: ${r.preview.slice(0, 160)}`).join('\n')}`
       : '',
     routesLine ? `Available capabilities & execution routes: ${routesLine}` : '',
+    (evidence.loopCause === LOOP_CAUSES.MALFORMED_TOOL_CALL || evidence.loopCause === LOOP_CAUSES.INVALID_TOOL_ARGUMENTS)
+      ? 'MODEL-GENERATION DIAGNOSTIC: This failure came from malformed JSON, unexpected keys, or invalid tool arguments — NOT a runtime outage. Either fix the exact parameter schema cleanly OR reconsider the execution route (e.g., use run_command/run_python or raw Baileys socketArgs when a structured wrapper is awkward). Never resubmit the unchanged malformed call.'
+      : '',
     rejectionFeedback ? `Previous recovery proposal REJECTED: ${rejectionFeedback}` : '',
     '',
     'MANDATORY DIAGNOSIS & RECOVERY PROTOCOL:',
