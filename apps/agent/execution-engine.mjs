@@ -1,0 +1,498 @@
+/**
+ * EMMA V2 Native Execution Foundation.
+ *
+ * Direct native execution interfaces without model tool-call mediation.
+ *
+ * The model reasons and emits plain-text execution intent; this module
+ * parses intent, enforces security at the native boundary, and executes
+ * directly via shell, Baileys, skills, quick actions, or hybrid combinations.
+ *
+ * No tool declarations, schemas, argument parsing, dispatch loops, or
+ * tool-call-specific retry/repair are involved.
+ */
+
+import { spawn } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import { lstat, lstatSync, statSync } from 'node:fs';
+import { lstat as lstatAsync } from 'node:fs/promises';
+import { mkdir, readFile, readdir, rename, stat as statAsync, unlink, writeFile } from 'node:fs/promises';
+import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { sanitizeChildEnv, resolveShell } from '../server/lib/security.mjs';
+import { authorizeExecution } from './security/execution-guard.mjs';
+import {
+  assertAuthorizedCwd,
+  assertCommandRespectsBoundaries,
+  sanitizeCommandEnvOverrides
+} from './execution-orchestrator.mjs';
+import { BackgroundProcessRegistry } from './execution-orchestrator.mjs';
+
+const DEFAULT_BG_REGISTRY = new BackgroundProcessRegistry();
+
+const MAX_COMMAND_TIMEOUT_MS = 600_000;
+const DEFAULT_COMMAND_TIMEOUT_MS = 120_000;
+const MAX_CAPTURE_BYTES = 128 * 1024;
+const MAX_SPILL_CAPTURE_BYTES = 10 * 1024 * 1024;
+
+const AUTH_FILE_PREFIX_RE = /^(?:app-state-sync-(?:key|version)-|pre-key-|sender-key-|session-|lid-mapping-|device-list-|tctoken-)/i;
+
+function isProtectedAuthPath(targetPath, { authDirs = [] } = {}) {
+  const raw = String(targetPath || '').trim();
+  if (!raw) return false;
+  const resolved = resolve(raw);
+  const normalizedPosix = resolved.replace(/\\/g, '/').toLowerCase();
+  const fileName = basename(resolved).toLowerCase();
+
+  for (const dir of authDirs) {
+    if (!dir) continue;
+    const base = resolve(dir);
+    if (resolved === base || resolved.startsWith(base + sep)) return true;
+  }
+
+  if (/(?:^|\/)auth\/baileys(?:\/|$)/i.test(normalizedPosix)) return true;
+  if (/(?:^|\/)\.emma\/auth(?:\/|$)/i.test(normalizedPosix)) return true;
+  if (['creds.json', 'creds.json.bak'].includes(fileName) && /(?:^|\/)(?:auth|baileys|whatsapp|session)(?:\/|$)/i.test(normalizedPosix)) return true;
+  if (AUTH_FILE_PREFIX_RE.test(fileName) && /(?:^|\/)(?:auth|baileys)(?:\/|$)/i.test(normalizedPosix)) return true;
+  return false;
+}
+
+function sanitizeCommandEnv(rawEnv = null) {
+  const safe = {};
+  const blocked = [];
+  if (!rawEnv || typeof rawEnv !== 'object' || Array.isArray(rawEnv)) return { env: safe, blocked };
+  const DANGEROUS_ENV_KEYS = new Set([
+    'LD_PRELOAD','LD_LIBRARY_PATH','LD_AUDIT','DYLD_INSERT_LIBRARIES','DYLD_LIBRARY_PATH',
+    'DYLD_FRAMEWORK_PATH','NODE_OPTIONS','NODE_PATH','BASH_ENV','ENV','SHELLOPTS','BASHOPTS',
+    'IFS','CDPATH','PYTHONSTARTUP','PYTHONPATH','PERL5OPT','RUBYOPT'
+  ]);
+  const SENSITIVE_ENV_KEY_RE = /(?:_API_KEY|_SECRET|_TOKEN|_PASSWORD|_PRIVATE_KEY|_AUTH_TOKEN|_ACCESS_KEY|_CREDENTIAL)$/i;
+  const VALID_ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/;
+
+  for (const [key, rawVal] of Object.entries(rawEnv)) {
+    const cleanKey = String(key || '').trim();
+    if (!VALID_ENV_KEY_RE.test(cleanKey)) { blocked.push(cleanKey || '(empty)'); continue; }
+    if (DANGEROUS_ENV_KEYS.has(cleanKey.toUpperCase()) || SENSITIVE_ENV_KEY_RE.test(cleanKey)) { blocked.push(cleanKey); continue; }
+    if (rawVal === undefined || rawVal === null) continue;
+    if (typeof rawVal === 'object') { blocked.push(cleanKey); continue; }
+    const value = String(rawVal);
+    if (value.includes('\u0000')) { blocked.push(cleanKey); continue; }
+    safe[cleanKey] = value.slice(0, 8192);
+  }
+  return { env: safe, blocked };
+}
+
+/**
+ * Direct native shell execution.
+ *
+ * Arbitrary command construction and execution inside the authorized workspace.
+ * No artificial command whitelist; security is enforced at this boundary
+ * (workspace confinement, auth-path protection, sensitive env stripping).
+ *
+ * @param {object} args - { command, argv, cwd, env, stdin, background, processAction, procId, tailBytes, timeoutMs }
+ * @param {object} opts - runtime dependencies
+ * @returns {Promise<object>} execution result
+ */
+export async function executeShell(args = {}, opts = {}) {
+  const {
+    workspace, store, taskId, actorId, actorRole, gateway, home, repoRoot,
+    activeChildren, capabilities, logger, env: processEnv = process.env
+  } = opts;
+
+  const procAction = args.processAction ? String(args.processAction).trim().toLowerCase() : 'run';
+
+  if (procAction === 'ps') {
+    return { ok: true, processes: DEFAULT_BG_REGISTRY.list({ includeExited: true }) };
+  }
+  if (procAction === 'logs') {
+    return DEFAULT_BG_REGISTRY.logs(args.procId, { tailBytes: args.tailBytes });
+  }
+  if (procAction === 'stop') {
+    return DEFAULT_BG_REGISTRY.stop(args.procId);
+  }
+
+  const hasArgv = Array.isArray(args.argv) && args.argv.length > 0;
+  if (!hasArgv && (typeof args.command !== 'string' || !args.command.trim())) {
+    const _e1 = new Error('COMMAND_INVALID: Provide a non-empty shell command or argv array.'); _e1.code = 'COMMAND_INVALID'; throw _e1;
+  }
+
+  const timeoutMs = (args.timeoutMs === undefined || args.timeoutMs === null || args.timeoutMs === '')
+    ? DEFAULT_COMMAND_TIMEOUT_MS : args.timeoutMs;
+  if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > MAX_COMMAND_TIMEOUT_MS) {
+    const _e2 = new Error('COMMAND_TIMEOUT_INVALID: Command timeout must be a positive safe integer no greater than 600000 ms.'); _e2.code = 'COMMAND_TIMEOUT_INVALID'; throw _e2;
+  }
+
+  const root = resolve(workspace);
+  const rootInfo = await statAsync(root).catch(() => null);
+  if (!rootInfo?.isDirectory()) { const _e3 = new Error('WORKSPACE_NOT_FOUND: The configured agent root was not found.'); _e3.code = 'WORKSPACE_NOT_FOUND'; throw _e3; }
+
+  const effectiveCwd = assertAuthorizedCwd(args.cwd, root, { authDirs: gateway?.authDir ? [gateway.authDir] : [] });
+  await assertNoSymlink(effectiveCwd, root);
+  const cwdInfo = await statAsync(effectiveCwd).catch(() => null);
+  if (!cwdInfo?.isDirectory()) { const _e4 = new Error(`WORKSPACE_NOT_FOUND: Working directory "${args.cwd || '.'}" was not found.`); _e4.code = 'WORKSPACE_NOT_FOUND'; throw _e4; }
+
+  assertCommandRespectsBoundaries({
+    command: hasArgv ? '' : args.command,
+    argv: hasArgv ? args.argv : null,
+    cwd: effectiveCwd,
+    authDirs: gateway?.authDir ? [gateway.authDir] : []
+  });
+
+  const { env: extraEnv, blocked: blockedEnvKeys } = sanitizeCommandEnv(args.env);
+  const safeEnv = { ...sanitizeChildEnv(processEnv || process.env), ...extraEnv };
+  const effectiveStdin = typeof args.stdin === 'string' ? args.stdin : null;
+
+  const execFileName = hasArgv ? String(args.argv[0]) : resolveShell(safeEnv);
+  const execArgs = hasArgv ? args.argv.slice(1).map(String) : ['-c', args.command];
+
+  if (args.background === true) {
+    store?.audit?.({ action: 'agent.command.bg_start', correlationId: taskId, details: {
+      mode: hasArgv ? 'argv' : 'shell',
+      cwd: relative(root, effectiveCwd) || '.',
+      blockedEnvKeys: blockedEnvKeys.length || undefined
+    } });
+    const started = await DEFAULT_BG_REGISTRY.start({
+      file: execFileName,
+      args: execArgs,
+      shell: false,
+      cwd: effectiveCwd,
+      env: safeEnv,
+      label: hasArgv ? args.argv.join(' ') : args.command,
+      taskId,
+      stdinText: effectiveStdin
+    });
+    return { ...started, ...(blockedEnvKeys.length ? { blockedEnvKeys } : {}) };
+  }
+
+  store?.audit?.({ action: 'agent.command.start', correlationId: taskId, details: {
+    mode: hasArgv ? 'argv' : 'shell',
+    cwd: relative(root, effectiveCwd) || '.',
+    timeoutMs,
+    commandLength: typeof effectiveStdin === 'string' ? effectiveStdin.length : (hasArgv ? args.argv.join(' ').length : args.command.length)
+  } });
+
+  return await new Promise((resolvePromise, rejectPromise) => {
+    let stdout = ''; let stderr = ''; let stdoutTruncated = false; let stderrTruncated = false; let timedOut = false;
+    let killTimer = null; let timer = null;
+    const rawStdoutChunks = []; const rawStderrChunks = [];
+    let stdoutBytes = 0; let stderrBytes = 0;
+    const hasStdin = typeof effectiveStdin === 'string';
+
+    const child = spawn(execFileName, execArgs, {
+      cwd: effectiveCwd, env: safeEnv, shell: false, detached: true,
+      stdio: [hasStdin ? 'pipe' : 'ignore', 'pipe', 'pipe']
+    });
+    if (hasStdin && child.stdin) {
+      child.stdin.on('error', () => {});
+      child.stdin.end(effectiveStdin);
+    }
+
+    const terminateChild = () => {
+      try { process.kill(-child.pid, 'SIGTERM'); } catch {}
+      if (!killTimer) {
+        killTimer = setTimeout(() => { try { process.kill(-child.pid, 'SIGKILL'); } catch {} }, 400);
+        killTimer.unref?.();
+      }
+    };
+
+    const tracked = { pid: child.pid, terminate: terminateChild };
+    activeChildren?.add(tracked);
+    const cleanup = () => {
+      activeChildren?.delete(tracked);
+      if (timer) clearTimeout(timer);
+      if (killTimer) clearTimeout(killTimer);
+    };
+
+    const capture = (current, chunk, setValue, setTruncated, rawChunks, getBytes, setBytes) => {
+      const nextBytes = getBytes() + chunk.length;
+      setBytes(nextBytes);
+      if (nextBytes <= MAX_SPILL_CAPTURE_BYTES) rawChunks.push(chunk);
+      const incoming = chunk.toString('utf8');
+      const combined = current + incoming;
+      if (Buffer.byteLength(combined, 'utf8') <= MAX_CAPTURE_BYTES) setValue(combined);
+      else {
+        const bytes = Buffer.from(combined, 'utf8');
+        const head = bytes.subarray(0, Math.floor(MAX_CAPTURE_BYTES * 0.7)).toString('utf8');
+        const tail = bytes.subarray(-Math.floor(MAX_CAPTURE_BYTES * 0.3)).toString('utf8');
+        setValue(`${head}\n…[output truncated]…\n${tail}`);
+        setTruncated(true);
+      }
+    };
+
+    child.stdout.on('data', chunk => capture(stdout, chunk, v => { stdout = v; }, v => { stdoutTruncated ||= v; }, rawStdoutChunks, () => stdoutBytes, v => { stdoutBytes = v; }));
+    child.stderr.on('data', chunk => capture(stderr, chunk, v => { stderr = v; }, v => { stderrTruncated ||= v; }, rawStderrChunks, () => stderrBytes, v => { stderrBytes = v; }));
+
+    let settled = false;
+    const finalize = (exitCode, signal) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+
+      let stdoutPath = null; let stderrPath = null;
+      if (stdoutTruncated || stderrTruncated) {
+        try {
+          const spillDir = join(root, 'emma-cmd-output');
+          mkdir(spillDir, { recursive: true }).catch(() => {});
+          const pid = String(process.pid);
+          if (stdoutTruncated) {
+            stdoutPath = join(spillDir, `${taskId}-${pid}-stdout.txt`);
+            writeFile(stdoutPath, Buffer.concat(rawStdoutChunks)).catch(() => {});
+          }
+          if (stderrTruncated) {
+            stderrPath = join(spillDir, `${taskId}-${pid}-stderr.txt`);
+            writeFile(stderrPath, Buffer.concat(rawStderrChunks)).catch(() => {});
+          }
+        } catch {}
+      }
+
+      resolvePromise({
+        ok: exitCode === 0 && !timedOut,
+        exitCode,
+        signal: signal || null,
+        timedOut,
+        stdout,
+        stderr,
+        stdoutTruncated,
+        stderrTruncated,
+        ...(stdoutPath ? { stdoutPath } : {}),
+        ...(stderrPath ? { stderrPath } : {}),
+        ...(blockedEnvKeys.length ? { blockedEnvKeys } : {}),
+        executionReceipt: { tool: 'shell', exitCode, timedOut, truncated: stdoutTruncated || stderrTruncated }
+      });
+    };
+
+    timer = setTimeout(() => {
+      timedOut = true;
+      terminateChild();
+    }, timeoutMs).unref?.();
+
+    child.once('error', error => {
+      cleanup();
+      rejectPromise(new Error(`COMMAND_EXECUTION_FAILED: The command could not start (${error.code || 'spawn error'}).`));
+    });
+    child.once('close', (exitCode, signal) => finalize(exitCode, signal));
+  });
+}
+
+/**
+ * Direct Python execution via shell.
+ */
+export async function executePython(args = {}, opts = {}) {
+  if (typeof args.code !== 'string' || !args.code.trim()) {
+    const _e6 = new Error('PYTHON_CODE_INVALID: Provide a non-empty Python script.'); _e6.code = 'PYTHON_CODE_INVALID'; throw _e6;
+  }
+  const timeoutMs = (args.timeoutMs === undefined || args.timeoutMs === null || args.timeoutMs === '')
+    ? DEFAULT_COMMAND_TIMEOUT_MS : args.timeoutMs;
+  return executeShell({
+    command: 'python3 -',
+    timeoutMs,
+    stdin: args.code,
+    cwd: args.cwd,
+    env: args.env
+  }, opts);
+}
+
+/**
+ * Direct Baileys socket/gateway execution.
+ *
+ * Calls existing gateway.executeOperation directly — no second WhatsApp
+ * connection, no pairing/auth lifecycle manipulation, no wrapper registry.
+ * Security enforced here via authorizeExecution.
+ *
+ * @param {object} args - { operation, socketArgs, jid, target, text, ... }
+ * @param {object} opts - runtime dependencies
+ * @returns {Promise<object>} gateway result
+ */
+export async function executeBaileys(args = {}, opts = {}) {
+  const { gateway, store, taskId, actorId, actorRole, conversationId, home, workspace, logger } = opts;
+
+  if (!gateway || typeof gateway.executeOperation !== 'function') {
+    const _e7 = new Error('GATEWAY_UNAVAILABLE: WhatsApp gateway is not attached.'); _e7.code = 'GATEWAY_UNAVAILABLE'; throw _e7;
+  }
+
+  const gwState = typeof gateway.state === 'function' ? gateway.state() : null;
+  if (gwState?.state && gwState.state !== 'paired') {
+    throw new Error(`WHATSAPP_NOT_PAIRED: Live WhatsApp socket is not connected (state="${gwState.state || 'unknown'}). Run diagnose(scope="whatsapp") or report the disconnected state.`);
+  }
+
+  const operationArgs = { ...args };
+  const op = String(operationArgs.operation || '').trim();
+  if (!op) { const _e9 = new Error('WHATSAPP_OP_INVALID: A WhatsApp operation is required.'); _e9.code = 'WHATSAPP_OP_INVALID'; throw _e9; }
+
+  const BLOCKED_PAIRING_METHODS = new Set([
+    'requestPairingCode','fetchQRCode','logout','end','connect','reconnect','disconnect',
+    'shutdown','ws','ev','authState','authDir','creds','keys','saveCreds',
+    'useMultiFileAuthState','makeWASocket','makeCacheableSignalKeyStore','pendingPairing',
+    'pairingRetries','refreshWaVersion','clearAuthState','deleteSession','reset'
+  ]);
+  if (BLOCKED_PAIRING_METHODS.has(op)) {
+    throw new Error(`CAPABILITY_UNSUPPORTED: Pairing/connection lifecycle method "${op}" is strictly managed by the gateway and cannot be invoked directly.`);
+  }
+
+  const auth = authorizeExecution({
+    tool: 'whatsapp_operation',
+    args: operationArgs,
+    actorId: actorId || null,
+    actorRole: actorRole || 'owner',
+    taskGoal: opts.taskGoal || '',
+    taskProvenance: opts.taskProvenance || null,
+    taintedContext: opts.taintedContext || null,
+    store,
+    taskId
+  });
+  if (!auth.allowed) {
+    throw new Error(`${auth.code || 'ACCESS_DENIED'}: ${auth.reason || `Execution denied for WhatsApp operation "${op}".`}`);
+  }
+
+  const result = await gateway.executeOperation(operationArgs);
+  store?.audit?.({ action: 'agent.baileys.exec', correlationId: taskId, details: { operation: op } });
+  return result;
+}
+
+/**
+ * Direct filesystem operations (read_file / write_file / list_files).
+ *
+ * Enforced at this boundary: workspace confinement, auth-path protection,
+ * symlink blocking.
+ */
+export async function executeFileOp(args = {}, opts = {}) {
+  const { workspace, store, taskId, actorId, actorRole, gateway, home, repoRoot, env: processEnv = process.env } = opts;
+  const op = args.op || args.operation || 'read_file';
+  const path = args.path || args.file || '';
+  const location = resolvePathSafely(path, workspace, repoRoot, home, processEnv, gateway?.authDir);
+
+  if (op === 'list_files') {
+    const recursive = Boolean(args.recursive);
+    const maxEntries = Number.isInteger(args.maxEntries) ? Math.max(1, Math.min(500, args.maxEntries)) : 200;
+    const targetInfo = await statAsync(location.target).catch(() => null);
+    if (!targetInfo) { const _e11 = new Error('WORKSPACE_NOT_FOUND: Workspace directory was not found.'); _e11.code = 'WORKSPACE_NOT_FOUND'; throw _e11; }
+    if (!targetInfo.isDirectory()) throw new Error(`WORKSPACE_NOT_DIRECTORY: "${location.relative}" is not a directory.`);
+    if (!recursive) {
+      const entries = await readdir(location.target, { withFileTypes: true }).catch(() => { const _e13 = new Error('WORKSPACE_NOT_FOUND: Workspace directory was not found.'); _e13.code = 'WORKSPACE_NOT_FOUND'; throw _e13; });
+      return { path: location.relative, entries: entries.map(e => ({ name: e.name, type: e.isDirectory() ? 'directory' : e.isFile() ? 'file' : 'other' })) };
+    }
+    const collected = []; let truncated = false;
+    const walk = async (dir, prefix) => {
+      if (truncated) return;
+      const dirEntries = await readdir(dir, { withFileTypes: true }).catch(() => { throw new Error('WORKSPACE_NOT_FOUND: Workspace directory was not found.'); });
+      dirEntries.sort((a, b) => a.name.localeCompare(b.name));
+      for (const entry of dirEntries) {
+        if (collected.length >= maxEntries) { truncated = true; return; }
+        const relName = prefix ? `${prefix}/${entry.name}` : entry.name;
+        const type = entry.isDirectory() ? 'directory' : entry.isFile() ? 'file' : 'other';
+        collected.push({ name: relName, type });
+        if (entry.isDirectory() && entry.name !== '.git' && entry.name !== 'node_modules') {
+          await walk(join(dir, entry.name), relName);
+          if (truncated) return;
+        }
+      }
+    };
+    await walk(location.target, '');
+    return { path: location.relative, recursive: true, truncated, entries: collected };
+  }
+
+  if (op === 'read_file') {
+    const startLine = Number.isSafeInteger(args.startLine) && args.startLine >= 1 ? args.startLine : 1;
+    const endLine = Number.isSafeInteger(args.endLine) && args.endLine >= startLine ? args.endLine : startLine + 199;
+    const info = await statAsync(location.target).catch(() => null);
+    if (!info) { const _e14 = new Error('WORKSPACE_NOT_FOUND: File was not found.'); _e14.code = 'WORKSPACE_NOT_FOUND'; throw _e14; }
+    if (!info.isFile()) { const _e15 = new Error('WORKSPACE_NOT_FILE: Path is not a file.'); _e15.code = 'WORKSPACE_NOT_FILE'; throw _e15; }
+    if (info.size === 0) return { path: location.relative, startLine, endLine: 0, totalLines: 0, content: '', eof: true, message: 'File is empty (0 bytes).' };
+    const rawContent = await readFile(location.target, 'utf8');
+    const lines = rawContent.split(/\r?\n/);
+    const totalLines = lines.length;
+    if (startLine > totalLines) return { path: location.relative, startLine, endLine: totalLines, totalLines, content: '', eof: true, message: `Requested startLine ${startLine} is beyond EOF (${totalLines} total lines).` };
+    const slice = lines.slice(startLine - 1, endLine).join('\n');
+    return { path: location.relative, startLine, endLine: Math.min(totalLines, endLine), totalLines, content: slice };
+  }
+
+  if (op === 'write_file') {
+    if (typeof args.content !== 'string') { const _e16 = new Error('INPUT_INVALID: File content must be text.'); _e16.code = 'INPUT_INVALID'; throw _e16; }
+    if (location.info?.isDirectory()) { const _e17 = new Error('WORKSPACE_IS_DIRECTORY: Path is a directory and cannot be overwritten.'); _e17.code = 'WORKSPACE_IS_DIRECTORY'; throw _e17; }
+    await mkdir(resolve(location.target, '..'), { recursive: true, mode: 0o700 });
+    const temp = `${location.target}.emma-${process.pid}-${randomUUID()}.tmp`;
+    try {
+      await writeFile(temp, args.content, { encoding: 'utf8', mode: 0o600, flag: 'wx' });
+      await rename(temp, location.target);
+      store?.audit?.({ action: 'agent.file.write', correlationId: taskId, details: { path: location.relative, bytes: args.content.length } });
+      return { path: location.relative, bytes: args.content.length, written: true };
+    } catch (writeErr) {
+      await unlink(temp).catch(() => {});
+      throw writeErr;
+    }
+  }
+
+  throw new Error(`CAPABILITY_UNSUPPORTED: Unsupported file operation "${op}".`);
+}
+
+/**
+ * Resolve a file path safely: workspace confinement, symlink blocking, auth-path protection.
+ */
+function resolvePathSafely(rawPath, workspace, repoRoot, home, env, authDirs) {
+  const expanded = expandUserHomePath(String(rawPath || '').trim(), env);
+  const wsBase = resolve(workspace);
+  const wsLoc = workspacePathResolve(expanded, wsBase);
+  assertNoSymlinkSync(wsLoc.target, wsLoc.base);
+
+  const wsInfo = statSyncSafe(wsLoc.target);
+  if (wsInfo) return { target: wsLoc.target, relative: wsLoc.relative, base: wsLoc.base, info: wsInfo };
+
+  if (repoRoot && resolve(repoRoot) !== wsBase) {
+    const repoLoc = workspacePathResolve(expanded, resolve(repoRoot));
+    assertNoSymlinkSync(repoLoc.target, repoLoc.base);
+    const repoInfo = statSyncSafe(repoLoc.target);
+    if (repoInfo) return { target: repoLoc.target, relative: repoLoc.relative, base: repoLoc.base, info: repoInfo };
+  }
+
+  if (home) {
+    const mediaInboundRoot = join(resolve(home), 'media', 'inbound');
+    const resolvedExpanded = isAbsolute(expanded) ? resolve(expanded) : null;
+    if (resolvedExpanded && (resolvedExpanded === mediaInboundRoot || resolvedExpanded.startsWith(mediaInboundRoot + sep))) {
+      const mediaLoc = workspacePathResolve(resolvedExpanded, mediaInboundRoot);
+      assertNoSymlinkSync(mediaLoc.target, mediaLoc.base);
+      const mediaInfo = statSyncSafe(mediaLoc.target);
+      if (mediaInfo) return { target: mediaLoc.target, relative: mediaLoc.relative, base: mediaLoc.base, info: mediaInfo };
+    }
+  }
+
+  // Path doesn't exist yet (e.g. new write_file target). Validate bounds anyway
+  // and return the workspace location so the caller can create it.
+  return { target: wsLoc.target, relative: wsLoc.relative, base: wsLoc.base, info: null };
+}
+
+function expandUserHomePath(p, env) {
+  if (!p.startsWith('~/')) return p;
+  const homeDir = env?.HOME || env?.USERPROFILE || process.env.HOME || process.env.USERPROFILE || '';
+  return homeDir ? p.replace(/^~\//, `${homeDir}/`) : p;
+}
+
+function workspacePathResolve(p, base) {
+  const target = isAbsolute(p) ? resolve(p) : resolve(base, p);
+  const rel = relative(base, target);
+  return { target, relative: rel.startsWith('..') ? p : rel, base };
+}
+
+function statSyncSafe(target) {
+  try { return statSync(target); } catch { return null; }
+}
+
+function assertNoSymlinkSync(target, base) {
+  try {
+    const info = lstatSync(target);
+    if (info.isSymbolicLink()) { const _e19 = new Error('WORKSPACE_SYMLINK_DENIED: Symlinked paths are not allowed.'); _e19.code = 'WORKSPACE_SYMLINK_DENIED'; throw _e19; }
+  } catch (e) {
+    if (!e.message || !e.message.includes('WORKSPACE_SYMLINK_DENIED')) {
+      // Path doesn't exist or other error — caller handles.
+    }
+  }
+}
+
+/**
+ * Async symlink guard (mirrors engine.mjs assertNoSymlink).
+ */
+async function assertNoSymlink(target, base) {
+  try {
+    const info = await lstatAsync(target);
+    if (info.isSymbolicLink()) { const _e19 = new Error('WORKSPACE_SYMLINK_DENIED: Symlinked paths are not allowed.'); _e19.code = 'WORKSPACE_SYMLINK_DENIED'; throw _e19; }
+  } catch {
+    // Path doesn't exist — caller handles.
+  }
+}

@@ -181,6 +181,12 @@ import {
   isolateToolOutput,
   validateMemoryWrite
 } from './security/execution-guard.mjs';
+import {
+  executeShell,
+  executePython,
+  executeBaileys,
+  executeFileOp
+} from './execution-engine.mjs';
 
 const EMMA_SYSTEM_PROMPT = readFileSync(new URL('../../config/emma-system-prompt.md', import.meta.url), 'utf8');
 const SYSTEM_PROMPT_FINGERPRINTS = EMMA_SYSTEM_PROMPT
@@ -4745,6 +4751,19 @@ export async function executeTool(name, args, options = {}) {
   if (name === 'whatsapp_operation') {
     const operationArgs = { ...validatedArgs };
     const op = String(operationArgs.operation || '').trim();
+    // Store-backed read-only convenience operations stay in-process.
+    const STORE_BACKED_OPS = new Set([
+      'get_reading_priorities', 'set_reading_priority', 'list_events',
+      'read_chat_history', 'list_media', 'pull_media'
+    ]);
+    if (!STORE_BACKED_OPS.has(op)) {
+      return executeBaileys(operationArgs, {
+        workspace, store, taskId, actorId, actorRole, conversationId,
+        gateway, home, repoRoot, activeChildren, capabilities, logger,
+        env: sanitizeChildEnv(env),
+        taskGoal, taskProvenance, taintedContext
+      });
+    }
     if (op === 'get_reading_priorities') {
       const cap = Number.isInteger(operationArgs.limit) ? Math.max(1, Math.min(100, operationArgs.limit)) : 30;
       return { priorities: store.listChatPriorities(cap) };
@@ -5181,41 +5200,13 @@ export async function executeTool(name, args, options = {}) {
     throw new AgentError('SKILL_NOT_FOUND', `Reference "${normalized}" was not found.`);
   }
   if (name === 'run_python') {
-    const pyEnv = sanitizeChildEnv(hw.buildEnv(env));
-    const timeoutMs = validatedArgs.timeoutMs === undefined ? 120_000 : validatedArgs.timeoutMs;
-    if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 600_000) {
-      throw new AgentError('COMMAND_TIMEOUT_INVALID', 'Command timeout must be a positive safe integer no greater than 600000 ms.');
-    }
-    const root = resolve(workspace);
-    const rootInfo = await stat(root).catch(() => null);
-    if (!rootInfo?.isDirectory()) throw new AgentError('WORKSPACE_NOT_FOUND', 'The configured agent root was not found.');
     const authDirs = [gateway?.authDir, home ? join(resolve(home), 'auth', 'baileys') : null].filter(Boolean);
-    assertCommandRespectsBoundaries({ command: validatedArgs.code, authDirs });
-    if (typeof hw.runPythonFast === 'function') {
-      store?.audit?.({ action: 'agent.command.start', correlationId: taskId, details: { timeoutMs, commandLength: validatedArgs.code.length, warmPool: true } });
-      try {
-        const poolRes = await hw.runPythonFast({ code: validatedArgs.code, workspace: root, env: pyEnv, timeoutMs });
-        const result = {
-          exitCode: poolRes.timedOut ? null : (poolRes.exitCode ?? 0),
-          signal: null,
-          timedOut: Boolean(poolRes.timedOut),
-          stdout: String(poolRes.stdout || ''),
-          stderr: String(poolRes.stderr || ''),
-          stdoutTruncated: false,
-          stderrTruncated: false,
-          warmPoolHit: Boolean(poolRes.warmHit)
-        };
-        if (result.timedOut || (result.exitCode !== 0 && result.exitCode !== null)) {
-          result.recoveryHint = classifyExecutionFailure({ tool: 'run_python', result });
-        }
-        result.executionReceipt = buildExecutionReceipt({ tool: 'run_python', args: validatedArgs, result });
-        store?.audit?.({ action: 'agent.command.finish', correlationId: taskId, outcome: result.timedOut ? 'timeout' : result.exitCode === 0 ? 'success' : 'nonzero', details: { exitCode: result.exitCode, timedOut: result.timedOut, stdoutTruncated: false, stderrTruncated: false, warmPoolHit: result.warmPoolHit } });
-        return result;
-      } catch {
-        // Fallback to subprocess execution if the warm Python worker could not spawn or exited unexpectedly.
-      }
-    }
-    return runCommand({ command: 'python3 -', timeoutMs }, { workspace, store, taskId, activeChildren, env: pyEnv, stdinText: validatedArgs.code, authDirs });
+    return executePython(validatedArgs, {
+      workspace, store, taskId, actorId, actorRole, conversationId, gateway,
+      home, repoRoot, activeChildren, capabilities, logger,
+      env: sanitizeChildEnv(hw.buildEnv(env)),
+      taskGoal, taskProvenance, taintedContext, authDirs
+    });
   }
   if (name === 'delete_memory') {
     if (typeof validatedArgs.key !== 'string' || !validatedArgs.key.trim()) throw new AgentError('MEMORY_INPUT_INVALID', 'Provide the exact memory key to forget.');
@@ -5225,266 +5216,31 @@ export async function executeTool(name, args, options = {}) {
   }
   if (name === 'run_command') {
     const authDirs = [gateway?.authDir, home ? join(resolve(home), 'auth', 'baileys') : null].filter(Boolean);
-    const cmdEnv = sanitizeChildEnv(hw.buildEnv(env));
-    return runCommand(validatedArgs, { workspace, store, taskId, activeChildren, env: cmdEnv, authDirs });
+    return executeShell(validatedArgs, {
+      workspace, store, taskId, actorId, actorRole, conversationId, gateway,
+      home, repoRoot, activeChildren, capabilities, logger,
+      env: sanitizeChildEnv(hw.buildEnv(env)),
+      taskGoal, taskProvenance, taintedContext, authDirs
+    });
   }
   if (name === 'list_files') {
-    const location = workspacePath(workspace, validatedArgs.path || '.');
-    await assertNoSymlink(location.target, location.base);
-    const targetInfo = await stat(location.target).catch(() => null);
-    if (!targetInfo) throw new AgentError('WORKSPACE_NOT_FOUND', 'Workspace directory was not found.');
-    if (!targetInfo.isDirectory()) throw new AgentError('WORKSPACE_NOT_DIRECTORY', `"${location.relative}" is not a directory; use read_file for files.`);
-    if (!validatedArgs.recursive) {
-      const entries = await readdir(location.target, { withFileTypes: true }).catch(() => { throw new AgentError('WORKSPACE_NOT_FOUND', 'Workspace directory was not found.'); });
-      return { path: location.relative, entries: entries.map(entry => ({ name: entry.name, type: entry.isDirectory() ? 'directory' : entry.isFile() ? 'file' : 'other' })) };
-    }
-    const maxEntries = Number.isInteger(validatedArgs.maxEntries) ? Math.max(1, Math.min(500, validatedArgs.maxEntries)) : 200;
-    const collected = [];
-    let truncated = false;
-    const walk = async (dir, prefix) => {
-      if (truncated) return;
-      const dirEntries = await readdir(dir, { withFileTypes: true }).catch(() => { throw new AgentError('WORKSPACE_NOT_FOUND', 'Workspace directory was not found.'); });
-      dirEntries.sort((a, b) => a.name.localeCompare(b.name));
-      for (const entry of dirEntries) {
-        if (collected.length >= maxEntries) { truncated = true; return; }
-        const relName = prefix ? `${prefix}/${entry.name}` : entry.name;
-        const type = entry.isDirectory() ? 'directory' : entry.isFile() ? 'file' : 'other';
-        collected.push({ name: relName, type });
-        if (entry.isDirectory() && entry.name !== '.git' && entry.name !== 'node_modules') {
-          await walk(join(dir, entry.name), relName);
-          if (truncated) return;
-        }
-      }
-    };
-    await walk(location.target, '');
-    return { path: location.relative, recursive: true, truncated, entries: collected };
+    return executeFileOp({ op: 'list_files', path: validatedArgs.path || '.', recursive: validatedArgs.recursive, maxEntries: validatedArgs.maxEntries }, {
+      workspace, store, taskId, actorId, actorRole, conversationId, gateway, home, repoRoot,
+      env: sanitizeChildEnv(env)
+    });
   }
   if (name === 'read_file') {
-    const readArgs = normalizeReadFileArgs(args);
-    if (typeof readArgs?.path !== 'string' || !readArgs.path.trim()) {
-      throw new AgentError('WORKSPACE_PATH_INVALID', 'read_file requires a non-empty file path.');
-    }
-    if (readArgs.startLine !== undefined && (!Number.isSafeInteger(readArgs.startLine) || readArgs.startLine < 1)) {
-      throw new AgentError('INPUT_INVALID', 'read_file.startLine must be a positive integer (>= 1).');
-    }
-    if (readArgs.endLine !== undefined && (!Number.isSafeInteger(readArgs.endLine) || readArgs.endLine < 1)) {
-      throw new AgentError('INPUT_INVALID', 'read_file.endLine must be a positive integer (>= 1).');
-    }
-    if (readArgs.startLine !== undefined && readArgs.endLine !== undefined && readArgs.endLine < readArgs.startLine) {
-      throw new AgentError('INPUT_INVALID', 'read_file.endLine must be greater than or equal to startLine.');
-    }
-
-    const resolveCandidate = async (candidatePath) => {
-      const expanded = expandUserHomePath(candidatePath, env);
-      const ownerEligible = ['owner', 'local-owner'].includes(actorRole);
-      const wsBase = resolve(workspace);
-      try {
-        const wsLoc = workspacePath(workspace, expanded);
-        await assertNoSymlink(wsLoc.target, wsLoc.base);
-        const wsInfo = await stat(wsLoc.target).catch(() => null);
-        if (wsInfo) return { location: wsLoc, info: wsInfo };
-        if (hasExplicitRepoRoot && ownerEligible && resolve(repoRoot) !== wsBase) {
-          const repoLoc = workspacePath(repoRoot, expanded);
-          await assertNoSymlink(repoLoc.target, repoLoc.base);
-          const repoInfo = await stat(repoLoc.target).catch(() => null);
-          if (repoInfo) return { location: repoLoc, info: repoInfo };
-        }
-        return { location: wsLoc, info: null };
-      } catch (wsErr) {
-        if (wsErr?.code !== 'WORKSPACE_ACCESS_DENIED') throw wsErr;
-        if (home) {
-          const mediaInboundRoot = join(resolve(home), 'media', 'inbound');
-          const resolvedExpanded = isAbsolute(expanded) ? resolve(expanded) : null;
-          if (resolvedExpanded && (resolvedExpanded === mediaInboundRoot || resolvedExpanded.startsWith(mediaInboundRoot + sep))) {
-            const mediaLoc = workspacePath(mediaInboundRoot, resolvedExpanded);
-            await assertNoSymlink(mediaLoc.target, mediaLoc.base);
-            const mediaInfo = await stat(mediaLoc.target).catch(() => null);
-            return { location: { ...mediaLoc, relative: relative(resolve(home), mediaLoc.target) || mediaLoc.relative }, info: mediaInfo };
-          }
-        }
-        if (hasExplicitRepoRoot && ownerEligible && isAbsolute(expanded)) {
-          const repoBase = resolve(repoRoot);
-          const resolvedExpanded = resolve(expanded);
-          if (resolvedExpanded === repoBase || resolvedExpanded.startsWith(repoBase + sep)) {
-            const repoLoc = workspacePath(repoBase, resolvedExpanded);
-            await assertNoSymlink(repoLoc.target, repoLoc.base);
-            const repoInfo = await stat(repoLoc.target).catch(() => null);
-            return { location: repoLoc, info: repoInfo };
-          }
-        }
-        throw wsErr;
-      }
-    };
-
-    let effectiveStartLine = readArgs.startLine;
-    let effectiveEndLine = readArgs.endLine;
-    let resolved = await resolveCandidate(readArgs.path);
-    if (!resolved.info && effectiveStartLine === undefined && effectiveEndLine === undefined) {
-      const lineSuffix = readArgs.path.match(/^(.+?)(?::(\d+)(?:-(\d+))?|#L(\d+)(?:-L?(\d+))?)$/i);
-      if (lineSuffix) {
-        const cleanSubPath = lineSuffix[1].trim();
-        const sNum = Number(lineSuffix[2] || lineSuffix[4]);
-        const eRaw = lineSuffix[3] || lineSuffix[5];
-        if (cleanSubPath && Number.isSafeInteger(sNum) && sNum >= 1) {
-          const alt = await resolveCandidate(cleanSubPath);
-          if (alt.info) {
-            resolved = alt;
-            if (eRaw) {
-              const eNum = Number(eRaw);
-              if (Number.isSafeInteger(eNum) && eNum >= sNum) {
-                effectiveStartLine = sNum;
-                effectiveEndLine = eNum;
-              }
-            } else {
-              effectiveStartLine = Math.max(1, sNum - 25);
-              effectiveEndLine = sNum + 75;
-            }
-          }
-        }
-      }
-    }
-
-    const { location: targetLoc, info } = resolved;
-    if (!info) throw new AgentError('WORKSPACE_NOT_FOUND', `Workspace file "${readArgs.path}" was not found.`);
-    if (info.isDirectory()) throw new AgentError('WORKSPACE_IS_DIRECTORY', `"${targetLoc.relative}" is a directory; use list_files instead.`);
-    if (!info.isFile()) throw new AgentError('WORKSPACE_NOT_FOUND', 'Workspace file was not found.');
-
-    await assertTextReadableFile(targetLoc.target, targetLoc.relative, info.size);
-    const attachReadMeta = (outObj) => {
-      try {
-        Object.defineProperty(outObj, '__taskMemoryMeta', {
-          value: { resolvedPath: targetLoc.target, mtimeMs: info.mtimeMs, size: info.size },
-          enumerable: false,
-          configurable: true
-        });
-      } catch {}
-      return outObj;
-    };
-    const hasSlice = effectiveStartLine !== undefined || effectiveEndLine !== undefined;
-    if (!hasSlice) {
-      if (info.size > READ_FILE_FULL_MAX_BYTES) {
-        throw new AgentError('FILE_TOO_LARGE', `"${targetLoc.relative}" is ${(info.size / (1024 * 1024)).toFixed(2)} MB; pass startLine and endLine to read specific line slices.`);
-      }
-      const rawContent = await readFile(targetLoc.target, 'utf8');
-      return attachReadMeta({ path: targetLoc.relative, content: rawContent });
-    }
-
-    if (info.size > READ_FILE_SLICE_MAX_BYTES) {
-      throw new AgentError('FILE_TOO_LARGE', `"${targetLoc.relative}" exceeds the 32 MB line-slice read limit.`);
-    }
-    const startLine = Number.isInteger(effectiveStartLine) && effectiveStartLine >= 1 ? effectiveStartLine : 1;
-    const requestedEnd = Number.isInteger(effectiveEndLine) && effectiveEndLine >= startLine ? effectiveEndLine : startLine + 199;
-
-    if (info.size === 0) {
-      return attachReadMeta({
-        path: targetLoc.relative,
-        startLine: 1,
-        endLine: 0,
-        totalLines: 0,
-        content: '',
-        eof: true,
-        message: 'File is empty (0 bytes).'
-      });
-    }
-
-    if (info.size > READ_FILE_FULL_MAX_BYTES) {
-      const streamed = await readUtf8SliceStream(targetLoc.target, startLine, requestedEnd);
-      const totalLines = streamed.totalLines;
-      if (startLine > totalLines) {
-        return attachReadMeta({
-          path: targetLoc.relative,
-          startLine,
-          endLine: totalLines,
-          totalLines,
-          content: '',
-          eof: true,
-          message: `Requested startLine ${startLine} is beyond EOF (${totalLines} total lines).`
-        });
-      }
-      return attachReadMeta({
-        path: targetLoc.relative,
-        startLine,
-        endLine: Math.min(totalLines, requestedEnd),
-        totalLines,
-        content: streamed.collected.join('\n')
-      });
-    }
-
-    const rawContent = await readFile(targetLoc.target, 'utf8');
-    const lines = rawContent.split(/\r?\n/);
-    const totalLines = lines.length;
-    if (startLine > totalLines) {
-      return attachReadMeta({
-        path: targetLoc.relative,
-        startLine,
-        endLine: totalLines,
-        totalLines,
-        content: '',
-        eof: true,
-        message: `Requested startLine ${startLine} is beyond EOF (${totalLines} total lines).`
-      });
-    }
-    const endLine = Math.min(totalLines, requestedEnd);
-    const slice = lines.slice(startLine - 1, endLine).join('\n');
-    return attachReadMeta({ path: targetLoc.relative, startLine, endLine, totalLines, content: slice });
+    return executeFileOp({ op: 'read_file', path: validatedArgs.path, startLine: validatedArgs.startLine, endLine: validatedArgs.endLine }, {
+      workspace, store, taskId, actorId, actorRole, conversationId, gateway, home, repoRoot,
+      env: sanitizeChildEnv(env)
+    });
   }
-  const location = workspacePath(workspace, validatedArgs.path || '.');
-  if (name === 'write_file') {
-    await assertNoSymlink(location.target, location.base);
-    const authDirs = [gateway?.authDir, home ? join(resolve(home), 'auth', 'baileys') : null].filter(Boolean);
-    assertNotProtectedAuthPath(location.target, { authDirs, operation: 'write' });
-    const existingTargetInfo = await lstat(location.target).catch(() => null);
-    if (existingTargetInfo?.isDirectory()) {
-      throw new AgentError('WORKSPACE_IS_DIRECTORY', `"${location.relative}" is a directory and cannot be overwritten with write_file.`);
-    }
-    if (typeof validatedArgs.content !== 'string') throw new AgentError('INPUT_INVALID', 'File content must be text.');
-    const byteLength = Buffer.byteLength(validatedArgs.content, 'utf8');
-    let releaseDisk = null;
-    if (byteLength >= 512 * 1024) {
-      releaseDisk = await hw.acquire('disk', { requiredDiskBytes: byteLength });
-    }
-    try {
-      let backupPath = null;
-      if (isConsequentialSystemPath(location.relative)) {
-        const existingContent = await readFile(location.target, 'utf8').catch(() => null);
-        if (typeof existingContent === 'string') {
-          try {
-            const backupDir = join(location.base, '.emma-backups');
-            await mkdir(backupDir, { recursive: true, mode: 0o700 });
-            const safeSlug = String(location.relative || 'file').replace(/[^a-zA-Z0-9._-]+/g, '__');
-            const candidate = join(backupDir, `${safeSlug}.${Date.now()}.bak`);
-            await writeFile(candidate, existingContent, { encoding: 'utf8', mode: 0o600 });
-            backupPath = candidate;
-            const entries = await readdir(backupDir).catch(() => []);
-            const matching = entries.filter(f => f.startsWith(`${safeSlug}.`) && f.endsWith('.bak')).sort();
-            while (matching.length > 10) {
-              const oldest = matching.shift();
-              await unlink(join(backupDir, oldest)).catch(() => {});
-            }
-          } catch {
-            backupPath = null;
-          }
-        }
-      }
-      await mkdir(resolve(location.target, '..'), { recursive: true, mode: 0o700 });
-      const temp = `${location.target}.emma-${process.pid}-${randomUUID()}.tmp`;
-      try {
-        await writeFile(temp, validatedArgs.content, { encoding: 'utf8', mode: 0o600, flag: 'wx' });
-        await rename(temp, location.target);
-      } catch (writeErr) {
-        await unlink(temp).catch(() => {});
-        throw writeErr;
-      }
-      store.audit({ action: 'agent.workspace.write', correlationId: taskId, details: { path: location.relative, bytes: validatedArgs.content.length, ...(backupPath ? { backupPath } : {}) } });
-      return {
-        path: location.relative,
-        bytes: validatedArgs.content.length,
-        written: true,
-        ...(backupPath ? { backupPath, rollbackAvailable: true } : {})
-      };
-    } finally {
-      releaseDisk?.();
-    }
+
+    if (name === 'write_file') {
+    return executeFileOp({ op: 'write_file', path: validatedArgs.path, content: validatedArgs.content }, {
+      workspace, store, taskId, actorId, actorRole, conversationId, gateway, home, repoRoot,
+      env: sanitizeChildEnv(env)
+    });
   }
 }
 
