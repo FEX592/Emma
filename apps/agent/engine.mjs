@@ -11585,7 +11585,7 @@ Return EXACTLY ONE JSON object:
       if (!softFailure.nonZeroExit && outcomeRepeatCount === 2) {
         pushEarlyLoopWarning(`out:${outcomeKey}`, `Early loop warning: ${call.tool}(${callArgHint}) returned identical output twice (${resLedger.outcomeHint || 'same result'}). Stop repeating this lookup/action; advance to the next step or answer with what you already observed.`);
       }
-      let hadSubstantiveProgress = !isTodoCall && !softFailure.failed && !softFailure.nonZeroExit;
+      let hadSubstantiveProgress = !isTodoCall && !softFailure.failed && !softFailure.nonZeroExit && isNovelOutcome;
       let singleEditEpochChanged = false;
       if (isDiscoverOp) {
         hadSubstantiveProgress = false;
