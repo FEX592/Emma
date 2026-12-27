@@ -350,6 +350,96 @@ function stableJson(value) {
   return `{${keys.map(k => `${JSON.stringify(k)}:${stableJson(value[key])}`).join(',')}}`;
 }
 
+
+export class OpenAIProvider {
+  constructor({ settings, env = process.env, fetchImpl = fetch, rateRegulator = null } = {}) {
+    this.settings = settings;
+    this.env = env;
+    this.fetch = fetchImpl;
+    this.rateRegulator = rateRegulator || null;
+    this.lastRateLimitMetadata = null;
+    this.lastResponseHeaders = null;
+    this.lastUsage = null;
+  }
+
+  getRateLimitInfo() {
+    const provider = this.settings?.provider || 'openai';
+    const endpoint = ['openai', 'anthropic', 'custom'].includes(provider)
+      ? (provider === 'custom' && !this.settings?.endpoint ? '' : resolveProviderEndpoint(provider, this.settings?.endpoint))
+      : '';
+    const keyName = provider === 'anthropic' ? 'ANTHROPIC_API_KEY' : provider === 'custom' ? 'CUSTOM_API_KEY' : 'OPENAI_API_KEY';
+    return {
+      provider,
+      endpoint: safeEndpoint(endpoint),
+      model: this.settings?.model || '',
+      accountScope: hashAccountFingerprint(this.env?.[keyName]),
+      supportsHeaders: true,
+      supportsStreaming: true,
+      sharePoolAcrossModels: true
+    };
+  }
+
+  extractRateLimitMetadata({ headers, payload, status, error, endpoint, model } = {}) {
+    return extractProviderRateLimitMetadata({
+      provider: this.settings?.provider || 'openai',
+      endpoint: endpoint || this.settings?.endpoint || '',
+      model: model || this.settings?.model || '',
+      headers,
+      payload,
+      status,
+      error
+    });
+  }
+
+  async complete(messages, tools, opts = {}) {
+    this.lastUsage = null;
+    this.lastRateLimitMetadata = null;
+    this.lastResponseHeaders = null;
+    const provider = this.settings.provider;
+    const keyName = provider === 'anthropic' ? 'ANTHROPIC_API_KEY' : provider === 'custom' ? 'CUSTOM_API_KEY' : 'OPENAI_API_KEY';
+    if (!['openai', 'anthropic', 'custom'].includes(provider)) throw new AgentError('PROVIDER_UNSUPPORTED', 'The ' + provider + ' adapter is not implemented yet.');
+    const key = this.env[keyName];
+    if (!key) throw new AgentError('PROVIDER_NOT_CONFIGURED', 'No ' + keyName + ' is configured.', false);
+    if (provider === 'custom' && !this.settings.endpoint) throw new AgentError('PROVIDER_ENDPOINT_NOT_CONFIGURED', 'A custom API endpoint is required for the custom provider.');
+    const endpoint = resolveProviderEndpoint(provider, this.settings.endpoint);
+    const headers = { 'content-type': 'application/json', connection: 'keep-alive', authorization: 'Bearer ' + key };
+    if (provider === 'anthropic') { headers['x-api-key'] = key; headers['anthropic-version'] = '2023-06-01'; delete headers.authorization; }
+    const body = {
+      model: this.settings.model,
+      messages: messages,
+      tools: tools && tools.length ? tools : undefined,
+      tool_choice: tools && tools.length ? 'required' : undefined,
+      temperature: 0.7,
+      max_tokens: 1024,
+      stream: false
+    };
+    const response = await this.fetch(endpoint, { method: 'POST', headers, body: JSON.stringify(body) });
+    if (!response.ok) {
+      const errText = await response.text().catch(() => '');
+      const err = new AgentError('PROVIDER_BAD_REQUEST', 'Provider returned HTTP ' + response.status + ': ' + errText.slice(0, 200), true);
+      err.status = response.status;
+      throw err;
+    }
+    const data = await response.json();
+    this.lastResponseHeaders = response.headers;
+    this.lastUsage = data.usage || null;
+    const choice = data.choices && data.choices[0];
+    const message = choice && choice.message ? choice.message : {};
+    const content = typeof message.content === 'string' ? message.content : '';
+    const toolCalls = message.tool_calls || [];
+    return {
+      type: 'final',
+      text: content || '',
+      toolCalls: toolCalls.map(tc => ({
+        id: tc.id || '',
+        type: 'function',
+        function: { name: tc.function?.name || '', arguments: tc.function?.arguments || '{}' }
+      })),
+      usage: this.lastUsage
+    };
+  }
+}
+
 export class AgentRuntime {
   constructor({ store, settings, workspace, provider = null, gateway = null, waEventRuntime = null, scheduler = null, updater = null, hardware = null, rateRegulator = null, sandbox = null, resources = null, contextIntelligence = null, taskComm = null, repoRoot = process.cwd(), home = null, capabilities = [], reviewResponses = false, rethinkActions = !provider, logger = null, onCapabilityNotification = null, onRepairNotification = null } = {}) {
     this.store = store;
@@ -360,7 +450,7 @@ export class AgentRuntime {
     if (!this.contextIntelligence.rateRegulator) {
       this.contextIntelligence.rateRegulator = this.rateRegulator;
     }
-    this.provider = provider || null;
+    this.provider = provider || new OpenAIProvider({ settings, rateRegulator: this.rateRegulator });
     this.gateway = gateway;
     this.waEventRuntime = waEventRuntime;
     this.scheduler = scheduler;

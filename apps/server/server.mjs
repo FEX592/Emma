@@ -10,7 +10,7 @@ import { createLogger } from './lib/logger.mjs';
 import { redact, safeError, isAllowedHost } from './lib/security.mjs';
 import { recoverStoredSettings, validateSettings, DEFAULT_PAIRING_SETTINGS, validatePairingSettings, DEFAULT_CHAT_ACCESS, normalizeChannelJid, normalizeGroupJid, validateChatAccess } from './lib/settings.mjs';
 import { SECRET_KEYS, secretStatuses, setSecret, unsetSecret } from './lib/env.mjs';
-import { AgentRuntime, executeTool, explicitlyRequestsVoiceReply } from '../agent/engine.mjs';
+import { AgentRuntime, OpenAIProvider, executeTool, explicitlyRequestsVoiceReply } from '../agent/engine.mjs';
 import { TTSProvider } from '../agent/tts.mjs';
 import { guardOutboundText, stripRedundantQuotedMention } from '../agent/outbound-guard.mjs';
 import { ChatSelector, describeInboundMessageEvent, evaluateChatAccess, isChannelJid, isGroupJid, phoneNumberFromJid } from '../agent/chat-selector.mjs';
@@ -2702,7 +2702,11 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
         const next = validateSettings(await bodyJson(req));
         const ttsSettingsChanged = ['voiceEnabled', 'ttsProvider', 'ttsModel', 'ttsEndpoint', 'ttsVoice', 'ttsLanguage', 'ttsEncoding', 'ttsSampleRateHz'].some(key => settings[key] !== next[key]);
         settings = next;
-        agent.settings = settings; if (agent.provider) agent.provider.settings = settings;
+        agent.settings = settings;
+        if (agent.provider) agent.provider.settings = settings;
+        try {
+          agent.provider = new OpenAIProvider({ settings, rateRegulator: agent.rateRegulator });
+        } catch {}
         scheduler.settings = settings;
         if (ttsSettingsChanged) agent.clearVoiceDeliveryFeedback?.();
         store.setSetting('runtime', next);
