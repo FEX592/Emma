@@ -413,7 +413,16 @@ export class OpenAIProvider {
       max_tokens: 1024,
       stream: false
     };
-    const response = await this.fetch(endpoint, { method: 'POST', headers, body: JSON.stringify(body) });
+    const controller = new AbortController();
+    const signal = opts?.signal || opts?.abortSignal || null;
+    if (signal) controller.signal = signal;
+    const timeoutMs = Number(this.settings?.requestTimeoutMs || 30_000);
+    const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      const response = await this.fetch(endpoint, { method: 'POST', headers, body: JSON.stringify(body), signal: controller.signal });
+    } finally {
+      clearTimeout(timeoutId);
+    }
     if (!response.ok) {
       const errText = await response.text().catch(() => '');
       const err = new AgentError('PROVIDER_BAD_REQUEST', 'Provider returned HTTP ' + response.status + ': ' + errText.slice(0, 200), true);
@@ -919,9 +928,20 @@ Be concise and decisive. Do not output anything except the JSON.`;
         throw err;
       };
       
-      const fail = (error, { result = null } = {}) => {
+      const fail = async (error, { result = null } = {}) => {
         const normalized = normalizeError(error);
         this.store.failTask(taskId, normalized, { result });
+        try {
+          const chatId = context.conversationId;
+          if (chatId && !result) {
+            await executeToolCall({
+              tool: 'whatsapp_operation',
+              arguments: { operation: 'send_text', jid: chatId, text: 'Ugh, I hit a snag and could not finish that. Please try again in a moment.' }
+            }, step, stepId);
+          }
+        } catch {
+          // best effort — don't throw from fail()
+        }
         throw normalized;
       };
       
