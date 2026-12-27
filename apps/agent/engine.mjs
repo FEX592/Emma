@@ -485,6 +485,7 @@ export class AgentRuntime {
     this.recentOutboundByChat = new Map();
     this.inflightOutboundKeys = new Set();
     this.stopping = false;
+    this.voiceDeliveryFeedback = new Map();
   }
 
   async screenInboundMessage({ text, chatId, isGroup, senderName, senderNumber, isOwner, chatSettings, mentionedOther, mediaKind, attachments, quotedMessageId, quotedText, quotedSenderName, repliedToSelf, lastMessageWasSelf, messageId, participants, transcript, chatPriority, mayStartAgentTask, isTagged, priority, inboundMessageEvent, recentWhatsAppEvents } = {}) {
@@ -665,6 +666,75 @@ Be concise and decisive. Do not output anything except the JSON.`;
     } catch {
       return fallbackResult('model_error');
     }
+  }
+
+
+  async recordGatewayConnectionState(state, at = new Date().toISOString()) {
+    if (typeof state !== 'string' || !state) return;
+    const online = state === 'paired';
+    if (this.gatewayOnlineState === null) {
+      this.gatewayOnlineState = online;
+      return;
+    }
+    if (online === this.gatewayOnlineState) return;
+    this.gatewayOnlineState = online;
+    this.gatewayStateTransitions.push({ online, at });
+    if (this.gatewayStateTransitions.length > 12) this.gatewayStateTransitions.shift();
+  }
+
+  async shutdown({ timeoutMs = 1500 } = {}) {
+    this.stopping = true;
+    for (const child of [...this.activeChildren]) {
+      try { child.terminate(); } catch {}
+    }
+    if (this.running.size > 0) {
+      let timer = null;
+      await Promise.race([
+        Promise.allSettled([...this.running.values()]),
+        new Promise(resolveWait => {
+          timer = setTimeout(resolveWait, Math.max(50, timeoutMs));
+          timer.unref?.();
+        })
+      ]);
+      if (timer) clearTimeout(timer);
+    }
+    try { this.store?.sweepStuckTasks?.(); } catch {}
+    this.taskMentions.clear();
+    this.taskReplyOptions.clear();
+    this.taskFollowUps.clear();
+    this.voiceDeliveryFeedback.clear();
+  }
+
+  getTaskMentions(taskId) { return this.taskMentions.get(taskId) || []; }
+
+  getTaskReplyOptions(taskId) { return this.taskReplyOptions.get(taskId) || { mentions: this.getTaskMentions(taskId), quotedMessageId: null }; }
+
+  getTaskFollowUps(taskId) { return this.taskFollowUps.get(taskId) || []; }
+
+  recordVoiceDeliveryFailure(conversationId, failureCode = 'VOICE_DELIVERY_FAILED') {
+    if (!conversationId) return;
+    const code = /^TTS_[A-Z_]{1,64}$/.test(String(failureCode)) ? String(failureCode) : 'VOICE_DELIVERY_FAILED';
+    this.voiceDeliveryFeedback.set(String(conversationId), code);
+  }
+
+  clearVoiceDeliveryFeedback(conversationId = null) {
+    if (conversationId) this.voiceDeliveryFeedback.delete(String(conversationId));
+    else this.voiceDeliveryFeedback.clear();
+  }
+
+  async deterministicToolCheck(toolName, effectiveArgs = {}, { actorId = 'local-owner', actorRole = 'owner', conversationId = 'local-dashboard', goal = '', screeningContext = null, task = null, context = null, tools = null, liveCaps = null } = {}) {
+    // Deterministic authorization check before tool execution
+    // Returns { action: 'proceed'|'block', reason, code } or null for default proceed
+    const ownerRoles = ['owner', 'local-owner'];
+    const isOwner = ownerRoles.includes(actorRole);
+    if (isOwner) return { action: 'proceed', reason: 'owner_authorized' };
+
+    // Non-owner: only allow read-only tools unless explicitly allowed
+    const readOnlyTools = new Set(['read_file', 'list_files', 'search_memory', 'save_memory']);
+    if (!readOnlyTools.has(toolName)) {
+      return { action: 'block', reason: 'non_owner_tool_blocked', code: 'ACTION_RETHINK_BLOCKED' };
+    }
+    return { action: 'proceed', reason: 'non_owner_read_only_allowed' };
   }
 
   async createTask({ goal, title = null, priority = 'normal', parentTaskId = null, tags = [], dueAt = null, actorId = 'local-owner', actorRole = 'owner', conversationId = 'local-dashboard', initialMessage = null, attachments = [], screeningContext = null, inboundEvent = null, inboundMessageEvent = null } = {}) {
