@@ -1042,32 +1042,14 @@ export class ChatSelector {
         categories: inboundInjection.categories
       });
     }
-    let screening = await agent.screenInboundMessage({
-      text: transcriptContent,
-      chatId,
-      isGroup,
-      senderName,
-      senderNumber,
-      isOwner: auth.isOwner,
-      chatSettings,
-      mentionedOther: Boolean(message?.meta?.mentionedOther),
-      mediaKind: message?.meta?.mediaKind || null,
-      attachments: message?.meta?.attachments || [],
-      quotedMessageId: message?.meta?.quotedMessageId || '',
-      quotedText: message?.meta?.quotedText || '',
-      quotedSenderName: repliedToSelf ? 'EMMA' : (message?.meta?.quotedSenderName || ''),
-      repliedToSelf,
-      lastMessageWasSelf,
-      messageId: message?.messageId || '',
-      participants,
-      transcript,
-      chatPriority: chatPriorityRecord,
-      mayStartAgentTask: true,
-      isTagged,
-      priority,
-      inboundMessageEvent: resolvedInboundMessageEvent,
-      recentWhatsAppEvents
-    });
+    // Model screening removed — EMMA processes all inbound messages directly
+    let screening = {
+      shouldReply: true,
+      decision: 'engage',
+      reason: 'direct_processing',
+      isTask: false,
+      reply: ''
+    };
 
     // A clear owner policy instruction must reach the tool loop even if the triage model
     // mistakenly treats it as ordinary conversation or chooses to watch silently.
