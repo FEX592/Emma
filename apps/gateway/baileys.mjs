@@ -859,7 +859,7 @@ const ACTIVE_AUTH_DIR_OWNERS = new Map();
 
 export class BaileysAdapter {
   constructor({ home, onMessage = null, onEvent = null, onState = null, onHistorySync = null, getHistorySyncAnchors = null, historySync = undefined, historySyncProcessor = undefined, logger = undefined, appLogger = null, socketFactory = makeWASocket, authStateLoader = useMultiFileAuthState, mediaDownloader = undefined, versionFetcher = fetchLatestWaWebVersion, antiBan = undefined, browser = undefined, browserProfile = undefined } = {}) {
-    this.kind = 'baileys'; this.liveIntegration = true; this.home = resolve(home); this.authDir = resolve(this.home, 'auth', 'baileys'); this.mediaDir = resolve(this.home, 'media', 'inbound'); this.onMessage = onMessage; this.onEvent = onEvent; this.onState = onState; this.onHistorySync = onHistorySync; this.getHistorySyncAnchors = getHistorySyncAnchors; this.historySyncProcessor = typeof historySyncProcessor === 'function' ? historySyncProcessor : null; this.appLogger = appLogger; this.logger = createSafeLogger(logger || appLogger?.asBaileysLogger?.()); this.socketFactory = socketFactory; this.versionFetcher = versionFetcher; this.waVersion = null; this.versionRefreshPromise = null; this.lastVersionCheckAt = 0; this.browserOverridden = browser !== undefined; this.browserProfile = browserProfile || (String(process.env.EMMA_WA_BROWSER || 'android').trim().toLowerCase() === 'ubuntu' ? 'desktop' : 'android'); this.browser = browser || browserForProfile(this.browserProfile); this.authStateLoader = authStateLoader; this.customMediaDownloader = typeof mediaDownloader === 'function' ? mediaDownloader : null; this.mediaDownloader = this.customMediaDownloader || downloadMediaMessage; this.sock = null; this.authState = null; this.saveCreds = null; this.pendingCredSaves = new Set(); this.status = 'unpaired'; this.lastErrorCode = null; this.pendingPairing = null; this.connecting = null; this.reconnectTimer = null; this.reconnectAttempt = 0; this.pairingRetries = 0; this.hasConnectedOnce = false; this.preferIPv4 = process.env.EMMA_WA_FORCE_IPV4 === '1' || process.env.EMMA_WA_FORCE_IPV4 === 'true'; this.lidToPhone = new Map(); this.phoneToLid = new Map(); this.jidNames = new Map(); this.groupParticipants = new Map(); this.groupMetadataCache = new Map(); this.recentMessages = new Map(); this.pollVotes = new Map(); this.sentMessageIds = new Set(); this.readMessageIds = new Set(); this.recentEventKeys = new Map(); this.connectionWaiters = new Set(); this.rawEventListeners = new Set(); this.observedEventNames = new Set(ALL_WHATSAPP_INBOUND_EVENTS); this.stopped = false;
+    this.kind = 'baileys'; this.liveIntegration = true; this.home = resolve(home); this.authDir = resolve(this.home, 'auth', 'baileys'); this.mediaDir = resolve(this.home, 'media', 'inbound'); this.onMessage = onMessage; this.onEvent = onEvent; this.onState = onState; this.onHistorySync = onHistorySync; this.getHistorySyncAnchors = getHistorySyncAnchors; this.historySyncProcessor = typeof historySyncProcessor === 'function' ? historySyncProcessor : null; this.appLogger = appLogger; this.logger = createSafeLogger(logger || appLogger?.asBaileysLogger?.()); this.socketFactory = socketFactory; this.versionFetcher = versionFetcher; this.waVersion = null; this.versionRefreshPromise = null; this.lastVersionCheckAt = 0; this.browserOverridden = browser !== undefined; this.browserProfile = browserProfile || (String(process.env.EMMA_WA_BROWSER || 'android').trim().toLowerCase() === 'ubuntu' ? 'desktop' : 'android'); this.browser = browser || browserForProfile(this.browserProfile); this.authStateLoader = authStateLoader; this.customMediaDownloader = typeof mediaDownloader === 'function' ? mediaDownloader : null; this.mediaDownloader = this.customMediaDownloader || downloadMediaMessage; this.sock = null; this.authState = null; this.saveCreds = null; this.pendingCredSaves = new Set(); this.status = 'unpaired'; this.lastErrorCode = null; this.pendingPairing = null; this.connecting = null; this.reconnectTimer = null; this.reconnectAttempt = 0; this.pairingRetries = 0; this.pendingIdentitySwitch = false; this.identitySwitchAttempts = 0; this.hasConnectedOnce = false; this.preferIPv4 = process.env.EMMA_WA_FORCE_IPV4 === '1' || process.env.EMMA_WA_FORCE_IPV4 === 'true'; this.lidToPhone = new Map(); this.phoneToLid = new Map(); this.jidNames = new Map(); this.groupParticipants = new Map(); this.groupMetadataCache = new Map(); this.recentMessages = new Map(); this.pollVotes = new Map(); this.sentMessageIds = new Set(); this.readMessageIds = new Set(); this.recentEventKeys = new Map(); this.connectionWaiters = new Set(); this.rawEventListeners = new Set(); this.observedEventNames = new Set(ALL_WHATSAPP_INBOUND_EVENTS); this.stopped = false;
     this.antiBan = antiBan instanceof WhatsAppAntiBanRegulator
       ? antiBan
       : new WhatsAppAntiBanRegulator({ logger: appLogger, ...(antiBan && typeof antiBan === 'object' ? antiBan : {}) });
@@ -1300,7 +1300,18 @@ export class BaileysAdapter {
     if (this.socketFactory === makeWASocket && this.versionFetcher && process.env.EMMA_WA_UPDATE_ON_BOOT !== '0') {
       this.refreshWaVersion().catch(() => {});
     }
-    if (this.authState.creds.registered) await this.connect(); else this.status = 'unpaired'; this.onState?.(this.state());
+    // Identity selection: fresh installs use Web identity for pairing; existing
+    // registered credentials use Android identity directly.
+    if (this.authState.creds.registered) {
+      this.browserProfile = 'android';
+      if (!this.browserOverridden) this.browser = browserForProfile('android');
+      await this.connect();
+    } else {
+      this.browserProfile = 'desktop';
+      if (!this.browserOverridden) this.browser = browserForProfile('desktop');
+      this.status = 'unpaired';
+    }
+    this.onState?.(this.state());
     return this.state();
   }
 
@@ -3865,6 +3876,17 @@ export class BaileysAdapter {
       this.reconnectAttempt = 0;
       this.pairingRetries = 0;
       if (this.pendingPairing) this.pendingPairing = null;
+
+      // After successful pairing with Web identity, schedule controlled restart
+      // to reinitialize with Android identity while preserving credentials.
+      if (this.authState?.creds?.registered && !this.pendingIdentitySwitch && this.identitySwitchAttempts < 1) {
+        this.pendingIdentitySwitch = true;
+        this.identitySwitchAttempts += 1;
+        this.status = 'pairing';
+        this.emitState();
+        this.scheduleReconnect(100);
+        return;
+      }
       this.appLogger?.gateway?.('WhatsApp gateway connected', { adapter: this.kind, state: 'paired', reconnect: wasReconnect });
       this.settleConnectionWaiters(null, this.state());
       if (wasReconnect && this.historySyncConfig.enabled) {
@@ -3991,7 +4013,8 @@ export class BaileysAdapter {
       delayMs = floorMs + jitterMs;
       this.reconnectAttempt += 1;
     }
-    this.reconnectTimer = setTimeout(() => { this.reconnectTimer = null; this.connect().catch(() => {}); }, delayMs);
+    const doConnect = this.pendingIdentitySwitch ? this.switchToAndroidIdentity() : this.connect();
+    this.reconnectTimer = setTimeout(() => { this.reconnectTimer = null; doConnect.catch(() => {}); }, delayMs);
     this.reconnectTimer.unref?.();
   }
 
@@ -4702,6 +4725,11 @@ export class BaileysAdapter {
     if (method === 'code' && (!phoneNumber || !/^\d{8,15}$/.test(phoneNumber))) throw Object.assign(new Error('Enter a phone number with country code and digits only.'), { code: 'PHONE_NUMBER_INVALID' });
     if (!['android', 'desktop'].includes(deviceProfile)) throw Object.assign(new Error('Choose Android companion or desktop device profile.'), { code: 'PAIRING_PROFILE_INVALID' });
     if (this.status === 'paired' || this.authState?.creds?.registered) throw Object.assign(new Error('A registered session already exists.'), { code: 'PAIRING_STATE_CONFLICT' });
+    // Force Web browser identity for fresh installs per pairing architecture.
+    // Existing credentials use Android identity directly (set in initialize()).
+    if (!this.authState?.creds?.registered) {
+        deviceProfile = 'desktop';
+    }
     this.browserProfile = deviceProfile;
     if (!this.browserOverridden) this.browser = browserForProfile(deviceProfile);
     clearTimeout(this.reconnectTimer);
@@ -7997,6 +8025,32 @@ export class BaileysAdapter {
     if (ACTIVE_AUTH_DIR_OWNERS.get(this.authDir) === this) ACTIVE_AUTH_DIR_OWNERS.delete(this.authDir);
     this.status = this.authState?.creds?.registered ? 'reconnecting' : 'unpaired';
   }
+  async switchToAndroidIdentity() {
+    // Controlled adapter restart: reinitialize with Android browser identity
+    // while preserving persisted WhatsApp credentials in authDir.
+    if (this.pendingIdentitySwitch && !this.authState?.creds?.registered) {
+      this.pendingIdentitySwitch = false;
+      this.identitySwitchAttempts = 0;
+      this.status = 'unpaired';
+      this.emitState();
+      return;
+    }
+    this.pendingIdentitySwitch = false;
+    this.identitySwitchAttempts = 0;
+    this.browserProfile = 'android';
+    if (!this.browserOverridden) this.browser = browserForProfile('android');
+    this.status = 'pairing';
+    this.emitState();
+    const socket = this.sock;
+    this.sock = null;
+    if (socket) {
+      try { socket.end?.(); } catch {}
+      try { socket.ws?.close?.(); } catch {}
+    }
+    if (ACTIVE_AUTH_DIR_OWNERS.get(this.authDir) === this) ACTIVE_AUTH_DIR_OWNERS.delete(this.authDir);
+    await this.connect();
+  }
+
   async disconnect() {
     this.stopped = true;
     if (ACTIVE_AUTH_DIR_OWNERS.get(this.authDir) === this) ACTIVE_AUTH_DIR_OWNERS.delete(this.authDir);
