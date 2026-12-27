@@ -203,6 +203,82 @@ import {
 } from './intent-parser.mjs';
 
 // ============================================================
+// Native execution helpers (V2)
+// ============================================================
+
+/**
+ * Direct native execution dispatcher. Routes a tool call to the appropriate
+ * V2 native execution pathway without model tool-call mediation.
+ */
+export async function executeTool(tool, args = {}, opts = {}) {
+  const {
+    workspace, store, taskId, actorId, actorRole, gateway, home, repoRoot,
+    activeChildren, capabilities, logger, env: processEnv = process.env,
+    scheduler, updater, settings, rateRegulator, sandbox, resources,
+    contextIntelligence, triggerMessageId, quotedMessageId, launchTask,
+    runtimeDepth, taskGoal, taskProvenance, taintedContext
+  } = opts;
+
+  const executionOpts = {
+    workspace, store, taskId, actorId, actorRole, gateway, home, repoRoot,
+    activeChildren, capabilities, logger, env: processEnv,
+    scheduler, updater, settings, rateRegulator, sandbox, resources,
+    contextIntelligence, triggerMessageId, quotedMessageId, launchTask,
+    runtimeDepth, taskGoal: taskGoal || '', taskProvenance, taintedContext
+  };
+
+  switch (tool) {
+    case 'run_command':
+    case 'shell':
+      return executeShell(args, executionOpts);
+    case 'run_python':
+    case 'python':
+      return executePython(args, executionOpts);
+    case 'whatsapp_operation':
+      return executeBaileys(args, executionOpts);
+    case 'read_file':
+    case 'write_file':
+    case 'list_files':
+      return executeFileOp(args, executionOpts);
+    case 'quick_action': {
+      const { runQuickAction } = await import('./quick-actions.mjs');
+      return runQuickAction({ ...args, workspace, store, taskId, actorId, actorRole, gateway, home, logger });
+    }
+    default:
+      const err = new Error('TOOL_NOT_IMPLEMENTED: Native execution pathway for tool "' + tool + '" is not yet wired.');
+      err.code = 'TOOL_NOT_IMPLEMENTED';
+      throw err;
+  }
+}
+
+/**
+ * Detect whether a user message explicitly requests a voice reply.
+ */
+export function explicitlyRequestsVoiceReply(text = '') {
+  const t = String(text || '').trim().toLowerCase();
+  const voiceTriggers = [
+    'voice reply', 'voice response', 'speak', 'read aloud', 'tts',
+    'text to speech', 'say it', 'say that', 'read this', 'voice message',
+    'audio reply', 'speak this', 'read out loud'
+  ];
+  return voiceTriggers.some(kw => t.includes(kw));
+}
+
+/**
+ * Detect whether a request is purely voice (no text response needed).
+ */
+export function isPureVoiceRequest(text = '') {
+  const t = String(text || '').trim().toLowerCase();
+  if (!t) return false;
+  const voiceOnly = [
+    'voice only', 'voice reply only', 'speak only', 'tts only',
+    'no text', 'textless', 'just speak', 'just read'
+  ];
+  return voiceOnly.some(kw => t.includes(kw));
+}
+
+
+// ============================================================
 // Constants
 // ============================================================
 const MAX_CONSECUTIVE_TOOL_FAILURES = 8;
