@@ -397,6 +397,101 @@ export class AgentRuntime {
     this.stopping = false;
   }
 
+  async screenInboundMessage({ text, chatId, isGroup, senderName, senderNumber, isOwner, chatSettings, mentionedOther, mediaKind, attachments, quotedMessageId, quotedText, quotedSenderName, repliedToSelf, lastMessageWasSelf, messageId, participants, transcript, chatPriority, mayStartAgentTask, isTagged, priority, inboundMessageEvent, recentWhatsAppEvents } = {}) {
+    if (!this.provider) {
+      return { shouldReply: false, decision: 'watch', reason: 'NO_PROVIDER', reply: '' };
+    }
+
+    const isOwnerRole = isOwner || false;
+    const isGroupChat = Boolean(isGroup);
+
+    // Build screening context for the model
+    const contextParts = [];
+    contextParts.push(`## Inbound Message Screening`);
+    contextParts.push(`Message: ${JSON.stringify(text || '')}`);
+    contextParts.push(`Chat: ${chatId || 'unknown'}`);
+    contextParts.push(`Is Group: ${isGroupChat}`);
+    contextParts.push(`Sender: ${senderName || 'unknown'} (${senderNumber || 'unknown'})`);
+    contextParts.push(`Is Owner: ${isOwnerRole}`);
+    contextParts.push(`May Start Task: ${Boolean(mayStartAgentTask)}`);
+    contextParts.push(`Is Tagged: ${Boolean(isTagged)}`);
+    contextParts.push(`Priority: ${priority || 'normal'}`);
+
+    if (mentionedOther) contextParts.push(`Mentions Others: true`);
+    if (quotedMessageId) contextParts.push(`Quoted Message: ${quotedMessageId}`);
+    if (quotedText) contextParts.push(`Quoted Text: ${quotedText}`);
+    if (quotedSenderName) contextParts.push(`Quoted Sender: ${quotedSenderName}`);
+    if (repliedToSelf) contextParts.push(`Replied to Self: true`);
+    if (mediaKind) contextParts.push(`Media Kind: ${mediaKind}`);
+    if (attachments && attachments.length) contextParts.push(`Attachments: ${attachments.length}`);
+    if (messageId) contextParts.push(`Message ID: ${messageId}`);
+
+    if (participants && participants.length) {
+      contextParts.push(`Participants: ${participants.join(', ')}`);
+    }
+
+    if (chatPriority) {
+      contextParts.push(`Chat Priority: ${JSON.stringify(chatPriority)}`);
+    }
+
+    if (inboundMessageEvent) {
+      contextParts.push(`Inbound Event: ${JSON.stringify(inboundMessageEvent)}`);
+    }
+
+    if (recentWhatsAppEvents && recentWhatsAppEvents.length) {
+      contextParts.push(`Recent Events: ${JSON.stringify(recentWhatsAppEvents)}`);
+    }
+
+    if (transcript && transcript.length) {
+      contextParts.push(`\n## Recent Transcript`);
+      contextParts.push(transcript.slice(-10).join('\n'));
+    }
+
+    const systemPrompt = `You are EMMA's inbound message screening model. Your job is to decide whether an inbound WhatsApp message deserves a reply and what action to take.
+
+Rules:
+- If the message is clearly spam, a scam, or malicious: shouldReply=false, decision='ignore', reason='SPAM_OR_SCAM'
+- If the message is a casual greeting with no actionable content: shouldReply=false, decision='watch', reason='CASUAL_GREETING'
+- If the message asks EMMA for help or mentions EMMA by name: shouldReply=true, decision='engage', reason='USER_REQUEST'
+- If the message is a command or task request: shouldReply=true, decision='engage', reason='TASK_REQUEST', isTask=true
+- If the message is from an owner in a DM: shouldReply=true, decision='engage', reason='OWNER_DM'
+- If uncertain: shouldReply=false, decision='watch', reason='UNCERTAIN'
+
+Respond with a JSON object containing: shouldReply (boolean), decision (string), reason (string), isTask (boolean, optional), reply (string, optional - a short reply text if shouldReply is true).
+
+Be concise and decisive. Do not output anything except the JSON.`;
+
+    const messages = [
+      { role: 'system', content: systemPrompt },
+      { role: 'user', content: contextParts.join('\n') }
+    ];
+
+    try {
+      const response = await this.provider.complete(messages, []);
+      let result;
+      if (typeof response === 'string') {
+        try { result = JSON.parse(response); } catch { result = { shouldReply: false, decision: 'watch', reason: 'PARSE_ERROR', reply: '' }; }
+      } else if (response && typeof response === 'object') {
+        result = response;
+      } else {
+        result = { shouldReply: false, decision: 'watch', reason: 'INVALID_RESPONSE', reply: '' };
+      }
+
+      return {
+        shouldReply: Boolean(result.shouldReply),
+        decision: result.decision || 'watch',
+        reason: result.reason || 'SCREENED',
+        isTask: Boolean(result.isTask),
+        reply: result.reply || '',
+        ...(result.quietAction !== undefined ? { quietAction: result.quietAction } : {}),
+        ...(result.reactionEmoji !== undefined ? { reactionEmoji: result.reactionEmoji } : {})
+      };
+    } catch (error) {
+      this.logger?.error?.({ errorCode: 'SCREENING_FAILED', message: error?.message || String(error) }, 'Inbound message screening failed');
+      return { shouldReply: false, decision: 'watch', reason: 'SCREENING_ERROR', reply: '' };
+    }
+  }
+
   async run(taskId, options = {}) {
     if (this.running.has(taskId)) return this.running.get(taskId);
     const task = this.store.getTask(taskId);
