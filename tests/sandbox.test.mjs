@@ -232,8 +232,6 @@ test('sandbox CLI status smoke test and owner-only manage_sandbox + diagnostics 
     home: join(home, 'app'),
     agentRoot: join(home, 'workspace'),
     port: 0,
-    authRequired: true,
-    dashboardToken: 'dash-secret-token',
     adapter: { kind: 'baileys', liveIntegration: true, state: () => ({ state: 'unpaired', registered: false }), initialize: async () => {}, shutdown: async () => {} }
   });
   try {

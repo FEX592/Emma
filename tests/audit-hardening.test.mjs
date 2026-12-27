@@ -94,7 +94,6 @@ test('sanitizeChildEnv strips API keys, tokens, and secrets for all roles', () =
     NVIDIA_API_KEY: 'nvapi-4',
     TTS_API_KEY: 'tts-5',
     GEMINI_API_KEY: 'gem-6',
-    EMMA_DASHBOARD_TOKEN: 'dash-7',
     MY_SERVICE_SECRET: 'sec-8',
     MY_AUTH_TOKEN: 'tok-9',
     DB_PASSWORD: 'pw-10'
@@ -104,7 +103,7 @@ test('sanitizeChildEnv strips API keys, tokens, and secrets for all roles', () =
   assert.equal(safe.EMMA_CPU_CORES, '4');
   for (const key of [
     'OPENAI_API_KEY', 'ANTHROPIC_API_KEY', 'CUSTOM_API_KEY', 'NVIDIA_API_KEY',
-    'TTS_API_KEY', 'GEMINI_API_KEY', 'EMMA_DASHBOARD_TOKEN', 'MY_SERVICE_SECRET',
+    'TTS_API_KEY', 'GEMINI_API_KEY', 'MY_SERVICE_SECRET',
     'MY_AUTH_TOKEN', 'DB_PASSWORD'
   ]) {
     assert.equal(key in safe, false, `${key} must be stripped`);

@@ -1,11 +1,10 @@
 import dns from 'node:dns';
 import net from 'node:net';
 import os from 'node:os';
-import { mkdir, chmod, readFile, writeFile } from 'node:fs/promises';
+import { mkdir, chmod } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { loadPrivateEnv } from './lib/env.mjs';
 import { createLogger, installSignalLogFilter } from './lib/logger.mjs';
-import { newSessionSecret } from './lib/security.mjs';
 import { createApp } from './server.mjs';
 
 if (!process.env.UV_THREADPOOL_SIZE) {
@@ -141,18 +140,6 @@ if (!['127.0.0.1', '::1', 'localhost'].includes(host) && !allowRemote && !isMana
   throw new Error('Refusing non-loopback bind; set EMMA_ALLOW_REMOTE=1 explicitly only behind authentication and TLS.');
 }
 
-const tokenFile = resolve(home, 'dashboard-token');
-let dashboardToken = String(process.env.EMMA_DASHBOARD_TOKEN || '').trim();
-let generatedToken = false;
-if (!dashboardToken) {
-  dashboardToken = (await readFile(tokenFile, 'utf8').catch(() => '')).trim();
-}
-if (!dashboardToken) {
-  dashboardToken = newSessionSecret();
-  await writeFile(tokenFile, `${dashboardToken}\n`, { mode: 0o600 });
-  await chmod(tokenFile, 0o600).catch(() => {});
-  generatedToken = true;
-}
 
 const trustedHosts = String(process.env.EMMA_TRUSTED_HOSTS || '')
   .split(',')
@@ -168,10 +155,6 @@ app = await createApp({
   port,
   allowRemote: allowRemote || isManagedContainer,
   trustedHosts,
-  dashboardToken,
-  authRequired: process.env.EMMA_AUTH_REQUIRED !== undefined
-    ? (process.env.EMMA_AUTH_REQUIRED === '1' || process.env.EMMA_AUTH_REQUIRED === 'true')
-    : (isManagedContainer ? Boolean(process.env.EMMA_DASHBOARD_TOKEN) : true),
   logger: appLogger,
   onRestartRequested: ({ reason = 'SELF_UPDATE_RESTART', delayMs = 1200 } = {}) => {
     if (shuttingDown || restartTimer) return;
@@ -196,11 +179,4 @@ app.server.listen(port, host, () => {
   if (shuttingDown) return;
   serverListening = true;
   console.log(`EMMA control plane listening on http://${host}:${port} (adapter=${app.pairing.adapter.kind}; live WhatsApp integration=${app.pairing.adapter.liveIntegration ? 'enabled' : 'disabled'})`);
-  if (generatedToken) {
-    console.log(`Dashboard access token (created and saved to ${tokenFile}): ${dashboardToken}`);
-  } else if (process.env.EMMA_DASHBOARD_TOKEN) {
-    console.log('Dashboard login enabled via EMMA_DASHBOARD_TOKEN.');
-  } else {
-    console.log(`Dashboard login enabled (token file: ${tokenFile}).`);
-  }
 });

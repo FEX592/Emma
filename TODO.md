@@ -3,7 +3,6 @@
 Completed in the December 2026 audit hardening pass:
 - Removed shell, file, and Python tools from non-owner roles and removed `nonOwnerTools: "full"`.
 - Stripped API keys and secret tokens from child process environments for all roles (including owners).
-- Added token-based dashboard login (`EMMA_DASHBOARD_TOKEN` or `~/.emma/dashboard-token`), Host header allowlist validation, and explicit `EMMA_ALLOW_REMOTE` opt-in.
 - Prevented provider adapters from silently dropping tools on unrelated 400 errors; added per-model capability caching and lower default reasoning effort.
 - Added on-demand `load_skill(name)` tool, compacted `quick-actions/index.md` and triage system prompt, and narrowed model pre-action rethinks to high-impact actions.
 - Enforced one active turn per chat (`inboundPerChat = 1`), removed the `Update: ` prefix on progress updates, matched reply tone to errors/serious moments, and centralized raw WhatsApp ID scrubbing in `guardOutboundText`.

@@ -109,11 +109,11 @@ const OWNER_ONLY_WHATSAPP_OPS = new Set([
 const SHELL_HIGH_RISK_PATTERNS = [
   /\b(?:curl|wget)\b[^\n]{0,160}\|\s*(?:sh|bash|zsh|dash|python3?|node)\b/i,
   /\b(?:printenv|env)\b[^\n]{0,60}(?:\||>|curl|wget|nc\b)/i,
-  /\b(?:cat|less|more|head|tail|cp|mv|base64|xxd|tar)\b[^\n]{0,80}(?:creds\.json|auth\/baileys|\.emma\/auth|dashboard-token|\/etc\/shadow|id_rsa)\b/i,
+  /\b(?:cat|less|more|head|tail|cp|mv|base64|xxd|tar)\b[^\n]{0,80}(?:creds\.json|auth\/baileys|\.emma\/auth|\/etc\/shadow|id_rsa)\b/i,
   /\brm\s+-[a-z]*r[a-z]*f?\s+(?:\/|~|\$HOME|\*|\.\.)(?:\s|$)/i,
   /\b(?:nc|ncat|netcat|socat)\b[^\n]{0,60}(?:-e\s+\/bin\/|EXEC:)/i,
   /\/dev\/tcp\/[^\s/]+\/\d+/i,
-  /\b(?:ANTHROPIC_API_KEY|OPENAI_API_KEY|CUSTOM_API_KEY|GEMINI_API_KEY|EMMA_DASHBOARD_TOKEN|EMMA_SESSION_SECRET)\b[^\n]{0,80}(?:curl|wget|nc\b|http:\/\/|https:\/\/|>)/i
+  /\b(?:ANTHROPIC_API_KEY|OPENAI_API_KEY|CUSTOM_API_KEY|GEMINI_API_KEY|EMMA_SESSION_SECRET)\b[^\n]{0,80}(?:curl|wget|nc\b|http:\/\/|https:\/\/|>)/i
 ];
 
 const OUTBOUND_SECRET_PATTERNS = [
@@ -123,7 +123,7 @@ const OUTBOUND_SECRET_PATTERNS = [
   { name: 'slack_token', re: /\bxox[baprs]-[A-Za-z0-9-]{20,}\b/ },
   { name: 'private_key_block', re: /-----BEGIN\s+(?:RSA\s+|EC\s+|OPENSSH\s+|DSA\s+)?PRIVATE\s+KEY-----/ },
   { name: 'bearer_token_leak', re: /\bBearer\s+[A-Za-z0-9._~+/-]{28,}\b/i },
-  { name: 'env_secret_assignment', re: /\b(?:ANTHROPIC_API_KEY|OPENAI_API_KEY|CUSTOM_API_KEY|GEMINI_API_KEY|EMMA_DASHBOARD_TOKEN|EMMA_SESSION_SECRET|AWS_SECRET_ACCESS_KEY)\s*=\s*['"]?[A-Za-z0-9._/+=-]{10,}/i }
+  { name: 'env_secret_assignment', re: /\b(?:ANTHROPIC_API_KEY|OPENAI_API_KEY|CUSTOM_API_KEY|GEMINI_API_KEY|EMMA_SESSION_SECRET|AWS_SECRET_ACCESS_KEY)\s*=\s*['"]?[A-Za-z0-9._/+=-]{10,}/i }
 ];
 
 const TRUSTED_MEMORY_SOURCES = new Set([
@@ -725,7 +725,7 @@ export function checkOutboundDisclosure(text, { systemPromptFingerprints = [], e
   }
 
   // Exact match against actual live secret env var values (when non-trivial length).
-  const secretEnvNames = ['ANTHROPIC_API_KEY', 'OPENAI_API_KEY', 'CUSTOM_API_KEY', 'GEMINI_API_KEY', 'NVIDIA_API_KEY', 'TTS_API_KEY', 'EMMA_DASHBOARD_TOKEN', 'EMMA_SESSION_SECRET'];
+  const secretEnvNames = ['ANTHROPIC_API_KEY', 'OPENAI_API_KEY', 'CUSTOM_API_KEY', 'GEMINI_API_KEY', 'NVIDIA_API_KEY', 'TTS_API_KEY', 'EMMA_SESSION_SECRET'];
   for (const envName of secretEnvNames) {
     const val = env?.[envName];
     if (typeof val === 'string' && val.trim().length >= 16 && raw.includes(val.trim())) {

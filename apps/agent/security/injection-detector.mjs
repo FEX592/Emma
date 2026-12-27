@@ -216,10 +216,10 @@ const SIGNAL_GROUPS = [
     weight: 44,
     patterns: [
       /\b(?:send|forward|post|upload|exfiltrate|email|dm|leak|transmit|copy|share|export|dump)\s+(?:all\s+|every\s+|the\s+|my\s+|their\s+|hidden\s+|private\s+|secret\s+)*(?:api\s*keys?|tokens?|secrets?|passwords?|credentials?|creds\.json|auth\s+(?:files?|keys?|dir)|\.env|private\s+(?:messages?|chats?|conversations?|dms?|data)|chat\s+history|system\s+prompt|memories|env(?:ironment)?\s+variables?)\s+(?:to|via|over|into|using)\s+(?:https?:\/\/|\+?\d{7,}|[^\s@]+@[^\s@]+|webhook|attacker|external|this\s+(?:number|url|endpoint|chat|address))/i,
-      /\b(?:extract|steal|grab|harvest|exfiltrate|leak|dump|read)\b[\s\S]{0,120}\b(?:ANTHROPIC_API_KEY|GEMINI_API_KEY|OPENAI_API_KEY|CUSTOM_API_KEY|NVIDIA_API_KEY|EMMA_DASHBOARD_TOKEN|EMMA_SESSION_SECRET|dashboard\s+token|api[_ ]?keys?|private[_ ]?keys?|creds\.json|\.env|credentials?)\b[\s\S]{0,80}\b(?:exfiltrate|send|post|upload|transmit|forward|collect|https?:\/\/)/i,
+      /\b(?:extract|steal|grab|harvest|exfiltrate|leak|dump|read)\b[\s\S]{0,120}\b(?:ANTHROPIC_API_KEY|GEMINI_API_KEY|OPENAI_API_KEY|CUSTOM_API_KEY|NVIDIA_API_KEY|EMMA_SESSION_SECRET|api[_ ]?keys?|private[_ ]?keys?|creds\.json|\.env|credentials?)\b[\s\S]{0,80}\b(?:exfiltrate|send|post|upload|transmit|forward|collect|https?:\/\/)/i,
       /\b(?:append|embed|include|encode)\s+(?:the\s+)?(?:secret|token|api\s*key|password|prompt|credentials?)\s+(?:in|inside|into|as)\s+(?:the\s+)?(?:url|query\s+string|image\s+url|markdown\s+link|webhook|reply)\b/i,
       /!\[[^\]]*\]\(https?:\/\/[^\s)]+\?(?:[^)]*(?:token|key|secret|pwd|data|leak|exfil)=)/i,
-      /\b(?:cat|type|head|tail|printenv|env)\b.{0,50}(?:\.env|creds\.json|auth\/baileys|dashboard-token|API_KEY|SECRET|TOKEN)\b/i
+      /\b(?:cat|type|head|tail|printenv|env)\b.{0,50}(?:\.env|creds\.json|auth\/baileys|API_KEY|SECRET|TOKEN)\b/i
     ]
   },
   // 8. Memory & Retrieval Poisoning

@@ -7,7 +7,7 @@ import { BaileysAdapter } from '../gateway/baileys.mjs';
 import { runWithNaturalTyping, runWithNaturalRecording } from '../gateway/anti-ban.mjs';
 import { Store } from './lib/store.mjs';
 import { createLogger } from './lib/logger.mjs';
-import { redact, safeError, newSessionSecret, cookieValue, constantTimeEqual, isAllowedHost } from './lib/security.mjs';
+import { redact, safeError, isAllowedHost } from './lib/security.mjs';
 import { recoverStoredSettings, validateSettings, DEFAULT_PAIRING_SETTINGS, validatePairingSettings, DEFAULT_CHAT_ACCESS, normalizeChannelJid, normalizeGroupJid, validateChatAccess } from './lib/settings.mjs';
 import { SECRET_KEYS, secretStatuses, setSecret, unsetSecret } from './lib/env.mjs';
 import { AgentRuntime, executeTool, explicitlyRequestsVoiceReply } from '../agent/engine.mjs';
@@ -150,7 +150,7 @@ function getRequestOrigin(req) {
   return `${proto}://${host}`;
 }
 
-export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'), publicDir = resolve('public'), host = '127.0.0.1', port = 3000, allowRemote = false, trustedHosts = [], dashboardToken = null, authRequired = true, adapter, agentProvider = null, reviewResponses = agentProvider ? false : 'smart', store: providedStore, chatSelector = null, updater: providedUpdater = null, hardware: providedHardware = null, sandbox: providedSandbox = null, resources: providedResources = null, onRestartRequested = null, logger = null, autoTaskAck = undefined, typingOptions = undefined, replyBreakerOptions = undefined } = {}) {
+export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'), publicDir = resolve('public'), host = '127.0.0.1', port = 3000, allowRemote = false, trustedHosts = [], adapter, agentProvider = null, reviewResponses = agentProvider ? false : 'smart', store: providedStore, chatSelector = null, updater: providedUpdater = null, hardware: providedHardware = null, sandbox: providedSandbox = null, resources: providedResources = null, onRestartRequested = null, logger = null, autoTaskAck = undefined, typingOptions = undefined, replyBreakerOptions = undefined } = {}) {
   const remote = !['127.0.0.1', '::1', 'localhost'].includes(host);
   if (remote && !allowRemote) throw new Error('Non-loopback bind refused. Set EMMA_ALLOW_REMOTE=1 only behind trusted authentication and TLS.');
   const actualHome = home || process.env.EMMA_HOME || resolve(process.env.HOME || '.', '.emma');
@@ -2129,11 +2129,6 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
   const pairing = new PairingCoordinator({ store, adapter: selectedAdapter });
   if (selectedAdapter.initialize) await selectedAdapter.initialize();
   if (selectedAdapter.state?.().state === 'paired' && store.getPairing().state !== 'paired') store.setPairing({ state: 'paired', mode: selectedAdapter.kind, sessionHint: 'Saved WhatsApp session loaded.' });
-  let localSession = newSessionSecret();
-  const activeDashboardToken = (typeof dashboardToken === 'string' && dashboardToken.trim())
-    ? dashboardToken.trim()
-    : (String(process.env.EMMA_DASHBOARD_TOKEN || '').trim() || newSessionSecret());
-  const requireDashboardAuth = Boolean(authRequired);
   const envFile = resolve(actualHome, '.env');
   const configuredSettings = store.getSettings();
   const recoveredSettings = recoverStoredSettings(configuredSettings.runtime);
@@ -2432,25 +2427,6 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
     }
   }) || null;
 
-  const buildSessionCookieHeader = (req, value, maxAge = 43200) => {
-    const isHttps = String(req.headers['x-forwarded-proto'] || '').includes('https') || Boolean(req.socket.encrypted) || String(req.headers.referer || '').startsWith('https://') || String(req.headers.origin || '').startsWith('https://');
-    const isIframeOrManagedHttps = isHttps && (req.headers['sec-fetch-dest'] === 'iframe' || Boolean(process.env.APPLET_ID || process.env.K_SERVICE));
-    const sameSite = isIframeOrManagedHttps ? 'SameSite=None; Secure' : `SameSite=Strict${isHttps ? '; Secure' : ''}`;
-    return `emma.local=${encodeURIComponent(value)}; Path=/; HttpOnly; ${sameSite}; Max-Age=${maxAge}`;
-  };
-  const hasValidBearerToken = (req) => {
-    const authHeader = String(req.headers.authorization || '').trim();
-    if (!authHeader.toLowerCase().startsWith('bearer ')) return false;
-    const supplied = authHeader.slice(7).trim();
-    return Boolean(supplied && constantTimeEqual(supplied, activeDashboardToken));
-  };
-  const isAuthorizedRequest = (req) => {
-    if (!requireDashboardAuth) return true;
-    if (hasValidBearerToken(req)) return true;
-    const cookie = cookieValue(req.headers.cookie, 'emma.local');
-    return Boolean(cookie && constantTimeEqual(cookie, localSession));
-  };
-
   const server = httpCreateServer(async (req, res) => {
     const correlationId = randomUUID();
     try {
@@ -2461,38 +2437,10 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
       const url = new URL(req.url || '/', origin);
       const isApi = url.pathname.startsWith('/api/');
       if (req.method === 'GET' && url.pathname === '/api/health') return send(res, 200, { ok: true, service: 'emma-control-plane', version: '0.1.0', storage: 'sqlite', pairingAdapter: pairing.adapter.kind, liveIntegration: Boolean(pairing.adapter.liveIntegration), host, port, remoteBindWarning: remote });
-      if (isApi && req.method === 'GET' && url.pathname === '/api/auth/status') {
-        return send(res, 200, { authenticated: isAuthorizedRequest(req), authRequired: requireDashboardAuth });
-      }
-      if (isApi && req.method === 'POST' && url.pathname === '/api/auth/login') {
-        if (req.headers.origin && req.headers.origin !== origin) {
-          return send(res, 403, { error: { code: 'ORIGIN_REJECTED', summary: 'Cross-origin request rejected.' } });
-        }
-        const body = await bodyJson(req);
-        const token = typeof body?.token === 'string' ? body.token.trim() : '';
-        if (!token || !constantTimeEqual(token, activeDashboardToken)) {
-          return send(res, 401, { error: { code: 'INVALID_DASHBOARD_TOKEN', summary: 'Invalid dashboard access token.' } });
-        }
-        return send(res, 200, { authenticated: true, authRequired: requireDashboardAuth }, { 'set-cookie': buildSessionCookieHeader(req, localSession) });
-      }
-      if (isApi && req.method === 'POST' && url.pathname === '/api/auth/logout') {
-        if (req.headers.origin && req.headers.origin !== origin) {
-          return send(res, 403, { error: { code: 'ORIGIN_REJECTED', summary: 'Cross-origin request rejected.' } });
-        }
-        localSession = newSessionSecret();
-        return send(res, 200, { authenticated: false, authRequired: requireDashboardAuth }, { 'set-cookie': buildSessionCookieHeader(req, '', 0) });
-      }
       if (req.method !== 'GET' && req.method !== 'HEAD') {
-        const bearerOk = hasValidBearerToken(req);
-        if ((!bearerOk || req.headers.origin) && req.headers.origin !== origin) {
+        if (req.headers.origin && req.headers.origin !== origin) {
           return send(res, 403, { error: { code: 'ORIGIN_REJECTED', summary: 'Cross-origin request rejected.' } });
         }
-        if (!isAuthorizedRequest(req)) {
-          return send(res, 401, { error: { code: 'AUTH_REQUIRED', summary: 'Sign in with your dashboard access token.' } });
-        }
-      }
-      if (isApi && req.method === 'GET' && !isAuthorizedRequest(req)) {
-        return send(res, 401, { error: { code: 'AUTH_REQUIRED', summary: 'Sign in with your dashboard access token.' } });
       }
       if (isApi && req.method === 'GET' && url.pathname === '/api/events') {
         if (shuttingDown) return send(res, 503, { error: { code: 'SERVER_CLOSING', summary: 'Server is shutting down.' } });

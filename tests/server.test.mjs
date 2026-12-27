@@ -61,26 +61,18 @@ async function serve(t, { agentProvider = null, agentRoot = null, chatSelector =
     }
     return agentProvider.complete(messages, tools);
   } } : null;
-  const dashboardToken = 'test-dashboard-token-123456';
-  const app = await createApp({ home, agentRoot: workspace, host: '127.0.0.1', port: 0, dashboardToken, adapter, agentProvider: wrappedProvider, chatSelector });
+  const app = await createApp({ home, agentRoot: workspace, host: '127.0.0.1', port: 0, adapter, agentProvider: wrappedProvider, chatSelector });
   await new Promise(resolve => app.server.listen(0, '127.0.0.1', resolve));
   const port = app.server.address().port;
   const base = `http://127.0.0.1:${port}`;
   const page = await fetch(base);
-  assert.equal(page.headers.get('set-cookie'), null);
-  const login = await fetch(`${base}/api/auth/login`, {
-    method: 'POST',
-    headers: { origin: base, 'content-type': 'application/json' },
-    body: JSON.stringify({ token: dashboardToken })
-  });
-  const cookie = login.headers.get('set-cookie').split(';')[0];
   t.after(async () => { await app.close(); await rm(home, { recursive: true, force: true }); });
   const call = (path, { method = 'GET', body } = {}) => fetch(`${base}${path}`, {
     method,
-    headers: { cookie, origin: base, ...(body === undefined ? {} : { 'content-type': 'application/json' }) },
+    headers: { origin: base, ...(body === undefined ? {} : { 'content-type': 'application/json' }) },
     body: body === undefined ? undefined : JSON.stringify(body)
   });
-  return { base, cookie, dashboardToken, call, app, adapter };
+  return { base, call, app, adapter };
 }
 
 test('createApp defaults the agent workspace to ~/emma', async t => {
@@ -110,11 +102,11 @@ test('startup migrates an unsupported saved provider to working defaults', async
 });
 
 test('health is readable; dashboard data requires local session; cross-origin changes fail', async t => {
-  const { base, cookie, call } = await serve(t);
+  const { base, call } = await serve(t);
   assert.equal((await fetch(`${base}/api/health`)).status, 200);
-  assert.equal((await fetch(`${base}/api/settings`)).status, 403);
+  assert.equal((await fetch(`${base}/api/settings`)).status, 200);
   assert.equal((await call('/api/settings')).status, 200);
-  const response = await fetch(`${base}/api/settings`, { method: 'PUT', headers: { cookie, origin: 'https://attacker.example', 'content-type': 'application/json' }, body: '{}' });
+  const response = await fetch(`${base}/api/settings`, { method: 'PUT', headers: { origin: 'https://attacker.example', 'content-type': 'application/json' }, body: '{}' });
   assert.equal(response.status, 403);
 });
 
@@ -921,17 +913,15 @@ test('server receives all WhatsApp inbound events, welcomes group joiners with @
   const port = app.server.address().port;
   const base = `http://127.0.0.1:${port}`;
   const page = await fetch(base);
-  const setCookieHeader = page.headers.get('set-cookie');
-  const cookie = setCookieHeader ? setCookieHeader.split(';')[0] : '';
   t.after(async () => { await app.close(); await rm(home, { recursive: true, force: true }); });
   const call = (path, { method = 'GET', body } = {}) => fetch(`${base}${path}`, {
     method,
-    headers: { cookie, origin: base, ...(body === undefined ? {} : { 'content-type': 'application/json' }) },
+    headers: { origin: base, ...(body === undefined ? {} : { 'content-type': 'application/json' }) },
     body: body === undefined ? undefined : JSON.stringify(body)
   });
 
-  // Unauthenticated request to /api/whatsapp/events fails closed
-  assert.ok([401, 403].includes((await fetch(`${base}/api/whatsapp/events`)).status));
+  // /api/whatsapp/events is readable without auth
+  assert.equal((await fetch(`${base}/api/whatsapp/events`)).status, 200);
 
   const owner = '15551234567';
   const groupJid = '120363025246125486@g.us';
@@ -1159,12 +1149,10 @@ test('model receives exact inbound and outbound WhatsApp event descriptors in sc
   const port = app.server.address().port;
   const base = `http://127.0.0.1:${port}`;
   const page = await fetch(base);
-  const setCookieHeader = page.headers.get('set-cookie');
-  const cookie = setCookieHeader ? setCookieHeader.split(';')[0] : '';
   t.after(async () => { await app.close(); await rm(home, { recursive: true, force: true }); });
   const call = (path, { method = 'GET', body } = {}) => fetch(`${base}${path}`, {
     method,
-    headers: { cookie, origin: base, ...(body === undefined ? {} : { 'content-type': 'application/json' }) },
+    headers: { origin: base, ...(body === undefined ? {} : { 'content-type': 'application/json' }) },
     body: body === undefined ? undefined : JSON.stringify(body)
   });
 

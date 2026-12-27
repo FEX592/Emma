@@ -223,8 +223,8 @@ export async function executeTool(tool, args = {}, opts = {}) {
     workspace, store, taskId, actorId, actorRole, gateway, home, repoRoot,
     activeChildren, capabilities, logger, env: processEnv,
     scheduler, updater, settings, rateRegulator, sandbox, resources,
-    contextIntelligence, triggerMessageId, quotedMessageId, launchTask,
-    runtimeDepth, taskGoal: taskGoal || '', taskProvenance, taintedContext
+    waEventRuntime, contextIntelligence, triggerMessageId, quotedMessageId,
+    launchTask, runtimeDepth, taskGoal: taskGoal || '', taskProvenance, taintedContext
   };
 
   switch (tool) {
@@ -243,6 +243,10 @@ export async function executeTool(tool, args = {}, opts = {}) {
     case 'quick_action': {
       const { runQuickAction } = await import('./quick-actions.mjs');
       return runQuickAction({ ...args, workspace, store, taskId, actorId, actorRole, gateway, home, logger });
+    }
+    case 'manage_whatsapp_modules': {
+      const { executeManageWhatsAppModulesTool } = await import('../server/lib/standalone-tools.mjs');
+      return executeManageWhatsAppModulesTool(args, executionOpts);
     }
     default:
       const err = new Error('TOOL_NOT_IMPLEMENTED: Native execution pathway for tool "' + tool + '" is not yet wired.');

@@ -227,8 +227,6 @@ test('resources CLI smoke test, owner-only manage_resources, diagnostics, and /a
     home: join(home, 'app'),
     agentRoot: join(home, 'workspace'),
     port: 0,
-    authRequired: true,
-    dashboardToken: 'dash-res-token',
     adapter: { kind: 'baileys', liveIntegration: true, state: () => ({ state: 'unpaired', registered: false }), initialize: async () => {}, shutdown: async () => {} }
   });
   try {

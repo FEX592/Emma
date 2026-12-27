@@ -228,8 +228,6 @@ test('new /api/resources/repos and manage_resources actions enforce owner auth a
     home: join(home, 'app'),
     agentRoot: join(home, 'workspace'),
     port: 0,
-    authRequired: true,
-    dashboardToken: 'dash-repos-token',
     adapter: { kind: 'baileys', liveIntegration: true, state: () => ({ state: 'unpaired', registered: false }), initialize: async () => {}, shutdown: async () => {} }
   });
   try {

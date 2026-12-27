@@ -293,13 +293,11 @@ test('AgentRuntime saves consequential file backups, separates attempted from ve
     }
   };
 
-  const dashboardToken = 'test-repair-dashboard-token-123456';
   const app = await createApp({
     home: dir,
     agentRoot: dir,
     adapter,
     agentProvider,
-    dashboardToken,
     reviewResponses: false,
     typingOptions: { minMs: 0, maxMs: 0, msPerChar: 0, jitterRatio: 0, sleep: async () => {} },
     host: '127.0.0.1',
@@ -379,9 +377,7 @@ test('AgentRuntime saves consequential file backups, separates attempted from ve
   // Check HTTP API endpoint /api/repair-notifications
   const addr = app.server.address();
   const baseUrl = `http://127.0.0.1:${addr.port}`;
-  const res = await fetch(`${baseUrl}/api/repair-notifications?status=completed`, {
-    headers: { authorization: `Bearer ${dashboardToken}` }
-  });
+  const res = await fetch(`${baseUrl}/api/repair-notifications?status=completed`, {});
   assert.equal(res.status, 200);
   const body = await res.json();
   assert.ok(Array.isArray(body.notifications));

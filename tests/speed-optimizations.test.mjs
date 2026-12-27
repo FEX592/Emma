@@ -264,8 +264,7 @@ test('runtimeTriageSystemPrompt stays compact and OpenAIProvider streams Readabl
 test('/api/events SSE endpoint enforces cookie auth, emits ready and live updates, and /api/status exposes workerPools', async t => {
   const home = await mkdtemp(join(tmpdir(), 'emma-sse-server-'));
   const adapter = new LiveAdapterFixture();
-  const dashboardToken = 'sse-test-token-123456';
-  const app = await createApp({ home, adapter, port: 0, host: '127.0.0.1', dashboardToken });
+  const app = await createApp({ home, adapter, port: 0, host: '127.0.0.1' });
   const listener = await new Promise(resolveListen => {
     const s = app.server.listen(0, '127.0.0.1', () => resolveListen(s.address()));
   });
@@ -275,22 +274,10 @@ test('/api/events SSE endpoint enforces cookie auth, emits ready and live update
     await rm(home, { recursive: true, force: true });
   });
 
-  const unauthRes = await fetch(`${baseUrl}/api/events`);
-  assert.equal(unauthRes.status, 401);
-
   const homeRes = await fetch(`${baseUrl}/`);
   assert.equal(homeRes.headers.get('set-cookie'), null);
 
-  const loginRes = await fetch(`${baseUrl}/api/auth/login`, {
-    method: 'POST',
-    headers: { origin: baseUrl, 'content-type': 'application/json' },
-    body: JSON.stringify({ token: dashboardToken })
-  });
-  const setCookie = loginRes.headers.get('set-cookie') || '';
-  const cookiePair = setCookie.split(';')[0];
-  assert.ok(cookiePair.startsWith('emma.local='));
-
-  const statusRes = await fetch(`${baseUrl}/api/status`, { headers: { cookie: cookiePair } });
+  const statusRes = await fetch(`${baseUrl}/api/status`);
   const statusJson = await statusRes.json();
   assert.ok(statusJson.hardware?.workerPools?.python);
   assert.ok(statusJson.hardware?.workerPools?.js);

@@ -15,7 +15,6 @@ const SENSITIVE_ENV_NAMES = new Set([
   'NVIDIA_API_KEY',
   'TTS_API_KEY',
   'GEMINI_API_KEY',
-  'EMMA_DASHBOARD_TOKEN',
   'EMMA_SESSION_SECRET'
 ]);
 
@@ -95,7 +94,3 @@ export function newSessionSecret() {
   return randomBytes(32).toString('base64url');
 }
 
-export function cookieValue(header, name) {
-  const entry = String(header || '').split(';').map(x => x.trim()).find(x => x.startsWith(`${name}=`));
-  return entry ? decodeURIComponent(entry.slice(name.length + 1)) : '';
-}
