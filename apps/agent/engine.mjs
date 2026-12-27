@@ -187,6 +187,10 @@ import {
   executeBaileys,
   executeFileOp
 } from './execution-engine.mjs';
+import {
+  parseIntent,
+  validateIntent
+} from './intent-parser.mjs';
 
 const EMMA_SYSTEM_PROMPT = readFileSync(new URL('../../config/emma-system-prompt.md', import.meta.url), 'utf8');
 const SYSTEM_PROMPT_FINGERPRINTS = EMMA_SYSTEM_PROMPT
@@ -9366,7 +9370,6 @@ Return EXACTLY ONE JSON object:
       const preliminaryAssessment = assessReasoningEffort({
         goal: task.goal,
         purpose,
-        toolCount: Array.isArray(requestTools) ? requestTools.length : 0,
         step: Number(step) || 1,
         priorErrors: totalToolFailures,
         loopPressure: activeCtx?.guardrailState?.loopPressure || 'normal',
@@ -9400,7 +9403,7 @@ Return EXACTLY ONE JSON object:
         failureDiagnosis: lastFailureDiagnosis,
         initialProfile: preliminaryAssessment.profile
       };
-      const raw = await completeWithRecoveryRetry(this.provider, requestMessages, requestTools, {
+      const raw = await completeWithRecoveryRetry(this.provider, requestMessages, [], {
         logger: this.logger,
         store: this.store,
         taskId,
@@ -11048,8 +11051,8 @@ Return EXACTLY ONE JSON object:
         home: this.home,
         capabilities: this.capabilities,
         taskGoal: task.goal || '',
-        taskProvenance: context.taskProvenance || null,
-        taintedContext: context.taintedContext || null,
+        taskProvenance: context.taskProvenance,
+        taintedContext: context.taintedContext,
         controlTaskFn: (id, controlOpts) => this.controlTask(id, controlOpts),
         controlTasksBatchFn: batchOpts => this.controlTasksBatch(batchOpts)
       };
@@ -11248,13 +11251,7 @@ Return EXACTLY ONE JSON object:
         this.logger?.warn?.('TOOL', `Tool ${call.tool} returned error`, { taskId: taskId.slice(0, 8), code: error.code, message: error.message, recoverable: !giveUp });
         this.store.addTaskTrace({ taskId, stepId, event: 'tool.error', details: { tool: call.tool, args: effectiveArgs, code: error.code, message: error.message, recoverable: !giveUp } });
         if (giveUp) {
-          if (interleavedSameErr && consecutiveToolFailures < MAX_CONSECUTIVE_TOOL_FAILURES) {
-            failStuck('AGENT_LOOP_STUCK', `The same ${call.tool} call failed ${sameErrCount} times with ${error.code}: ${error.message}`, { indicator: 'repeated_identical_error', trippedSignature: signature });
-          }
-          if (totalToolFailures >= MAX_TOTAL_TOOL_FAILURES && consecutiveToolFailures < MAX_CONSECUTIVE_TOOL_FAILURES) {
-            failStuck(error.code, `${error.message} (reached ${totalToolFailures} total tool failures in this task)`, { indicator: 'total_tool_failures', trippedSignature: signature });
-          }
-          throw fail(Object.assign(error, { message: `${error.message} (last of ${consecutiveToolFailures} consecutive ${call.tool} failures)` }));
+          failStuck('AGENT_LOOP_STUCK', `${call.tool} failed ${consecutiveToolFailures} consecutive times (${error.code}: ${error.message}). Stopping autonomous execution.`, { indicator: 'consecutive_tool_failures', trippedSignature: signature });
         }
         if (sameErrCount === 2) {
           pushEarlyLoopWarning(`err:${errKey}`, `Early loop warning: ${call.tool}(${callArgHint}) failed twice with ${error.code}. Fix the inputs/path or switch approach instead of retrying unchanged.`);
@@ -11307,7 +11304,7 @@ Return EXACTLY ONE JSON object:
       this._setTaskActivityPhase(taskId, { step, phase: 'after_tool', inFlightTools: [] });
       const isolatedSingle = isolateToolOutput(call.tool, result, {
         args: effectiveArgs,
-        taskProvenance: context.taskProvenance || null,
+        taskProvenance: context.taskProvenance,
         taskId,
         actorId: task.actorId,
         actorRole: task.actorRole,
@@ -11804,8 +11801,8 @@ Return EXACTLY ONE JSON object:
         capabilities: this.capabilities,
         hardware: this.hardware,
         taskGoal: task.goal || '',
-        taskProvenance: context.taskProvenance || null,
-        taintedContext: context.taintedContext || null,
+        taskProvenance: context.taskProvenance,
+        taintedContext: context.taintedContext,
         controlTaskFn: (id, controlOpts) => this.controlTask(id, controlOpts),
         controlTasksBatchFn: batchOpts => this.controlTasksBatch(batchOpts)
       };
@@ -12015,7 +12012,7 @@ Return EXACTLY ONE JSON object:
           this._recordTaskActivityTool(taskId, { step, tool: call.tool, argHint: callArgHint, status: resLedger.status, outcomeHint: resLedger.outcomeHint });
           const isolatedBatch = isolateToolOutput(call.tool, result, {
             args: effectiveArgs,
-            taskProvenance: context.taskProvenance || null,
+            taskProvenance: context.taskProvenance,
             taskId,
             actorId: task.actorId,
             actorRole: task.actorRole,
@@ -12430,8 +12427,24 @@ Return EXACTLY ONE JSON object:
           const haltedAfterRaw = checkCooperativeControl('after_model', { step });
           if (haltedAfterRaw) return haltedAfterRaw;
           if (!repairCause) {
-            try { proposal = validateProposal(raw, taskId, stepId, tools, proposalOptions); }
-            catch (error) {
+            try {
+              const parsed = parseIntent(raw, {
+                task, gateway: this.gateway, store: this.store, actorId: task.actorId, actorRole: task.actorRole, conversationId: task.conversationId,
+                taskProvenance: context.taskProvenance, taintedContext: context.taintedContext, taskId
+              });
+              if (parsed.type === 'execution') {
+                // Strip intent metadata from tool arguments - only pass execution-relevant fields
+                const { tool, category, reasoning, raw: _, ...toolArgs } = parsed.intent;
+                proposal = {
+                  type: 'tool_call',
+                  tool: parsed.intent.tool,
+                  arguments: parsed.intent.cleanArgs || {},
+                  intent: parsed.intent.reasoning
+                };
+              } else {
+                proposal = { type: 'final', text: parsed.text };
+              }
+            } catch (error) {
               if (['MODEL_PROPOSAL_INVALID', 'MODEL_RESPONSE_INVALID', 'CAPABILITY_UNSUPPORTED', 'UNEXPECTED_ARGUMENTS'].includes(error.code)) repairCause = error;
               else throw fail(error);
             }
@@ -12516,7 +12529,26 @@ Return EXACTLY ONE JSON object:
           try {
             const retryUserMsg = { role: 'user', content: correction, ...(context.attachments.length > 0 ? { attachments: context.attachments } : {}) };
             raw = await completeModelRequest([messages[0], retryUserMsg], tools, { step, purpose: 'proposal_repair', requestOptions: { effort: 'low' } });
-            proposal = validateProposal(raw, taskId, stepId, tools, proposalOptions);
+            try {
+              const parsed = parseIntent(raw, {
+                task, gateway: this.gateway, store: this.store, actorId: task.actorId, actorRole: task.actorRole, conversationId: task.conversationId,
+                taskProvenance: context.taskProvenance, taintedContext: context.taintedContext, taskId
+              });
+              if (parsed.type === 'execution') {
+                // Strip intent metadata from tool arguments - only pass execution-relevant fields
+                const { tool, category, reasoning, raw: _, ...toolArgs } = parsed.intent;
+                proposal = {
+                  type: 'tool_call',
+                  tool: parsed.intent.tool,
+                  arguments: parsed.intent.cleanArgs || {},
+                  intent: parsed.intent.reasoning
+                };
+              } else {
+                proposal = { type: 'final', text: parsed.text };
+              }
+            } catch {
+              // Intent parse error during repair - fall through to outer catch
+            }
           } catch (error) {
             if (error?.__deferredFailStuck) throw error;
             const normalized = normalizeError(error);
@@ -12625,7 +12657,17 @@ Return EXACTLY ONE JSON object:
           let recoveredProposal = null;
           if (recovered) {
             try {
-              recoveredProposal = validateProposal(recovered, taskId, stepId, tools, proposalOptions);
+              try {
+                const parsed = parseIntent(recovered, {
+                  task, gateway: this.gateway, store: this.store, actorId: task.actorId, actorRole: task.actorRole, conversationId: task.conversationId,
+                  taskProvenance: context.taskProvenance, taintedContext: context.taintedContext, taskId
+                });
+                recoveredProposal = parsed.type === 'execution'
+                  ? { type: 'tool_call', tool: parsed.intent.tool, arguments: parsed.intent.cleanArgs || {}, intent: parsed.intent.reasoning }
+                  : { type: 'final', text: parsed.text };
+              } catch {
+                recoveredProposal = null;
+              }
             } catch {
               recoveredProposal = null;
             }
@@ -12643,9 +12685,24 @@ Return EXACTLY ONE JSON object:
           }
           if (leakNudges < 2) {
             leakNudges += 1;
-            this.store.addTaskTrace({ taskId, stepId, event: 'proposal.leak_blocked', details: { reason: initialGuard.reason, stage: 'pre_review' } });
-            context.messages.push({ role: 'system', content: `Your draft response contained leaked internal content (${initialGuard.reason}). Never output raw tool JSON, XML tags, or private thoughts into chat text. Run tools via native tool calls and reply only with plain user-facing message text.` });
-            continue;
+            // Try to parse the leaked content as an intent before giving up
+            let leakedProposal = null;
+            try {
+              const parsed = parseIntent(proposal.text, {
+                task, gateway: this.gateway, store: this.store, actorId: task.actorId, actorRole: task.actorRole, conversationId: task.conversationId,
+                taskProvenance: context.taskProvenance, taintedContext: context.taintedContext, taskId
+              });
+              if (parsed.type === 'execution') {
+                leakedProposal = { type: 'tool_call', tool: parsed.intent.tool, arguments: parsed.intent.cleanArgs || {}, intent: parsed.intent.reasoning };
+              }
+            } catch {}
+            if (leakedProposal) {
+              recoveredProposal = leakedProposal;
+            } else {
+              this.store.addTaskTrace({ taskId, stepId, event: 'proposal.leak_blocked', details: { reason: initialGuard.reason, stage: 'pre_review' } });
+              context.messages.push({ role: 'system', content: `Your draft response contained leaked internal content (${initialGuard.reason}). Never output raw tool JSON, XML tags, or private thoughts into chat text. Run tools via native tool calls and reply only with plain user-facing message text.` });
+              continue;
+            }
           }
           throw fail(new AgentError('MODEL_PROPOSAL_INVALID', `Model attempted to send internal output (${initialGuard.reason}) instead of a user-facing reply.`));
         }
@@ -13328,7 +13385,17 @@ Return EXACTLY ONE JSON object:
             let recoveryProposal;
             let repairRejectReason = '';
             try {
-              recoveryProposal = validateProposal(candidateRaw, taskId, randomUUID(), tools, { liveWhatsappCapabilities: liveWhatsappCaps() });
+              try {
+                const parsed = parseIntent(candidateRaw, {
+                  task, gateway: this.gateway, store: this.store, actorId: task.actorId, actorRole: task.actorRole, conversationId: task.conversationId,
+                  taskProvenance: context.taskProvenance, taintedContext: context.taintedContext, taskId
+                });
+                recoveryProposal = parsed.type === 'execution'
+                  ? { type: 'tool_call', tool: parsed.intent.tool, arguments: parsed.intent.cleanArgs || {}, intent: parsed.intent.reasoning }
+                  : { type: 'final', text: parsed.text };
+              } catch {
+                recoveryProposal = null;
+              }
             } catch (propErr) {
               if (attempt < maxValidationAttempts && ['MODEL_RESPONSE_INVALID', 'MODEL_PROPOSAL_INVALID', 'CAPABILITY_UNSUPPORTED'].includes(propErr?.code)) {
                 repairRejectReason = `${propErr.code}: ${propErr.message}`;
@@ -13364,8 +13431,8 @@ Return EXACTLY ONE JSON object:
                 actorId: task.actorId || null,
                 actorRole: task.actorRole !== undefined ? task.actorRole : null,
                 taskGoal: task.goal || '',
-                taskProvenance: context.taskProvenance || null,
-                taintedContext: context.taintedContext || null,
+                taskProvenance: context.taskProvenance,
+                taintedContext: context.taintedContext,
                 store: this.store,
                 taskId
               })
