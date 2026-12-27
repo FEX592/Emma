@@ -2702,7 +2702,7 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
         const next = validateSettings(await bodyJson(req));
         const ttsSettingsChanged = ['voiceEnabled', 'ttsProvider', 'ttsModel', 'ttsEndpoint', 'ttsVoice', 'ttsLanguage', 'ttsEncoding', 'ttsSampleRateHz'].some(key => settings[key] !== next[key]);
         settings = next;
-        agent.settings = settings; agent.provider.settings = settings;
+        agent.settings = settings; if (agent.provider) agent.provider.settings = settings;
         scheduler.settings = settings;
         if (ttsSettingsChanged) agent.clearVoiceDeliveryFeedback?.();
         store.setSetting('runtime', next);
