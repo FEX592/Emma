@@ -3877,16 +3877,6 @@ export class BaileysAdapter {
       this.pairingRetries = 0;
       if (this.pendingPairing) this.pendingPairing = null;
 
-      // After successful pairing with Web identity, schedule controlled restart
-      // to reinitialize with Android identity while preserving credentials.
-      if (this.authState?.creds?.registered && !this.pendingIdentitySwitch && this.identitySwitchAttempts < 1) {
-        this.pendingIdentitySwitch = true;
-        this.identitySwitchAttempts += 1;
-        this.status = 'pairing';
-        this.emitState();
-        this.scheduleReconnect(100);
-        return;
-      }
       this.appLogger?.gateway?.('WhatsApp gateway connected', { adapter: this.kind, state: 'paired', reconnect: wasReconnect });
       this.settleConnectionWaiters(null, this.state());
       if (wasReconnect && this.historySyncConfig.enabled) {
@@ -3905,6 +3895,17 @@ export class BaileysAdapter {
       if (isRestartRequired) {
         this.lastErrorCode = null;
         this.reconnectAttempt = 0;
+        // WhatsApp requested a restart after pairing completed - this is the signal
+        // to switch from Web pairing identity to Android companion identity while
+        // preserving persisted credentials.
+        if (this.authState?.creds?.registered && !this.pendingIdentitySwitch && this.identitySwitchAttempts < 1) {
+          this.pendingIdentitySwitch = true;
+          this.identitySwitchAttempts += 1;
+          this.status = 'pairing';
+          this.emitState();
+          this.scheduleReconnect(100);
+          return;
+        }
       } else {
         this.lastErrorCode = code === DisconnectReason.loggedOut
           ? 'LOGGED_OUT'
