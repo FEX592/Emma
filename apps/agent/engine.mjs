@@ -151,7 +151,6 @@ import {
   isPairingConnectionSocketMethod,
   isValidSocketMethodPath,
   resolveEffectiveTargetJid,
-  isValidSocketMethodPath,
   resolveSupportedWhatsAppOperation,
   normalizeWhatsAppOperationArgs,
   PROPOSAL_TYPE_SET,
@@ -395,14 +394,10 @@ export class AgentRuntime {
       let lastFailureDiagnosis = null;
       let taskVerificationPassed = false;
       let taskFailureRecovered = false;
-      let consecutiveToolFailures = 0;
-      let totalToolFailures = 0;
       let lastSignature = '';
       let repeated = 0;
       const signatureCounts = new Map();
       const blockedSignaturesSet = new Set();
-      const seenOutcomeHashes = new Set();
-      const workspaceFileHashes = new Map();
       let workspaceEditEpoch = 0;
       let lastFailEditEpoch = -1;
       let totalEditTestFailCycles = 0;
