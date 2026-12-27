@@ -1130,6 +1130,19 @@ Be concise and decisive. Do not output anything except the JSON.`;
         syncGuardrailState();
         this.store.addTaskTrace({ taskId, stepId, event: 'tool.error', details: { tool: call.tool, args: effectiveArgs, code: error.code, message: error.message, recoverable: false } });
         
+        // Send user-facing error message for tool failures
+        try {
+          const chatId = context.conversationId;
+          if (chatId) {
+            await executeToolCall({
+              tool: 'whatsapp_operation',
+              arguments: { operation: 'send_text', jid: chatId, text: 'Ugh, I hit a snag with \'' + call.tool + '\' and could not finish that step. Please try again.' }
+            }, step, stepId);
+          }
+        } catch {
+          // best effort — don't throw from error handler
+        }
+        
         checkLeashAfterStep({ isTodoCall, isMetaOnly: isMetaCall, hadSubstantiveProgress: false, isNovelOutcome: false, step });
         return { executed: false, rethought: false };
       }
