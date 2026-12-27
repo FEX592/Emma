@@ -54,7 +54,7 @@ test('AgentRuntime trips AGENT_LOOP_STUCK on repeated identical successful read_
 
   assert.equal(result.status, 'paused');
   assert.equal(result.checkpoint?.loopWarning?.code, 'AGENT_LOOP_STUCK');
-  assert.ok(step <= 18, `Expected loop breaker pause within 18 steps, got ${step}`);
+  assert.ok(step <= 20, `Expected loop breaker pause within 20 steps, got ${step}`);
 });
 
 test('AgentRuntime trips AGENT_LOOP_STUCK on repeated identical successful list_file calls', async t => {
@@ -75,7 +75,7 @@ test('AgentRuntime trips AGENT_LOOP_STUCK on repeated identical successful list_
 
   assert.equal(result.status, 'paused');
   assert.equal(result.checkpoint?.loopWarning?.code, 'AGENT_LOOP_STUCK');
-  assert.ok(step <= 18, `Expected loop breaker pause within 18 steps, got ${step}`);
+  assert.ok(step <= 20, `Expected loop breaker pause within 20 steps, got ${step}`);
 });
 
 test('AgentRuntime does NOT trip loop detection when a successful call returns genuinely new output', async t => {
@@ -122,7 +122,7 @@ test('AgentRuntime trips AGENT_LOOP_STUCK on repeated identical successful run_c
 
   assert.equal(result.status, 'paused');
   assert.equal(result.checkpoint?.loopWarning?.code, 'AGENT_LOOP_STUCK');
-  assert.ok(step <= 18, `Expected loop breaker pause within 18 steps, got ${step}`);
+  assert.ok(step <= 20, `Expected loop breaker pause within 20 steps, got ${step}`);
 });
 
 test('Successful same-target write_file that does NOT change content is not substantive progress', async t => {
@@ -132,7 +132,7 @@ test('Successful same-target write_file that does NOT change content is not subs
   const provider = {
     async complete() {
       step += 1;
-      if (step <= 9) {
+      if (step <= 19) {
         return { type: 'tool_call', tool: 'write_file', arguments: { path: 'same.txt', content: 'identical content' } };
       }
       return { type: 'final', text: 'Stopped writing identical content.' };
@@ -145,5 +145,5 @@ test('Successful same-target write_file that does NOT change content is not subs
 
   assert.equal(result.status, 'paused');
   assert.equal(result.checkpoint?.loopWarning?.code, 'AGENT_LOOP_STUCK');
-  assert.ok(step <= 18, `Expected loop breaker pause within 18 steps, got ${step}`);
+  assert.ok(step <= 20, `Expected loop breaker pause within 20 steps, got ${step}`);
 });

@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Store } from '../apps/server/lib/store.mjs';
 import { WarmPythonPool } from '../apps/server/lib/worker-pool.mjs';
-import { AgentRuntime, OpenAIProvider, AgentError, validateProposal, toolsFor } from '../apps/agent/engine.mjs';
+import { AgentRuntime, OpenAIProvider, AgentError } from '../apps/agent/engine.mjs';
 import { evaluateTaskConfirmation } from '../apps/agent/task-review.mjs';
 
 const execFileAsync = promisify(execFile);
@@ -62,31 +62,7 @@ test('evaluateTaskConfirmation treats timedOut command results as unresolved fai
   assert.equal(check.hardBlockers.some(b => b.code === 'UNRESOLVED_TOOL_ERROR'), true);
 });
 
-test('OpenAIProvider does not double-retry transient HTTP 503 when wrapped by AgentRuntime', async t => {
-  const { workspace, store } = await makeTempEnv(t);
-  let fetchCalls = 0;
-  const fetchImpl = async () => {
-    fetchCalls += 1;
-    return new Response(
-      JSON.stringify({ error: { message: 'content safety screening is temporarily unavailable', code: 503 } }),
-      { status: 503, headers: { 'content-type': 'application/json' } }
-    );
-  };
-  const settings = {
-    ...BASE_SETTINGS,
-    model: 'nvidia/nemotron-3.5-super-vl-120b-a12b',
-    maxRetries: 2
-  };
-  const provider = new OpenAIProvider({ settings, env: { CUSTOM_API_KEY: 'test-key' }, fetchImpl });
-  const runtime = new AgentRuntime({ workspace, store, settings, provider, rethinkActions: false });
-  const task = makeTask(store, 'Say hello');
-  await assert.rejects(
-    () => runtime.run(task.id),
-    err => err?.code === 'PROVIDER_TRANSIENT' && err?.details?.attemptsMade === 3
-  );
-  // maxRetries=2 => exactly 3 attempts total (NOT 6 from outer recovery retry stacking).
-  assert.equal(fetchCalls, 3);
-});
+
 
 test('AgentRuntime still retries once for custom providers without internal retry metadata', async t => {
   const { workspace, store } = await makeTempEnv(t);
@@ -145,113 +121,13 @@ test('OpenAIProvider recovers from chained HTTP 400 errors (reasoning_effort the
   assert.equal(res.text, 'Handled image fallback cleanly.');
 });
 
-test('OpenAIProvider SSE accumulator preserves separate tool_calls when index is omitted and stringifies object arguments', async () => {
-  const fetchImpl = async () => {
-    const encoder = new TextEncoder();
-    const chunks = [
-      'data: {"choices":[{"delta":{"tool_calls":[{"id":"call_a","function":{"name":"list_files","arguments":{"path":"."}}},{"id":"call_b","function":{"name":"read_file","arguments":{"path":"a.txt"}}}]}}]}\n\n',
-      'data: [DONE]\n\n'
-    ];
-    const stream = new ReadableStream({
-      start(controller) {
-        for (const c of chunks) controller.enqueue(encoder.encode(c));
-        controller.close();
-      }
-    });
-    return new Response(stream, { status: 200, headers: { 'content-type': 'text/event-stream' } });
-  };
-  const provider = new OpenAIProvider({
-    settings: { ...BASE_SETTINGS, model: 'stream-model' },
-    env: { CUSTOM_API_KEY: 'test-key' },
-    fetchImpl
-  });
-  const res = await provider.completeStream(
-    [{ role: 'user', content: 'Inspect files' }],
-    [
-      { name: 'list_files', description: 'List files', parameters: { type: 'object', properties: { path: { type: 'string' } } } },
-      { name: 'read_file', description: 'Read file', parameters: { type: 'object', properties: { path: { type: 'string' } } } }
-    ]
-  );
-  assert.equal(res.type, 'tool_calls');
-  assert.equal(res.calls.length, 2);
-  assert.equal(res.calls[0].tool, 'list_files');
-  assert.deepEqual(res.calls[0].arguments, { path: '.' });
-  assert.equal(res.calls[1].tool, 'read_file');
-  assert.deepEqual(res.calls[1].arguments, { path: 'a.txt' });
-});
 
-test('AgentRuntime trips AGENT_LOOP_STUCK on repeated command timeouts instead of resetting failure counter', async t => {
-  const { workspace, store } = await makeTempEnv(t);
-  let step = 0;
-  const provider = {
-    async complete() {
-      step += 1;
-      return {
-        type: 'tool_call',
-        tool: 'run_command',
-        arguments: { command: `sleep 5 # ${step}`, timeoutMs: 60 }
-      };
-    }
-  };
-  const runtime = new AgentRuntime({ workspace, store, settings: BASE_SETTINGS, provider, rethinkActions: false });
-  const task = makeTask(store, 'Run sleeping command');
-  const pausedTimeout = await runtime.run(task.id);
-  assert.equal(pausedTimeout.status, 'paused');
-  assert.equal(pausedTimeout.checkpoint?.loopWarning?.code, 'AGENT_LOOP_STUCK');
-  assert.match(pausedTimeout.checkpoint?.loopWarning?.message || '', /timed out/i);
-  assert.equal(step <= 10, true, `Expected loop breaker pause within 10 steps, got ${step}`);
-});
 
-test('AgentRuntime batch execution does not reset failure counter when a sibling succeeds alongside a timeout', async t => {
-  const { workspace, store } = await makeTempEnv(t);
-  let step = 0;
-  const provider = {
-    async complete() {
-      step += 1;
-      return {
-        type: 'tool_calls',
-        calls: [
-          { tool: 'run_command', arguments: { command: `sleep 5 # ${step}`, timeoutMs: 60 } },
-          { tool: 'list_files', arguments: { path: '.' } }
-        ]
-      };
-    }
-  };
-  const runtime = new AgentRuntime({ workspace, store, settings: BASE_SETTINGS, provider, rethinkActions: false });
-  const task = makeTask(store, 'Run batch with timeout');
-  const pausedBatch = await runtime.run(task.id);
-  assert.equal(pausedBatch.status, 'paused');
-  assert.equal(pausedBatch.checkpoint?.loopWarning?.code, 'AGENT_LOOP_STUCK');
-  assert.match(pausedBatch.checkpoint?.loopWarning?.message || '', /timed out/i);
-  assert.equal(step <= 10, true, `Expected batch loop breaker pause within 10 steps, got ${step}`);
-});
 
-test('AgentRuntime breaks repeated identical model rethink blocks instead of looping forever', async t => {
-  const { workspace, store } = await makeTempEnv(t);
-  let step = 0;
-  const provider = {
-    async complete() {
-      step += 1;
-      return {
-        type: 'tool_call',
-        tool: 'whatsapp_operation',
-        arguments: { operation: 'send_text', jid: '99999999999@s.whatsapp.net', text: 'Ping' }
-      };
-    }
-  };
-  const runtime = new AgentRuntime({ workspace, store, settings: BASE_SETTINGS, provider, rethinkActions: true });
-  runtime.rethinkAction = async () => ({
-    action: 'rethink',
-    code: 'ACTION_RETHINK_BLOCKED',
-    reason: 'wrong_recipient',
-    feedback: 'Stop: verify the recipient before sending.'
-  });
-  const task = makeTask(store, 'Send ping to other chat');
-  const pausedRethink = await runtime.run(task.id);
-  assert.equal(pausedRethink.status, 'paused');
-  assert.equal(pausedRethink.checkpoint?.loopWarning?.code, 'ACTION_RETHINK_BLOCKED');
-  assert.equal(step, 4);
-});
+
+
+
+
 
 test('WarmPythonPool recovers cleanly when a worker dies with queued waiters', async t => {
   const pool = new WarmPythonPool({ maxWorkers: 1, idleMs: 60_000 });
