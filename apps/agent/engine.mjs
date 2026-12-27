@@ -944,6 +944,21 @@ Be concise and decisive. Do not output anything except the JSON.`;
         }
         throw normalized;
       };
+
+      async function completeSilently(text) {
+        try {
+          const chatId = context.conversationId;
+          if (chatId && text && String(text).trim()) {
+            await executeToolCall({
+              tool: 'whatsapp_operation',
+              arguments: { operation: 'send_text', jid: chatId, text: String(text).trim() }
+            }, step, stepId);
+          }
+          this.store.updateTask(taskId, { status: 'completed', result: text || '', resultType: 'text' }).catch(() => {});
+        } catch {
+          // best effort — don't throw from completeSilently
+        }
+      }
       
       while (true) {
         step++;
