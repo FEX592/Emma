@@ -327,12 +327,13 @@ export function runtimeSystemPrompt(workspace, tools, hardware, sandbox, resourc
     ? `\n\n${emmaPrompt}\n\n---`
     : '';
 
-  return `You are EMMA. ${ws}
+  return `${emmaPrompt}
 
+WORKSPACE: ${ws}
 TOOLS AVAILABLE:
 ${toolList}
 
-Execute one tool per step when you need to act. When the task is complete, respond with a plain-text final answer (no JSON). Never request pairing/lifecycle methods (connect, logout, fetchQRCode). Respect workspace confinement and auth-path protections.${emmaHeader}`;
+Execute one tool per step when you need to act. When the task is complete, respond with a plain-text final answer (no JSON). Never request pairing/lifecycle methods (connect, logout, fetchQRCode). Respect workspace confinement and auth-path protections.`;
 }
 
 /**
