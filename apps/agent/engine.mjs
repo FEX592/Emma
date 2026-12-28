@@ -210,6 +210,19 @@ import {
  * Direct native execution dispatcher. Routes a tool call to the appropriate
  * V2 native execution pathway without model tool-call mediation.
  */
+async function liveWhatsappCaps() {
+    return {
+      shell: true,
+      python: true,
+      whatsapp_operation: true,
+      read_file: true,
+      write_file: true,
+      list_files: true,
+      quick_action: true,
+      manage_whatsapp_modules: true
+    };
+}
+
 export async function executeTool(tool, args = {}, opts = {}) {
   const {
     workspace, store, taskId, actorId, actorRole, gateway, home, repoRoot,
