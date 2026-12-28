@@ -236,7 +236,7 @@ async function liveWhatsappCaps() {
     return new AgentError('UNKNOWN_ERROR', error?.message || String(error), true);
   }
 
-  async function executeTool(tool, args = {}, opts = {}) {
+  export async function executeTool(tool, args = {}, opts = {}) {
   const {
     workspace, store, taskId, actorId, actorRole, gateway, home, repoRoot,
     activeChildren, capabilities, logger, env: processEnv = process.env,
