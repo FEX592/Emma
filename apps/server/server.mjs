@@ -12,6 +12,7 @@ import { recoverStoredSettings, validateSettings, DEFAULT_PAIRING_SETTINGS, vali
 import { SECRET_KEYS, secretStatuses, setSecret, unsetSecret } from './lib/env.mjs';
 import { AgentRuntime, executeTool, explicitlyRequestsVoiceReply } from '../agent/engine.mjs';
 import { TTSProvider } from '../agent/tts.mjs';
+import { createModelProvider } from '../agent/llm-provider.mjs';
 import { guardOutboundText, stripRedundantQuotedMention } from '../agent/outbound-guard.mjs';
 import { ChatSelector, describeInboundMessageEvent, evaluateChatAccess, isChannelJid, isGroupJid, phoneNumberFromJid } from '../agent/chat-selector.mjs';
 import { ScheduledTaskService } from './lib/scheduler.mjs';
@@ -2357,6 +2358,7 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
   await resources.init().catch(err => {
     appLogger.warn('RESOURCES', 'Resource intelligence initialization degraded', { error: err?.message || String(err) });
   });
+  if (!agentProvider) agentProvider = createModelProvider({ settings, logger: appLogger });
   agent = new AgentRuntime({ store, settings, workspace: actualAgentRoot, provider: agentProvider, gateway: selectedAdapter, waEventRuntime, updater, hardware, rateRegulator, sandbox, resources, repoRoot, home: actualHome, capabilities: capabilityActivation.tools, reviewResponses, logger: appLogger, onCapabilityNotification: deliverCapabilityNotification, onRepairNotification: deliverRepairNotification });
   agent.taskComm?.setDeliverFn?.(async ({ conversationId, text, quoteMessageId, fromMe, dedupeKey, taskId, eventType }) =>
     sendSafeReply(conversationId, text, taskId || 'task-comm', {
