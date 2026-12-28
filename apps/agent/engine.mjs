@@ -414,12 +414,13 @@ export class OpenAIProvider {
       stream: false
     };
     const controller = new AbortController();
-    const signal = opts?.signal || opts?.abortSignal || null;
-    if (signal) controller.signal = signal;
+    const externalSignal = opts?.signal || opts?.abortSignal || null;
+    const requestSignal = externalSignal ? AbortSignal.any([controller.signal, externalSignal]) : controller.signal;
     const timeoutMs = Number(this.settings?.requestTimeoutMs || 30_000);
     const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
+    let response;
     try {
-      const response = await this.fetch(endpoint, { method: 'POST', headers, body: JSON.stringify(body), signal: controller.signal });
+      response = await this.fetch(endpoint, { method: 'POST', headers, body: JSON.stringify(body), signal: requestSignal });
     } finally {
       clearTimeout(timeoutId);
     }
