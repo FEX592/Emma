@@ -393,16 +393,6 @@ export class AgentRuntime {
     this.stopping = false;
   }
 
-  async createTask({ goal, title = null, priority = 'normal', parentTaskId = null, tags = [], dueAt = null, actorId = 'local-owner', actorRole = 'owner', conversationId = 'local-dashboard', initialMessage = null, attachments = [], screeningContext = null, inboundEvent = null, inboundMessageEvent = null } = {}) {
-    if (typeof goal !== 'string' || goal.trim().length < 2) throw new AgentError('TASK_INVALID', 'Goal must contain at least two characters.');
-    await mkdir(this.workspace, { recursive: true, mode: 0o700 });
-    const task = this.store.createTask({ goal: goal.trim(), title, priority, parentTaskId, tags, dueAt, actorId, actorRole, conversationId });
-    if (initialMessage?.role && typeof initialMessage.content === 'string') this.store.addTaskMessage({ taskId: task.id, role: initialMessage.role, content: initialMessage.content });
-    this.logger?.task?.('Created task', { taskId: task.id.slice(0, 8), chat: conversationId, actor: actorId + ' (' + actorRole + ')' }, goal.trim());
-    this.run(task.id).catch(() => {});
-    return task;
-  }
-
   async run(taskId, options = {}) {
     if (this.running.has(taskId)) return this.running.get(taskId);
     const task = this.store.getTask(taskId);
