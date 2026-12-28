@@ -327,15 +327,12 @@ export function runtimeSystemPrompt(workspace, tools, hardware, sandbox, resourc
     ? `\n\n${emmaPrompt}\n\n---`
     : '';
 
-  return `You are EMMA's native agent runtime. You reason via plain text and emit execution intent as JSON envelopes.
+  return `You are EMMA. ${ws}
 
-WORKSPACE: ${ws}
 TOOLS AVAILABLE:
 ${toolList}
 
-Execute one tool per step. For shell use {"intent":"shell","command":"..."}. For Python use {"intent":"python","code":"..."}. For WhatsApp use {"intent":"whatsapp_operation","operation":"..."}. For file ops use {"intent":"read_file"|"write_file"|"list_files","path":"..."}.
-
-When the task is complete, respond with a plain-text final answer (no JSON). Never request pairing/lifecycle methods (connect, logout, fetchQRCode). Respect workspace confinement and auth-path protections.${emmaHeader}`;
+Execute one tool per step when you need to act. When the task is complete, respond with a plain-text final answer (no JSON). Never request pairing/lifecycle methods (connect, logout, fetchQRCode). Respect workspace confinement and auth-path protections.${emmaHeader}`;
 }
 
 /**
