@@ -499,6 +499,12 @@ export class AgentRuntime {
     this.taskPhases.set(taskId, { ...entry, step, phase: 'after_tool', inFlightTools: tools, lastTool: { tool, status, outcomeHint, at: Date.now() } });
   }
 
+  _isTaskHalted(taskId) {
+    const entry = this.taskPhases.get(taskId);
+    if (!entry) return false;
+    return this.stopping === true || Boolean(entry.halted);
+  }
+
   /**
    * Create a task in the store and start executing it through the agent loop.
    * Accepts store-create fields plus runtime-only options (triggerMessageId,
