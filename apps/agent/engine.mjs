@@ -629,11 +629,13 @@ export class AgentRuntime {
     const stepCeiling = MAX_TASK_STEPS;
     const checkpointBase = { taskId, actorId: task.actorId, actorRole: task.actorRole, goal: task.goal };
     const launchTask = null;
+    const runtimeDepth = 0;
     let taskVerificationPassed = false;
     let taskFailureRecovered = false;
     let lastFailureDiagnosis = null;
     
     const commState = this.taskComm?.getOrCreateState?.(task) || null;
+    const adaptiveLoop = new AdaptiveLoopTracker(DEFAULT_LOOP_INTERVENTION_POLICY);
     
     const runLoop = async () => {
       let step = 0;
