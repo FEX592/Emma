@@ -2130,10 +2130,14 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
   if (selectedAdapter.initialize) await selectedAdapter.initialize();
   if (selectedAdapter.state?.().state === 'paired' && store.getPairing().state !== 'paired') store.setPairing({ state: 'paired', mode: selectedAdapter.kind, sessionHint: 'Saved WhatsApp session loaded.' });
   let localSession = newSessionSecret();
-  const activeDashboardToken = (typeof dashboardToken === 'string' && dashboardToken.trim())
+  const configuredDashboardToken = (typeof dashboardToken === 'string' && dashboardToken.trim())
     ? dashboardToken.trim()
-    : (String(process.env.EMMA_DASHBOARD_TOKEN || '').trim() || newSessionSecret());
-  const requireDashboardAuth = Boolean(authRequired);
+    : (String(process.env.EMMA_DASHBOARD_TOKEN || '').trim());
+  const activeDashboardToken = configuredDashboardToken || newSessionSecret();
+  // If no dashboard token was configured (neither argument nor env var),
+  // the local dashboard stays open without auth. Requiring auth with an
+  // unknowable random secret would lock the user out permanently.
+  const requireDashboardAuth = Boolean(authRequired && configuredDashboardToken);
   const envFile = resolve(actualHome, '.env');
   const configuredSettings = store.getSettings();
   const recoveredSettings = recoverStoredSettings(configuredSettings.runtime);
