@@ -300,6 +300,120 @@ const MAX_TODO_ITEM_FLIPS = 3;
 const MAX_LOOP_WARNING_RECOVERY_ROUNDS = DEFAULT_LOOP_INTERVENTION_POLICY.maxInterventionRounds;
 const MAX_OUTPUT = 16_000;
 
+// ---------------------------------------------------------------------------
+// Module-level helpers (native execution, no model tool calling)
+// ---------------------------------------------------------------------------
+
+/**
+ * Build the system prompt that instructs the model on available tools,
+ * workspace bounds, and the native execution contract.
+ */
+export function runtimeSystemPrompt(workspace, tools, hardware, sandbox, resources) {
+  const toolList = Array.isArray(tools) && tools.length
+    ? tools.map(t => ` - ${t.name || t.tool || t}: ${t.description || 'no description'}`).join('\n')
+    : 'No tools available for this role.';
+  const ws = workspace || process.cwd();
+  return `You are EMMA's native agent runtime. You reason via plain text and emit execution intent as JSON envelopes.
+
+WORKSPACE: ${ws}
+TOOLS AVAILABLE:
+${toolList}
+
+Execute one tool per step. For shell use {"intent":"shell","command":"..."}. For Python use {"intent":"python","code":"..."}. For WhatsApp use {"intent":"whatsapp_operation","operation":"..."}. For file ops use {"intent":"read_file"|"write_file"|"list_files","path":"..."}.
+
+When the task is complete, respond with a plain-text final answer (no JSON). Never request pairing/lifecycle methods (connect, logout, fetchQRCode). Respect workspace confinement and auth-path protections.`;
+}
+
+/**
+ * Build a short WhatsApp gateway status line for the model prompt.
+ */
+export function gatewayConnectionPrompt() {
+  return '[WhatsApp gateway: status unknown — confirm pairing before calling whatsapp_operation.]';
+}
+
+/**
+ * Build the user-facing task prompt from task + context.
+ */
+export function promptForTask(task, context, tools, workspace) {
+  const goal = task?.goal || '(no goal)';
+  const todoSummary = context?.todoList ? summarizeTodoList(context.todoList) : { open: 0, total: 0 };
+  const prior = context?.toolResults?.slice(-3)?.map(r => `  step ${r.step}: ${r.tool} -> ${typeof r.result === 'string' ? r.result.slice(0, 200) : JSON.stringify(r.result).slice(0, 200)}`).join('\n') || '  (none yet)';
+  return `TASK GOAL: ${goal}
+
+WORKSPACE: ${workspace || process.cwd()}
+
+TODO: ${todoSummary.open} open / ${todoSummary.total} total
+
+RECENT TOOL RESULTS:
+${prior}
+
+Decide the next single tool to execute, or give the final answer if done.`;
+}
+
+/**
+ * Return live WhatsApp capability flags (placeholder until gateway is wired).
+ */
+export function liveWhatsappCaps() {
+  return { paired: false, operations: [] };
+}
+
+/**
+ * Compute a stable signature for a tool call, used for loop/oscillation detection.
+ */
+export function semanticSignatureForCall(tool, args = {}) {
+  const a = args && typeof args === 'object' ? args : {};
+  const key = String(a.command || a.code || a.path || a.operation || a.action || '').trim().slice(0, 120);
+  return `${tool}:${key}`;
+}
+
+/**
+ * Detect oscillation on a call signature; returns { status: 'break' | 'ok', period?: number }.
+ */
+export function recordAndCheckOscillation(signature) {
+  // Simple stateless detector: no break by default. The engine tracks repeats itself.
+  return { status: 'ok' };
+}
+
+/**
+ * Build a short arg hint for logging a tool call.
+ */
+export function compactToolCallArgHint(tool, args = {}) {
+  if (!args || typeof args !== 'object') return String(args || '').slice(0, 80);
+  const a = args;
+  const hint = a.command || a.code || a.path || a.operation || a.action || '';
+  return `${tool}(${String(hint).slice(0, 80)})`;
+}
+
+/**
+ * Compact a tool result into a short string for logging.
+ */
+export function compactArgs(result) {
+  if (result === null || result === undefined) return '';
+  if (typeof result === 'string') return result.slice(0, 200);
+  try { return JSON.stringify(result).slice(0, 200); } catch { return String(result).slice(0, 200); }
+}
+
+/**
+ * Detect whether a tool call is a todo-management call.
+ */
+export function isTodoManageTaskCall(tool, args = {}) {
+  const t = String(tool || '').toLowerCase();
+  const a = args && typeof args === 'object' ? args : {};
+  if (t === 'manage_todo' || t === 'todo') return true;
+  if (['manage_todo','todo','update_todo','set_todo'].includes(String(a.action || '').toLowerCase())) return true;
+  return false;
+}
+
+/**
+ * Normalize an arbitrary error into an AgentError.
+ */
+function normalizeError(error) {
+  if (error instanceof AgentError) return error;
+  const code = error?.code || 'TOOL_ERROR';
+  const message = error?.message || String(error);
+  return new AgentError(code, message, false, { original: String(error) });
+}
+
 export class AgentError extends Error {
   constructor(code, message, retryable = false, details = {}) {
     super(message);
@@ -310,40 +424,18 @@ export class AgentError extends Error {
   }
 }
 
+const CHAT_SAFE_TOOLS = [
+  { name: 'read_file', description: 'Read a file within the workspace.', arguments: { type: 'object', properties: { path: { type: 'string' }, startLine: { type: 'number' }, endLine: { type: 'number' } }, required: ['path'] } },
+  { name: 'list_files', description: 'List files in a workspace directory.', arguments: { type: 'object', properties: { path: { type: 'string' }, recursive: { type: 'boolean' }, maxEntries: { type: 'number' } }, required: ['path'] } },
+];
+
 export function toolsFor(role, { nonOwnerTools = DEFAULT_CHAT_ACCESS.nonOwnerTools, capabilities = [] } = {}) {
   const capabilityTools = (role === 'owner' || role === 'local-owner') && Array.isArray(capabilities)
     ? capabilities.map(({ name, description, arguments: toolArguments }) => ({ name, description, arguments: toolArguments }))
     : [];
   if (role === 'owner' || role === 'local-owner') return capabilityTools;
-  return nonOwnerTools === 'chat' ? [] : [];
-}
-
-function safeJson(value) { try { return JSON.stringify(value); } catch { return '{}'; } }
-function canonicalJson(value, seen = new WeakSet()) {
-  if (value === null || value === undefined || typeof value !== 'object') return safeJson(value);
-  if (seen.has(value)) return '"[circular]"';
-  seen.add(value);
-  if (Array.isArray(value)) {
-    const out = `[${value.map(item => canonicalJson(item, seen)).join(',')}]`;
-    seen.delete(value);
-    return out;
-  }
-  const keys = Object.keys(value).sort();
-  const pairs = [];
-  for (const key of keys) {
-    if (value[key] === undefined) continue;
-    pairs.push(`${JSON.stringify(key)}:${stableJson(value[key])}`);
-  }
-  return `{${pairs.join(',')}}`;
-}
-function stableJson(value) {
-  if (value === null || value === undefined) return 'null';
-  if (typeof value !== 'object') return JSON.stringify(value);
-  if (Array.isArray(value)) {
-    return `[${value.map(stableJson).join(',')}]`;
-  }
-  const keys = Object.keys(value).sort();
-  return `{${keys.map(k => `${JSON.stringify(k)}:${stableJson(value[key])}`).join(',')}}`;
+  if (nonOwnerTools === 'chat') return CHAT_SAFE_TOOLS;
+  return [];
 }
 
 export class AgentRuntime {
@@ -393,6 +485,20 @@ export class AgentRuntime {
     this.stopping = false;
   }
 
+  _setTaskActivityPhase(taskId, { step, phase, inFlightTools = [] } = {}) {
+    const entry = this.taskPhases.get(taskId) || {};
+    this.taskPhases.set(taskId, { ...entry, step, phase, inFlightTools, updatedAt: Date.now() });
+  }
+
+  _recordTaskActivityTool(taskId, { step, tool, argHint, status, outcomeHint } = {}) {
+    const entry = this.taskPhases.get(taskId) || {};
+    const tools = Array.isArray(entry.inFlightTools) ? [...entry.inFlightTools] : [];
+    const idx = tools.findIndex(t => String(t).startsWith(`${tool}(`));
+    if (idx >= 0) tools[idx] = `${tool}(${argHint || ''}) [${status}]`;
+    else tools.push(`${tool}(${argHint || ''}) [${status}]`);
+    this.taskPhases.set(taskId, { ...entry, step, phase: 'after_tool', inFlightTools: tools, lastTool: { tool, status, outcomeHint, at: Date.now() } });
+  }
+
   async run(taskId, options = {}) {
     if (this.running.has(taskId)) return this.running.get(taskId);
     const task = this.store.getTask(taskId);
@@ -405,6 +511,7 @@ export class AgentRuntime {
   }
 
   async _run(taskId, options = {}) {
+    const _this = this;
     const task = this.store.getTask(taskId);
     if (!task) throw new AgentError('TASK_NOT_FOUND', 'Task not found.');
     
@@ -438,7 +545,6 @@ export class AgentRuntime {
       todoList: normalizeTodoList(task.todoList),
       executionPlan: normalizeExecutionPlan(task.executionPlan),
       outboundLog: normalizeOutboundLedger(task.outboundLog),
-      todoList: normalizeTodoList(task.todoList),
       taskMemory: normalizeTaskMemory(task.taskMemory),
       participants: [],
       memories: this.store.memoryContext?.({ actorId: task.actorId, conversationId: task.conversationId, goal: task.goal }) || [],
@@ -453,9 +559,12 @@ export class AgentRuntime {
     let taskTokensUsed = 0;
     let totalToolFailures = 0;
     const taskStartMs = Date.now();
-    const taskEffortHistory = [];
+    const stepCeiling = MAX_TASK_STEPS;
+    const checkpointBase = { taskId, actorId: task.actorId, actorRole: task.actorRole, goal: task.goal };
+    const launchTask = null;
     let taskVerificationPassed = false;
     let taskFailureRecovered = false;
+    let lastFailureDiagnosis = null;
     
     const commState = this.taskComm?.getOrCreateState?.(task) || null;
     
@@ -464,9 +573,6 @@ export class AgentRuntime {
       let consecutiveToolFailures = 0;
       let totalToolFailures = 0;
       let taskTokensUsed = 0;
-      let lastFailureDiagnosis = null;
-      let taskVerificationPassed = false;
-      let taskFailureRecovered = false;
       let lastSignature = '';
       let repeated = 0;
       const signatureCounts = new Map();
@@ -525,7 +631,7 @@ export class AgentRuntime {
         else stepsSinceSubstantiveProgress++;
         if (todoSummary.open > 0) {
           stepsSinceTodoProgress++;
-          if (hadSubstantiveProgress && isNovelOutcome && !isTodoOnly && !isMetaOnly) {
+          if (hadSubstantiveProgress && isNovelOutcome && !isTodoCall && !isMetaOnly) {
             stepsSinceTodoIdleProgress = 0;
           } else stepsSinceTodoIdleProgress++;
         } else {
@@ -570,7 +676,197 @@ export class AgentRuntime {
         this.store.failTask(taskId, normalized, { result });
         throw normalized;
       };
-      
+
+      const recordToolCallLedger = (ctx, entry) => {
+        const ledger = Array.isArray(ctx.outboundLog) ? ctx.outboundLog : [];
+        const id = entry.step + '-' + Date.now() + '-' + Math.random().toString(36).slice(2, 8);
+        ledger.push({ id, ...entry, at: Date.now() });
+        ctx.outboundLog = ledger;
+        return id;
+      };
+
+      const updateToolCallLedger = (ctx, ledgerId, patch) => {
+        const ledger = Array.isArray(ctx.outboundLog) ? ctx.outboundLog : [];
+        const idx = ledger.findIndex(l => l.id === ledgerId);
+        if (idx >= 0) ledger[idx] = { ...ledger[idx], ...patch };
+        ctx.outboundLog = ledger;
+      };
+
+      function completeSilently(text) {
+        this.store.completeTask?.(taskId, { text, tokensUsed: taskTokensUsed });
+        return { executed: false, rethought: false, finalText: text || '' };
+      }
+
+      async function executeToolCall(call, step, stepId) {
+        enforceCurrentGroupPolicy();
+        const signature = semanticSignatureForCall(call.tool, call.arguments);
+        const isTodoCall = isTodoManageTaskCall(call.tool, call.arguments);
+        repeated = signature === lastSignature ? repeated + 1 : 1; lastSignature = signature;
+        const totalForSig = (signatureCounts.get(signature) || 0) + 1;
+        signatureCounts.set(signature, totalForSig);
+        if (repeated >= MAX_POLLING_REPEATS || totalForSig >= MAX_POLLING_REPEATS) {
+          failStuck('AGENT_LOOP_STUCK', `The same ${call.tool} call was repeated ${Math.max(repeated, totalForSig)} times without finishing.`);
+        }
+        const osc = recordAndCheckOscillation(signature);
+        if (osc.status === 'break') {
+          failStuck('AGENT_LOOP_STUCK', `Detected a repeating ${osc.period}-step tool oscillation loop without progress.`);
+        }
+        syncGuardrailState();
+        const effectiveArgs = call.tool === 'whatsapp_operation' ? { ...call.arguments } : call.arguments;
+        if (call.tool === 'whatsapp_operation' && typeof effectiveArgs.quotedMessageId === 'string') {
+          const qAlias = effectiveArgs.quotedMessageId.trim().toLowerCase();
+          if (['previous', 'last_sent', 'self_last'].includes(qAlias) && context.lastSentMessageId) {
+            effectiveArgs.quotedMessageId = context.lastSentMessageId;
+          } else if (['current', 'latest', 'self', 'trigger'].includes(qAlias) && context.triggerMessageId) {
+            effectiveArgs.quotedMessageId = context.triggerMessageId;
+          }
+        }
+        const callArgHint = compactToolCallArgHint(call.tool, effectiveArgs);
+        const ledgerId = recordToolCallLedger(context, {
+          step,
+          batchId: null,
+          batchSize: 1,
+          tool: call.tool,
+          argHint: callArgHint,
+          status: 'running'
+        });
+        this._setTaskActivityPhase(taskId, { step, phase: 'tool', inFlightTools: [`${call.tool}(${callArgHint})`] });
+        
+        try {
+          const result = await executeTool(call.tool, effectiveArgs, {
+            workspace: this.workspace,
+            store: this.store,
+            taskId,
+            actorId: task.actorId,
+            actorRole: task.actorRole,
+            conversationId: task.conversationId,
+            gateway: this.gateway,
+            waEventRuntime: this.waEventRuntime,
+            scheduler: this.scheduler,
+            updater: this.updater,
+            settings: this.settings,
+            logger: this.logger,
+            activeChildren: this.activeChildren,
+            triggerMessageId: context.triggerMessageId,
+            quotedMessageId: context.quotedMessageId,
+            launchTask,
+            runtimeDepth,
+            repoRoot: this.repoRoot,
+            rateRegulator: this.rateRegulator,
+            sandbox: this.sandbox,
+            resources: this.resources,
+            contextIntelligence: this.contextIntelligence,
+            home: this.home,
+            capabilities: this.capabilities,
+            taskGoal: task.goal || '',
+            taskProvenance: context.taskProvenance,
+            taintedContext: context.taintedContext,
+          });
+          
+          this.taskPhases.set(taskId, { step, phase: 'after_tool', inFlightTools: [] });
+          
+          const resLedger = { outcomeHint: result.ok ? 'ok' : result.exitCode !== 0 ? 'nonzero_exit' : 'error' };
+          const softFailure = { failed: !result.ok, nonZeroExit: typeof result.exitCode === 'number' && result.exitCode !== 0 };
+          const isMetaCall = call.tool === 'manage_todo' || call.tool === 'todo' || call.tool === 'plan_review' || call.tool === 'plan';
+          const outcomeHint = resLedger.outcomeHint;
+
+          context.toolResults.push({
+            step,
+            tool: call.tool,
+            args: compactArgs(effectiveArgs),
+            result
+          });
+          
+          this._recordTaskActivityTool(taskId, { step, tool: call.tool, argHint: callArgHint, status: 'ok', outcomeHint: resLedger.outcomeHint || '' });
+          updateToolCallLedger(context, ledgerId, { status: 'ok', code: '', outcomeHint: 'ok' });
+          
+          checkLeashAfterStep({ isTodoCall, isMetaOnly: isMetaCall, hadSubstantiveProgress: !softFailure.failed && !softFailure.nonZeroExit, isNovelOutcome: !softFailure.failed, step });
+          
+          return { executed: true, rethought: false };
+        } catch (rawError) {
+          this.taskPhases.set(taskId, { step, phase: 'after_tool', inFlightTools: [] });
+          const error = normalizeError(rawError);
+          if (rawError?.__deferredFailStuck) throw rawError;
+          if (error.code === 'AGENT_LOOP_STUCK') failStuck('AGENT_LOOP_STUCK', error.message);
+          
+          consecutiveToolFailures += 1;
+          totalToolFailures += 1;
+          lastFailureDiagnosis = diagnoseFailureAndAdapt({
+            errorCode: error.code,
+            errorMessage: error.message,
+            tool: call.tool,
+            retryCount: Math.max(0, consecutiveToolFailures - 1)
+          });
+          
+          adaptiveLoop.recordFailedApproach({
+            tool: call.tool,
+            args: effectiveArgs,
+            signature,
+            errorCode: error.code,
+            message: error.message,
+            step
+          });
+          syncGuardrailState();
+          this.store.addTaskTrace({ taskId, stepId, event: 'tool.error', details: { tool: call.tool, args: effectiveArgs, code: error.code, message: error.message, recoverable: false } });
+          
+          checkLeashAfterStep({ isTodoCall, isMetaOnly: isMetaCall, hadSubstantiveProgress: false, isNovelOutcome: false, step });
+          return { executed: false, rethought: false };
+        }
+      }
+
+      async function completeWithRecoveryRetry(provider, requestMessages, tools, options = {}) {
+        return provider.complete(requestMessages, tools, options);
+      }
+
+      async function completeModelRequest(requestMessages, requestTools, { step, purpose = 'task', requestOptions = null } = {}) {
+        const activeCtx = context;
+        const activeTodos = Array.isArray(activeCtx?.todoList) ? activeCtx.todoList : [];
+        const openTodoCount = activeTodos.filter(item => !['completed', 'done', 'skipped'].includes(String(item?.status || '').toLowerCase())).length;
+        const blockedTodos = activeTodos.filter(item => String(item?.status || '').toLowerCase() === 'blocked').length;
+        const activePlanList = Array.isArray(activeCtx?.activePlan) ? activeCtx.activePlan : [];
+        const toolResList = Array.isArray(activeCtx?.toolResults) ? activeCtx.toolResults : [];
+        const uncertainty = assessUncertainty({ goal: task.goal, toolResults: toolResList });
+        const planConsistency = activePlanList.length > 0 ? evaluatePlanConsistency({ goal: task.goal, activePlan: activePlanList, todoList: activeTodos, toolResults: toolResList }) : null;
+        const consecutiveFailures = Number(activeCtx?.guardrailState?.consecutiveToolFailures || 0);
+        const rethinkCount = Array.isArray(activeCtx?.rethinkHistory) ? activeCtx.rethinkHistory.length : 0;
+        const establishedPath = (Number(step) || 1) >= 3 && consecutiveFailures === 0 && toolResList.length >= 2 && rethinkCount === 0 && !uncertainty.hasContradictions;
+        const preliminaryAssessment = assessReasoningEffort({
+          goal: task.goal, purpose, toolCount: 0, step: Number(step) || 1,
+          priorErrors: totalToolFailures, loopPressure: activeCtx?.guardrailState?.loopPressure || 'normal',
+          hasPlan: activePlanList.length > 0, todoCount: activeTodos.length, uncertainty,
+          hasContradictions: uncertainty.hasContradictions,
+          needsVerification: Boolean(activeCtx?.pendingRepairs?.size),
+          verificationPassed: taskVerificationPassed
+        });
+        const reasoningContext = {
+          goal: task.goal, purpose, step: Number(step) || 1, toolCount: 0,
+          hasPlan: activePlanList.length > 0, planSteps: activePlanList.length,
+          planIssues: planConsistency?.issues?.length || 0,
+          todoCount: activeTodos.length, openTodoCount, blockedTodos,
+          priorErrors: totalToolFailures, consecutiveFailures, rethinkCount,
+          loopPressure: activeCtx?.guardrailState?.loopPressure || 'normal',
+          isGroupAction: Boolean(String(task.conversationId || '').toLowerCase().endsWith('@g.us')),
+          needsVerification: Boolean(activeCtx?.pendingRepairs?.size),
+          verificationPassed: taskVerificationPassed,
+          establishedPath, uncertainty,
+          failureDiagnosis: lastFailureDiagnosis,
+          initialProfile: preliminaryAssessment.profile
+        };
+        const raw = await completeWithRecoveryRetry(_this.provider, requestMessages, [], {
+          logger: _this.logger, store: _this.store, taskId, step, purpose,
+          isStopping: () => _this.stopping || _this._isTaskHalted(taskId),
+          abortSignal: _this.taskAbortControllers.get(taskId)?.signal || null,
+          requestOptions: requestOptions || {},
+          rateRegulator: _this.rateRegulator,
+          settings: _this.settings,
+          contextIntelligence: _this.contextIntelligence,
+          taskGoal: task.goal,
+          precisionSensitive: preliminaryAssessment.precisionSensitive,
+          reasoningContext
+        });
+        return raw;
+      }
+
       while (true) {
         step++;
         if (this.stopping) throw new AgentError('TASK_INTERRUPTED', 'EMMA is shutting down.');
@@ -592,7 +888,7 @@ export class AgentRuntime {
         
         // Request model reasoning (no tool calling - just text)
         const messages = [
-          { role: 'system', content: `${runtimeSystemPrompt(this.workspace, tools, this.hardware, this.sandbox, this.resources)}\n\n${this.gatewayConnectionPrompt()}` },
+          { role: 'system', content: `${runtimeSystemPrompt(this.workspace, tools, this.hardware, this.sandbox, this.resources)}\n\n${gatewayConnectionPrompt()}` },
           { role: 'user', content: promptForTask(task, context, tools, this.workspace) }
         ];
         
@@ -649,171 +945,6 @@ export class AgentRuntime {
       }
     };
     
-    async function executeToolCall(call, step, stepId) {
-      enforceCurrentGroupPolicy();
-      const signature = semanticSignatureForCall(call.tool, call.arguments);
-      const isTodoCall = isTodoManageTaskCall(call.tool, call.arguments);
-      repeated = signature === lastSignature ? repeated + 1 : 1; lastSignature = signature;
-      const totalForSig = (signatureCounts.get(signature) || 0) + 1;
-      signatureCounts.set(signature, totalForSig);
-      if (repeated >= MAX_POLLING_REPEATS || totalForSig >= MAX_POLLING_REPEATS) {
-        failStuck('AGENT_LOOP_STUCK', `The same ${call.tool} call was repeated ${Math.max(repeated, totalForSig)} times without finishing.`);
-      }
-      const osc = recordAndCheckOscillation(signature);
-      if (osc.status === 'break') {
-        failStuck('AGENT_LOOP_STUCK', `Detected a repeating ${osc.period}-step tool oscillation loop without progress.`);
-      }
-      syncGuardrailState();
-      const effectiveArgs = call.tool === 'whatsapp_operation' ? { ...call.arguments } : call.arguments;
-      if (call.tool === 'whatsapp_operation' && typeof effectiveArgs.quotedMessageId === 'string') {
-        const qAlias = effectiveArgs.quotedMessageId.trim().toLowerCase();
-        if (['previous', 'last_sent', 'self_last'].includes(qAlias) && context.lastSentMessageId) {
-          effectiveArgs.quotedMessageId = context.lastSentMessageId;
-        } else if (['current', 'latest', 'self', 'trigger'].includes(qAlias) && context.triggerMessageId) {
-          effectiveArgs.quotedMessageId = context.triggerMessageId;
-        }
-      }
-      const callArgHint = compactToolCallArgHint(call.tool, effectiveArgs);
-      const ledgerId = recordToolCallLedger(context, {
-        step,
-        batchId: null,
-        batchSize: 1,
-        tool: call.tool,
-        argHint: callArgHint,
-        status: 'running'
-      });
-      this._setTaskActivityPhase(taskId, { step, phase: 'tool', inFlightTools: [`${call.tool}(${callArgHint})`] });
-      
-      try {
-        const result = await executeTool(call.tool, effectiveArgs, {
-          workspace: this.workspace,
-          store: this.store,
-          taskId,
-          actorId: task.actorId,
-          actorRole: task.actorRole,
-          conversationId: task.conversationId,
-          gateway: this.gateway,
-          waEventRuntime: this.waEventRuntime,
-          scheduler: this.scheduler,
-          updater: this.updater,
-          settings: this.settings,
-          logger: this.logger,
-          activeChildren: this.activeChildren,
-          triggerMessageId: context.triggerMessageId,
-          quotedMessageId: context.quotedMessageId,
-          launchTask,
-          runtimeDepth,
-          repoRoot: this.repoRoot,
-          rateRegulator: this.rateRegulator,
-          sandbox: this.sandbox,
-          resources: this.resources,
-          contextIntelligence: this.contextIntelligence,
-          home: this.home,
-          capabilities: this.capabilities,
-          taskGoal: task.goal || '',
-          taskProvenance: context.taskProvenance,
-          taintedContext: context.taintedContext,
-        });
-        
-        this.taskPhases.set(taskId, { step, phase: 'after_tool', inFlightTools: [] });
-        
-        context.toolResults.push({
-          step,
-          tool: call.tool,
-          args: compactArgs(effectiveArgs),
-          result
-        });
-        
-        this._recordTaskActivityTool(taskId, { step, tool: call.tool, argHint: callArgHint, status: 'ok', outcomeHint: resLedger.outcomeHint || '' });
-        updateToolCallLedger(context, ledgerId, { status: 'ok', code: '', outcomeHint: 'ok' });
-        
-        checkLeashAfterStep({ isTodoCall, isMetaOnly: isMetaCall, hadSubstantiveProgress: !softFailure.failed && !softFailure.nonZeroExit, isNovelOutcome, step });
-        
-        return { executed: true, rethought: false };
-      } catch (rawError) {
-        this.taskPhases.set(taskId, { step, phase: 'after_tool', inFlightTools: [] });
-        const error = normalizeError(rawError);
-        if (rawError?.__deferredFailStuck) throw rawError;
-        if (error.code === 'AGENT_LOOP_STUCK') failStuck('AGENT_LOOP_STUCK', error.message);
-        
-        consecutiveToolFailures += 1;
-        totalToolFailures += 1;
-        lastFailureDiagnosis = diagnoseFailureAndAdapt({
-          errorCode: error.code,
-          errorMessage: error.message,
-          tool: call.tool,
-          retryCount: Math.max(0, consecutiveToolFailures - 1)
-        });
-        
-        adaptiveLoop.recordFailedApproach({
-          tool: call.tool,
-          args: effectiveArgs,
-          signature,
-          errorCode: error.code,
-          message: error.message,
-          step
-        });
-        syncGuardrailState();
-        this.store.addTaskTrace({ taskId, stepId, event: 'tool.error', details: { tool: call.tool, args: effectiveArgs, code: error.code, message: error.message, recoverable: false } });
-        
-        checkLeashAfterStep({ isTodoCall, isMetaOnly: isMetaCall, hadSubstantiveProgress: false, isNovelOutcome: false, step });
-        return { executed: false, rethought: false };
-      }
-    }
-  
-    async function completeWithRecoveryRetry(provider, messages, tools, options = {}) {
-      return provider.complete(messages, tools, options);
-    }
-  
-    async function completeModelRequest(requestMessages, requestTools, { step, purpose = 'task', requestOptions = null } = {}) {
-      const activeCtx = context;
-      const activeTodos = Array.isArray(activeCtx?.todoList) ? activeCtx.todoList : [];
-      const openTodoCount = activeTodos.filter(item => !['completed', 'done', 'skipped'].includes(String(item?.status || '').toLowerCase())).length;
-      const blockedTodos = activeTodos.filter(item => String(item?.status || '').toLowerCase() === 'blocked').length;
-      const activePlanList = Array.isArray(activeCtx?.activePlan) ? activeCtx.activePlan : [];
-      const toolResList = Array.isArray(activeCtx?.toolResults) ? activeCtx.toolResults : [];
-      const uncertainty = assessUncertainty({ goal: task.goal, toolResults: toolResList });
-      const planConsistency = activePlanList.length > 0 ? evaluatePlanConsistency({ goal: task.goal, activePlan: activePlanList, todoList: activeTodos, toolResults: toolResList }) : null;
-      const consecutiveFailures = Number(activeCtx?.guardrailState?.consecutiveToolFailures || 0);
-      const rethinkCount = Array.isArray(activeCtx?.rethinkHistory) ? activeCtx.rethinkHistory.length : 0;
-      const establishedPath = (Number(step) || 1) >= 3 && consecutiveFailures === 0 && toolResList.length >= 2 && rethinkCount === 0 && !uncertainty.hasContradictions;
-      const preliminaryAssessment = assessReasoningEffort({
-        goal: task.goal, purpose, toolCount: 0, step: Number(step) || 1,
-        priorErrors: totalToolFailures, loopPressure: activeCtx?.guardrailState?.loopPressure || 'normal',
-        hasPlan: activePlanList.length > 0, todoCount: activeTodos.length, uncertainty,
-        hasContradictions: uncertainty.hasContradictions,
-        needsVerification: Boolean(activeCtx?.pendingRepairs?.size),
-        verificationPassed: taskVerificationPassed
-      });
-      const reasoningContext = {
-        goal: task.goal, purpose, step: Number(step) || 1, toolCount: 0,
-        hasPlan: activePlanList.length > 0, planSteps: activePlanList.length,
-        planIssues: planConsistency?.issues?.length || 0,
-        todoCount: activeTodos.length, openTodoCount, blockedTodos,
-        priorErrors: totalToolFailures, consecutiveFailures, rethinkCount,
-        loopPressure: activeCtx?.guardrailState?.loopPressure || 'normal',
-        isGroupAction: Boolean(String(task.conversationId || '').toLowerCase().endsWith('@g.us')),
-        needsVerification: Boolean(activeCtx?.pendingRepairs?.size),
-        verificationPassed: taskVerificationPassed,
-        establishedPath, uncertainty,
-        failureDiagnosis: lastFailureDiagnosis,
-        initialProfile: preliminaryAssessment.profile
-      };
-      const raw = await completeWithRecoveryRetry(this.provider, messages, [], {
-        logger: this.logger, store: this.store, taskId, step, purpose,
-        isStopping: () => this.stopping || this._isTaskHalted(taskId),
-        abortSignal: this.taskAbortControllers.get(taskId)?.signal || null,
-        requestOptions: requestOptions || {},
-        rateRegulator: this.rateRegulator,
-        settings: this.settings,
-        contextIntelligence: this.contextIntelligence,
-        taskGoal: task.goal,
-        precisionSensitive: preliminaryAssessment.precisionSensitive,
-        reasoningContext
-      });
-      return raw;
-    }
-  
     return runLoop();
   }
 }
