@@ -231,7 +231,12 @@ async function liveWhatsappCaps() {
     return '## WhatsApp Gateway\nState: ' + status + '\nRegistered: ' + registered + '\nAdapter: ' + (gw.kind || 'baileys');
   }
 
-  export async function executeTool(tool, args = {}, opts = {}) {
+  function normalizeError(error) {
+    if (error instanceof AgentError) return error;
+    return new AgentError('UNKNOWN_ERROR', error?.message || String(error), true);
+  }
+
+  async function executeTool(tool, args = {}, opts = {}) {
   const {
     workspace, store, taskId, actorId, actorRole, gateway, home, repoRoot,
     activeChildren, capabilities, logger, env: processEnv = process.env,
