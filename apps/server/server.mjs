@@ -1203,7 +1203,7 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
         }
       });
       updateInbound('task_created', task.id);
-      const runPromise = agent.running.get(task.id);
+      const runPromise = agent.run(task.id);
       let taskWasDetached = false;
       const finalizeTaskDelivery = async () => {
         try {
