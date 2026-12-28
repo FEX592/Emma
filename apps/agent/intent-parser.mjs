@@ -82,7 +82,7 @@ function extractJsonIntent(text) {
   if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
     try {
       const parsed = JSON.parse(trimmed);
-      if (parsed && typeof parsed === 'object' && (parsed.intent || parsed.tool || parsed.action || parsed.command || parsed.operation || parsed.code)) {
+      if (parsed && typeof parsed === 'object' && (parsed.intent || parsed.tool || parsed.action || parsed.command || parsed.operation || parsed.code || parsed.type)) {
         return { raw: trimmed, ...parsed };
       }
     } catch {}
@@ -95,7 +95,7 @@ function extractJsonIntent(text) {
     const candidate = trimmed.slice(braceStart, braceEnd + 1);
     try {
       const parsed = JSON.parse(candidate);
-      if (parsed && typeof parsed === 'object' && (parsed.intent || parsed.tool || parsed.action || parsed.command || parsed.operation || parsed.code)) {
+      if (parsed && typeof parsed === 'object' && (parsed.intent || parsed.tool || parsed.action || parsed.command || parsed.operation || parsed.code || parsed.type)) {
         return { raw: candidate, ...parsed };
       }
     } catch {}
