@@ -673,7 +673,7 @@ function promptForTask(task, context, tools, workspace = null) {
     `Is Tagged: ${Boolean(context.isTagged)}`,
     `Priority: ${context.priority || 'normal'}`,
     '',
-    participantsNames.length > 0 ? `Participants: ${participantNames.map(p => p.name).join(', ')}` : 'Participants: (none)',
+    participantNames.length > 0 ? `Participants: ${participantNames.map(p => p.name).join(', ')}` : 'Participants: (none)',
     attachmentsSummary.length > 0 ? `Attachments: ${attachmentsSummary.map(a => `${a.kind}:${a.fileName || a.path || '?'}`).join(', ')}` : 'Attachments: (none)',
     '',
     '## Task Context',
