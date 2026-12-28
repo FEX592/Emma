@@ -308,11 +308,25 @@ const MAX_OUTPUT = 16_000;
  * Build the system prompt that instructs the model on available tools,
  * workspace bounds, and the native execution contract.
  */
-export function runtimeSystemPrompt(workspace, tools, hardware, sandbox, resources) {
+export function runtimeSystemPrompt(workspace, tools, hardware, sandbox, resources, repoRoot = process.cwd()) {
   const toolList = Array.isArray(tools) && tools.length
     ? tools.map(t => ` - ${t.name || t.tool || t}: ${t.description || 'no description'}`).join('\n')
     : 'No tools available for this role.';
   const ws = workspace || process.cwd();
+
+  // Load Emma's personality + operating rules from config
+  let emmaPrompt = '';
+  try {
+    const promptPath = resolve(repoRoot, 'config', 'emma-system-prompt.md');
+    emmaPrompt = readFileSync(promptPath, 'utf8').trim();
+  } catch {
+    // Fallback: continue with tool-only prompt
+  }
+
+  const emmaHeader = emmaPrompt
+    ? `\n\n${emmaPrompt}\n\n---`
+    : '';
+
   return `You are EMMA's native agent runtime. You reason via plain text and emit execution intent as JSON envelopes.
 
 WORKSPACE: ${ws}
@@ -321,7 +335,7 @@ ${toolList}
 
 Execute one tool per step. For shell use {"intent":"shell","command":"..."}. For Python use {"intent":"python","code":"..."}. For WhatsApp use {"intent":"whatsapp_operation","operation":"..."}. For file ops use {"intent":"read_file"|"write_file"|"list_files","path":"..."}.
 
-When the task is complete, respond with a plain-text final answer (no JSON). Never request pairing/lifecycle methods (connect, logout, fetchQRCode). Respect workspace confinement and auth-path protections.`;
+When the task is complete, respond with a plain-text final answer (no JSON). Never request pairing/lifecycle methods (connect, logout, fetchQRCode). Respect workspace confinement and auth-path protections.${emmaHeader}`;
 }
 
 /**
@@ -957,7 +971,7 @@ export class AgentRuntime {
         
         // Request model reasoning (no tool calling - just text)
         const messages = [
-          { role: 'system', content: `${runtimeSystemPrompt(this.workspace, tools, this.hardware, this.sandbox, this.resources)}\n\n${gatewayConnectionPrompt()}` },
+          { role: 'system', content: `${runtimeSystemPrompt(this.workspace, tools, this.hardware, this.sandbox, this.resources, this.repoRoot)}\n\n${gatewayConnectionPrompt()}` },
           { role: 'user', content: promptForTask(task, context, tools, this.workspace) }
         ];
         
