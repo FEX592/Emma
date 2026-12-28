@@ -65,6 +65,10 @@ export function parseIntent(raw, ctx = {}) {
   // Try to extract a JSON intent envelope from the text
   const jsonIntent = extractJsonIntent(text);
   if (jsonIntent) {
+    // Non-execution types are final answers, not tool calls
+    if (['final', 'pause', 'clarification', 'plan_review', 'answer', 'reply', 'text'].includes(String(jsonIntent.type || '').toLowerCase())) {
+      return { type: 'final', intent: null, text: jsonIntent.text || '' };
+    }
     return { type: 'execution', intent: normalizeIntent(jsonIntent, ctx), text: text.replace(jsonIntent.raw, '').trim() };
   }
 
