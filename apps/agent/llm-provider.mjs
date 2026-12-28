@@ -9,6 +9,10 @@
  */
 
 import { createHmac } from 'node:crypto';
+import {
+  estimateRequestTokens,
+  REQUEST_PRIORITY
+} from '../server/lib/api-rate-regulator.mjs';
 
 const DEFAULT_TIMEOUT_MS = 60_000;
 
@@ -60,15 +64,48 @@ export class ModelProvider {
     const lastUser = userMessages[userMessages.length - 1]?.content || '';
 
     let result;
+    let reservation = null;
+    const poolMetadata = {};
+
     try {
+      // Admission control via ApiTrafficRegulator
+      if (rateRegulator && typeof rateRegulator.acquire === 'function') {
+        const estTokens = estimateRequestTokens(messages, tools, {
+          provider, model, endpoint,
+          defaultOutputTokens: 4096,
+          effort: precisionSensitive ? 'high' : 'medium',
+          purpose
+        });
+        reservation = await rateRegulator.acquire({
+          provider,
+          endpoint,
+          model,
+          estInputTokens: estTokens.inputTokens,
+          estOutputTokens: estTokens.outputTokens,
+          taskId,
+          priority: precisionSensitive ? REQUEST_PRIORITY.interactive : REQUEST_PRIORITY.normal,
+          timeoutMs: requestTimeoutMs
+        });
+      }
+
       if (provider === 'anthropic') {
-        result = await this._completeAnthropic({ systemPrompt, userMessages, model, endpoint, requestTimeoutMs, logger, abortSignal });
+        result = await this._completeAnthropic({ systemPrompt, userMessages, model, endpoint, requestTimeoutMs, logger, abortSignal, rateRegulator, poolMetadata });
       } else if (provider === 'custom') {
-        result = await this._completeOpenAICompatible({ systemPrompt, userMessages, model, endpoint, requestTimeoutMs, logger, abortSignal, isCustom: true });
+        result = await this._completeOpenAICompatible({ systemPrompt, userMessages, model, endpoint, requestTimeoutMs, logger, abortSignal, isCustom: true, rateRegulator, poolMetadata });
       } else {
-        result = await this._completeOpenAICompatible({ systemPrompt, userMessages, model, endpoint, requestTimeoutMs, logger, abortSignal });
+        result = await this._completeOpenAICompatible({ systemPrompt, userMessages, model, endpoint, requestTimeoutMs, logger, abortSignal, rateRegulator, poolMetadata });
+      }
+
+      // Reconcile actual token usage with the regulator
+      if (reservation && typeof reservation.reconcileUsage === 'function') {
+        const usage = result && result.usage ? result.usage : estTokens;
+        reservation.reconcileUsage(usage);
       }
     } catch (error) {
+      // Release reservation on error
+      if (reservation && typeof reservation.release === 'function') {
+        try { reservation.release(); } catch {}
+      }
       error.taskId = taskId;
       error.step = step;
       error.purpose = purpose;
@@ -87,7 +124,7 @@ export class ModelProvider {
   // -------------------------------------------------------------------------
   // OpenAI-compatible (includes OpenAI official + any custom base URL)
   // -------------------------------------------------------------------------
-  async _completeOpenAICompatible({ systemPrompt, userMessages, model, endpoint, requestTimeoutMs, logger, abortSignal, isCustom = false }) {
+  async _completeOpenAICompatible({ systemPrompt, userMessages, model, endpoint, requestTimeoutMs, logger, abortSignal, isCustom = false, rateRegulator, poolMetadata }) {
     const apiKey = isCustom ? process.env.CUSTOM_API_KEY : process.env.OPENAI_API_KEY;
     if (!apiKey) {
       const err = new Error(`API key not configured for ${isCustom ? 'custom' : 'openai'} provider`);

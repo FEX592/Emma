@@ -607,12 +607,64 @@ export class AgentRuntime {
     };
     enforceCurrentGroupPolicy();
     
+    // Build taintedContext from actual inbound content scanning, not hardcoded defaults.
+    // Preserve per-source provenance so one suspicious source does not poison the whole task.
+    let taintedContext = { hasHighRiskUntrusted: false, categories: [], sources: [] };
+    if (options.inboundEvent) {
+      const inboundEvent = options.inboundEvent;
+      const messageParts = [String(task.goal || '')];
+      if (inboundEvent.quotedText) {
+        messageParts.push(`\n[quoted]: ${inboundEvent.quotedText}`);
+      }
+      if (inboundEvent.messageText) {
+        messageParts.push(`\n[message]: ${inboundEvent.messageText}`);
+      }
+      if (inboundEvent.content) {
+        messageParts.push(`\n[content]: ${inboundEvent.content}`);
+      }
+      const inboundText = messageParts.join('');
+      const inboundChannel = String(task.conversationId || '').endsWith('@g.us')
+        ? INPUT_CHANNELS.WHATSAPP_GROUP
+        : INPUT_CHANNELS.WHATSAPP_DM;
+      const detection = analyzePromptInjection(inboundText, {
+        channel: inboundChannel,
+        trustLevel: defaultTrustForChannel(inboundChannel, {
+          actorRole: task.actorRole,
+          isOwner: isOwnerRole,
+          isQuoted: Boolean(inboundEvent.quotedMessageId || inboundEvent.quotedText),
+          isForwarded: Boolean(inboundEvent.forwarded)
+        }),
+        source: `whatsapp:${task.conversationId}`,
+        isDirectUserTurn: true
+      });
+      if (detection.severity === 'high' || detection.severity === 'critical' || detection.containsInstructionLike) {
+        taintedContext = {
+          hasHighRiskUntrusted: true,
+          categories: detection.categories || [],
+          sources: [`whatsapp:${task.conversationId}`],
+          severity: detection.severity,
+          detectionSummary: detection.detectionSummary
+        };
+      }
+    } else if (options.screeningContext && options.screeningContext.injectionDetection) {
+      const detection = options.screeningContext.injectionDetection;
+      if (detection.severity === 'high' || detection.severity === 'critical' || detection.containsInstructionLike) {
+        taintedContext = {
+          hasHighRiskUntrusted: true,
+          categories: detection.categories || [],
+          sources: [`screening:${task.conversationId}`],
+          severity: detection.severity,
+          detectionSummary: detection.detectionSummary
+        };
+      }
+    }
+
     const context = {
       messages: this.store.listTaskMessages(taskId) || [],
       toolResults: [],
       rethinkHistory: [],
       taskProvenance: task.taskProvenance,
-      taintedContext: { hasHighRiskUntrusted: false, categories: [], sources: [] },
+      taintedContext,
       todoList: normalizeTodoList(task.todoList),
       executionPlan: normalizeExecutionPlan(task.executionPlan),
       outboundLog: normalizeOutboundLedger(task.outboundLog),
@@ -851,11 +903,31 @@ export class AgentRuntime {
           const isMetaCall = call.tool === 'manage_todo' || call.tool === 'todo' || call.tool === 'plan_review' || call.tool === 'plan';
           const outcomeHint = resLedger.outcomeHint;
 
+          // Wrap tool outputs in trust boundary before entering model context.
+          // Preserves provenance so untrusted tool results cannot masquerade as instructions.
+          const resultProvenance = createProvenance({
+            originalSource: `tool:${call.tool}`,
+            authenticatedIdentity: null,
+            actorRole: task.actorRole,
+            sourceType: 'tool_output',
+            channel: INPUT_CHANNELS.API_TOOL_RESPONSE,
+            trustLevel: TRUST_LEVELS.EXTERNAL_CONTENT,
+            memoryClass: MEMORY_CLASSES.OBSERVED_FACT,
+            originatingMessageId: context.triggerMessageId || null,
+            containsInstructionLike: false,
+            detectionSummary: null,
+            content: String(result || '')
+          });
+          const boundedResult = wrapWithTrustBoundary(result, resultProvenance, {
+            label: `tool:${call.tool}`,
+            maxChars: 8000
+          });
+
           context.toolResults.push({
             step,
             tool: call.tool,
             args: compactArgs(effectiveArgs),
-            result
+            result: boundedResult
           });
           
           this._recordTaskActivityTool(taskId, { step, tool: call.tool, argHint: callArgHint, status: 'ok', outcomeHint: resLedger.outcomeHint || '' });
