@@ -499,6 +499,59 @@ export class AgentRuntime {
     this.taskPhases.set(taskId, { ...entry, step, phase: 'after_tool', inFlightTools: tools, lastTool: { tool, status, outcomeHint, at: Date.now() } });
   }
 
+  /**
+   * Create a task in the store and start executing it through the agent loop.
+   * Accepts store-create fields plus runtime-only options (triggerMessageId,
+   * quotedMessageId, inboundEvent, screeningContext, onOutboundAction, etc.).
+   */
+  async createTask(options = {}) {
+    const {
+      goal, actorId, actorRole, conversationId, title, priority,
+      parentTaskId, tags, todoList, executionPlan, outboundLog, checkpoint,
+      dueAt, status, participants, attachments, triggerMessageId,
+      quotedMessageId, inboundEvent, screeningContext, onOutboundAction,
+      autoTaskAck, initialSent, isTagged
+    } = options;
+
+    if (!goal || typeof goal !== 'string' || !goal.trim()) {
+      throw new AgentError('CREATE_TASK_INVALID', 'createTask requires a non-empty goal.');
+    }
+
+    const created = this.store.createTask({
+      goal: goal.trim(),
+      actorId,
+      actorRole,
+      conversationId,
+      title,
+      priority,
+      parentTaskId,
+      tags,
+      todoList,
+      executionPlan,
+      outboundLog,
+      checkpoint,
+      dueAt,
+      status
+    });
+
+    if (!created || !created.id) {
+      throw new AgentError('CREATE_TASK_FAILED', 'Store did not return a created task.');
+    }
+
+    // Attach runtime-only context so the run loop can use it.
+    const runOptions = {
+      ...options,
+      actorId: created.actorId || actorId,
+      actorRole: created.actorRole || actorRole,
+      conversationId: created.conversationId || conversationId,
+    };
+
+    const promise = this.run(created.id, runOptions);
+    this.running.set(created.id, promise);
+
+    return created;
+  }
+
   async run(taskId, options = {}) {
     if (this.running.has(taskId)) return this.running.get(taskId);
     const task = this.store.getTask(taskId);
@@ -546,13 +599,21 @@ export class AgentRuntime {
       executionPlan: normalizeExecutionPlan(task.executionPlan),
       outboundLog: normalizeOutboundLedger(task.outboundLog),
       taskMemory: normalizeTaskMemory(task.taskMemory),
-      participants: [],
+      participants: options.participants || [],
       memories: this.store.memoryContext?.({ actorId: task.actorId, conversationId: task.conversationId, goal: task.goal }) || [],
       chatAccess: scopedChatSettings,
       transcript: this.store.listConversationMessages?.(task.conversationId, { limit: 20, maxChars: 6000 }) || [],
       episodes: this.store.searchEpisodes?.(task.actorId, task.goal, 8) || [],
       crossChatRecall: null,
       taskMemory: normalizeTaskMemory(task.taskMemory),
+      screeningContext: options.screeningContext || null,
+      triggerMessageId: options.triggerMessageId || null,
+      quotedMessageId: options.quotedMessageId || null,
+      inboundEvent: options.inboundEvent || null,
+      onOutboundAction: options.onOutboundAction || null,
+      autoTaskAck: options.autoTaskAck || false,
+      initialSent: options.initialSent || null,
+      isTagged: Boolean(options.isTagged),
     };
     
     const maxTaskTokens = Number(this.settings?.maxTaskTokens) || 0;
@@ -693,7 +754,7 @@ export class AgentRuntime {
       };
 
       function completeSilently(text) {
-        this.store.completeTask?.(taskId, { text, tokensUsed: taskTokensUsed });
+        _this.store.completeTask?.(taskId, { text, tokensUsed: taskTokensUsed });
         return { executed: false, rethought: false, finalText: text || '' };
       }
 
