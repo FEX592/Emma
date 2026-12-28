@@ -936,16 +936,30 @@ export class AgentRuntime {
           checkLeashAfterStep({ isTodoCall, isMetaOnly: isMetaCall, hadSubstantiveProgress: !softFailure.failed && !softFailure.nonZeroExit, isNovelOutcome: !softFailure.failed, step });
           
           return { executed: true, rethought: false };
-        } catch (rawError) {
+                                      } catch (rawError) {
           this.taskPhases.set(taskId, { step, phase: 'after_tool', inFlightTools: [] });
           const error = normalizeError(rawError);
           if (rawError?.__deferredFailStuck) throw rawError;
           if (error.code === 'AGENT_LOOP_STUCK') failStuck('AGENT_LOOP_STUCK', error.message);
           
+          // Inject structured failure into tool results so the model can rethink
+          // instead of repeating the same failing call.
+          const failureResult = {
+            ok: false,
+            code: error.code || 'TOOL_ERROR',
+            message: redact(String(error.message || '')).slice(0, 500)
+          };
+          context.toolResults.push({
+            step,
+            tool: call.tool,
+            args: compactArgs(effectiveArgs),
+            result: failureResult
+          });
+          
           // Outbound-leak feedback: inject corrective context so the model
           // rethinks and replies with plain text instead of leaking internal JSON.
           const leakHint = error.code === 'OUTBOUND_LEAK_BLOCKED'
-            ? `OUTBOUND_BLOCKED: Your previous response contained ${error.details?.reason || 'internal tool-call XML'} that was blocked before sending to WhatsApp. Reply with plain text only — no JSON, no tool-call tags, no thinking tags.`
+            ? 'OUTBOUND_BLOCKED: Your previous response contained ' + (error.details?.reason || 'internal tool-call XML') + ' that was blocked before sending to WhatsApp. Reply with plain text only — no JSON, no tool-call tags, no thinking tags.'
             : null;
           if (leakHint) {
             context.lastOutboundLeak = { step, tool: call.tool, reason: error.details?.reason, at: Date.now() };
