@@ -754,7 +754,7 @@ export class AgentRuntime {
       };
 
       function completeSilently(text) {
-        _this.store.completeTask?.(taskId, { text, tokensUsed: taskTokensUsed });
+        _this.store.updateTask?.(taskId, { status: 'completed', progressNote: text || '', resultType: 'text', result: text || '' });
         return { executed: false, rethought: false, finalText: text || '' };
       }
 
@@ -953,6 +953,9 @@ export class AgentRuntime {
           { role: 'user', content: promptForTask(task, context, tools, this.workspace) }
         ];
         
+        if (!_this.provider) {
+          throw fail(new AgentError('PROVIDER_NOT_CONFIGURED', 'No AI provider is configured. Add an API key in the EMMA dashboard (Runtime Settings → Provider).'));
+        }
         let raw;
         try {
           this.taskPhases.set(taskId, 'model');
