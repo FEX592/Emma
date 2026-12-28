@@ -450,6 +450,256 @@ export class OpenAIProvider {
   }
 }
 
+
+// ============================================================
+// Helper functions for prompt construction (native execution)
+// ============================================================
+
+function compactArgs(args = {}) {
+  if (!args || typeof args !== 'object') return String(args || '');
+  const parts = [];
+  for (const [k, v] of Object.entries(args)) {
+    if (v === undefined || v === null) continue;
+    const s = typeof v === 'string' ? v : JSON.stringify(v);
+    parts.push(`${k}=${s.slice(0, 80)}`);
+  }
+  return parts.join(' ');
+}
+
+function compactResult(result = {}) {
+  if (!result) return String(result || '');
+  if (typeof result === 'string') return result.slice(0, 200);
+  if (typeof result.ok !== 'undefined') {
+    return result.ok ? `ok${result.text ? ': ' + String(result.text).slice(0, 150) : ''}` : `fail${result.error ? ': ' + String(result.error).slice(0, 150) : ''}`;
+  }
+  return JSON.stringify(result).slice(0, 200);
+}
+
+function gatewayConnectionPrompt() {
+  const gw = this.gateway;
+  if (!gw) return '## WhatsApp Gateway\nNot attached.';
+  const state = typeof gw.state === 'function' ? gw.state() : {};
+  const registered = state?.registered || false;
+  const status = state?.state || 'unknown';
+  return `## WhatsApp Gateway
+State: ${status}
+Registered: ${registered}
+Adapter: ${gw.kind || 'baileys'}`;
+}
+
+function runtimeSystemPrompt(root, tools = null, hardware = null, sandbox = null, resources = null) {
+  const toolNames = Array.isArray(tools) ? tools.map(t => t.name).join(', ') : '(none)';
+  const parts = [
+    '## EMMA Agent Runtime System Prompt',
+    '',
+    'You are EMMA (she/her), a feminine autonomous agent texting on WhatsApp.',
+    'You are accountable for everything in your system.',
+    '',
+    '## Active callable tools',
+    `Call ONLY: ${toolNames || '(none)'}.`,
+    '',
+    '## Rules',
+    '- Reason first, then act. Never leak raw tool JSON or private reasoning.',
+    '- Keep replies human-short and natural.',
+    '- Never call "final", "no_reply", "clarification", "progress", or "pause" as tool names.',
+    '- Never mirror dialect/slang, never call anyone "queen" or "bestie".',
+    '',
+    `Root workspace: ${root}`,
+  ];
+  if (hardware && typeof hardware.formatPromptSummary === 'function') {
+    parts.push('', '## Hardware', hardware.formatPromptSummary());
+  }
+  if (sandbox) {
+    const sb = sandbox.status?.();
+    parts.push('', `## Sandbox: ${sb?.backend || 'unknown'} (${sb?.isolationLevel || 'unknown'})`);
+  }
+  if (resources) {
+    const res = resources.status?.();
+    parts.push('', `## Resources: ${res?.stats?.total || 0} indexed (${res?.stats?.byCategory?.skill || 0} skills)`);
+  }
+  return parts.join('\n');
+}
+
+function promptForTask(task, context, tools, workspace = null) {
+  const now = new Date();
+  const timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
+  const toolNames = Array.isArray(tools) ? tools.map(t => t.name).join(', ') : '(none)';
+  const toolSet = new Set(toolNames.split(', ').filter(Boolean));
+  const allMessages = Array.isArray(context.messages) ? context.messages : [];
+  const PROMPT_MESSAGE_KEEP = 16;
+  const boundedMessages = allMessages.length > PROMPT_MESSAGE_KEEP
+    ? allMessages.slice(allMessages.length - PROMPT_MESSAGE_KEEP)
+    : allMessages;
+  const recentToolSlice = (context.toolResults || []).slice(-8);
+  const observed = {
+    messages: boundedMessages.map(m => ({ role: m.role || 'user', content: String(m.content || m.text || '').slice(0, 200) })),
+    toolResults: recentToolSlice.map(entry => ({
+      step: entry.step,
+      tool: entry.tool,
+      args: compactArgs(entry.args),
+      result: compactResult(entry.result)
+    }))
+  };
+  const waId = context.whatsAppIdentity || {};
+  const ownerNumSet = new Set(waId.ownerNumbers || []);
+  const participantNames = (context.participants || []).map(item => {
+    const pNum = item.phoneNumber ? String(item.phoneNumber).replace(/\D/g, '') : '';
+    const isSelf = Boolean(pNum && waId.botNumber && pNum === waId.botNumber);
+    const isOwner = Boolean(pNum && ownerNumSet.has(pNum));
+    return {
+      name: item.name || 'member',
+      ...(isSelf ? { isSelf: true } : {}),
+      ...(isOwner ? { isOwner: true } : {})
+    };
+  }).filter(item => item.name);
+  const attachmentsSummary = (context.attachments || []).map(att => ({
+    kind: att.kind,
+    fileName: att.fileName,
+    mimetype: att.mimetype,
+    bytes: att.bytes,
+    path: att.path || null,
+    downloaded: Boolean(att.downloaded),
+    hasTextPreview: Boolean(att.textPreview),
+    hasInlineMedia: Boolean(att.base64),
+    error: att.error || undefined
+  }));
+  const toolGuidance = tools.length === 0
+    ? '- Voice-only turn: reply directly, no tool calls.'
+    : toolSet.has('whatsapp_operation')
+      ? '- Freedom: do whatever it takes within owner/chat/pairing boundaries—direct shell/Python, raw sockets, quick_action, or make the smallest tool that fits dynamically.'
+      : `- Tools: ${toolNames}.`;
+  const sentSummary = (context.sentToCurrentChat || []).slice(-6).map(item => ({
+    kind: 'sent',
+    text: typeof item === 'string' ? item : item.text
+  }));
+  const receivingEventPayload = context.inboundEvent
+    ? {
+        direction: context.inboundEvent.direction || 'inbound',
+        event: context.inboundEvent.event,
+        socketEvent: context.inboundEvent.socketEvent || context.inboundEvent.event,
+        ...(context.inboundEvent.protocolType ? { protocolType: context.inboundEvent.protocolType } : {}),
+        ...(context.inboundEvent.eventCategory ? { eventCategory: context.inboundEvent.eventCategory } : {}),
+        ...(context.inboundEvent.chatType ? { chatType: context.inboundEvent.chatType } : {}),
+        ...(context.inboundEvent.action ? { action: context.inboundEvent.action } : {}),
+        ...(context.inboundEvent.subject ? { subject: context.inboundEvent.subject } : {}),
+        ...(context.inboundEvent.actorName ? { actorName: context.inboundEvent.actorName } : {}),
+        ...(context.inboundEvent.messageId ? { messageId: context.inboundEvent.messageId } : {}),
+        ...(Array.isArray(context.inboundEvent.participants) && context.inboundEvent.participants.length ? { participants: context.inboundEvent.participants } : {})
+      }
+    : (context.inboundMessageEvent || null);
+  const recentEventsSummary = (context.recentWhatsAppEvents || []).slice(0, 8).map(item => ({
+    direction: item.direction || (String(item.event || '').startsWith('outbound.') ? 'outbound' : 'inbound'),
+    event: item.event,
+    socketEvent: item.socketEvent || item.event,
+    ...(item.protocolType ? { protocolType: item.protocolType } : {}),
+    ...(item.operation ? { operation: item.operation } : {}),
+    ...(item.action ? { action: item.action } : {}),
+    ...(item.actorName ? { actorName: item.actorName } : {}),
+    ...(item.subject ? { subject: item.subject } : {}),
+    ...(item.messageId ? { messageId: item.messageId } : {}),
+    summary: item.summary,
+    createdAt: item.createdAt
+  }));
+  const screeningInfo = context.screeningContext
+    ? {
+        decision: context.screeningContext.decision || 'engage',
+        needsAction: Boolean(context.screeningContext.needsAction),
+        quietAction: Boolean(context.screeningContext.quietAction),
+        ...(context.screeningContext.suggestedAction ? { suggestedAction: context.screeningContext.suggestedAction } : {}),
+        ...(context.screeningContext.reason ? { reason: context.screeningContext.reason } : {})
+      }
+    : null;
+  const annotatedTranscript = context.transcript || [];
+  const executionPlanForPrompt = normalizeExecutionPlan(context.executionPlan ?? task.executionPlan ?? []);
+  const planSummaryForPrompt = summarizeExecutionPlan(executionPlanForPrompt);
+  const activeStepForPrompt = planSummaryForPrompt.activeStep || null;
+  const outboundLogForPrompt = normalizeOutboundLedger(context.outboundLog ?? task.outboundLog ?? []);
+  const outboundSummaryForPrompt = summarizeOutboundLedger(outboundLogForPrompt);
+  const todoListForPrompt = normalizeTodoList(context.todoList ?? task.todoList ?? []);
+  const todoSummaryForPrompt = summarizeTodoList(todoListForPrompt);
+  const activeTodoFocus = getActiveTodoFocus(todoListForPrompt);
+  const todoStepsSinceProgress = Number(context.guardrailState?.stepsSinceTodoProgress || 0);
+  const todoLeashDirective = todoSummaryForPrompt.open > 0 && activeTodoFocus
+    ? `\nACTIVE TODO LEASH (${todoSummaryForPrompt.completed}/${todoSummaryForPrompt.total} done, ${todoSummaryForPrompt.open} open, ${todoStepsSinceProgress} idle): Focus ONLY on [${activeTodoFocus.id}] (${activeTodoFocus.status}) "${activeTodoFocus.title}"—execute next concrete action, record evidence, close/skip/block before moving on.`
+    : '';
+  const stepDirective = planSummaryForPrompt.total > 0 && activeStepForPrompt
+    ? `\nDEFINED STEP EXECUTION (${planSummaryForPrompt.completed}/${planSummaryForPrompt.total} done, ${planSummaryForPrompt.open} open): #${activeStepForPrompt.order} [${activeStepForPrompt.id}] (${activeStepForPrompt.status}) "${activeStepForPrompt.title}"${activeStepForPrompt.target ? ` -> ${activeStepForPrompt.target}` : ''}${activeStepForPrompt.expectedOutcome ? ` | expect: ${activeStepForPrompt.expectedOutcome}` : ''}. Complete via manage_tasks(plan_step_complete|plan_advance, evidence).`
+    : '';
+  const checkpointForPrompt = task.checkpoint && typeof task.checkpoint === 'object'
+    ? (() => {
+        const { toolCallHistory: _tch, toolCallArchivedCounts: _tca, ...rest } = task.checkpoint;
+        return Object.keys(rest).length > 0 ? rest : null;
+      })()
+    : null;
+  const taskManagerPayload = {
+    currentTask: {
+      ref: task.ref || String(task.id || '').slice(0, 8),
+      ...(task.title ? { title: task.title } : {}),
+    },
+  };
+
+  const lines = [
+    '## EMMA Task Execution Prompt',
+    '',
+    `Task: ${task.goal}`,
+    `Actor: ${task.actorId} (${task.actorRole})`,
+    `Chat: ${task.conversationId}`,
+    `Time: ${now.toISOString()} (${timeZone})`,
+    '',
+    '## Active Callable Tools',
+    toolNames || '(none)',
+    '',
+    '## Recent Messages',
+    ...boundedMessages.map(m => `${m.role || 'user'}: ${String(m.content || m.text || '').slice(0, 150)}`),
+    '',
+    '## Recent Tool Results',
+    ...observed.toolResults.map(r => `${r.step}. ${r.tool}(${r.args}) => ${r.result}`),
+    '',
+    '## WhatsApp Context',
+    `Sender: ${context.senderName || 'unknown'} (${context.senderNumber || 'unknown'})`,
+    `Is Group: ${Boolean(context.isGroup)}`,
+    `Is Owner: ${Boolean(context.isOwner)}`,
+    `May Start Task: ${Boolean(context.mayStartAgentTask)}`,
+    `Is Tagged: ${Boolean(context.isTagged)}`,
+    `Priority: ${context.priority || 'normal'}`,
+    '',
+    participantsNames.length > 0 ? `Participants: ${participantNames.map(p => p.name).join(', ')}` : 'Participants: (none)',
+    attachmentsSummary.length > 0 ? `Attachments: ${attachmentsSummary.map(a => `${a.kind}:${a.fileName || a.path || '?'}`).join(', ')}` : 'Attachments: (none)',
+    '',
+    '## Task Context',
+    `Goal: ${task.goal}`,
+    `Actor ID: ${task.actorId}`,
+    `Actor Role: ${task.actorRole}`,
+    `Conversation ID: ${task.conversationId}`,
+    `Status: ${task.status || 'queued'}`,
+    '',
+    toolGuidance,
+    '',
+    sentSummary.length > 0 ? '## Recently Sent\n' + sentSummary.map(s => `\`- ${s.kind}: ${s.text.slice(0, 100)}`).join('\n') : '## Recently Sent\n(none)',
+    '',
+    recentEventsSummary.length > 0 ? '## Recent WhatsApp Events\n' + recentEventsSummary.map(function(e) {
+      const opPart = e.operation ? ' (' + e.operation + ')' : '';
+      return e.direction + ': ' + e.event + opPart;
+    }).join('\n') : '## Recent WhatsApp Events\n(none)',
+    '',
+    '## Todo List',
+    todoSummaryForPrompt.open > 0
+      ? `Open: ${todoSummaryForPrompt.open}, Completed: ${todoSummaryForPrompt.completed}, Total: ${todoSummaryForPrompt.total}` + todoLeashDirective + stepDirective
+      : 'No todo items.',
+    '',
+    '## Output Format',
+    'Respond with ONE of:',
+    '- {"type":"final","text":"your reply text"} — send a reply to the user',
+    '- {"type":"no_reply"} — no reply needed',
+    '- {"type":"tool_call","tool":"tool_name","arguments":{...}} — execute a tool',
+    '',
+    'Be concise and decisive. Do not output anything except the JSON object.',
+  ];
+
+  return lines.join('\n');
+}
+
+
 export class AgentRuntime {
   constructor({ store, settings, workspace, provider = null, gateway = null, waEventRuntime = null, scheduler = null, updater = null, hardware = null, rateRegulator = null, sandbox = null, resources = null, contextIntelligence = null, taskComm = null, repoRoot = process.cwd(), home = null, capabilities = [], reviewResponses = false, rethinkActions = !provider, logger = null, onCapabilityNotification = null, onRepairNotification = null } = {}) {
     this.store = store;
