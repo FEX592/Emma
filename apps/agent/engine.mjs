@@ -1070,6 +1070,7 @@ Be concise and decisive. Do not output anything except the JSON.`;
     let totalToolFailures = 0;
     const taskStartMs = Date.now();
     const taskEffortHistory = [];
+    const stepCeiling = 30;
     let taskVerificationPassed = false;
     let taskFailureRecovered = false;
     
