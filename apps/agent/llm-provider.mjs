@@ -70,22 +70,27 @@ export class ModelProvider {
     try {
       // Admission control via ApiTrafficRegulator
       if (rateRegulator && typeof rateRegulator.acquire === 'function') {
-        const estTokens = estimateRequestTokens(messages, tools, {
-          provider, model, endpoint,
-          defaultOutputTokens: 4096,
-          effort: precisionSensitive ? 'high' : 'medium',
-          purpose
-        });
-        reservation = await rateRegulator.acquire({
-          provider,
-          endpoint,
-          model,
-          estInputTokens: estTokens.inputTokens,
-          estOutputTokens: estTokens.outputTokens,
-          taskId,
-          priority: precisionSensitive ? REQUEST_PRIORITY.interactive : REQUEST_PRIORITY.normal,
-          timeoutMs: requestTimeoutMs
-        });
+          let estTokens;
+          if (rateRegulator && typeof rateRegulator.acquire === 'function') {
+            estTokens = estimateRequestTokens(messages, tools, {
+              provider, model, endpoint,
+              defaultOutputTokens: 4096,
+              effort: precisionSensitive ? 'high' : 'medium',
+              purpose
+            });
+            reservation = await rateRegulator.acquire({
+              provider,
+              endpoint,
+              model,
+              estInputTokens: estTokens.inputTokens,
+              estOutputTokens: estTokens.outputTokens,
+              taskId,
+              priority: precisionSensitive ? REQUEST_PRIORITY.interactive : REQUEST_PRIORITY.normal,
+              timeoutMs: requestTimeoutMs
+            });
+          } else {
+            estTokens = { inputTokens: 0, outputTokens: 4096, totalTokens: 4096 };
+          }
       }
 
       if (provider === 'anthropic') {
