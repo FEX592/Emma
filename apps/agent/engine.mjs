@@ -223,7 +223,15 @@ async function liveWhatsappCaps() {
     };
 }
 
-export async function executeTool(tool, args = {}, opts = {}) {
+  async function gatewayConnectionPrompt(gw) {
+    if (!gw) return '## WhatsApp Gateway\nNot attached.';
+    const state = typeof gw.state === 'function' ? gw.state() : {};
+    const registered = state?.registered || false;
+    const status = state?.state || 'unknown';
+    return '## WhatsApp Gateway\nState: ' + status + '\nRegistered: ' + registered + '\nAdapter: ' + (gw.kind || 'baileys');
+  }
+
+  export async function executeTool(tool, args = {}, opts = {}) {
   const {
     workspace, store, taskId, actorId, actorRole, gateway, home, repoRoot,
     activeChildren, capabilities, logger, env: processEnv = process.env,
@@ -488,17 +496,6 @@ function compactResult(result = {}) {
   return JSON.stringify(result).slice(0, 200);
 }
 
-function gatewayConnectionPrompt() {
-  const gw = this.gateway;
-  if (!gw) return '## WhatsApp Gateway\nNot attached.';
-  const state = typeof gw.state === 'function' ? gw.state() : {};
-  const registered = state?.registered || false;
-  const status = state?.state || 'unknown';
-  return `## WhatsApp Gateway
-State: ${status}
-Registered: ${registered}
-Adapter: ${gw.kind || 'baileys'}`;
-}
 
 function runtimeSystemPrompt(root, tools = null, hardware = null, sandbox = null, resources = null) {
   const toolNames = Array.isArray(tools) ? tools.map(t => t.name).join(', ') : '(none)';
@@ -1248,7 +1245,7 @@ Be concise and decisive. Do not output anything except the JSON.`;
         
         // Request model reasoning (no tool calling - just text)
         const messages = [
-          { role: 'system', content: `${runtimeSystemPrompt(this.workspace, tools, this.hardware, this.sandbox, this.resources)}\n\n${this.gatewayConnectionPrompt()}` },
+          { role: 'system', content: `${runtimeSystemPrompt(this.workspace, tools, this.hardware, this.sandbox, this.resources)}\n\n${gatewayConnectionPrompt(this.gateway)}` },
           { role: 'user', content: promptForTask(task, context, tools, this.workspace) }
         ];
         
