@@ -1207,6 +1207,7 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
       let taskWasDetached = false;
       const finalizeTaskDelivery = async () => {
         try {
+          await runPromise;
           if (ackSendPromise) await ackSendPromise;
           const current = store.getTask(task.id);
           if (current?.status === 'completed') {
