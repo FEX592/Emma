@@ -2488,7 +2488,10 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
       }
       if (req.method !== 'GET' && req.method !== 'HEAD') {
         const bearerOk = hasValidBearerToken(req);
-        if ((!bearerOk || req.headers.origin) && req.headers.origin !== origin) {
+        // Reject cross-origin requests only when an Origin header is actually
+        // present and doesn't match our own origin. Same-origin requests
+        // without an Origin header must not be blocked here.
+        if (req.headers.origin && req.headers.origin !== origin) {
           return send(res, 403, { error: { code: 'ORIGIN_REJECTED', summary: 'Cross-origin request rejected.' } });
         }
         if (!isAuthorizedRequest(req)) {
