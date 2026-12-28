@@ -1022,7 +1022,9 @@ Be concise and decisive. Do not output anything except the JSON.`;
     const task = this.store.getTask(taskId);
     if (!task) throw new AgentError('TASK_NOT_FOUND', 'Task not found.');
     
-    const chatAccess = validateChatAccess(this.store.getSetting('whatsapp.chatAccess') || DEFAULT_CHAT_ACCESS);
+    const chatId = task.conversationId;
+    try {
+      const chatAccess = validateChatAccess(this.store.getSetting('whatsapp.chatAccess') || DEFAULT_CHAT_ACCESS);
     const scopedChatSettings = policyForConversation(chatAccess, task.conversationId);
     const voiceRequested = !options.inboundEvent && explicitlyRequestsVoiceReply(task.goal);
     const pureVoiceRequest = !options.inboundEvent && isPureVoiceRequest(task.goal);
@@ -1468,5 +1470,20 @@ Be concise and decisive. Do not output anything except the JSON.`;
     }
   
     return runLoop();
+    } catch (error) {
+      const normalized = normalizeError(error);
+      this.store.failTask(taskId, normalized, { error: error.message });
+      try {
+        if (chatId) {
+          await executeToolCall({
+            tool: 'whatsapp_operation',
+            arguments: { operation: 'send_text', jid: chatId, text: 'Ugh, I hit a snag and could not finish that. Please try again in a moment.' }
+          }, 0, taskId);
+        }
+      } catch {
+        // best effort — don't throw from error handler
+      }
+      throw normalized;
+    }
   }
 }
