@@ -870,6 +870,21 @@ export class AgentRuntime {
           if (rawError?.__deferredFailStuck) throw rawError;
           if (error.code === 'AGENT_LOOP_STUCK') failStuck('AGENT_LOOP_STUCK', error.message);
           
+          // Outbound-leak feedback: inject corrective context so the model
+          // rethinks and replies with plain text instead of leaking internal JSON.
+          const leakHint = error.code === 'OUTBOUND_LEAK_BLOCKED'
+            ? `OUTBOUND_BLOCKED: Your previous response contained ${error.details?.reason || 'internal tool-call XML'} that was blocked before sending to WhatsApp. Reply with plain text only — no JSON, no tool-call tags, no thinking tags.`
+            : null;
+          if (leakHint) {
+            context.lastOutboundLeak = { step, tool: call.tool, reason: error.details?.reason, at: Date.now() };
+            context.toolResults.push({
+              step,
+              tool: call.tool,
+              args: compactArgs(effectiveArgs),
+              result: { ok: false, code: 'OUTBOUND_LEAK_BLOCKED', reason: error.details?.reason, message: leakHint }
+            });
+          }
+          
           consecutiveToolFailures += 1;
           totalToolFailures += 1;
           lastFailureDiagnosis = diagnoseFailureAndAdapt({
