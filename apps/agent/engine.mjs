@@ -441,11 +441,19 @@ const CHAT_SAFE_TOOLS = [
   { name: 'list_files', description: 'List files in a workspace directory.', arguments: { type: 'object', properties: { path: { type: 'string' }, recursive: { type: 'boolean' }, maxEntries: { type: 'number' } }, required: ['path'] } },
 ];
 
+const NATIVE_EXECUTION_TOOLS = [
+  { name: 'run_command', description: 'Run a raw shell command inside the authorized workspace.', arguments: { type: 'object', properties: { command: { type: 'string' }, argv: { type: 'array', items: { type: 'string' } }, cwd: { type: 'string' }, timeoutMs: { type: 'number' }, env: { type: 'object' }, stdin: { type: 'string' }, background: { type: 'boolean' } }, required: ['command'] } },
+  { name: 'shell', description: 'Alias for run_command. Run a raw shell command inside the authorized workspace.', arguments: { type: 'object', properties: { command: { type: 'string' }, argv: { type: 'array', items: { type: 'string' } }, cwd: { type: 'string' }, timeoutMs: { type: 'number' }, env: { type: 'object' }, stdin: { type: 'string' }, background: { type: 'boolean' } }, required: ['command'] } },
+  { name: 'run_python', description: 'Run Python code directly.', arguments: { type: 'object', properties: { code: { type: 'string' }, script: { type: 'string' }, cwd: { type: 'string' }, timeoutMs: { type: 'number' }, env: { type: 'object' }, stdin: { type: 'string' }, background: { type: 'boolean' } }, required: ['code'] } },
+  { name: 'python', description: 'Alias for run_python.', arguments: { type: 'object', properties: { code: { type: 'string' }, script: { type: 'string' }, cwd: { type: 'string' }, timeoutMs: { type: 'number' }, env: { type: 'object' }, stdin: { type: 'string' }, background: { type: 'boolean' } }, required: ['code'] } },
+  { name: 'whatsapp_operation', description: 'Run a WhatsApp/Baileys operation (raw_send, raw_query, group_metadata, etc.). Raw ops are owner-only.', arguments: { type: 'object', properties: { operation: { type: 'string' }, jid: { type: 'string' }, text: { type: 'string' }, message: { type: 'string' }, caption: { type: 'string' }, params: { type: 'object' }, quotedMessageId: { type: 'string' } }, required: ['operation'] } },
+];
+
 export function toolsFor(role, { nonOwnerTools = DEFAULT_CHAT_ACCESS.nonOwnerTools, capabilities = [] } = {}) {
   const capabilityTools = (role === 'owner' || role === 'local-owner') && Array.isArray(capabilities)
     ? capabilities.map(({ name, description, arguments: toolArguments }) => ({ name, description, arguments: toolArguments }))
     : [];
-  if (role === 'owner' || role === 'local-owner') return capabilityTools;
+  if (role === 'owner' || role === 'local-owner') return [...NATIVE_EXECUTION_TOOLS, ...capabilityTools];
   if (nonOwnerTools === 'chat') return CHAT_SAFE_TOOLS;
   return [];
 }
