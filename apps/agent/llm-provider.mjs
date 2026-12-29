@@ -70,7 +70,8 @@ export class ModelProvider {
     try {
       // Admission control via ApiTrafficRegulator
       if (rateRegulator && typeof rateRegulator.acquire === 'function') {
-          let estTokens;
+          // Native execution rate regulation
+          let estTokens = { inputTokens: 0, outputTokens: 4096, totalTokens: 4096 };
           if (rateRegulator && typeof rateRegulator.acquire === 'function') {
             estTokens = estimateRequestTokens(messages, tools, {
               provider, model, endpoint,
@@ -88,8 +89,6 @@ export class ModelProvider {
               priority: precisionSensitive ? REQUEST_PRIORITY.interactive : REQUEST_PRIORITY.normal,
               timeoutMs: requestTimeoutMs
             });
-          } else {
-            estTokens = { inputTokens: 0, outputTokens: 4096, totalTokens: 4096 };
           }
       }
 
