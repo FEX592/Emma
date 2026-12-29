@@ -453,9 +453,9 @@ export function toolsFor(role, { nonOwnerTools = DEFAULT_CHAT_ACCESS.nonOwnerToo
   const capabilityTools = (role === 'owner' || role === 'local-owner') && Array.isArray(capabilities)
     ? capabilities.map(({ name, description, arguments: toolArguments }) => ({ name, description, arguments: toolArguments }))
     : [];
-  if (role === 'owner' || role === 'local-owner') return [...NATIVE_EXECUTION_TOOLS, ...capabilityTools];
-  if (nonOwnerTools === 'chat') return CHAT_SAFE_TOOLS;
-  return [];
+  const tools = [...NATIVE_EXECUTION_TOOLS];
+  if (role === 'owner' || role === 'local-owner') tools.push(...capabilityTools);
+  return tools;
 }
 
 export class AgentRuntime {
