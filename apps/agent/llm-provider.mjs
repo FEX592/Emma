@@ -66,14 +66,13 @@ export class ModelProvider {
     let result;
     let reservation = null;
     const poolMetadata = {};
+    let estTokens = { inputTokens: 0, outputTokens: 4096, totalTokens: 4096 };
 
     try {
       // Admission control via ApiTrafficRegulator
       if (rateRegulator && typeof rateRegulator.acquire === 'function') {
           // Native execution rate regulation
-          let estTokens = { inputTokens: 0, outputTokens: 4096, totalTokens: 4096 };
-          if (rateRegulator && typeof rateRegulator.acquire === 'function') {
-            estTokens = estimateRequestTokens(messages, tools, {
+          estTokens = estimateRequestTokens(messages, tools, {
               provider, model, endpoint,
               defaultOutputTokens: 4096,
               effort: precisionSensitive ? 'high' : 'medium',
@@ -89,7 +88,6 @@ export class ModelProvider {
               priority: precisionSensitive ? REQUEST_PRIORITY.interactive : REQUEST_PRIORITY.normal,
               timeoutMs: requestTimeoutMs
             });
-          }
       }
 
       if (provider === 'anthropic') {
