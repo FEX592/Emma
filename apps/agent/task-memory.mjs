@@ -663,7 +663,7 @@ export function recordTaskMemoryProcess(memory, {
   const softExitFail = (toolName === 'run_command' || toolName === 'run_python')
     && result
     && (result.timedOut === true || (Number.isFinite(Number(result.exitCode)) && Number(result.exitCode) !== 0));
-  const softErrorFail = Boolean(!error && result && (result.ok === false || result.error) && !result.blockedByRethink);
+  const softErrorFail = Boolean(!error && !softExitFail && result && (result.ok === false || result.error) && !result.blockedByRethink);
   const blocked = Boolean(!error && result?.blockedByRethink);
 
   let status = 'ok';

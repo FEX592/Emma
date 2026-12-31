@@ -17,7 +17,7 @@ import { lstat, lstatSync, statSync } from 'node:fs';
 import { lstat as lstatAsync } from 'node:fs/promises';
 import { mkdir, readFile, readdir, rename, stat as statAsync, unlink, writeFile } from 'node:fs/promises';
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
-import { sanitizeChildEnv, resolveShell } from '../server/lib/security.mjs';
+import { sanitizeChildEnv, resolveShell, redact } from '../server/lib/security.mjs';
 import { authorizeExecution } from './security/execution-guard.mjs';
 import {
   assertAuthorizedCwd,
@@ -163,12 +163,20 @@ export async function executeShell(args = {}, opts = {}) {
   const execFileName = hasArgv ? String(args.argv[0]) : resolveShell(safeEnv);
   const execArgs = hasArgv ? args.argv.slice(1).map(String) : ['-c', args.command];
 
+  const commandPreview = redact(typeof effectiveStdin === 'string' && opts._authTool === 'run_python'
+    ? `python3 - <<'PY'\n${effectiveStdin}`
+    : (hasArgv ? args.argv.map(String).join(' ') : args.command)).slice(0, 400);
+  const relCwd = relative(root, effectiveCwd) || '.';
+  const startedAt = Date.now();
+
   if (args.background === true) {
     store?.audit?.({ action: 'agent.command.bg_start', correlationId: taskId, details: {
       mode: hasArgv ? 'argv' : 'shell',
-      cwd: relative(root, effectiveCwd) || '.',
+      command: commandPreview,
+      cwd: relCwd,
       blockedEnvKeys: blockedEnvKeys.length || undefined
     } });
+    logger?.tool?.('Starting background command', { taskId: taskId?.slice?.(0, 8), cwd: relCwd, command: commandPreview });
     const started = await DEFAULT_BG_REGISTRY.start({
       file: execFileName,
       args: execArgs,
@@ -179,15 +187,17 @@ export async function executeShell(args = {}, opts = {}) {
       taskId,
       stdinText: effectiveStdin
     });
-    return { ...started, ...(blockedEnvKeys.length ? { blockedEnvKeys } : {}) };
+    return { ...started, command: commandPreview, cwd: relCwd, ...(blockedEnvKeys.length ? { blockedEnvKeys } : {}) };
   }
 
   store?.audit?.({ action: 'agent.command.start', correlationId: taskId, details: {
     mode: hasArgv ? 'argv' : 'shell',
-    cwd: relative(root, effectiveCwd) || '.',
+    command: commandPreview,
+    cwd: relCwd,
     timeoutMs,
     commandLength: typeof effectiveStdin === 'string' ? effectiveStdin.length : (hasArgv ? args.argv.join(' ').length : args.command.length)
   } });
+  logger?.tool?.('Running command', { taskId: taskId?.slice?.(0, 8), cwd: relCwd, command: commandPreview });
 
   return await new Promise((resolvePromise, rejectPromise) => {
     let stdout = ''; let stderr = ''; let stdoutTruncated = false; let stderrTruncated = false; let timedOut = false;
@@ -263,11 +273,43 @@ export async function executeShell(args = {}, opts = {}) {
         } catch {}
       }
 
+      const durationMs = Date.now() - startedAt;
+      const ok = exitCode === 0 && !timedOut;
+      const outcome = timedOut ? 'timeout' : (ok ? 'success' : 'nonzero');
+      store?.audit?.({
+        action: 'agent.command.finish',
+        correlationId: taskId,
+        outcome,
+        details: {
+          mode: hasArgv ? 'argv' : 'shell',
+          command: commandPreview,
+          cwd: relCwd,
+          exitCode,
+          signal: signal || undefined,
+          timedOut,
+          durationMs,
+          stdoutBytes,
+          stderrBytes,
+          stdoutTruncated,
+          stderrTruncated
+        }
+      });
+      logger?.tool?.(ok ? 'Command finished' : 'Command finished with error', {
+        taskId: taskId?.slice?.(0, 8),
+        exitCode,
+        timedOut: timedOut || undefined,
+        durationMs,
+        command: commandPreview
+      });
+
       resolvePromise({
-        ok: exitCode === 0 && !timedOut,
+        ok,
         exitCode,
         signal: signal || null,
         timedOut,
+        durationMs,
+        command: commandPreview,
+        cwd: relCwd,
         stdout,
         stderr,
         stdoutTruncated,
@@ -275,7 +317,7 @@ export async function executeShell(args = {}, opts = {}) {
         ...(stdoutPath ? { stdoutPath } : {}),
         ...(stderrPath ? { stderrPath } : {}),
         ...(blockedEnvKeys.length ? { blockedEnvKeys } : {}),
-        executionReceipt: { tool: 'shell', exitCode, timedOut, truncated: stdoutTruncated || stderrTruncated }
+        executionReceipt: { tool: opts._authTool || 'shell', exitCode, timedOut, durationMs, truncated: stdoutTruncated || stderrTruncated }
       });
     };
 
@@ -286,6 +328,24 @@ export async function executeShell(args = {}, opts = {}) {
 
     child.once('error', error => {
       cleanup();
+      const durationMs = Date.now() - startedAt;
+      store?.audit?.({
+        action: 'agent.command.finish',
+        correlationId: taskId,
+        outcome: 'error',
+        details: {
+          mode: hasArgv ? 'argv' : 'shell',
+          command: commandPreview,
+          cwd: relCwd,
+          durationMs,
+          errorCode: error.code || 'SPAWN_ERROR'
+        }
+      });
+      logger?.warn?.('TOOL', 'Command failed to start', {
+        taskId: taskId?.slice?.(0, 8),
+        code: error.code || 'SPAWN_ERROR',
+        command: commandPreview
+      });
       rejectPromise(new Error(`COMMAND_EXECUTION_FAILED: The command could not start (${error.code || 'spawn error'}).`));
     });
     child.once('close', (exitCode, signal) => finalize(exitCode, signal));
@@ -368,9 +428,35 @@ export async function executeBaileys(args = {}, opts = {}) {
     throw authErr;
   }
 
-  const result = await gateway.executeOperation(operationArgs);
-  store?.audit?.({ action: 'agent.baileys.exec', correlationId: taskId, details: { operation: op } });
-  return result;
+  const startedAt = Date.now();
+  const target = operationArgs.jid || operationArgs.target || operationArgs.chatId || undefined;
+  logger?.tool?.('Running Baileys operation', { taskId: taskId?.slice?.(0, 8), operation: op, target });
+  try {
+    const result = await gateway.executeOperation(operationArgs);
+    const durationMs = Date.now() - startedAt;
+    store?.audit?.({
+      action: 'agent.baileys.exec',
+      correlationId: taskId,
+      outcome: result?.ok === false ? 'error' : 'success',
+      details: { operation: op, ...(target ? { target: redact(String(target)).slice(0, 120) } : {}), durationMs }
+    });
+    return result;
+  } catch (err) {
+    const durationMs = Date.now() - startedAt;
+    store?.audit?.({
+      action: 'agent.baileys.exec',
+      correlationId: taskId,
+      outcome: 'error',
+      details: {
+        operation: op,
+        ...(target ? { target: redact(String(target)).slice(0, 120) } : {}),
+        durationMs,
+        errorCode: err?.code || 'BAILEYS_ERROR',
+        reason: redact(String(err?.message || '')).slice(0, 240)
+      }
+    });
+    throw err;
+  }
 }
 
 /**

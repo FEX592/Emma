@@ -1946,7 +1946,25 @@ export class Store {
 
   addTaskMessage({ taskId, role, content }) { this.stmt(`INSERT INTO task_messages(id,task_id,role,content,created_at) VALUES(?,?,?,?,?)`).run(crypto.randomUUID(), taskId, role, String(content), new Date().toISOString()); }
   listTaskMessages(taskId) { return this.stmt(`SELECT role,content,created_at AS createdAt FROM task_messages WHERE task_id=? ORDER BY created_at ASC LIMIT 100`).all(taskId); }
-  addTaskTrace({ taskId, stepId = null, event, details = {} }) { this.stmt(`INSERT INTO task_traces(id,task_id,step_id,event,details_json,created_at) VALUES(?,?,?,?,?,?)`).run(crypto.randomUUID(), taskId, stepId, event, JSON.stringify(Object.fromEntries(Object.entries(details).map(([k, v]) => [redact(k), redact(v)]))), new Date().toISOString()); }
+  addTaskTrace({ taskId, stepId = null, event, details = {} }) {
+    const sanitizeValue = (val, depth = 0) => {
+      if (val === null || val === undefined || typeof val === 'boolean' || typeof val === 'number') return val;
+      if (typeof val === 'string') return redact(val);
+      if (depth >= 3) return redact(String(val));
+      if (Array.isArray(val)) return val.slice(0, 20).map(item => sanitizeValue(item, depth + 1));
+      if (typeof val === 'object') {
+        const out = {};
+        for (const [k, v] of Object.entries(val).slice(0, 24)) {
+          if (v === undefined) continue;
+          out[redact(k)] = sanitizeValue(v, depth + 1);
+        }
+        return out;
+      }
+      return redact(String(val));
+    };
+    const cleanDetails = details && typeof details === 'object' ? sanitizeValue(details, 0) : {};
+    this.stmt(`INSERT INTO task_traces(id,task_id,step_id,event,details_json,created_at) VALUES(?,?,?,?,?,?)`).run(crypto.randomUUID(), taskId, stepId, event, JSON.stringify(cleanDetails), new Date().toISOString());
+  }
   listTaskTraces(taskId) { return this.stmt(`SELECT id,step_id AS stepId,event,details_json AS detailsJson,created_at AS createdAt FROM task_traces WHERE task_id=? ORDER BY created_at ASC LIMIT 200`).all(taskId).map(row => ({ ...row, details: JSON.parse(row.detailsJson), detailsJson: undefined })); }
 
   recordWorkflowCandidate({ taskId, actorId, conversationId = null, goal, workflow, status = 'pending' }) {

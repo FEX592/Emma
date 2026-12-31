@@ -397,9 +397,23 @@ export function promptForTask(task, context, tools, workspace) {
     ? recentResults.map(r => {
         const resStr = typeof r.result === 'string' ? r.result : JSON.stringify(r.result);
         const clipped = resStr.length > 4000 ? `${resStr.slice(0, 4000)}\n...[truncated ${resStr.length - 4000} chars]` : resStr;
-        return `  step ${r.step} [${r.tool} ${r.args || ''}]:\n${clipped}`;
+        const meta = [
+          r.status || (r.ok === false ? 'error' : ''),
+          Number.isFinite(r.exitCode) ? `exit=${r.exitCode}` : '',
+          Number.isFinite(r.durationMs) ? `${r.durationMs}ms` : ''
+        ].filter(Boolean).join(' ');
+        return `  step ${r.step} [${r.tool}${meta ? ` ${meta}` : ''} ${r.args || ''}]:\n${clipped}`;
       }).join('\n\n')
     : '  (none yet)';
+  const processLog = Array.isArray(context?.taskMemory?.processLog) ? context.taskMemory.processLog.slice(-12) : [];
+  const commandLog = processLog.length > 0
+    ? processLog.map(p => {
+        const dur = Number.isFinite(p.durationMs) ? ` ${p.durationMs}ms` : '';
+        const err = p.errorCode ? ` err=${p.errorCode}` : '';
+        const sum = p.summary ? ` — ${String(p.summary).slice(0, 140)}` : '';
+        return `  #${p.seq} s${p.step} ${p.tool}(${String(p.target || '').slice(0, 120)}) -> ${p.status}${dur}${err}${sum}`;
+      }).join('\n')
+    : '';
   const memories = Array.isArray(context?.memories) && context.memories.length > 0
     ? context.memories.slice(0, 8).map(m => `  - ${m.key || 'memory'}: ${String(m.content || m.value || '').slice(0, 240)}`).join('\n')
     : '';
@@ -417,7 +431,7 @@ ACTOR ROLE: ${task?.actorRole || 'unknown'}
 CONVERSATION: ${task?.conversationId || 'local-dashboard'}
 ${transcript ? `\nRECENT CHAT:\n${transcript}\n` : ''}${memories ? `\nMEMORIES:\n${memories}\n` : ''}
 TODO: ${todoSummary.open} open / ${todoSummary.total} total${failedSummary}
-
+${commandLog ? `\nCOMMAND EXECUTION LOG:\n${commandLog}\n` : ''}
 RECENT EXECUTION RESULTS:
 ${prior}
 
@@ -1010,6 +1024,15 @@ export class AgentRuntime {
           }
         }
         const callArgHint = compactToolCallArgHint(call.tool, effectiveArgs);
+        const callCommandPreview = (() => {
+          if (typeof effectiveArgs?.command === 'string' && effectiveArgs.command.trim()) return redact(effectiveArgs.command).slice(0, 300);
+          if (Array.isArray(effectiveArgs?.argv) && effectiveArgs.argv.length > 0) return redact(effectiveArgs.argv.map(String).join(' ')).slice(0, 300);
+          if (typeof effectiveArgs?.code === 'string' && effectiveArgs.code.trim()) return redact(`python3 -c ${effectiveArgs.code}`).slice(0, 300);
+          if (typeof effectiveArgs?.script === 'string' && effectiveArgs.script.trim()) return redact(`python3 -c ${effectiveArgs.script}`).slice(0, 300);
+          return '';
+        })();
+        const callOpPreview = effectiveArgs?.operation ? redact(String(effectiveArgs.operation)).slice(0, 120) : '';
+        const callStartedAt = Date.now();
         const ledgerId = recordToolCallLedger(context, {
           step,
           batchId: null,
@@ -1018,7 +1041,22 @@ export class AgentRuntime {
           argHint: callArgHint,
           status: 'running'
         });
-        _this._setTaskActivityPhase(taskId, { step, phase: 'tool', inFlightTools: [`${call.tool}(${callArgHint})`] });
+        _this._setTaskActivityPhase(taskId, { step, phase: 'tool', inFlightTools: [callArgHint] });
+        try {
+          _this.store.addTaskTrace?.({
+            taskId,
+            stepId,
+            event: 'tool.call',
+            details: {
+              step,
+              tool: call.tool,
+              ...(callCommandPreview ? { command: callCommandPreview } : {}),
+              ...(callOpPreview ? { operation: callOpPreview } : {}),
+              ...(effectiveArgs?.cwd ? { cwd: redact(String(effectiveArgs.cwd)).slice(0, 160) } : {}),
+              ...(call.intent ? { reasoning: redact(String(call.intent)).slice(0, 200) } : {})
+            }
+          });
+        } catch {}
 
         try {
           if (call.directive) {
@@ -1069,6 +1107,7 @@ export class AgentRuntime {
             taintedContext: context.taintedContext,
           });
 
+          const durationMs = Date.now() - callStartedAt;
           _this.taskPhases.set(taskId, { step, phase: 'after_tool', inFlightTools: [] });
 
           const isObj = result !== null && typeof result === 'object';
@@ -1109,16 +1148,68 @@ export class AgentRuntime {
             maxChars: 8000
           });
 
+          const exitCodeVal = isObj && typeof result.exitCode === 'number' ? result.exitCode : undefined;
+          const timedOutVal = isObj && typeof result.timedOut === 'boolean' ? result.timedOut : undefined;
+          const stdoutPreview = isObj && typeof result.stdout === 'string' && result.stdout ? redact(result.stdout).slice(0, 400) : '';
+          const stderrPreview = isObj && typeof result.stderr === 'string' && result.stderr ? redact(result.stderr).slice(0, 400) : '';
+
           context.toolResults.push({
             step,
             tool: call.tool,
             args: compactArgs(effectiveArgs),
+            ok: succeeded,
+            status: outcomeHint,
+            ...(exitCodeVal !== undefined ? { exitCode: exitCodeVal } : {}),
+            durationMs,
             result: boundedResult
           });
 
           if (call.tool === 'whatsapp_operation' && isObj && (result.messageId || result.key?.id)) {
             context.lastSentMessageId = result.messageId || result.key?.id;
           }
+
+          // Persist executed command/operation into taskMemory, task_traces, and task_messages
+          try {
+            const nowIso = new Date().toISOString();
+            context.taskMemory = recordTaskMemoryProcess(context.taskMemory, {
+              step,
+              stepId,
+              tool: call.tool,
+              args: effectiveArgs,
+              result,
+              durationMs,
+              now: nowIso,
+              redactFn: redact
+            });
+            _this.store.updateTask?.(taskId, { taskMemory: context.taskMemory });
+          } catch {}
+          try {
+            _this.store.addTaskTrace?.({
+              taskId,
+              stepId,
+              event: 'tool.result',
+              details: {
+                step,
+                tool: call.tool,
+                ok: succeeded,
+                outcome: outcomeHint,
+                durationMs,
+                ...(callCommandPreview ? { command: callCommandPreview } : {}),
+                ...(callOpPreview ? { operation: callOpPreview } : {}),
+                ...(isObj && result.cwd ? { cwd: redact(String(result.cwd)).slice(0, 160) } : {}),
+                ...(exitCodeVal !== undefined ? { exitCode: exitCodeVal } : {}),
+                ...(timedOutVal !== undefined ? { timedOut: timedOutVal } : {}),
+                ...(stdoutPreview ? { stdoutPreview } : {}),
+                ...(stderrPreview ? { stderrPreview } : {})
+              }
+            });
+          } catch {}
+          try {
+            const cmdLabel = callCommandPreview || callOpPreview || callArgHint;
+            const exitPart = exitCodeVal !== undefined ? ` exit=${exitCodeVal}` : '';
+            const msgLine = `[step ${step}] ${call.tool} ${cmdLabel} -> ${outcomeHint}${exitPart} (${durationMs}ms)`;
+            _this.store.addTaskMessage?.({ taskId, role: 'tool', content: msgLine });
+          } catch {}
 
           _this._recordTaskActivityTool(taskId, { step, tool: call.tool, argHint: callArgHint, status: succeeded ? 'ok' : 'error', outcomeHint });
           updateToolCallLedger(context, ledgerId, { status: succeeded ? 'ok' : 'error', code: '', outcomeHint });
@@ -1127,6 +1218,7 @@ export class AgentRuntime {
 
           return { executed: true, ok: succeeded, rethought: false };
         } catch (rawError) {
+          const durationMs = Date.now() - callStartedAt;
           _this.taskPhases.set(taskId, { step, phase: 'after_tool', inFlightTools: [] });
           const error = normalizeError(rawError);
           if (rawError?.__deferredFailStuck) throw rawError;
@@ -1141,6 +1233,9 @@ export class AgentRuntime {
             step,
             tool: call.tool,
             args: compactArgs(effectiveArgs),
+            ok: false,
+            status: 'error',
+            durationMs,
             result: failureResult
           });
 
@@ -1164,7 +1259,43 @@ export class AgentRuntime {
             step
           });
           syncGuardrailState();
-          _this.store.addTaskTrace?.({ taskId, stepId, event: 'tool.error', details: { tool: call.tool, args: effectiveArgs, code: error.code, message: error.message, recoverable: false } });
+          try {
+            context.taskMemory = recordTaskMemoryProcess(context.taskMemory, {
+              step,
+              stepId,
+              tool: call.tool,
+              args: effectiveArgs,
+              error,
+              durationMs,
+              now: new Date().toISOString(),
+              redactFn: redact
+            });
+            _this.store.updateTask?.(taskId, { taskMemory: context.taskMemory });
+          } catch {}
+          _this.store.addTaskTrace?.({
+            taskId,
+            stepId,
+            event: 'tool.error',
+            details: {
+              step,
+              tool: call.tool,
+              ...(callCommandPreview ? { command: callCommandPreview } : {}),
+              ...(callOpPreview ? { operation: callOpPreview } : {}),
+              durationMs,
+              args: effectiveArgs,
+              code: error.code,
+              message: error.message,
+              recoverable: false
+            }
+          });
+          try {
+            const cmdLabel = callCommandPreview || callOpPreview || callArgHint;
+            _this.store.addTaskMessage?.({
+              taskId,
+              role: 'tool',
+              content: `[step ${step}] ${call.tool} ${cmdLabel} -> error (${error.code || 'TOOL_ERROR'}, ${durationMs}ms): ${failureResult.message}`
+            });
+          } catch {}
 
           checkLeashAfterStep({ isTodoCall, isMetaOnly: isMetaCall, hadSubstantiveProgress: false, isNovelOutcome: false, step });
           return { executed: false, ok: false, rethought: false };

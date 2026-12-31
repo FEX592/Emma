@@ -714,8 +714,8 @@ function renderActivityList() {
     summary.className = 'event-message';
     const detailParts = [];
     if (item.correlationId) detailParts.push(`Reference: ${String(item.correlationId).slice(0, 8)}`);
-    for (const key of ['status', 'endpoint', 'model', 'reason', 'networkError', 'providerDetail']) {
-      if (item.details?.[key]) detailParts.push(`${key}: ${item.details[key]}`);
+    for (const key of ['command', 'operation', 'cwd', 'exitCode', 'durationMs', 'status', 'endpoint', 'model', 'reason', 'networkError', 'providerDetail']) {
+      if (item.details?.[key] !== undefined && item.details?.[key] !== '') detailParts.push(`${key}: ${item.details[key]}`);
     }
     summary.textContent = [item.summary || item.action || 'Activity recorded', ...detailParts].join(' · ');
     summary.title = summary.textContent;

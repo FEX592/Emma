@@ -1215,7 +1215,9 @@ async function runStandaloneCommand(args, { workspace, store, correlationId = nu
     throw makeStandaloneError('WORKSPACE_NOT_FOUND', 'The configured agent root was not found.');
   }
   const hasStdin = typeof stdinText === 'string';
-  store?.audit?.({ action: 'standalone.command.start', correlationId, details: { timeoutMs, commandLength: hasStdin ? stdinText.length : args.command.length } });
+  const startedAt = Date.now();
+  const commandPreview = String(hasStdin ? `python3 - <<'PY'\n${stdinText}` : args.command).slice(0, 400);
+  store?.audit?.({ action: 'standalone.command.start', correlationId, details: { command: commandPreview, timeoutMs, commandLength: hasStdin ? stdinText.length : args.command.length } });
   return await new Promise((resolvePromise, rejectPromise) => {
     let stdout = '';
     let stderr = '';
@@ -1238,8 +1240,9 @@ async function runStandaloneCommand(args, { workspace, store, correlationId = nu
       if (settled) return;
       settled = true;
       cleanup();
-      const result = { exitCode, signal, timedOut, stdout, stderr, stdoutTruncated, stderrTruncated };
-      store?.audit?.({ action: 'standalone.command.finish', correlationId, outcome: timedOut ? 'timeout' : exitCode === 0 ? 'success' : 'nonzero', details: { exitCode, timedOut, stdoutTruncated, stderrTruncated } });
+      const durationMs = Date.now() - startedAt;
+      const result = { exitCode, signal, timedOut, durationMs, stdout, stderr, stdoutTruncated, stderrTruncated };
+      store?.audit?.({ action: 'standalone.command.finish', correlationId, outcome: timedOut ? 'timeout' : exitCode === 0 ? 'success' : 'nonzero', details: { command: commandPreview, exitCode, timedOut, durationMs, stdoutTruncated, stderrTruncated } });
       resolvePromise(result);
     };
     const capture = (current, chunk, setValue, setTruncated) => {
