@@ -130,11 +130,16 @@ export class ModelProvider {
     const apiKey = isCustom ? process.env.CUSTOM_API_KEY : process.env.OPENAI_API_KEY;
     if (!apiKey) {
       const err = new Error(`API key not configured for ${isCustom ? 'custom' : 'openai'} provider`);
-      err.code = isCustom ? 'PROVIDER_API_KEY_MISSING' : 'PROVIDER_API_KEY_MISSING';
+      err.code = 'PROVIDER_API_KEY_MISSING';
       throw err;
     }
 
     const baseUrl = (endpoint || (isCustom ? '' : 'https://api.openai.com/v1')).replace(/\/$/, '');
+    if (!baseUrl) {
+      const err = new Error('Endpoint URL is required for the custom provider');
+      err.code = 'PROVIDER_ENDPOINT_MISSING';
+      throw err;
+    }
     const url = `${baseUrl}/chat/completions`;
 
     const messages = [];
@@ -153,8 +158,16 @@ export class ModelProvider {
     });
 
     const controller = new AbortController();
-    const signal = abortSignal || controller.signal;
-    const timeoutId = setTimeout(() => controller.abort(), requestTimeoutMs).unref?.();
+    let timedOut = false;
+    const onCallerAbort = () => controller.abort(abortSignal?.reason);
+    if (abortSignal) {
+      if (abortSignal.aborted) controller.abort(abortSignal.reason);
+      else abortSignal.addEventListener('abort', onCallerAbort, { once: true });
+    }
+    const timeoutId = setTimeout(() => {
+      timedOut = true;
+      controller.abort(new Error('Request timed out'));
+    }, requestTimeoutMs);
 
     try {
       const res = await fetch(url, {
@@ -164,7 +177,7 @@ export class ModelProvider {
           'Authorization': `Bearer ${apiKey}`
         },
         body,
-        signal
+        signal: controller.signal
       });
 
       if (!res.ok) {
@@ -181,9 +194,33 @@ export class ModelProvider {
       const data = await res.json();
       const choice = data.choices?.[0];
       const text = choice?.message?.content || '';
-      return { text };
+      const rawUsage = data.usage;
+      const usage = rawUsage && typeof rawUsage === 'object'
+        ? {
+            inputTokens: Number(rawUsage.prompt_tokens) || 0,
+            outputTokens: Number(rawUsage.completion_tokens) || 0,
+            totalTokens: Number(rawUsage.total_tokens) || ((Number(rawUsage.prompt_tokens) || 0) + (Number(rawUsage.completion_tokens) || 0))
+          }
+        : null;
+      return { text, ...(usage ? { usage } : {}) };
+    } catch (err) {
+      if (err?.code) throw err;
+      if (timedOut) {
+        const e = new Error(`Provider request timed out after ${requestTimeoutMs}ms`);
+        e.code = 'PROVIDER_TIMEOUT';
+        throw e;
+      }
+      if (abortSignal?.aborted || err?.name === 'AbortError') {
+        const e = new Error('Provider request was aborted');
+        e.code = 'TASK_INTERRUPTED';
+        throw e;
+      }
+      const e = new Error(`Provider request failed: ${err?.message || String(err)}`);
+      e.code = 'PROVIDER_UNREACHABLE';
+      throw e;
     } finally {
       clearTimeout(timeoutId);
+      if (abortSignal) abortSignal.removeEventListener('abort', onCallerAbort);
     }
   }
 
@@ -213,8 +250,16 @@ export class ModelProvider {
     });
 
     const controller = new AbortController();
-    const signal = abortSignal || controller.signal;
-    const timeoutId = setTimeout(() => controller.abort(), requestTimeoutMs).unref?.();
+    let timedOut = false;
+    const onCallerAbort = () => controller.abort(abortSignal?.reason);
+    if (abortSignal) {
+      if (abortSignal.aborted) controller.abort(abortSignal.reason);
+      else abortSignal.addEventListener('abort', onCallerAbort, { once: true });
+    }
+    const timeoutId = setTimeout(() => {
+      timedOut = true;
+      controller.abort(new Error('Request timed out'));
+    }, requestTimeoutMs);
 
     try {
       const res = await fetch(url, {
@@ -225,7 +270,7 @@ export class ModelProvider {
           'anthropic-version': '2023-06-01'
         },
         body,
-        signal
+        signal: controller.signal
       });
 
       if (!res.ok) {
@@ -243,9 +288,33 @@ export class ModelProvider {
       const text = Array.isArray(data.content)
         ? data.content.map(c => c.type === 'text' ? (c.text || '') : '').join('')
         : (data.content || '');
-      return { text };
+      const rawUsage = data.usage;
+      const usage = rawUsage && typeof rawUsage === 'object'
+        ? {
+            inputTokens: Number(rawUsage.input_tokens) || 0,
+            outputTokens: Number(rawUsage.output_tokens) || 0,
+            totalTokens: (Number(rawUsage.input_tokens) || 0) + (Number(rawUsage.output_tokens) || 0)
+          }
+        : null;
+      return { text, ...(usage ? { usage } : {}) };
+    } catch (err) {
+      if (err?.code) throw err;
+      if (timedOut) {
+        const e = new Error(`Provider request timed out after ${requestTimeoutMs}ms`);
+        e.code = 'PROVIDER_TIMEOUT';
+        throw e;
+      }
+      if (abortSignal?.aborted || err?.name === 'AbortError') {
+        const e = new Error('Provider request was aborted');
+        e.code = 'TASK_INTERRUPTED';
+        throw e;
+      }
+      const e = new Error(`Provider request failed: ${err?.message || String(err)}`);
+      e.code = 'PROVIDER_UNREACHABLE';
+      throw e;
     } finally {
       clearTimeout(timeoutId);
+      if (abortSignal) abortSignal.removeEventListener('abort', onCallerAbort);
     }
   }
 }

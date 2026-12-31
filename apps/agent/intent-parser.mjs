@@ -22,6 +22,11 @@ const INTENT_META_KEYS = new Set([
   'reasoning', 'reason', 'execution', 'category', 'cleanArgs', 'raw'
 ]);
 
+const BAILEYS_META_KEYS = new Set([
+  'type', 'intent', 'tool', 'args', 'params', 'arguments',
+  'reasoning', 'execution', 'category', 'cleanArgs', 'raw'
+]);
+
 const SHELL_INTENTS = new Set(['shell', 'run_command', 'command', 'bash', 'sh']);
 const PYTHON_INTENTS = new Set(['python', 'run_python', 'py']);
 const BAILEYS_INTENTS = new Set(['baileys', 'whatsapp', 'socket', 'raw_baileys', 'whatsapp_operation']);
@@ -192,7 +197,13 @@ function classifyNonExecutionEnvelope(obj, fallbackText = '') {
   return {
     type: 'final',
     intent: null,
-    text: typeof obj.text === 'string' ? obj.text : (typeof obj.content === 'string' ? obj.content : fallbackText),
+    text: typeof obj.text === 'string'
+      ? obj.text
+      : (typeof obj.content === 'string'
+        ? obj.content
+        : (typeof obj.message === 'string'
+          ? obj.message
+          : (typeof obj.answer === 'string' ? obj.answer : fallbackText))),
     ...(Object.keys(replyMeta).length ? { replyOptions: replyMeta } : {})
   };
 }
@@ -343,14 +354,15 @@ function normalizeIntent(raw) {
     if (operation) directive.operation = String(operation).trim();
     const socketArgs = rawArgs.socketArgs !== undefined ? rawArgs.socketArgs : raw.socketArgs;
     if (socketArgs !== undefined) directive.socketArgs = socketArgs;
-    // Copy all Baileys operation args (including action, which Baileys ops rely on!)
+    // Copy all Baileys operation args (including action and reason, which Baileys ops rely on!)
     for (const [k, v] of Object.entries(raw)) {
-      if (!INTENT_META_KEYS.has(k) && v !== undefined && v !== null) {
+      if (k === 'reason') continue; // top-level reason is usually intent metadata unless inside args
+      if (!BAILEYS_META_KEYS.has(k) && v !== undefined && v !== null) {
         directive[k] = v;
       }
     }
     for (const [k, v] of Object.entries(rawArgs)) {
-      if (!INTENT_META_KEYS.has(k) && v !== undefined && v !== null) {
+      if (!BAILEYS_META_KEYS.has(k) && v !== undefined && v !== null) {
         directive[k] = v;
       }
     }
@@ -399,7 +411,7 @@ function normalizeIntent(raw) {
     copyDefined(cleanArgs, directive, ['code', 'cwd', 'env', 'stdin', 'background', 'timeoutMs']);
   } else if (directive.tool === 'whatsapp_operation') {
     for (const [k, v] of Object.entries(directive)) {
-      if (!INTENT_META_KEYS.has(k) && v !== undefined && v !== null) {
+      if (!BAILEYS_META_KEYS.has(k) && v !== undefined && v !== null) {
         cleanArgs[k] = v;
       }
     }

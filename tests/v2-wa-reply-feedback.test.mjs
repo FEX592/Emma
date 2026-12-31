@@ -133,8 +133,9 @@ test('AgentRuntime lets model choose quoting (no auto-quote), saves errors for l
     assert.equal(stepOutcomes[2].details.ok, false);
 
     const savedErrors = agent.getSavedErrors({ taskId: created.id });
-    assert.ok(savedErrors.some(e => e.code === 'WA_CONNECTION_CLOSED' && e.source === 'whatsapp.delivery'));
-    assert.ok(savedErrors.some(e => e.code === 'WA_CONNECTION_CLOSED' && e.source === 'whatsapp_operation'));
+    const connErrors = savedErrors.filter(e => e.code === 'WA_CONNECTION_CLOSED');
+    assert.equal(connErrors.length, 1);
+    assert.equal(connErrors[0].source, 'whatsapp.delivery');
 
     // 6) Post-task WA delivery failure is saved in saved_errors and fed into subsequent turns
     agent.recordWaDeliveryOutcome({

@@ -352,9 +352,11 @@ Optional fields: "cwd":"subdir", "env":{}, "timeoutMs":120000, "background":true
 
 3. Raw Baileys / WhatsApp on the existing live paired socket (NO pairing/auth/logout/connect/ws/ev lifecycle methods):
 {"intent":"baileys","operation":"socket_info","reasoning":"inspect live socket methods"}
-{"intent":"baileys","operation":"raw_query","socketArgs":[...],"reasoning":"..."}
 {"intent":"baileys","operation":"send_text","jid":"...","text":"...","reasoning":"..."}
-{"intent":"baileys","operation":"<any live method>","socketArgs":[...],"reasoning":"..."}
+{"intent":"baileys","operation":"raw_send","jid":"...","content":{"text":"..."},"reasoning":"..."}
+{"intent":"baileys","operation":"raw_query","node":{"tag":"iq","attrs":{"type":"get","xmlns":"..."},"content":[]},"reasoning":"..."}
+{"intent":"baileys","operation":"raw_relay","jid":"...","message":{...},"reasoning":"..."}
+{"intent":"baileys","operation":"<any live socket method>","socketArgs":[...],"reasoning":"..."}
 Reply quoting is YOUR choice (never automatic): omit "quotedMessageId" to send a normal message, or explicitly pass "quotedMessageId":"current" (to quote the trigger message), "previous" (your last sent message), or a specific message ID.
 
 4. Finishing / staying silent / pausing:
@@ -398,7 +400,7 @@ export function promptForTask(task, context, tools, workspace) {
   const prior = recentResults.length > 0
     ? recentResults.map(r => {
         const resStr = typeof r.result === 'string' ? r.result : JSON.stringify(r.result);
-        const clipped = resStr.length > 4000 ? `${resStr.slice(0, 4000)}\n...[truncated ${resStr.length - 4000} chars]` : resStr;
+        const clipped = resStr.length > 8500 ? `${resStr.slice(0, 8500)}\n...[truncated ${resStr.length - 8500} chars]` : resStr;
         const meta = [
           r.status || (r.ok === false ? 'error' : ''),
           Number.isFinite(r.exitCode) ? `exit=${r.exitCode}` : '',
@@ -481,7 +483,27 @@ export function liveWhatsappCaps(gateway = null) {
  */
 export function semanticSignatureForCall(tool, args = {}) {
   const a = args && typeof args === 'object' ? args : {};
-  const key = String(a.command || a.code || a.path || a.operation || a.action || '').trim().slice(0, 120);
+  const parts = [];
+  if (typeof a.command === 'string' && a.command.trim()) parts.push(`cmd=${a.command.trim()}`);
+  else if (Array.isArray(a.argv) && a.argv.length > 0) parts.push(`argv=${a.argv.map(String).join(' ')}`);
+  if (typeof a.code === 'string' && a.code.trim()) parts.push(`code=${a.code.trim()}`);
+  if (typeof a.script === 'string' && a.script.trim()) parts.push(`script=${a.script.trim()}`);
+  if (a.processAction) parts.push(`pa=${a.processAction}`);
+  if (a.procId) parts.push(`pid=${a.procId}`);
+  if (a.cwd) parts.push(`cwd=${a.cwd}`);
+  if (a.path) parts.push(`path=${a.path}`);
+  if (a.operation) parts.push(`op=${a.operation}`);
+  if (a.action) parts.push(`act=${a.action}`);
+  const target = a.jid || a.target || a.targetJid || a.chatId || (Array.isArray(a.socketArgs) && typeof a.socketArgs[0] === 'string' ? a.socketArgs[0] : '');
+  if (target) parts.push(`to=${target}`);
+  if (a.text || a.caption) parts.push(`txt=${String(a.text || a.caption).slice(0, 80)}`);
+  if (a.node || a.stanza || a.content || a.payload || a.socketArgs !== undefined) {
+    try {
+      const h = createHash('sha1').update(JSON.stringify({ node: a.node, stanza: a.stanza, content: a.content, payload: a.payload, socketArgs: a.socketArgs })).digest('hex').slice(0, 12);
+      parts.push(`p=${h}`);
+    } catch {}
+  }
+  const key = parts.join('|').slice(0, 220);
   return `${tool}:${key}`;
 }
 
@@ -720,7 +742,9 @@ export class AgentRuntime {
     fallbackText = false,
     step = null,
     stepId = null,
-    durationMs = null
+    durationMs = null,
+    recordMemory = true,
+    recordSavedError = true
   } = {}) {
     const targetChat = chatId || conversationId || 'local-dashboard';
     const record = {
@@ -761,7 +785,7 @@ export class AgentRuntime {
     } catch {}
 
       if (taskId) {
-      if (!record.ok) {
+      if (!record.ok && recordSavedError) {
         try {
           this.store?.recordSavedError?.({
             taskId,
@@ -782,34 +806,36 @@ export class AgentRuntime {
           details: record
         });
       } catch {}
-      try {
-        const statusLabel = record.ok ? 'SENT' : 'FAILED';
-        const quotePart = record.quotedMessageId ? ` replyTo=${record.quotedMessageId}` : '';
-        const idPart = record.messageId ? ` messageId=${record.messageId}` : '';
-        const errPart = !record.ok ? ` (${record.errorCode || 'WA_SEND_FAILED'}: ${record.reason || 'send failed'})` : '';
-        this.store?.addTaskMessage?.({
-          taskId,
-          role: 'tool',
-          content: `[wa.delivery] ${record.kind} -> ${record.chatId} ${statusLabel}${quotePart}${idPart}${errPart}`
-        });
-      } catch {}
-      try {
-        const task = this.store?.getTask?.(taskId);
-        if (task) {
-          const nextMem = recordTaskMemoryProcess(normalizeTaskMemory(task.taskMemory), {
-            step: step || 0,
-            stepId,
-            tool: 'whatsapp_delivery',
-            args: { operation: record.kind, jid: record.chatId, quotedMessageId: record.quotedMessageId },
-            result: record.ok ? { ok: true, messageId: record.messageId } : null,
-            error: record.ok ? null : { code: record.errorCode || 'WA_SEND_FAILED', message: record.reason || 'WhatsApp send failed' },
-            durationMs,
-            now: record.at,
-            redactFn: redact
+      if (recordMemory) {
+        try {
+          const statusLabel = record.ok ? 'SENT' : 'FAILED';
+          const quotePart = record.quotedMessageId ? ` replyTo=${record.quotedMessageId}` : '';
+          const idPart = record.messageId ? ` messageId=${record.messageId}` : '';
+          const errPart = !record.ok ? ` (${record.errorCode || 'WA_SEND_FAILED'}: ${record.reason || 'send failed'})` : '';
+          this.store?.addTaskMessage?.({
+            taskId,
+            role: 'tool',
+            content: `[wa.delivery] ${record.kind} -> ${record.chatId} ${statusLabel}${quotePart}${idPart}${errPart}`
           });
-          this.store?.updateTask?.(taskId, { taskMemory: nextMem });
-        }
-      } catch {}
+        } catch {}
+        try {
+          const task = this.store?.getTask?.(taskId);
+          if (task) {
+            const nextMem = recordTaskMemoryProcess(normalizeTaskMemory(task.taskMemory), {
+              step: step || 0,
+              stepId,
+              tool: 'whatsapp_delivery',
+              args: { operation: record.kind, jid: record.chatId, quotedMessageId: record.quotedMessageId },
+              result: record.ok ? { ok: true, messageId: record.messageId } : null,
+              error: record.ok ? null : { code: record.errorCode || 'WA_SEND_FAILED', message: record.reason || 'WhatsApp send failed' },
+              durationMs,
+              now: record.at,
+              redactFn: redact
+            });
+            this.store?.updateTask?.(taskId, { taskMemory: nextMem });
+          }
+        } catch {}
+      }
     }
 
     return record;
@@ -1002,7 +1028,6 @@ export class AgentRuntime {
       transcript: this.store.listConversationMessages?.(task.conversationId, { limit: 20, maxChars: 6000 }) || [],
       episodes: this.store.searchEpisodes?.(task.actorId, task.goal, 8) || [],
       crossChatRecall: null,
-      taskMemory: normalizeTaskMemory(task.taskMemory),
       screeningContext: options.screeningContext || null,
       triggerMessageId: options.triggerMessageId || options.inboundEvent?.messageId || null,
       quotedMessageId: options.quotedMessageId || options.inboundEvent?.quotedMessageId || null,
@@ -1037,6 +1062,7 @@ export class AgentRuntime {
       let lastSignature = '';
       let repeated = 0;
       const signatureCounts = new Map();
+      const recentSignatures = [];
       const blockedSignaturesSet = new Set();
       let workspaceEditEpoch = 0;
       let lastFailEditEpoch = -1;
@@ -1073,8 +1099,8 @@ export class AgentRuntime {
           totalToolFailures,
           stepsSinceSubstantiveProgress,
           stepsSinceTodoProgress,
-          consecutiveTodoOnlyTurns: 0,
-          consecutiveMetaOnlyTurns: 0,
+          consecutiveTodoOnlyTurns,
+          consecutiveMetaOnlyTurns,
           tokensUsed: taskTokensUsed,
           todoOpenCount: todoSummary.open,
           taskRef: task.ref || taskId.slice(0, 8)
@@ -1174,20 +1200,64 @@ export class AgentRuntime {
         if (repeated >= MAX_POLLING_REPEATS || totalForSig >= MAX_POLLING_REPEATS) {
           failStuck('AGENT_LOOP_STUCK', `The same ${call.tool} call was repeated ${Math.max(repeated, totalForSig)} times without finishing.`);
         }
+        recentSignatures.push(signature);
+        if (recentSignatures.length > 24) recentSignatures.shift();
+        const checkOscillationWindow = (history) => {
+          for (const period of [2, 3]) {
+            if (history.length >= period * 3) {
+              const tail = history.slice(-period * 3);
+              let matches = true;
+              for (let i = 0; i < period; i += 1) {
+                if (tail[i] !== tail[i + period] || tail[i] !== tail[i + period * 2]) {
+                  matches = false;
+                  break;
+                }
+              }
+              if (matches) return { status: 'break', period };
+            }
+          }
+          return { status: 'ok' };
+        };
         const osc = recordAndCheckOscillation(signature);
-        if (osc.status === 'break') {
-          failStuck('AGENT_LOOP_STUCK', `Detected a repeating ${osc.period}-step tool oscillation loop without progress.`);
+        const loopOsc = osc.status === 'break' ? osc : checkOscillationWindow(recentSignatures);
+        if (loopOsc.status === 'break') {
+          failStuck('AGENT_LOOP_STUCK', `Detected a repeating ${loopOsc.period}-step tool oscillation loop without progress.`);
         }
         syncGuardrailState();
         const effectiveArgs = call.tool === 'whatsapp_operation' ? { ...call.arguments } : call.arguments;
+        const waOpLower = call.tool === 'whatsapp_operation' ? String(effectiveArgs.operation || '').trim().toLowerCase() : '';
         const isWaSendOp = call.tool === 'whatsapp_operation' && (() => {
-          const opName = String(effectiveArgs.operation || '').trim().toLowerCase();
-          if (['send_text', 'send_media', 'send_file', 'send_voice', 'send_poll', 'send_sticker', 'send_text_channel_attributed', 'reply', 'quote', 'respond'].includes(opName)) return true;
-          if (opName === 'interact_message' && ['reply', 'quote', 'respond'].includes(String(effectiveArgs.action || '').trim().toLowerCase())) return true;
+          const sendOps = new Set([
+            'send_text', 'send_media', 'send_file', 'send_voice', 'send_poll', 'send_sticker',
+            'send_text_channel_attributed', 'send_location', 'send_contact', 'send_contacts',
+            'send_album', 'send_buttons', 'send_interactive', 'forward_message', 'reply_message',
+            'reply', 'quote', 'respond', 'raw_send', 'raw_relay', 'sendmessage', 'relaymessage'
+          ]);
+          if (sendOps.has(waOpLower)) return true;
+          if (waOpLower === 'interact_message' && ['reply', 'quote', 'respond'].includes(String(effectiveArgs.action || '').trim().toLowerCase())) return true;
           return false;
         })();
+        const waTargetChat = (() => {
+          if (effectiveArgs.jid || effectiveArgs.target || effectiveArgs.targetJid || effectiveArgs.chatId) {
+            return String(effectiveArgs.jid || effectiveArgs.target || effectiveArgs.targetJid || effectiveArgs.chatId);
+          }
+          if (['sendmessage', 'relaymessage'].includes(waOpLower) && Array.isArray(effectiveArgs.socketArgs) && typeof effectiveArgs.socketArgs[0] === 'string') {
+            return effectiveArgs.socketArgs[0];
+          }
+          return task.conversationId;
+        })();
+        const waTextPreview = (() => {
+          if (effectiveArgs.text || effectiveArgs.caption) return String(effectiveArgs.text || effectiveArgs.caption);
+          if (waOpLower === 'raw_send' && effectiveArgs.content && typeof effectiveArgs.content === 'object') {
+            return String(effectiveArgs.content.text || effectiveArgs.content.caption || '');
+          }
+          if (waOpLower === 'sendmessage' && Array.isArray(effectiveArgs.socketArgs) && effectiveArgs.socketArgs[1] && typeof effectiveArgs.socketArgs[1] === 'object') {
+            return String(effectiveArgs.socketArgs[1].text || effectiveArgs.socketArgs[1].caption || '');
+          }
+          return '';
+        })();
         if (call.tool === 'whatsapp_operation') {
-          if (isWaSendOp && !effectiveArgs.jid && typeof task.conversationId === 'string' && task.conversationId.includes('@')) {
+          if (isWaSendOp && !effectiveArgs.jid && !['sendmessage', 'relaymessage'].includes(waOpLower) && typeof task.conversationId === 'string' && task.conversationId.includes('@')) {
             effectiveArgs.jid = task.conversationId;
           }
           // Normalize quote aliases (replyTo / reply_to / quoted)
@@ -1210,12 +1280,20 @@ export class AgentRuntime {
             delete effectiveArgs.quoted;
           } else if (typeof effectiveArgs.quotedMessageId === 'string') {
             const qAlias = effectiveArgs.quotedMessageId.trim().toLowerCase();
-            if (['previous', 'last_sent', 'self_last'].includes(qAlias) && context.lastSentMessageId) {
-              effectiveArgs.quotedMessageId = context.lastSentMessageId;
-              effectiveArgs.fromMe = true;
-            } else if (['current', 'latest', 'self', 'trigger'].includes(qAlias) && context.triggerMessageId) {
-              effectiveArgs.quotedMessageId = context.triggerMessageId;
-              effectiveArgs.fromMe = false;
+            if (['previous', 'last_sent', 'self_last'].includes(qAlias)) {
+              if (context.lastSentMessageId) {
+                effectiveArgs.quotedMessageId = context.lastSentMessageId;
+                effectiveArgs.fromMe = true;
+              } else {
+                delete effectiveArgs.quotedMessageId;
+              }
+            } else if (['current', 'latest', 'self', 'trigger'].includes(qAlias)) {
+              if (context.triggerMessageId) {
+                effectiveArgs.quotedMessageId = context.triggerMessageId;
+                effectiveArgs.fromMe = false;
+              } else {
+                delete effectiveArgs.quotedMessageId;
+              }
             }
           }
           // Do NOT automatically quote — the model chooses explicitly via quotedMessageId/replyTo.
@@ -1308,10 +1386,11 @@ export class AgentRuntime {
           _this.taskPhases.set(taskId, { step, phase: 'after_tool', inFlightTools: [] });
 
           const isObj = result !== null && typeof result === 'object';
+          const isTimedOut = isObj && result.timedOut === true;
           const hasNonZeroExit = isObj && typeof result.exitCode === 'number' && result.exitCode !== 0;
           const explicitFail = isObj && result.ok === false;
-          const succeeded = !explicitFail && !hasNonZeroExit;
-          const outcomeHint = succeeded ? 'ok' : (hasNonZeroExit ? 'nonzero_exit' : 'error');
+          const succeeded = !explicitFail && !hasNonZeroExit && !isTimedOut;
+          const outcomeHint = succeeded ? 'ok' : (isTimedOut ? 'timeout' : (hasNonZeroExit ? 'nonzero_exit' : 'error'));
 
           if (succeeded) consecutiveToolFailures = 0;
           else {
@@ -1361,25 +1440,28 @@ export class AgentRuntime {
             result: boundedResult
           });
 
-          if (call.tool === 'whatsapp_operation' && isObj && (result.messageId || result.key?.id)) {
-            context.lastSentMessageId = result.messageId || result.key?.id;
+          if (call.tool === 'whatsapp_operation' && isObj) {
+            const capturedId = result.messageId || result.key?.id || result.result?.key?.id || null;
+            if (capturedId) context.lastSentMessageId = capturedId;
           }
           if (isWaSendOp) {
-            const sentMsgId = isObj ? (result.messageId || result.key?.id || null) : null;
+            const sentMsgId = isObj ? (result.messageId || result.key?.id || result.result?.key?.id || null) : null;
             const deliveryRec = _this.recordWaDeliveryOutcome({
               taskId,
               conversationId: task.conversationId,
-              chatId: effectiveArgs.jid || task.conversationId,
+              chatId: waTargetChat,
               kind: effectiveArgs.operation || 'send',
               ok: succeeded,
               messageId: sentMsgId,
               quotedMessageId: effectiveArgs.quotedMessageId || null,
-              textPreview: effectiveArgs.text || effectiveArgs.caption || '',
+              textPreview: waTextPreview,
               errorCode: succeeded ? null : (isObj ? (result.errorCode || result.code || 'WA_SEND_FAILED') : 'WA_SEND_FAILED'),
               reason: succeeded ? '' : (isObj ? (result.error || result.message || 'WhatsApp send returned failure') : ''),
               step,
               stepId,
-              durationMs
+              durationMs,
+              recordMemory: false,
+              recordSavedError: false
             });
             context.waDeliveryFeedback = _this.getRecentWaDeliveries(task.conversationId);
             if (!succeeded) {
@@ -1388,9 +1470,9 @@ export class AgentRuntime {
           }
 
           // Persist executed command/operation into taskMemory, task_traces (tool.result + step.outcome), saved_errors (when failed), and task_messages
-          const stepStatus = succeeded ? 'ok' : (hasNonZeroExit ? 'nonzero' : 'error');
-          const stepErrCode = succeeded ? null : (hasNonZeroExit ? (timedOutVal ? 'COMMAND_TIMEOUT' : `EXIT_${exitCodeVal}`) : (isObj ? (result.errorCode || result.code || 'TOOL_FAILED') : 'TOOL_FAILED'));
-          const stepErrMsg = succeeded ? '' : (stderrPreview || stdoutPreview || (isObj ? (result.error || result.message || '') : '') || `Exit code ${exitCodeVal ?? 'unknown'}`);
+          const stepStatus = succeeded ? 'ok' : (isTimedOut ? 'timeout' : (hasNonZeroExit ? 'nonzero' : 'error'));
+          const stepErrCode = succeeded ? null : (isTimedOut ? 'COMMAND_TIMEOUT' : (hasNonZeroExit ? `EXIT_${exitCodeVal}` : (isObj ? (result.errorCode || result.code || 'TOOL_FAILED') : 'TOOL_FAILED')));
+          const stepErrMsg = succeeded ? '' : (stderrPreview || stdoutPreview || (isObj ? (result.error || result.message || '') : '') || (isTimedOut ? 'Command timed out' : `Exit code ${exitCodeVal ?? 'unknown'}`));
           try {
             const nowIso = new Date().toISOString();
             context.taskMemory = recordTaskMemoryProcess(context.taskMemory, {
@@ -1411,7 +1493,7 @@ export class AgentRuntime {
                 taskId,
                 conversationId: task.conversationId,
                 step,
-                source: call.tool,
+                source: isWaSendOp ? 'whatsapp.delivery' : call.tool,
                 code: stepErrCode || 'TOOL_FAILED',
                 message: stepErrMsg,
                 details: {
@@ -1523,16 +1605,18 @@ export class AgentRuntime {
             _this.recordWaDeliveryOutcome({
               taskId,
               conversationId: task.conversationId,
-              chatId: effectiveArgs.jid || task.conversationId,
+              chatId: waTargetChat,
               kind: effectiveArgs.operation || 'send',
               ok: false,
               quotedMessageId: effectiveArgs.quotedMessageId || null,
-              textPreview: effectiveArgs.text || effectiveArgs.caption || '',
+              textPreview: waTextPreview,
               errorCode: error.code || 'WA_SEND_FAILED',
               reason: error.message || 'WhatsApp send failed',
               step,
               stepId,
-              durationMs
+              durationMs,
+              recordMemory: false,
+              recordSavedError: false
             });
             context.waDeliveryFeedback = _this.getRecentWaDeliveries(task.conversationId);
           }
@@ -1566,7 +1650,7 @@ export class AgentRuntime {
               taskId,
               conversationId: task.conversationId,
               step,
-              source: call.tool,
+              source: isWaSendOp ? 'whatsapp.delivery' : call.tool,
               code: error.code || 'TOOL_ERROR',
               message: error.message || 'Tool execution error',
               details: {
@@ -1731,6 +1815,25 @@ export class AgentRuntime {
           return { executed: false, paused: true, finalText: pauseText };
         }
         if (parsed.type === 'final' || parsed.type === 'clarification') {
+          const replyText = String(parsed.text || '').trim();
+          if (!replyText) {
+            context.emptyModelReplies = (context.emptyModelReplies || 0) + 1;
+            try {
+              _this.store.recordSavedError?.({
+                taskId,
+                conversationId: task.conversationId,
+                step,
+                source: 'model',
+                code: 'MODEL_EMPTY_RESPONSE',
+                message: `Model returned an empty response on step ${step}.`
+              });
+              context.savedErrors = _this.getSavedErrors({ conversationId: task.conversationId, limit: 20 });
+            } catch {}
+            if (context.emptyModelReplies <= 2) {
+              continue;
+            }
+            throw fail(new AgentError('MODEL_EMPTY_RESPONSE', 'Model returned empty responses repeatedly.'));
+          }
           if (parsed.replyOptions) {
             _this.taskReplyOptions.set(taskId, parsed.replyOptions);
             if (Array.isArray(parsed.replyOptions.mentions)) {
@@ -1756,12 +1859,13 @@ export class AgentRuntime {
     try {
       return await runLoop();
     } catch (error) {
-      if (error?.__deferredFailStuck) {
-        const normalized = normalizeError(error);
-        this.store.failTask?.(taskId, normalized);
-        throw normalized;
-      }
-      throw error;
+      const normalized = normalizeError(error);
+      try {
+        if (this.store.getTask?.(taskId)?.status !== 'failed') {
+          this.store.failTask?.(taskId, normalized);
+        }
+      } catch {}
+      throw normalized;
     }
   }
 }

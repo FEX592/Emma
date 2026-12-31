@@ -99,13 +99,30 @@ export async function executeShell(args = {}, opts = {}) {
 
   const procAction = args.processAction ? String(args.processAction).trim().toLowerCase() : 'run';
 
-  if (procAction === 'ps') {
-    return { ok: true, processes: DEFAULT_BG_REGISTRY.list({ includeExited: true }) };
-  }
-  if (procAction === 'logs') {
-    return DEFAULT_BG_REGISTRY.logs(args.procId, { tailBytes: args.tailBytes });
-  }
-  if (procAction === 'stop') {
+  if (procAction === 'ps' || procAction === 'logs' || procAction === 'stop') {
+    const auth = authorizeExecution({
+      tool: 'run_command',
+      args: { command: `process:${procAction}${args.procId ? ` ${args.procId}` : ''}`, processAction: procAction, procId: args.procId },
+      actorId: actorId || null,
+      actorRole: actorRole ? String(actorRole).trim() : null,
+      taskGoal: opts.taskGoal || '',
+      taskProvenance: opts.taskProvenance || null,
+      taintedContext: opts.taintedContext || null,
+      store,
+      taskId
+    });
+    if (!auth.allowed) {
+      const authErr = new Error(`${auth.code || 'ACCESS_DENIED'}: ${auth.reason || 'Process management denied.'}`);
+      authErr.code = auth.code || 'ACCESS_DENIED';
+      throw authErr;
+    }
+    store?.audit?.({ action: `agent.command.bg_${procAction}`, correlationId: taskId, details: { processAction: procAction, ...(args.procId ? { procId: String(args.procId).slice(0, 64) } : {}) } });
+    if (procAction === 'ps') {
+      return { ok: true, processes: DEFAULT_BG_REGISTRY.list({ includeExited: true }) };
+    }
+    if (procAction === 'logs') {
+      return DEFAULT_BG_REGISTRY.logs(args.procId, { tailBytes: args.tailBytes });
+    }
     return DEFAULT_BG_REGISTRY.stop(args.procId);
   }
 
@@ -216,6 +233,7 @@ export async function executeShell(args = {}, opts = {}) {
     }
 
     const terminateChild = () => {
+      if (!child.pid) return;
       try { process.kill(-child.pid, 'SIGTERM'); } catch {}
       if (!killTimer) {
         killTimer = setTimeout(() => { try { process.kill(-child.pid, 'SIGKILL'); } catch {} }, 400);
@@ -231,44 +249,63 @@ export async function executeShell(args = {}, opts = {}) {
       if (killTimer) clearTimeout(killTimer);
     };
 
-    const capture = (current, chunk, setValue, setTruncated, rawChunks, getBytes, setBytes) => {
-      const nextBytes = getBytes() + chunk.length;
-      setBytes(nextBytes);
-      if (nextBytes <= MAX_SPILL_CAPTURE_BYTES) rawChunks.push(chunk);
-      const incoming = chunk.toString('utf8');
-      const combined = current + incoming;
-      if (Buffer.byteLength(combined, 'utf8') <= MAX_CAPTURE_BYTES) setValue(combined);
-      else {
-        const bytes = Buffer.from(combined, 'utf8');
-        const head = bytes.subarray(0, Math.floor(MAX_CAPTURE_BYTES * 0.7)).toString('utf8');
-        const tail = bytes.subarray(-Math.floor(MAX_CAPTURE_BYTES * 0.3)).toString('utf8');
-        setValue(`${head}\n…[output truncated]…\n${tail}`);
-        setTruncated(true);
+    const headLimit = Math.floor(MAX_CAPTURE_BYTES * 0.7);
+    const tailLimit = Math.floor(MAX_CAPTURE_BYTES * 0.3);
+    const capture = (chunk, rawChunks, state) => {
+      state.bytes += chunk.length;
+      if (state.bytes <= MAX_SPILL_CAPTURE_BYTES) rawChunks.push(chunk);
+      if (!state.truncated) {
+        if (state.headBuf.length + chunk.length <= MAX_CAPTURE_BYTES) {
+          state.headBuf = Buffer.concat([state.headBuf, chunk]);
+        } else {
+          state.truncated = true;
+          const combined = Buffer.concat([state.headBuf, chunk]);
+          state.headBuf = combined.subarray(0, headLimit);
+          state.tailBuf = combined.subarray(Math.max(headLimit, combined.length - tailLimit));
+        }
+      } else {
+        const nextTail = Buffer.concat([state.tailBuf, chunk]);
+        state.tailBuf = nextTail.length > tailLimit ? nextTail.subarray(nextTail.length - tailLimit) : nextTail;
       }
     };
+    const formatCaptured = (state) => {
+      if (!state.truncated) return state.headBuf.toString('utf8');
+      return `${state.headBuf.toString('utf8')}\n…[output truncated]…\n${state.tailBuf.toString('utf8')}`;
+    };
+    const stdoutState = { headBuf: Buffer.alloc(0), tailBuf: Buffer.alloc(0), bytes: 0, truncated: false };
+    const stderrState = { headBuf: Buffer.alloc(0), tailBuf: Buffer.alloc(0), bytes: 0, truncated: false };
 
-    child.stdout.on('data', chunk => capture(stdout, chunk, v => { stdout = v; }, v => { stdoutTruncated ||= v; }, rawStdoutChunks, () => stdoutBytes, v => { stdoutBytes = v; }));
-    child.stderr.on('data', chunk => capture(stderr, chunk, v => { stderr = v; }, v => { stderrTruncated ||= v; }, rawStderrChunks, () => stderrBytes, v => { stderrBytes = v; }));
+    child.stdout.on('data', chunk => capture(chunk, rawStdoutChunks, stdoutState));
+    child.stderr.on('data', chunk => capture(chunk, rawStderrChunks, stderrState));
 
     let settled = false;
-    const finalize = (exitCode, signal) => {
+    const finalize = async (exitCode, signal) => {
       if (settled) return;
       settled = true;
       cleanup();
+
+      stdout = formatCaptured(stdoutState);
+      stderr = formatCaptured(stderrState);
+      stdoutTruncated = stdoutState.truncated;
+      stderrTruncated = stderrState.truncated;
+      stdoutBytes = stdoutState.bytes;
+      stderrBytes = stderrState.bytes;
 
       let stdoutPath = null; let stderrPath = null;
       if (stdoutTruncated || stderrTruncated) {
         try {
           const spillDir = join(root, 'emma-cmd-output');
-          mkdir(spillDir, { recursive: true }).catch(() => {});
-          const pid = String(process.pid);
+          await mkdir(spillDir, { recursive: true });
+          const spillTag = `${String(taskId || 'cmd').replace(/[^A-Za-z0-9_-]/g, '').slice(0, 24)}-${process.pid}-${Date.now()}`;
           if (stdoutTruncated) {
-            stdoutPath = join(spillDir, `${taskId}-${pid}-stdout.txt`);
-            writeFile(stdoutPath, Buffer.concat(rawStdoutChunks)).catch(() => {});
+            const targetOut = join(spillDir, `${spillTag}-stdout.txt`);
+            await writeFile(targetOut, Buffer.concat(rawStdoutChunks));
+            stdoutPath = targetOut;
           }
           if (stderrTruncated) {
-            stderrPath = join(spillDir, `${taskId}-${pid}-stderr.txt`);
-            writeFile(stderrPath, Buffer.concat(rawStderrChunks)).catch(() => {});
+            const targetErr = join(spillDir, `${spillTag}-stderr.txt`);
+            await writeFile(targetErr, Buffer.concat(rawStderrChunks));
+            stderrPath = targetErr;
           }
         } catch {}
       }
@@ -346,9 +383,11 @@ export async function executeShell(args = {}, opts = {}) {
         code: error.code || 'SPAWN_ERROR',
         command: commandPreview
       });
-      rejectPromise(new Error(`COMMAND_EXECUTION_FAILED: The command could not start (${error.code || 'spawn error'}).`));
+      const spawnErr = new Error(`COMMAND_EXECUTION_FAILED: The command could not start (${error.code || 'spawn error'}).`);
+      spawnErr.code = error.code || 'COMMAND_EXECUTION_FAILED';
+      rejectPromise(spawnErr);
     });
-    child.once('close', (exitCode, signal) => finalize(exitCode, signal));
+    child.once('close', (exitCode, signal) => { void finalize(exitCode, signal); });
   });
 }
 
@@ -394,7 +433,9 @@ export async function executeBaileys(args = {}, opts = {}) {
 
   const gwState = typeof gateway.state === 'function' ? gateway.state() : null;
   if (gwState?.state && gwState.state !== 'paired') {
-    throw new Error(`WHATSAPP_NOT_PAIRED: Live WhatsApp socket is not connected (state="${gwState.state || 'unknown'}). Run diagnose(scope="whatsapp") or report the disconnected state.`);
+    const err = new Error(`WHATSAPP_NOT_PAIRED: Live WhatsApp socket is not connected (state="${gwState.state || 'unknown'}). Run diagnose(scope="whatsapp") or report the disconnected state.`);
+    err.code = 'WHATSAPP_NOT_PAIRED';
+    throw err;
   }
 
   const operationArgs = { ...args };
@@ -408,7 +449,9 @@ export async function executeBaileys(args = {}, opts = {}) {
     'pairingRetries','refreshWaVersion','clearAuthState','deleteSession','reset'
   ]);
   if (BLOCKED_PAIRING_METHODS.has(op)) {
-    throw new Error(`CAPABILITY_UNSUPPORTED: Pairing/connection lifecycle method "${op}" is strictly managed by the gateway and cannot be invoked directly.`);
+    const err = new Error(`CAPABILITY_UNSUPPORTED: Pairing/connection lifecycle method "${op}" is strictly managed by the gateway and cannot be invoked directly.`);
+    err.code = 'CAPABILITY_UNSUPPORTED';
+    throw err;
   }
 
   const auth = authorizeExecution({
@@ -500,7 +543,7 @@ export async function executeFileOp(args = {}, opts = {}) {
     const maxEntries = Number.isInteger(args.maxEntries) ? Math.max(1, Math.min(500, args.maxEntries)) : 200;
     const targetInfo = await statAsync(location.target).catch(() => null);
     if (!targetInfo) { const _e11 = new Error('WORKSPACE_NOT_FOUND: Workspace directory was not found.'); _e11.code = 'WORKSPACE_NOT_FOUND'; throw _e11; }
-    if (!targetInfo.isDirectory()) throw new Error(`WORKSPACE_NOT_DIRECTORY: "${location.relative}" is not a directory.`);
+    if (!targetInfo.isDirectory()) { const _e12 = new Error(`WORKSPACE_NOT_DIRECTORY: "${location.relative}" is not a directory.`); _e12.code = 'WORKSPACE_NOT_DIRECTORY'; throw _e12; }
     if (!recursive) {
       const entries = await readdir(location.target, { withFileTypes: true }).catch(() => { const _e13 = new Error('WORKSPACE_NOT_FOUND: Workspace directory was not found.'); _e13.code = 'WORKSPACE_NOT_FOUND'; throw _e13; });
       return { path: location.relative, entries: entries.map(e => ({ name: e.name, type: e.isDirectory() ? 'directory' : e.isFile() ? 'file' : 'other' })) };
@@ -508,7 +551,7 @@ export async function executeFileOp(args = {}, opts = {}) {
     const collected = []; let truncated = false;
     const walk = async (dir, prefix) => {
       if (truncated) return;
-      const dirEntries = await readdir(dir, { withFileTypes: true }).catch(() => { throw new Error('WORKSPACE_NOT_FOUND: Workspace directory was not found.'); });
+      const dirEntries = await readdir(dir, { withFileTypes: true }).catch(() => { const _ew = new Error('WORKSPACE_NOT_FOUND: Workspace directory was not found.'); _ew.code = 'WORKSPACE_NOT_FOUND'; throw _ew; });
       dirEntries.sort((a, b) => a.name.localeCompare(b.name));
       for (const entry of dirEntries) {
         if (collected.length >= maxEntries) { truncated = true; return; }
@@ -556,7 +599,9 @@ export async function executeFileOp(args = {}, opts = {}) {
     }
   }
 
-  throw new Error(`CAPABILITY_UNSUPPORTED: Unsupported file operation "${op}".`);
+  const _eu = new Error(`CAPABILITY_UNSUPPORTED: Unsupported file operation "${op}".`);
+  _eu.code = 'CAPABILITY_UNSUPPORTED';
+  throw _eu;
 }
 
 /**
