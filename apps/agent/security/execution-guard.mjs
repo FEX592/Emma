@@ -48,7 +48,9 @@ const SECURITY_STATS = {
 // Tools that require explicit authority checks and fail-closed verification.
 export const PRIVILEGED_TOOLS = new Set([
   'run_command',
+  'shell',
   'run_python',
+  'python',
   'write_file',
   'manage_chat_access',
   'manage_whatsapp_modules',
@@ -62,6 +64,12 @@ export const PRIVILEGED_TOOLS = new Set([
 ]);
 
 const OWNER_ONLY_TOOLS = new Set([
+  'run_command',
+  'shell',
+  'run_python',
+  'python',
+  'write_file',
+  'whatsapp_operation',
   'manage_chat_access',
   'manage_whatsapp_modules',
   'manage_system_update',
@@ -87,7 +95,28 @@ const OWNER_ONLY_WHATSAPP_OPS = new Set([
   'send_text',
   'send_media',
   'forward',
-  'delete_message'
+  'delete_message',
+  'sendmessage',
+  'relaymessage',
+  'groupparticipantsupdate',
+  'groupupdate',
+  'groupupdatesubject',
+  'groupupdatedescription',
+  'groupcreate',
+  'groupleave',
+  'updateblockstatus',
+  'updateprofilepicture',
+  'updateprofilestatus',
+  'updateprofilename',
+  'deletemessage',
+  'chatmodify',
+  'newsletterfollow',
+  'newsletterunfollow',
+  'newslettermute',
+  'newsletterunmute',
+  'newslettercreate',
+  'newsletterdelete',
+  'newsletterupdate'
 ]);
 
 const PRIVILEGED_WHATSAPP_OPS = new Set([
@@ -107,7 +136,28 @@ const PRIVILEGED_WHATSAPP_OPS = new Set([
   'send_text',
   'send_media',
   'forward',
-  'delete_message'
+  'delete_message',
+  'sendmessage',
+  'relaymessage',
+  'groupparticipantsupdate',
+  'groupupdate',
+  'groupupdatesubject',
+  'groupupdatedescription',
+  'groupcreate',
+  'groupleave',
+  'updateblockstatus',
+  'updateprofilepicture',
+  'updateprofilestatus',
+  'updateprofilename',
+  'deletemessage',
+  'chatmodify',
+  'newsletterfollow',
+  'newsletterunfollow',
+  'newslettermute',
+  'newsletterunmute',
+  'newslettercreate',
+  'newsletterdelete',
+  'newsletterupdate'
 ]);
 
 const SHELL_HIGH_RISK_PATTERNS = [

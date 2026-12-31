@@ -164,9 +164,11 @@ const DIRECT_AUTH_CMD_RE = /(?:^|[\s"'`=:(/])(?:auth\/baileys|\.emma\/auth|creds
  * Blocks direct shell/argv invocations that target live WhatsApp pairing/authentication directories or credential files.
  * Normal commands (git, npm, node, python, grep, tests, builds, etc.) pass untouched.
  */
-export function assertCommandRespectsBoundaries({ command = '', argv = null, cwd = null, authDirs = [] } = {}) {
+export function assertCommandRespectsBoundaries({ command = '', argv = null, stdin = '', cwd = null, authDirs = [] } = {}) {
   if (cwd) assertNotProtectedAuthPath(cwd, { authDirs, operation: 'enter' });
-  const joined = Array.isArray(argv) ? argv.map(String).join(' ') : String(command || '');
+  const parts = [Array.isArray(argv) ? argv.map(String).join(' ') : String(command || '')];
+  if (typeof stdin === 'string' && stdin) parts.push(stdin);
+  const joined = parts.join('\n');
   for (const dir of authDirs) {
     if (!dir) continue;
     const cleanDir = resolve(dir);

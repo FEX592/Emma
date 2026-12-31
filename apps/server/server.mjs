@@ -886,7 +886,7 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
       inboundMessageEvent
     } = ctx;
 
-    const missingProviderReason = !agentProvider
+    const missingProviderReason = (!agentProvider || agentProvider.requiresEnvCredentials)
       ? (!hasProviderCredential(settings)
           ? 'missing_key'
           : (settings.provider === 'custom' && !settings.endpoint ? 'missing_endpoint' : null))
@@ -1699,7 +1699,7 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
       });
     } catch {}
 
-    const missingEventProviderReason = !agentProvider
+    const missingEventProviderReason = (!agentProvider || agentProvider.requiresEnvCredentials)
       ? (!hasProviderCredential(settings)
           ? 'missing_key'
           : (settings.provider === 'custom' && !settings.endpoint ? 'missing_endpoint' : null))

@@ -25,6 +25,7 @@ export class ModelProvider {
   constructor({ settings, logger } = {}) {
     this.settings = settings || {};
     this.logger = logger;
+    this.requiresEnvCredentials = true;
     this._aborted = new Map();
   }
 

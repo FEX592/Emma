@@ -1042,14 +1042,39 @@ export class ChatSelector {
         categories: inboundInjection.categories
       });
     }
-    // Model screening removed — EMMA processes all inbound messages directly
-    let screening = {
-      shouldReply: true,
-      decision: 'engage',
-      reason: 'direct_processing',
-      isTask: false,
-      reply: ''
-    };
+    let screening = typeof agent?.screenInboundMessage === 'function'
+      ? await agent.screenInboundMessage({
+          text: message?.text || '',
+          transcriptContent,
+          chatId,
+          isGroup,
+          senderName,
+          senderNumber,
+          isOwner: auth.isOwner,
+          chatSettings,
+          messageId: msgId || '',
+          participants,
+          transcript,
+          chatPriority: chatPriorityRecord,
+          mayStartAgentTask: true,
+          isTagged,
+          priority,
+          quotedMessageId: message?.meta?.quotedMessageId || null,
+          quotedText: message?.meta?.quotedText || '',
+          repliedToSelf,
+          lastMessageWasSelf,
+          inboundEvent: resolvedInboundMessageEvent,
+          recentWhatsAppEvents,
+          injectionDetection: inboundInjection
+        })
+      : {
+          shouldReply: true,
+          decision: 'engage',
+          reason: 'direct_processing',
+          isTask: false,
+          reply: '',
+          injectionDetection: inboundInjection
+        };
 
     // A clear owner policy instruction must reach the tool loop even if the triage model
     // mistakenly treats it as ordinary conversation or chooses to watch silently.
@@ -1315,15 +1340,32 @@ export class ChatSelector {
           ? screening.memoryNote.kind
           : 'fact';
         const noteContent = String(screening.memoryNote.content).trim().slice(0, 800);
+        const actorId = `whatsapp:${senderNumber || chatId}`;
         if (noteContent) {
-          store.saveMemory(`whatsapp:${senderNumber || chatId}`, String(screening.memoryNote.key).slice(0, 80), noteContent, {
-            scope: isGroup ? 'chat' : 'actor',
-            conversationId: chatId,
+          const noteCheck = validateMemoryWrite({
+            key: String(screening.memoryNote.key).slice(0, 80),
+            content: noteContent,
             kind: auth.isOwner && noteKind !== 'rule' && noteKind !== 'preference' ? noteKind : 'fact',
+            scope: isGroup ? 'chat' : 'actor',
             importance: 1,
             pinned: false,
-            source: 'screening_event'
+            actorRole: auth.isOwner ? 'owner' : 'external',
+            source: 'screening_untrusted',
+            store,
+            actorId
           });
+          if (noteCheck.allowed) {
+            store.saveMemory(actorId, String(screening.memoryNote.key).slice(0, 80), noteContent, {
+              scope: noteCheck.scope,
+              conversationId: chatId,
+              kind: noteCheck.kind,
+              importance: noteCheck.importance,
+              pinned: false,
+              source: 'screening_untrusted',
+              trustLevel: noteCheck.trustLevel,
+              memoryClass: noteCheck.memoryClass
+            });
+          }
         }
       } catch {}
     }

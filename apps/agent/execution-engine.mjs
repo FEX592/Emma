@@ -15,16 +15,17 @@ import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { lstat, lstatSync, statSync } from 'node:fs';
 import { lstat as lstatAsync } from 'node:fs/promises';
-import { mkdir, readFile, readdir, rename, stat as statAsync, unlink, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, readFile, readdir, rename, stat as statAsync, unlink, writeFile } from 'node:fs/promises';
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { sanitizeChildEnv, resolveShell, redact } from '../server/lib/security.mjs';
 import { authorizeExecution } from './security/execution-guard.mjs';
 import {
   assertAuthorizedCwd,
   assertCommandRespectsBoundaries,
-  sanitizeCommandEnvOverrides
+  classifyExecutionFailure,
+  sanitizeCommandEnvOverrides,
+  BackgroundProcessRegistry
 } from './execution-orchestrator.mjs';
-import { BackgroundProcessRegistry } from './execution-orchestrator.mjs';
 
 const DEFAULT_BG_REGISTRY = new BackgroundProcessRegistry();
 
@@ -166,16 +167,17 @@ export async function executeShell(args = {}, opts = {}) {
   const cwdInfo = await statAsync(effectiveCwd).catch(() => null);
   if (!cwdInfo?.isDirectory()) { const _e4 = new Error(`WORKSPACE_NOT_FOUND: Working directory "${args.cwd || '.'}" was not found.`); _e4.code = 'WORKSPACE_NOT_FOUND'; throw _e4; }
 
+  const effectiveStdin = typeof args.stdin === 'string' ? args.stdin : null;
   assertCommandRespectsBoundaries({
     command: hasArgv ? '' : args.command,
     argv: hasArgv ? args.argv : null,
+    stdin: effectiveStdin || '',
     cwd: effectiveCwd,
     authDirs: gateway?.authDir ? [gateway.authDir] : []
   });
 
   const { env: extraEnv, blocked: blockedEnvKeys } = sanitizeCommandEnv(args.env);
   const safeEnv = { ...sanitizeChildEnv(processEnv || process.env), ...extraEnv };
-  const effectiveStdin = typeof args.stdin === 'string' ? args.stdin : null;
 
   const execFileName = hasArgv ? String(args.argv[0]) : resolveShell(safeEnv);
   const execArgs = hasArgv ? args.argv.slice(1).map(String) : ['-c', args.command];
@@ -295,16 +297,19 @@ export async function executeShell(args = {}, opts = {}) {
       if (stdoutTruncated || stderrTruncated) {
         try {
           const spillDir = join(root, 'emma-cmd-output');
-          await mkdir(spillDir, { recursive: true });
+          await mkdir(spillDir, { recursive: true, mode: 0o700 });
+          await chmod(spillDir, 0o700).catch(() => {});
           const spillTag = `${String(taskId || 'cmd').replace(/[^A-Za-z0-9_-]/g, '').slice(0, 24)}-${process.pid}-${Date.now()}`;
           if (stdoutTruncated) {
             const targetOut = join(spillDir, `${spillTag}-stdout.txt`);
-            await writeFile(targetOut, Buffer.concat(rawStdoutChunks));
+            await writeFile(targetOut, Buffer.concat(rawStdoutChunks), { mode: 0o600 });
+            await chmod(targetOut, 0o600).catch(() => {});
             stdoutPath = targetOut;
           }
           if (stderrTruncated) {
             const targetErr = join(spillDir, `${spillTag}-stderr.txt`);
-            await writeFile(targetErr, Buffer.concat(rawStderrChunks));
+            await writeFile(targetErr, Buffer.concat(rawStderrChunks), { mode: 0o600 });
+            await chmod(targetErr, 0o600).catch(() => {});
             stderrPath = targetErr;
           }
         } catch {}
@@ -339,8 +344,16 @@ export async function executeShell(args = {}, opts = {}) {
         command: commandPreview
       });
 
+      const recoveryHint = !ok
+        ? classifyExecutionFailure({
+            tool: opts._authTool || 'run_command',
+            result: { exitCode, timedOut, stdout, stderr }
+          })
+        : null;
+
       resolvePromise({
         ok,
+        mode: hasArgv ? 'argv' : 'shell',
         exitCode,
         signal: signal || null,
         timedOut,
@@ -354,6 +367,7 @@ export async function executeShell(args = {}, opts = {}) {
         ...(stdoutPath ? { stdoutPath } : {}),
         ...(stderrPath ? { stderrPath } : {}),
         ...(blockedEnvKeys.length ? { blockedEnvKeys } : {}),
+        ...(recoveryHint ? { recoveryHint } : {}),
         executionReceipt: { tool: opts._authTool || 'shell', exitCode, timedOut, durationMs, truncated: stdoutTruncated || stderrTruncated }
       });
     };
@@ -383,8 +397,13 @@ export async function executeShell(args = {}, opts = {}) {
         code: error.code || 'SPAWN_ERROR',
         command: commandPreview
       });
+      const recoveryHint = classifyExecutionFailure({
+        tool: opts._authTool || 'run_command',
+        error
+      });
       const spawnErr = new Error(`COMMAND_EXECUTION_FAILED: The command could not start (${error.code || 'spawn error'}).`);
-      spawnErr.code = error.code || 'COMMAND_EXECUTION_FAILED';
+      spawnErr.code = 'COMMAND_EXECUTION_FAILED';
+      spawnErr.details = { spawnCode: error.code || 'SPAWN_ERROR', recoveryHint };
       rejectPromise(spawnErr);
     });
     child.once('close', (exitCode, signal) => { void finalize(exitCode, signal); });
@@ -674,6 +693,24 @@ function statSyncSafe(target) {
 }
 
 function assertNoSymlinkSync(target, base) {
+  const rel = base ? relative(resolve(base), resolve(target)) : '';
+  const segments = rel && !rel.startsWith('..') && !isAbsolute(rel)
+    ? rel.split(sep).filter(Boolean)
+    : null;
+  if (segments && segments.length > 0) {
+    let cursor = resolve(base);
+    for (const seg of segments) {
+      cursor = join(cursor, seg);
+      let info;
+      try { info = lstatSync(cursor); } catch { break; }
+      if (info.isSymbolicLink()) {
+        const err = new Error('WORKSPACE_SYMLINK_DENIED: Symlinked paths are not allowed.');
+        err.code = 'WORKSPACE_SYMLINK_DENIED';
+        throw err;
+      }
+    }
+    return;
+  }
   let info;
   try {
     info = lstatSync(target);
@@ -688,9 +725,27 @@ function assertNoSymlinkSync(target, base) {
 }
 
 /**
- * Async symlink guard (mirrors engine.mjs assertNoSymlink).
+ * Async symlink guard (checks all path segments inside base).
  */
 async function assertNoSymlink(target, base) {
+  const rel = base ? relative(resolve(base), resolve(target)) : '';
+  const segments = rel && !rel.startsWith('..') && !isAbsolute(rel)
+    ? rel.split(sep).filter(Boolean)
+    : null;
+  if (segments && segments.length > 0) {
+    let cursor = resolve(base);
+    for (const seg of segments) {
+      cursor = join(cursor, seg);
+      let info;
+      try { info = await lstatAsync(cursor); } catch { break; }
+      if (info.isSymbolicLink()) {
+        const err = new Error('WORKSPACE_SYMLINK_DENIED: Symlinked paths are not allowed.');
+        err.code = 'WORKSPACE_SYMLINK_DENIED';
+        throw err;
+      }
+    }
+    return;
+  }
   let info;
   try {
     info = await lstatAsync(target);
