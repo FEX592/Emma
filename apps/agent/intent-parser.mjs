@@ -178,7 +178,17 @@ function classifyNonExecutionEnvelope(obj, fallbackText = '') {
   if (obj.speechText) replyMeta.speechText = obj.speechText;
   if (obj.emotion) replyMeta.emotion = obj.emotion;
   if (Array.isArray(obj.mentions)) replyMeta.mentions = obj.mentions;
-  if (obj.quotedMessageId) replyMeta.quotedMessageId = obj.quotedMessageId;
+  if (obj.mentionAll === true) replyMeta.mentionAll = true;
+  if (obj.noMention === true) replyMeta.noMention = true;
+  const rawQuote = obj.quotedMessageId !== undefined
+    ? obj.quotedMessageId
+    : (obj.replyTo !== undefined ? obj.replyTo : (obj.reply_to !== undefined ? obj.reply_to : obj.quoted));
+  if (obj.noQuote === true || obj.quote === false || rawQuote === false || rawQuote === null || (typeof rawQuote === 'string' && rawQuote.trim().toLowerCase() === 'none')) {
+    replyMeta.noQuote = true;
+    replyMeta.quotedMessageId = null;
+  } else if (typeof rawQuote === 'string' && rawQuote.trim()) {
+    replyMeta.quotedMessageId = rawQuote.trim();
+  }
   return {
     type: 'final',
     intent: null,

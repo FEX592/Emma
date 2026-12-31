@@ -3,7 +3,7 @@ import { statSync } from 'node:fs';
 import { basename } from 'node:path';
 
 export const TASK_MEMORY_VERSION = 1;
-export const MAX_PROCESS_LOG_ENTRIES = 40;
+export const MAX_PROCESS_LOG_ENTRIES = 80;
 export const MAX_TASK_ERRORS = 25;
 export const MAX_FILES_READ = 30;
 export const MAX_FILES_MODIFIED = 25;

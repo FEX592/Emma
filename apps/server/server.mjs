@@ -211,13 +211,13 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
       if (!destination.allowed && !opts.allowOwnerPolicyChange && !opts.allowAcceptedInbound) {
         appLogger.route('Withheld outbound group reply after policy changed', { chat: chatId, reason: destination.reason });
         store.diagnostic({ level: 'warn', code: 'WHATSAPP_REPLY_WITHHELD', summary: 'The outbound group reply was withheld because the current owner group policy no longer allows this destination.', correlationId, details: { reason: destination.reason } });
-        return { ok: false, messageId: null, text: '', quotedMessageId: null, withheld: true };
+        return { ok: false, messageId: null, text: '', quotedMessageId: null, withheld: true, errorCode: 'WHATSAPP_REPLY_WITHHELD', error: `Withheld by group policy (${destination.reason})` };
       }
       const guarded = guardOutboundText(String(text || ''));
       if (!guarded.ok) {
         appLogger.warn('WA_OUT', 'Blocked leaked internal output before sending to WhatsApp', { reason: guarded.reason, chat: chatId });
         store.diagnostic({ level: 'warn', code: 'OUTBOUND_LEAK_BLOCKED', summary: `Blocked leaked internal output before sending to WhatsApp (${guarded.reason}).`, correlationId });
-        return { ok: false, messageId: null, text: '', quotedMessageId: null };
+        return { ok: false, messageId: null, text: '', quotedMessageId: null, errorCode: 'OUTBOUND_LEAK_BLOCKED', error: `Blocked leaked internal output (${guarded.reason})` };
       }
       let cleanText = guarded.text;
       const allowNoMention = Boolean(opts.noMention || opts.allowNoMention);
@@ -308,7 +308,7 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
       appLogger.error('WA_OUT', 'WhatsApp could not send reply', { code: error.code || 'WHATSAPP_REPLY_FAILED', chat: chatId, error: error?.message });
       store.finishOutbound?.({ dedupeKey, status: 'retryable', error: error?.message || 'send failed' });
       store.diagnostic({ level: 'error', code: error.code || 'WHATSAPP_REPLY_FAILED', summary: 'The agent result was ready, but WhatsApp could not send the reply.', correlationId });
-      return { ok: false, messageId: null, text: '', quotedMessageId: null };
+      return { ok: false, messageId: null, text: '', quotedMessageId: typeof optionsOrMentions?.quotedMessageId === 'string' ? optionsOrMentions.quotedMessageId : null, errorCode: error?.code || 'WHATSAPP_REPLY_FAILED', error: error?.message || 'send failed' };
     } finally {
       const remaining = (activeRepliesByChat.get(chatId) || 1) - 1;
       if (remaining <= 0) activeRepliesByChat.delete(chatId);
@@ -1218,7 +1218,10 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
             }
             const replyOpts = agent.getTaskReplyOptions?.(task.id) || { mentions: agent.getTaskMentions?.(task.id) || [], quotedMessageId: null };
             const followUps = agent.getTaskFollowUps?.(task.id) || [];
-            const resolveQuoteTarget = (rawQuoted, isFollowUp = false) => {
+            const resolveQuoteTarget = (rawQuoted, _isFollowUp = false, noQuoteFlag = false) => {
+              if (noQuoteFlag || rawQuoted === false || (typeof rawQuoted === 'string' && rawQuoted.trim().toLowerCase() === 'none')) {
+                return { quotedMessageId: null, fromMe: false };
+              }
               if (rawQuoted) {
                 const lower = String(rawQuoted).trim().toLowerCase();
                 if (['current', 'latest', 'self', 'trigger'].includes(lower)) return { quotedMessageId: message.messageId || null, fromMe: false };
@@ -1228,25 +1231,26 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
                 }
                 return { quotedMessageId: rawQuoted, fromMe: Boolean(lastBotMessageId && rawQuoted === lastBotMessageId) };
               }
-              // When EMMA sends more than one text for the same inbound message, relate the follow-up to the thread cleanly.
-              if (isFollowUp && lastBotMessageId) {
-                return { quotedMessageId: lastBotMessageId, fromMe: true };
-              }
-              // If this task detached because later messages arrived in the same chat, quote the original request cleanly.
-              if (taskWasDetached && message.messageId) {
-                return { quotedMessageId: message.messageId, fromMe: false };
-              }
-              if (!agentProvider) {
-                if (sentCountForMessage > 0 && lastBotMessageId) {
-                  return { quotedMessageId: lastBotMessageId, fromMe: true };
-                }
-                if (isGroup && message.messageId) {
-                  return { quotedMessageId: message.messageId, fromMe: false };
-                }
-              }
+              // Do NOT automatically quote — the model chooses explicitly via quotedMessageId/replyTo.
               return { quotedMessageId: null, fromMe: false };
             };
-            const primaryQuote = resolveQuoteTarget(replyOpts.quotedMessageId, false);
+            const primaryQuote = resolveQuoteTarget(replyOpts.quotedMessageId, false, Boolean(replyOpts.noQuote));
+            const reportDelivery = (kind, res, textPreview, quoteId) => {
+              if (res?.duplicate) return;
+              agent.recordWaDeliveryOutcome?.({
+                taskId: task.id,
+                conversationId: message.chatId,
+                chatId: message.chatId,
+                kind,
+                ok: Boolean(res?.ok),
+                messageId: res?.messageId || null,
+                quotedMessageId: res?.quotedMessageId ?? quoteId ?? null,
+                textPreview,
+                errorCode: res?.ok ? null : (res?.errorCode || res?.failureCode || 'WHATSAPP_REPLY_FAILED'),
+                reason: res?.ok ? '' : (res?.error || (res?.fallbackText ? 'Voice delivery failed; fell back to text' : 'WhatsApp send failed')),
+                fallbackText: Boolean(res?.fallbackText)
+              });
+            };
             const alreadySentFinalNorm = sentTextsForInbound
               .map(text => String(text || '').trim().toLowerCase().replace(/\s+/g, ' '))
               .filter(Boolean);
@@ -1267,10 +1271,15 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
                 voiceSent = Boolean(voiceRes?.ok);
                 voiceFallback = Boolean(voiceRes?.fallbackText);
                 if (voiceSent) {
+                  reportDelivery('voice', voiceRes, replyOpts.speechText || current.result, primaryQuote.quotedMessageId);
                   agent.clearVoiceDeliveryFeedback?.(message.chatId);
                   recordSentMessage(current.result, voiceRes.messageId || null, voiceRes.outboundEvent || null);
-                } else if (voiceFallback) agent.recordVoiceDeliveryFailure?.(message.chatId, voiceRes.failureCode);
-                else if (!voiceFallback && !voiceRes?.duplicate) deliveryFailed = true;
+                } else if (voiceFallback) {
+                  agent.recordVoiceDeliveryFailure?.(message.chatId, voiceRes.failureCode, { taskId: task.id });
+                } else if (!voiceRes?.duplicate) {
+                  reportDelivery('voice', voiceRes, replyOpts.speechText || current.result, primaryQuote.quotedMessageId);
+                  deliveryFailed = true;
+                }
               }
               if (!voiceSent && (replyOpts.delivery !== 'voice' || voiceFallback)) {
                 const primaryRes = await sendSafeReply(message.chatId, current.result, task.id, {
@@ -1286,12 +1295,13 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
                   allowOwnerPolicyChange,
                   allowAcceptedInbound
                 });
+                reportDelivery('final', primaryRes, current.result, primaryQuote.quotedMessageId);
                 if (primaryRes?.ok) recordSentMessage(current.result, primaryRes.messageId || null, primaryRes.outboundEvent || null);
-                else deliveryFailed = true;
+                else if (!primaryRes?.duplicate) deliveryFailed = true;
               }
             }
             for (const [followUpIndex, extra] of followUps.entries()) {
-              const extraQuote = resolveQuoteTarget(extra.quotedMessageId, true);
+              const extraQuote = resolveQuoteTarget(extra.quotedMessageId, true, Boolean(extra.noQuote));
               const extraRes = await sendSafeReply(message.chatId, extra.text, task.id, {
                 mentions: replyOpts.noMention ? [] : (extra.mentions || replyOpts.mentions || []),
                 ...(replyOpts.noMention ? { noMention: true } : {}),
@@ -1304,9 +1314,10 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
                 allowOwnerPolicyChange,
                 allowAcceptedInbound
               });
+              reportDelivery('followup', extraRes, extra.text, extraQuote.quotedMessageId);
               if (extraRes?.ok) {
                 recordSentMessage(extra.text, extraRes.messageId || null, extraRes.outboundEvent || null);
-              } else deliveryFailed = true;
+              } else if (!extraRes?.duplicate) deliveryFailed = true;
             }
             selector.noteReplySent(message.chatId);
             selector.noteProcessedMessage(message.messageId);
@@ -1331,7 +1342,7 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
                 .filter(Boolean);
               if (warningNote && !alreadySentNorms.includes(warningNorm)) {
                 const pausedRes = await sendSafeReply(message.chatId, warningNote, task.id, {
-                  quotedMessageId: message.messageId || null,
+                  quotedMessageId: null,
                   dedupeKey: `${message.chatId}:${message.messageId}:paused`,
                   inboundMessageId: message.messageId,
                   taskId: task.id,
@@ -1339,6 +1350,20 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
                   allowOwnerPolicyChange,
                   allowAcceptedInbound
                 });
+                if (!pausedRes?.duplicate) {
+                  agent.recordWaDeliveryOutcome?.({
+                    taskId: task.id,
+                    conversationId: message.chatId,
+                    chatId: message.chatId,
+                    kind: 'paused',
+                    ok: Boolean(pausedRes?.ok),
+                    messageId: pausedRes?.messageId || null,
+                    quotedMessageId: pausedRes?.quotedMessageId ?? null,
+                    textPreview: warningNote,
+                    errorCode: pausedRes?.ok ? null : (pausedRes?.errorCode || 'WHATSAPP_REPLY_FAILED'),
+                    reason: pausedRes?.ok ? '' : (pausedRes?.error || 'WhatsApp send failed')
+                  });
+                }
                 if (pausedRes?.ok) recordSentMessage(warningNote, pausedRes.messageId || null, pausedRes.outboundEvent || null);
               }
               selector.noteProcessedMessage(message.messageId);
@@ -1364,7 +1389,7 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
               ? await agent.explainFailure(diagnostic, current.errorCode, safeFallback)
               : safeFallback;
             const failureRes = await sendSafeReply(message.chatId, failureText, task.id, {
-              quotedMessageId: message.messageId || null,
+              quotedMessageId: null,
               dedupeKey: `${message.chatId}:${message.messageId}:failure`,
               inboundMessageId: message.messageId,
               taskId: task.id,
@@ -1372,6 +1397,20 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
               allowOwnerPolicyChange,
               allowAcceptedInbound
             });
+            if (!failureRes?.duplicate) {
+              agent.recordWaDeliveryOutcome?.({
+                taskId: task.id,
+                conversationId: message.chatId,
+                chatId: message.chatId,
+                kind: 'failure',
+                ok: Boolean(failureRes?.ok),
+                messageId: failureRes?.messageId || null,
+                quotedMessageId: failureRes?.quotedMessageId ?? null,
+                textPreview: failureText,
+                errorCode: failureRes?.ok ? null : (failureRes?.errorCode || 'WHATSAPP_REPLY_FAILED'),
+                reason: failureRes?.ok ? '' : (failureRes?.error || 'WhatsApp send failed')
+              });
+            }
             const toolCompleted = store.listTaskTraces?.(task.id)?.some(trace => trace.event === 'tool.result') || false;
             const retryableProviderFailure = ['PROVIDER_TRANSIENT', 'PROVIDER_TIMEOUT', 'PROVIDER_UNREACHABLE'].includes(current.errorCode);
             const recoveryStatus = retryableProviderFailure && !toolCompleted ? 'retryable' : (failureRes?.ok ? 'completed' : 'needs_attention');
@@ -1817,6 +1856,20 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
           });
           voiceSent = Boolean(voiceRes?.ok);
           voiceFallback = Boolean(voiceRes?.fallbackText);
+          if (!voiceRes?.duplicate) {
+            agent.recordWaDeliveryOutcome?.({
+              taskId: task.id,
+              conversationId: event.chatId,
+              chatId: event.chatId,
+              kind: 'event_voice',
+              ok: voiceSent,
+              messageId: voiceRes?.messageId || null,
+              textPreview: replyOpts.speechText || current.result,
+              errorCode: voiceSent ? null : (voiceRes?.failureCode || 'VOICE_DELIVERY_FAILED'),
+              reason: voiceSent ? '' : (voiceFallback ? 'Voice delivery failed; fell back to text' : 'Voice delivery failed'),
+              fallbackText: voiceFallback
+            });
+          }
           if (voiceSent) recordSentEventMsg(current.result, voiceRes.messageId || null);
           else if (!voiceFallback && !voiceRes?.duplicate) eventDeliveryFailed = true;
         }
@@ -1830,6 +1883,19 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
             kind: 'event_reply',
             allowAcceptedInbound
           });
+          if (!primaryRes?.duplicate) {
+            agent.recordWaDeliveryOutcome?.({
+              taskId: task.id,
+              conversationId: event.chatId,
+              chatId: event.chatId,
+              kind: 'event_reply',
+              ok: Boolean(primaryRes?.ok),
+              messageId: primaryRes?.messageId || null,
+              textPreview: current.result,
+              errorCode: primaryRes?.ok ? null : (primaryRes?.errorCode || 'WHATSAPP_REPLY_FAILED'),
+              reason: primaryRes?.ok ? '' : (primaryRes?.error || 'WhatsApp send failed')
+            });
+          }
           if (primaryRes?.ok) recordSentEventMsg(current.result, primaryRes.messageId || null);
           else if (!primaryRes?.duplicate) eventDeliveryFailed = true;
         }
@@ -1844,6 +1910,20 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
           kind: 'event_followup',
           allowAcceptedInbound
         });
+        if (!extraRes?.duplicate) {
+          agent.recordWaDeliveryOutcome?.({
+            taskId: task.id,
+            conversationId: event.chatId,
+            chatId: event.chatId,
+            kind: 'event_followup',
+            ok: Boolean(extraRes?.ok),
+            messageId: extraRes?.messageId || null,
+            quotedMessageId: lastBotMessageId || null,
+            textPreview: extra.text,
+            errorCode: extraRes?.ok ? null : (extraRes?.errorCode || 'WHATSAPP_REPLY_FAILED'),
+            reason: extraRes?.ok ? '' : (extraRes?.error || 'WhatsApp send failed')
+          });
+        }
         if (extraRes?.ok) recordSentEventMsg(extra.text, extraRes.messageId || null);
         else if (!extraRes?.duplicate) eventDeliveryFailed = true;
       }
@@ -2825,6 +2905,12 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
         return send(res, 200, { name, configured: false, removed: true });
       }
       if (isApi && req.method === 'GET' && url.pathname === '/api/diagnostics') return send(res, 200, { events: store.listDiagnostics(), rateRegulator: rateRegulator.diagnostics(), audit: store.db.prepare('SELECT created_at AS createdAt,action,outcome,correlation_id AS correlationId,details_json AS detailsJson FROM audit_events ORDER BY created_at DESC LIMIT 100').all().map(row => ({ ...row, details: JSON.parse(row.detailsJson), detailsJson: undefined })) });
+      if (isApi && req.method === 'GET' && url.pathname === '/api/errors') {
+        const qTaskId = url.searchParams.get('taskId') || null;
+        const qConvId = url.searchParams.get('conversationId') || null;
+        const qLimit = Number(url.searchParams.get('limit') || 50);
+        return send(res, 200, { errors: store.listSavedErrors({ taskId: qTaskId, conversationId: qConvId, limit: qLimit }) });
+      }
       if (isApi && req.method === 'GET' && url.pathname === '/api/system/update') {
         const status = await updater.getStatus();
         return send(res, 200, { ...status, lastCompletedRestart: store.getSetting('system.lastCompletedRestart') || null });

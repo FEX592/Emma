@@ -177,18 +177,25 @@ test('AgentRuntime persists commands into task_traces, task_messages, taskMemory
     assert.ok(auditRows.some(r => r.action === 'agent.command.finish' && r.outcome === 'success'));
     assert.ok(auditRows.some(r => r.action === 'agent.command.finish' && r.outcome === 'nonzero'));
 
-    // Subsequent model prompts received the COMMAND EXECUTION LOG and exit metadata
-    assert.match(prompts[1], /COMMAND EXECUTION LOG:/);
+    // Subsequent model prompts received the MID-TASK STEP OUTCOMES, SAVED ERRORS, and exit metadata
+    assert.match(prompts[1], /MID-TASK STEP OUTCOMES \(every success & error\):/);
     assert.match(prompts[1], /echo STEP_ONE_OK/);
     assert.match(prompts[1], /exit=0/);
     assert.match(prompts[2], /exit=5/);
+    assert.match(prompts[2], /SAVED ERRORS/);
     assert.match(prompts[3], /AUTH_PATH_PROTECTED/);
 
-    // promptForTask renders persisted COMMAND EXECUTION LOG even with empty toolResults (resumed task)
-    const resumedPrompt = promptForTask(saved, { toolResults: [], taskMemory: saved.taskMemory, todoList: [] }, [], workspace);
-    assert.match(resumedPrompt, /COMMAND EXECUTION LOG:/);
+    // saved_errors durably holds both nonzero exit and AUTH_PATH_PROTECTED for later fetching
+    const savedErrs = store.listSavedErrors({ taskId: created.id });
+    assert.ok(savedErrs.some(e => e.code === 'EXIT_5'));
+    assert.ok(savedErrs.some(e => e.code === 'AUTH_PATH_PROTECTED'));
+
+    // promptForTask renders persisted MID-TASK STEP OUTCOMES even with empty toolResults (resumed task)
+    const resumedPrompt = promptForTask(saved, { toolResults: [], taskMemory: saved.taskMemory, savedErrors: savedErrs, todoList: [] }, [], workspace);
+    assert.match(resumedPrompt, /MID-TASK STEP OUTCOMES \(every success & error\):/);
     assert.match(resumedPrompt, /echo STEP_ONE_OK/);
     assert.match(resumedPrompt, /exit 5/);
+    assert.match(resumedPrompt, /SAVED ERRORS/);
 
     store.close();
   });

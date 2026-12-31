@@ -222,6 +222,20 @@ export class Store {
         details_json TEXT NOT NULL,
         created_at TEXT NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS saved_errors (
+        id TEXT PRIMARY KEY,
+        created_at TEXT NOT NULL,
+        task_id TEXT,
+        conversation_id TEXT,
+        step INTEGER,
+        source TEXT NOT NULL,
+        code TEXT NOT NULL,
+        message TEXT NOT NULL,
+        details_json TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS saved_errors_created ON saved_errors(created_at DESC);
+      CREATE INDEX IF NOT EXISTS saved_errors_task ON saved_errors(task_id, created_at DESC);
+      CREATE INDEX IF NOT EXISTS saved_errors_conv ON saved_errors(conversation_id, created_at DESC);
       CREATE TABLE IF NOT EXISTS agent_memory (
         actor_id TEXT NOT NULL,
         memory_key TEXT NOT NULL,
@@ -1934,6 +1948,14 @@ export class Store {
     });
     // Keep the human-readable cause and structured facts (status, endpoint, model...) for diagnostics; values are redacted by addTaskTrace.
     this.addTaskTrace({ taskId: id, event: 'task.failed', details: { code: error.code || 'TASK_FAILED', message: error.message || '', ...(error.details || {}) } });
+    this.recordSavedError({
+      taskId: id,
+      conversationId: current?.conversationId || task?.conversationId || null,
+      source: 'task',
+      code: error.code || 'TASK_FAILED',
+      message: error.message || '',
+      details: error.details || {}
+    });
     return task;
   }
 
@@ -1966,6 +1988,52 @@ export class Store {
     this.stmt(`INSERT INTO task_traces(id,task_id,step_id,event,details_json,created_at) VALUES(?,?,?,?,?,?)`).run(crypto.randomUUID(), taskId, stepId, event, JSON.stringify(cleanDetails), new Date().toISOString());
   }
   listTaskTraces(taskId) { return this.stmt(`SELECT id,step_id AS stepId,event,details_json AS detailsJson,created_at AS createdAt FROM task_traces WHERE task_id=? ORDER BY created_at ASC LIMIT 200`).all(taskId).map(row => ({ ...row, details: JSON.parse(row.detailsJson), detailsJson: undefined })); }
+
+  recordSavedError({ taskId = null, conversationId = null, step = null, source = 'runtime', code = 'ERROR', message = '', details = {} } = {}) {
+    const sanitizeValue = (val, depth = 0) => {
+      if (val === null || val === undefined || typeof val === 'boolean' || typeof val === 'number') return val;
+      if (typeof val === 'string') return redact(val);
+      if (depth >= 3) return redact(String(val));
+      if (Array.isArray(val)) return val.slice(0, 20).map(item => sanitizeValue(item, depth + 1));
+      if (typeof val === 'object') {
+        const out = {};
+        for (const [k, v] of Object.entries(val).slice(0, 24)) {
+          if (v === undefined) continue;
+          out[redact(k)] = sanitizeValue(v, depth + 1);
+        }
+        return out;
+      }
+      return redact(String(val));
+    };
+    const id = crypto.randomUUID();
+    const cleanDetails = details && typeof details === 'object' ? sanitizeValue(details, 0) : {};
+    const stepNum = Number.isFinite(Number(step)) ? Math.max(0, Math.floor(Number(step))) : null;
+    this.stmt(`INSERT INTO saved_errors(id,created_at,task_id,conversation_id,step,source,code,message,details_json) VALUES(?,?,?,?,?,?,?,?,?)`).run(
+      id,
+      new Date().toISOString(),
+      taskId ? String(taskId) : null,
+      conversationId ? String(conversationId) : null,
+      stepNum,
+      redact(String(source || 'runtime')).slice(0, 64),
+      redact(String(code || 'ERROR')).slice(0, 80),
+      redact(String(message || '')).slice(0, 1000),
+      JSON.stringify(cleanDetails)
+    );
+    return id;
+  }
+
+  listSavedErrors({ taskId = null, conversationId = null, limit = 50 } = {}) {
+    const safeLimit = Math.max(1, Math.min(200, Number(limit) || 50));
+    let rows;
+    if (taskId) {
+      rows = this.stmt(`SELECT id,created_at AS createdAt,task_id AS taskId,conversation_id AS conversationId,step,source,code,message,details_json AS detailsJson FROM saved_errors WHERE task_id=? ORDER BY created_at DESC LIMIT ?`).all(String(taskId), safeLimit);
+    } else if (conversationId) {
+      rows = this.stmt(`SELECT id,created_at AS createdAt,task_id AS taskId,conversation_id AS conversationId,step,source,code,message,details_json AS detailsJson FROM saved_errors WHERE conversation_id=? ORDER BY created_at DESC LIMIT ?`).all(String(conversationId), safeLimit);
+    } else {
+      rows = this.stmt(`SELECT id,created_at AS createdAt,task_id AS taskId,conversation_id AS conversationId,step,source,code,message,details_json AS detailsJson FROM saved_errors ORDER BY created_at DESC LIMIT ?`).all(safeLimit);
+    }
+    return rows.map(row => ({ ...row, details: JSON.parse(row.detailsJson || '{}'), detailsJson: undefined }));
+  }
 
   recordWorkflowCandidate({ taskId, actorId, conversationId = null, goal, workflow, status = 'pending' }) {
     if (!taskId || !actorId || !goal || !workflow || typeof workflow !== 'object') return null;
