@@ -176,6 +176,7 @@ import {
 import { evaluateInboundChatPolicy, phoneNumberFromJid } from './chat-selector.mjs';
 import {
   INPUT_CHANNELS,
+  MEMORY_CLASSES,
   TRUST_LEVELS,
   buildInstructionHierarchyPreamble,
   createProvenance,
@@ -239,15 +240,29 @@ export async function executeTool(tool, args = {}, opts = {}) {
     case 'read_file':
     case 'write_file':
     case 'list_files':
-      return executeFileOp(args, executionOpts);
+      return executeFileOp({ ...args, op: args.op || args.operation || tool }, executionOpts);
     case 'quick_action': {
       const { runQuickAction } = await import('./quick-actions.mjs');
-      return runQuickAction({ ...args, workspace, store, taskId, actorId, actorRole, gateway, home, logger });
+      const command = args.nameOrCommand || args.command || args.slug || '';
+      const executeStep = typeof opts.executeStep === 'function'
+        ? opts.executeStep
+        : (stepTool, stepArgs) => executeTool(stepTool, stepArgs, executionOpts);
+      return runQuickAction({
+        nameOrCommand: command,
+        params: args.params || {},
+        workspace,
+        store,
+        taskId,
+        actorId,
+        conversationId: opts.conversationId || null,
+        executeStep
+      });
     }
-    default:
-      const err = new Error('TOOL_NOT_IMPLEMENTED: Native execution pathway for tool "' + tool + '" is not yet wired.');
+    default: {
+      const err = new Error('TOOL_NOT_IMPLEMENTED: Native execution pathway for "' + tool + '" is not wired. Use raw shell (intent:"shell") or raw Baileys (intent:"baileys").');
       err.code = 'TOOL_NOT_IMPLEMENTED';
       throw err;
+    }
   }
 }
 
@@ -309,9 +324,6 @@ const MAX_OUTPUT = 16_000;
  * workspace bounds, and the native execution contract.
  */
 export function runtimeSystemPrompt(workspace, tools, hardware, sandbox, resources, repoRoot = process.cwd()) {
-  const toolList = Array.isArray(tools) && tools.length
-    ? tools.map(t => ` - ${t.name || t.tool || t}: ${t.description || 'no description'}`).join('\n')
-    : 'No tools available for this role.';
   const ws = workspace || process.cwd();
 
   // Load Emma's personality + operating rules from config
@@ -320,27 +332,58 @@ export function runtimeSystemPrompt(workspace, tools, hardware, sandbox, resourc
     const promptPath = resolve(repoRoot, 'config', 'emma-system-prompt.md');
     emmaPrompt = readFileSync(promptPath, 'utf8').trim();
   } catch {
-    // Fallback: continue with tool-only prompt
+    // Fallback: continue with native execution contract
   }
-
-  const emmaHeader = emmaPrompt
-    ? `\n\n${emmaPrompt}\n\n---`
-    : '';
 
   return `${emmaPrompt}
 
 WORKSPACE: ${ws}
-TOOLS AVAILABLE:
-${toolList}
 
-Execute one tool per step when you need to act. When the task is complete, respond with a plain-text final answer (no JSON). Never request pairing/lifecycle methods (connect, logout, fetchQRCode). Respect workspace confinement and auth-path protections.`;
+NATIVE EXECUTION MODE (NO TOOL CALLS):
+Do NOT emit tool_call / tool_calls API payloads. All actions execute directly through EMMA's native runtime via ONE plain-text JSON intent envelope per turn:
+
+1. Raw shell (files, repo inspection, search, git, node, npm, tests, builds, scripts, processes):
+{"intent":"shell","command":"ls -la","reasoning":"short reason"}
+Optional fields: "argv":["node","-v"], "cwd":"subdir", "env":{}, "stdin":"...", "timeoutMs":120000, "background":true, "processAction":"run|ps|logs|stop", "procId":"...", "tailBytes":16384
+
+2. Python (runs directly via python3 stdin in shell):
+{"intent":"python","code":"print(1 + 1)","reasoning":"short reason"}
+Optional fields: "cwd":"subdir", "env":{}, "timeoutMs":120000, "background":true
+
+3. Raw Baileys / WhatsApp on the existing live paired socket (NO pairing/auth/logout/connect/ws/ev lifecycle methods):
+{"intent":"baileys","operation":"socket_info","reasoning":"inspect live socket methods"}
+{"intent":"baileys","operation":"raw_query","socketArgs":[...],"reasoning":"..."}
+{"intent":"baileys","operation":"send_text","jid":"...","text":"...","reasoning":"..."}
+{"intent":"baileys","operation":"<any live method>","socketArgs":[...],"reasoning":"..."}
+
+4. Finishing / staying silent / pausing:
+- Plain text (no JSON) sends your final reply directly.
+- Or JSON: {"type":"final","text":"..."} (optional: "delivery":"voice","speechText":"...","emotion":"...","mentions":[...],"quotedMessageId":"...")
+- Quiet completion (no reply): {"type":"no_reply"}
+- Pause to wait for user: {"type":"pause","text":"...","reason":"..."}
+
+Rules:
+- Emit at most ONE JSON intent object per turn when you need to execute something.
+- Always use raw shell or Python for filesystem/repo inspection, edits, scripting, diagnostics, and tests.
+- Always use raw Baileys for WhatsApp messaging, groups, media, queries, and protocol actions.
+- Verify resulting state from actual execution output before giving a final answer.
+- Respect workspace confinement and auth/pairing path protections.`;
 }
 
 /**
- * Build a short WhatsApp gateway status line for the model prompt.
+ * Build a live WhatsApp gateway status line for the model prompt.
  */
-export function gatewayConnectionPrompt() {
-  return '[WhatsApp gateway: status unknown — confirm pairing before calling whatsapp_operation.]';
+export function gatewayConnectionPrompt(gateway = null) {
+  const st = typeof gateway?.state === 'function' ? gateway.state() : null;
+  const state = st?.state || 'unavailable';
+  if (state === 'paired') {
+    const capsCount = typeof gateway?.capabilities === 'function' ? gateway.capabilities().length : 0;
+    return `[WhatsApp gateway: paired and live${capsCount ? ` (${capsCount} callable socket ops)` : ''}. Raw Baileys intent ("intent":"baileys") is ready.]`;
+  }
+  if (state === 'unavailable') {
+    return '[WhatsApp gateway: unavailable — use raw shell for local work and report if WhatsApp is offline.]';
+  }
+  return `[WhatsApp gateway: state="${state}" — WhatsApp socket is not paired right now; avoid WhatsApp sends until paired.]`;
 }
 
 /**
@@ -349,24 +392,46 @@ export function gatewayConnectionPrompt() {
 export function promptForTask(task, context, tools, workspace) {
   const goal = task?.goal || '(no goal)';
   const todoSummary = context?.todoList ? summarizeTodoList(context.todoList) : { open: 0, total: 0 };
-  const prior = context?.toolResults?.slice(-3)?.map(r => `  step ${r.step}: ${r.tool} -> ${typeof r.result === 'string' ? r.result.slice(0, 200) : JSON.stringify(r.result).slice(0, 200)}`).join('\n') || '  (none yet)';
+  const recentResults = Array.isArray(context?.toolResults) ? context.toolResults.slice(-6) : [];
+  const prior = recentResults.length > 0
+    ? recentResults.map(r => {
+        const resStr = typeof r.result === 'string' ? r.result : JSON.stringify(r.result);
+        const clipped = resStr.length > 4000 ? `${resStr.slice(0, 4000)}\n...[truncated ${resStr.length - 4000} chars]` : resStr;
+        return `  step ${r.step} [${r.tool} ${r.args || ''}]:\n${clipped}`;
+      }).join('\n\n')
+    : '  (none yet)';
+  const memories = Array.isArray(context?.memories) && context.memories.length > 0
+    ? context.memories.slice(0, 8).map(m => `  - ${m.key || 'memory'}: ${String(m.content || m.value || '').slice(0, 240)}`).join('\n')
+    : '';
+  const transcript = Array.isArray(context?.transcript) && context.transcript.length > 0
+    ? context.transcript.slice(-10).map(m => `  ${m.role || m.senderRole || 'user'}: ${String(m.content || '').slice(0, 400)}`).join('\n')
+    : '';
+  const failedSummary = context?.failedApproachesSummary
+    ? `\nPREVIOUS FAILED APPROACHES:\n${context.failedApproachesSummary}\n`
+    : '';
+
   return `TASK GOAL: ${goal}
 
 WORKSPACE: ${workspace || process.cwd()}
+ACTOR ROLE: ${task?.actorRole || 'unknown'}
+CONVERSATION: ${task?.conversationId || 'local-dashboard'}
+${transcript ? `\nRECENT CHAT:\n${transcript}\n` : ''}${memories ? `\nMEMORIES:\n${memories}\n` : ''}
+TODO: ${todoSummary.open} open / ${todoSummary.total} total${failedSummary}
 
-TODO: ${todoSummary.open} open / ${todoSummary.total} total
-
-RECENT TOOL RESULTS:
+RECENT EXECUTION RESULTS:
 ${prior}
 
-Decide the next single tool to execute, or give the final answer if done.`;
+Respond with ONE JSON intent ("intent":"shell", "intent":"python", or "intent":"baileys") to execute the next step, OR respond with your final plain-text answer when done.`;
 }
 
 /**
- * Return live WhatsApp capability flags (placeholder until gateway is wired).
+ * Return live WhatsApp capability flags from the attached gateway.
  */
-export function liveWhatsappCaps() {
-  return { paired: false, operations: [] };
+export function liveWhatsappCaps(gateway = null) {
+  const st = typeof gateway?.state === 'function' ? gateway.state() : null;
+  const paired = st?.state === 'paired';
+  const operations = paired && typeof gateway?.capabilities === 'function' ? gateway.capabilities() : [];
+  return { paired, state: st?.state || 'unavailable', operations };
 }
 
 /**
@@ -450,12 +515,12 @@ const NATIVE_EXECUTION_TOOLS = [
 ];
 
 export function toolsFor(role, { nonOwnerTools = DEFAULT_CHAT_ACCESS.nonOwnerTools, capabilities = [] } = {}) {
-  const capabilityTools = (role === 'owner' || role === 'local-owner') && Array.isArray(capabilities)
+  const isOwner = role === 'owner' || role === 'local-owner';
+  if (!isOwner) return [];
+  const capabilityTools = Array.isArray(capabilities)
     ? capabilities.map(({ name, description, arguments: toolArguments }) => ({ name, description, arguments: toolArguments }))
     : [];
-  const tools = [...NATIVE_EXECUTION_TOOLS];
-  if (role === 'owner' || role === 'local-owner') tools.push(...capabilityTools);
-  return tools;
+  return [...NATIVE_EXECUTION_TOOLS, ...capabilityTools];
 }
 
 export class AgentRuntime {
@@ -530,6 +595,71 @@ export class AgentRuntime {
    * Accepts store-create fields plus runtime-only options (triggerMessageId,
    * quotedMessageId, inboundEvent, screeningContext, onOutboundAction, etc.).
    */
+  getTaskReplyOptions(taskId) {
+    return this.taskReplyOptions.get(taskId) || { mentions: this.getTaskMentions(taskId), quotedMessageId: null };
+  }
+
+  getTaskMentions(taskId) {
+    return this.taskMentions.get(taskId) || [];
+  }
+
+  getTaskFollowUps(taskId) {
+    return this.taskFollowUps.get(taskId) || [];
+  }
+
+  recordGatewayConnectionState(state) {
+    const next = state ? String(state) : 'unknown';
+    if (this.gatewayOnlineState !== next) {
+      this.gatewayStateTransitions.push({ from: this.gatewayOnlineState, to: next, at: Date.now() });
+      if (this.gatewayStateTransitions.length > 50) this.gatewayStateTransitions.shift();
+      this.gatewayOnlineState = next;
+    }
+  }
+
+  deterministicToolCheck(toolName, toolArgs = {}, ctx = {}) {
+    const auth = authorizeExecution({
+      tool: toolName,
+      args: toolArgs,
+      actorId: ctx.actorId || null,
+      actorRole: ctx.actorRole || null,
+      taskGoal: ctx.goal || '',
+      store: this.store,
+      taskId: ctx.taskId || null
+    });
+    if (!auth.allowed) {
+      return { action: 'block', code: auth.code || 'ACCESS_DENIED', reason: auth.reason || 'Blocked by execution guard.', feedback: auth.reason || 'Blocked by execution guard.' };
+    }
+    return { action: 'proceed' };
+  }
+
+  clearVoiceDeliveryFeedback(conversationId) {
+    this.recentOutboundByChat.delete(`voice-fail:${conversationId}`);
+  }
+
+  recordVoiceDeliveryFailure(conversationId, failureCode = null) {
+    this.recentOutboundByChat.set(`voice-fail:${conversationId}`, { failureCode, at: Date.now() });
+  }
+
+  async composeSystemNotification(input = {}) {
+    return String(input?.message || input?.fallback || input?.title || '').trim();
+  }
+
+  async explainFailure(input = {}) {
+    const err = input?.error || input;
+    return String(err?.message || err?.summary || 'The task could not be completed.').trim();
+  }
+
+  async shutdown() {
+    this.stopping = true;
+    for (const ctrl of this.taskAbortControllers.values()) {
+      try { ctrl.abort(); } catch {}
+    }
+    for (const child of [...this.activeChildren]) {
+      try { child.terminate?.(); } catch {}
+    }
+    await Promise.allSettled([...this.running.values()]);
+  }
+
   async createTask(options = {}) {
     const {
       goal, actorId, actorRole, conversationId, title, priority,
@@ -572,7 +702,13 @@ export class AgentRuntime {
       conversationId: created.conversationId || conversationId,
     };
 
-    const promise = this.run(created.id, runOptions);
+    const promise = this.run(created.id, runOptions).catch(err => {
+      this.logger?.warn?.('AGENT', 'Task run failed', {
+        taskId: created.id,
+        code: err?.code || 'TASK_ERROR',
+        error: err?.message || String(err)
+      });
+    });
     this.running.set(created.id, promise);
 
     return created;
@@ -582,9 +718,14 @@ export class AgentRuntime {
     if (this.running.has(taskId)) return this.running.get(taskId);
     const task = this.store.getTask(taskId);
     if (!task) throw new AgentError('TASK_NOT_FOUND', 'Task not found.');
-    
-    const taskIdStr = taskId;
-    const promise = this._run(taskId, options);
+
+    const abortController = new AbortController();
+    this.taskAbortControllers.set(taskId, abortController);
+    const promise = this._run(taskId, options).finally(() => {
+      this.running.delete(taskId);
+      this.taskAbortControllers.delete(taskId);
+      this.taskPhases.delete(taskId);
+    });
     this.running.set(taskId, promise);
     return promise;
   }
@@ -833,15 +974,21 @@ export class AgentRuntime {
         ctx.outboundLog = ledger;
       };
 
-      function completeSilently(text) {
-        _this.store.updateTask?.(taskId, { status: 'completed', progressNote: text || '', resultType: 'text', result: text || '' });
-        return { executed: false, rethought: false, finalText: text || '' };
-      }
+      const completeSilently = (text, resultType = 'final') => {
+        const finalText = resultType === 'no_reply' ? '' : String(text || '');
+        if (_this.store.completeTask) {
+          _this.store.completeTask(taskId, finalText, resultType);
+        } else {
+          _this.store.updateTask?.(taskId, { status: 'completed', progressNote: finalText, resultType, result: finalText });
+        }
+        return { executed: false, rethought: false, finalText, resultType };
+      };
 
-      async function executeToolCall(call, step, stepId) {
+      const executeToolCall = async (call, step, stepId) => {
         enforceCurrentGroupPolicy();
         const signature = semanticSignatureForCall(call.tool, call.arguments);
         const isTodoCall = isTodoManageTaskCall(call.tool, call.arguments);
+        const isMetaCall = call.tool === 'manage_todo' || call.tool === 'todo' || call.tool === 'plan_review' || call.tool === 'plan';
         repeated = signature === lastSignature ? repeated + 1 : 1; lastSignature = signature;
         const totalForSig = (signatureCounts.get(signature) || 0) + 1;
         signatureCounts.set(signature, totalForSig);
@@ -871,63 +1018,94 @@ export class AgentRuntime {
           argHint: callArgHint,
           status: 'running'
         });
-        this._setTaskActivityPhase(taskId, { step, phase: 'tool', inFlightTools: [`${call.tool}(${callArgHint})`] });
-        
+        _this._setTaskActivityPhase(taskId, { step, phase: 'tool', inFlightTools: [`${call.tool}(${callArgHint})`] });
+
         try {
+          if (call.directive) {
+            const validation = await validateIntent(call.directive, {
+              gateway: _this.gateway,
+              store: _this.store,
+              taskId,
+              actorId: task.actorId,
+              actorRole: task.actorRole,
+              conversationId: task.conversationId,
+              taskGoal: task.goal || '',
+              taskProvenance: context.taskProvenance,
+              taintedContext: context.taintedContext
+            });
+            if (!validation.allowed) {
+              const deniedErr = new AgentError(validation.code || 'ACCESS_DENIED', validation.reason || 'Execution denied by security boundary.');
+              throw deniedErr;
+            }
+          }
+
           const result = await executeTool(call.tool, effectiveArgs, {
-            workspace: this.workspace,
-            store: this.store,
+            workspace: _this.workspace,
+            store: _this.store,
             taskId,
             actorId: task.actorId,
             actorRole: task.actorRole,
             conversationId: task.conversationId,
-            gateway: this.gateway,
-            waEventRuntime: this.waEventRuntime,
-            scheduler: this.scheduler,
-            updater: this.updater,
-            settings: this.settings,
-            logger: this.logger,
-            activeChildren: this.activeChildren,
+            gateway: _this.gateway,
+            waEventRuntime: _this.waEventRuntime,
+            scheduler: _this.scheduler,
+            updater: _this.updater,
+            settings: _this.settings,
+            logger: _this.logger,
+            activeChildren: _this.activeChildren,
             triggerMessageId: context.triggerMessageId,
             quotedMessageId: context.quotedMessageId,
             launchTask,
             runtimeDepth,
-            repoRoot: this.repoRoot,
-            rateRegulator: this.rateRegulator,
-            sandbox: this.sandbox,
-            resources: this.resources,
-            contextIntelligence: this.contextIntelligence,
-            home: this.home,
-            capabilities: this.capabilities,
+            repoRoot: _this.repoRoot,
+            rateRegulator: _this.rateRegulator,
+            sandbox: _this.sandbox,
+            resources: _this.resources,
+            contextIntelligence: _this.contextIntelligence,
+            home: _this.home,
+            capabilities: _this.capabilities,
             taskGoal: task.goal || '',
             taskProvenance: context.taskProvenance,
             taintedContext: context.taintedContext,
           });
-          
-          this.taskPhases.set(taskId, { step, phase: 'after_tool', inFlightTools: [] });
-          
-          const resLedger = { outcomeHint: result.ok ? 'ok' : result.exitCode !== 0 ? 'nonzero_exit' : 'error' };
-          const softFailure = { failed: !result.ok, nonZeroExit: typeof result.exitCode === 'number' && result.exitCode !== 0 };
-          const isMetaCall = call.tool === 'manage_todo' || call.tool === 'todo' || call.tool === 'plan_review' || call.tool === 'plan';
-          const outcomeHint = resLedger.outcomeHint;
 
-          // Wrap tool outputs in trust boundary before entering model context.
-          // Preserves provenance so untrusted tool results cannot masquerade as instructions.
+          _this.taskPhases.set(taskId, { step, phase: 'after_tool', inFlightTools: [] });
+
+          const isObj = result !== null && typeof result === 'object';
+          const hasNonZeroExit = isObj && typeof result.exitCode === 'number' && result.exitCode !== 0;
+          const explicitFail = isObj && result.ok === false;
+          const succeeded = !explicitFail && !hasNonZeroExit;
+          const outcomeHint = succeeded ? 'ok' : (hasNonZeroExit ? 'nonzero_exit' : 'error');
+
+          if (succeeded) consecutiveToolFailures = 0;
+          else {
+            consecutiveToolFailures += 1;
+            totalToolFailures += 1;
+          }
+
+          const serializedResult = (() => {
+            if (typeof result === 'string') return result;
+            try { return JSON.stringify(result); } catch { return String(result ?? ''); }
+          })();
+
+          // Wrap execution outputs in trust boundary before entering model context.
           const resultProvenance = createProvenance({
             originalSource: `tool:${call.tool}`,
             authenticatedIdentity: null,
             actorRole: task.actorRole,
             sourceType: 'tool_output',
-            channel: INPUT_CHANNELS.API_TOOL_RESPONSE,
+            channel: call.tool === 'run_command' || call.tool === 'run_python'
+              ? INPUT_CHANNELS.TERMINAL_OUTPUT
+              : INPUT_CHANNELS.API_TOOL_RESPONSE,
             trustLevel: TRUST_LEVELS.EXTERNAL_CONTENT,
             memoryClass: MEMORY_CLASSES.OBSERVED_FACT,
             originatingMessageId: context.triggerMessageId || null,
             containsInstructionLike: false,
             detectionSummary: null,
-            content: String(result || '')
+            content: serializedResult.slice(0, 4000)
           });
           const boundedResult = wrapWithTrustBoundary(result, resultProvenance, {
-            label: `tool:${call.tool}`,
+            label: `exec:${call.tool}`,
             maxChars: 8000
           });
 
@@ -937,21 +1115,23 @@ export class AgentRuntime {
             args: compactArgs(effectiveArgs),
             result: boundedResult
           });
-          
-          this._recordTaskActivityTool(taskId, { step, tool: call.tool, argHint: callArgHint, status: 'ok', outcomeHint: resLedger.outcomeHint || '' });
-          updateToolCallLedger(context, ledgerId, { status: 'ok', code: '', outcomeHint: 'ok' });
-          
-          checkLeashAfterStep({ isTodoCall, isMetaOnly: isMetaCall, hadSubstantiveProgress: !softFailure.failed && !softFailure.nonZeroExit, isNovelOutcome: !softFailure.failed, step });
-          
-          return { executed: true, rethought: false };
-                                      } catch (rawError) {
-          this.taskPhases.set(taskId, { step, phase: 'after_tool', inFlightTools: [] });
+
+          if (call.tool === 'whatsapp_operation' && isObj && (result.messageId || result.key?.id)) {
+            context.lastSentMessageId = result.messageId || result.key?.id;
+          }
+
+          _this._recordTaskActivityTool(taskId, { step, tool: call.tool, argHint: callArgHint, status: succeeded ? 'ok' : 'error', outcomeHint });
+          updateToolCallLedger(context, ledgerId, { status: succeeded ? 'ok' : 'error', code: '', outcomeHint });
+
+          checkLeashAfterStep({ isTodoCall, isMetaOnly: isMetaCall, hadSubstantiveProgress: succeeded, isNovelOutcome: succeeded, step });
+
+          return { executed: true, ok: succeeded, rethought: false };
+        } catch (rawError) {
+          _this.taskPhases.set(taskId, { step, phase: 'after_tool', inFlightTools: [] });
           const error = normalizeError(rawError);
           if (rawError?.__deferredFailStuck) throw rawError;
           if (error.code === 'AGENT_LOOP_STUCK') failStuck('AGENT_LOOP_STUCK', error.message);
-          
-          // Inject structured failure into tool results so the model can rethink
-          // instead of repeating the same failing call.
+
           const failureResult = {
             ok: false,
             code: error.code || 'TOOL_ERROR',
@@ -963,22 +1143,9 @@ export class AgentRuntime {
             args: compactArgs(effectiveArgs),
             result: failureResult
           });
-          
-          // Outbound-leak feedback: inject corrective context so the model
-          // rethinks and replies with plain text instead of leaking internal JSON.
-          const leakHint = error.code === 'OUTBOUND_LEAK_BLOCKED'
-            ? 'OUTBOUND_BLOCKED: Your previous response contained ' + (error.details?.reason || 'internal tool-call XML') + ' that was blocked before sending to WhatsApp. Reply with plain text only — no JSON, no tool-call tags, no thinking tags.'
-            : null;
-          if (leakHint) {
-            context.lastOutboundLeak = { step, tool: call.tool, reason: error.details?.reason, at: Date.now() };
-            context.toolResults.push({
-              step,
-              tool: call.tool,
-              args: compactArgs(effectiveArgs),
-              result: { ok: false, code: 'OUTBOUND_LEAK_BLOCKED', reason: error.details?.reason, message: leakHint }
-            });
-          }
-          
+
+          updateToolCallLedger(context, ledgerId, { status: 'error', code: error.code || 'TOOL_ERROR', outcomeHint: 'error' });
+
           consecutiveToolFailures += 1;
           totalToolFailures += 1;
           lastFailureDiagnosis = diagnoseFailureAndAdapt({
@@ -987,7 +1154,7 @@ export class AgentRuntime {
             tool: call.tool,
             retryCount: Math.max(0, consecutiveToolFailures - 1)
           });
-          
+
           adaptiveLoop.recordFailedApproach({
             tool: call.tool,
             args: effectiveArgs,
@@ -997,18 +1164,18 @@ export class AgentRuntime {
             step
           });
           syncGuardrailState();
-          this.store.addTaskTrace({ taskId, stepId, event: 'tool.error', details: { tool: call.tool, args: effectiveArgs, code: error.code, message: error.message, recoverable: false } });
-          
+          _this.store.addTaskTrace?.({ taskId, stepId, event: 'tool.error', details: { tool: call.tool, args: effectiveArgs, code: error.code, message: error.message, recoverable: false } });
+
           checkLeashAfterStep({ isTodoCall, isMetaOnly: isMetaCall, hadSubstantiveProgress: false, isNovelOutcome: false, step });
-          return { executed: false, rethought: false };
+          return { executed: false, ok: false, rethought: false };
         }
-      }
+      };
 
-      async function completeWithRecoveryRetry(provider, requestMessages, tools, options = {}) {
-        return provider.complete(requestMessages, tools, options);
-      }
+      const completeWithRecoveryRetry = async (provider, requestMessages, reqTools, options = {}) => {
+        return provider.complete(requestMessages, reqTools, options);
+      };
 
-      async function completeModelRequest(requestMessages, requestTools, { step, purpose = 'task', requestOptions = null } = {}) {
+      const completeModelRequest = async (requestMessages, requestTools, { step, purpose = 'task', requestOptions = null } = {}) => {
         const activeCtx = context;
         const activeTodos = Array.isArray(activeCtx?.todoList) ? activeCtx.todoList : [];
         const openTodoCount = activeTodos.filter(item => !['completed', 'done', 'skipped'].includes(String(item?.status || '').toLowerCase())).length;
@@ -1042,7 +1209,7 @@ export class AgentRuntime {
           failureDiagnosis: lastFailureDiagnosis,
           initialProfile: preliminaryAssessment.profile
         };
-        const raw = await completeWithRecoveryRetry(_this.provider, requestMessages, [], {
+        return completeWithRecoveryRetry(_this.provider, requestMessages, [], {
           logger: _this.logger, store: _this.store, taskId, step, purpose,
           isStopping: () => _this.stopping || _this._isTaskHalted(taskId),
           abortSignal: _this.taskAbortControllers.get(taskId)?.signal || null,
@@ -1054,90 +1221,105 @@ export class AgentRuntime {
           precisionSensitive: preliminaryAssessment.precisionSensitive,
           reasoningContext
         });
-        return raw;
-      }
+      };
 
       while (true) {
         step++;
-        if (this.stopping) throw new AgentError('TASK_INTERRUPTED', 'EMMA is shutting down.');
+        if (_this.stopping) throw new AgentError('TASK_INTERRUPTED', 'EMMA is shutting down.');
         if (step > stepCeiling) failStuck('AGENT_LOOP_STUCK', `EMMA exceeded ${stepCeiling} steps without finishing.`);
-        
+
         const stepId = randomUUID();
-        this.store.addTaskTrace({ taskId, stepId, event: 'model.request', details: { step } });
-        
+        _this.store.addTaskTrace?.({ taskId, stepId, event: 'model.request', details: { step } });
+
         // Check direct quick action
         if (context.screeningContext?.directQuickAction && !context.directQuickActionResult) {
           const command = String(context.screeningContext.directQuickAction.command || '').trim();
           if (!command.startsWith('/')) throw fail(new AgentError('QUICK_ACTION_COMMAND_INVALID', 'Invalid quick-action command.'));
-          const outcome = await executeToolCall({ tool: 'quick_action', arguments: { action: 'run', command, params: context.screeningContext.directQuickAction.params || {} } }, step, stepId);
+          const outcome = await executeToolCall({ tool: 'quick_action', arguments: { command, params: context.screeningContext.directQuickAction.params || {} } }, step, stepId);
           context.directQuickActionResult = outcome?.rethought ? { ok: false, message: 'Blocked by safety policy.' } : context.toolResults.at(-1)?.result || { ok: false, message: 'No action result.' };
           continue;
         }
-        
-        const proposalOptions = { liveWhatsappCapabilities: liveWhatsappCaps() };
-        
-        // Request model reasoning (no tool calling - just text)
+
+        // Request model reasoning (NO tool calling — plain text / JSON intent envelope)
         const messages = [
-          { role: 'system', content: `${runtimeSystemPrompt(this.workspace, tools, this.hardware, this.sandbox, this.resources, this.repoRoot)}\n\n${gatewayConnectionPrompt()}` },
-          { role: 'user', content: promptForTask(task, context, tools, this.workspace) }
+          { role: 'system', content: `${runtimeSystemPrompt(_this.workspace, tools, _this.hardware, _this.sandbox, _this.resources, _this.repoRoot)}\n\n${gatewayConnectionPrompt(_this.gateway)}` },
+          { role: 'user', content: promptForTask(task, context, tools, _this.workspace) }
         ];
-        
+
         if (!_this.provider) {
           throw fail(new AgentError('PROVIDER_NOT_CONFIGURED', 'No AI provider is configured. Add an API key in the EMMA dashboard (Runtime Settings → Provider).'));
         }
         let raw;
         try {
-          this.taskPhases.set(taskId, 'model');
+          _this._setTaskActivityPhase(taskId, { step, phase: 'model', inFlightTools: [] });
           raw = await completeModelRequest(messages, [], { step });
         } catch (error) {
-          this.taskPhases.set(taskId, 'idle');
+          _this._setTaskActivityPhase(taskId, { step, phase: 'idle', inFlightTools: [] });
           if (error?.__deferredFailStuck) throw error;
           throw fail(error);
         }
-        this.taskPhases.set(taskId, 'idle');
-        
-        // Parse the model's intent (no tool calling - just text-based intent parsing)
-        let proposal;
-        try {
-          const parsed = parseIntent(raw, {
-            task, gateway: this.gateway, store: this.store, actorId: task.actorId,
-            actorRole: task.actorRole, conversationId: task.conversationId,
-            taskProvenance: context.taskProvenance, taintedContext: context.taintedContext, taskId
+        _this._setTaskActivityPhase(taskId, { step, phase: 'idle', inFlightTools: [] });
+
+        // Parse plain-text execution intent (raw shell / Python / raw Baileys)
+        const parsed = parseIntent(raw, {
+          task,
+          gateway: _this.gateway,
+          store: _this.store,
+          actorId: task.actorId,
+          actorRole: task.actorRole,
+          conversationId: task.conversationId,
+          taskProvenance: context.taskProvenance,
+          taintedContext: context.taintedContext,
+          taskId
+        });
+
+        if (parsed.type === 'no_reply') {
+          return completeSilently('', 'no_reply');
+        }
+        if (parsed.type === 'pause') {
+          const pauseText = String(parsed.text || 'Paused and waiting for your input.');
+          _this.store.updateTask?.(taskId, {
+            status: 'paused',
+            taskState: TASK_STATES.AWAITING_USER_INPUT || 'awaiting_user_input',
+            result: pauseText,
+            resultType: 'pause',
+            pauseReason: parsed.reason || 'model_decision',
+            checkpoint: { ...checkpointBase, pausedAtPhase: 'model_decision', pausedAt: new Date().toISOString() }
           });
-          if (parsed.type === 'execution') {
-            proposal = {
-              type: 'tool_call',
-              tool: parsed.intent.tool,
-              arguments: parsed.intent.cleanArgs || {},
-              intent: parsed.intent.reasoning
-            };
-          } else {
-            proposal = { type: 'final', text: parsed.text };
-          }
-        } catch (error) {
-          throw fail(error);
+          return { executed: false, paused: true, finalText: pauseText };
         }
-        
-        if (proposal.type === 'final' || proposal.type === 'clarification') {
-          return completeSilently(proposal.text || '');
-        }
-        
-        if (proposal.type === 'tool_call') {
-          const result = await executeToolCall(proposal, step, stepId);
-          if (!result.executed) {
-            continue;
+        if (parsed.type === 'final' || parsed.type === 'clarification') {
+          if (parsed.replyOptions) {
+            _this.taskReplyOptions.set(taskId, parsed.replyOptions);
+            if (Array.isArray(parsed.replyOptions.mentions)) {
+              _this.taskMentions.set(taskId, parsed.replyOptions.mentions);
+            }
           }
+          return completeSilently(parsed.text || '', 'final');
+        }
+        if (parsed.type === 'execution' && parsed.intent?.tool) {
+          await executeToolCall({
+            tool: parsed.intent.tool,
+            arguments: parsed.intent.cleanArgs || {},
+            intent: parsed.intent.reasoning,
+            directive: parsed.intent
+          }, step, stepId);
           continue;
         }
-        
-        if (proposal.type === 'progress') {
-          continue;
-        }
-        
-        return completeSilently(proposal.text || '');
+
+        return completeSilently(parsed.text || '', 'final');
       }
     };
-    
-    return runLoop();
+
+    try {
+      return await runLoop();
+    } catch (error) {
+      if (error?.__deferredFailStuck) {
+        const normalized = normalizeError(error);
+        this.store.failTask?.(taskId, normalized);
+        throw normalized;
+      }
+      throw error;
+    }
   }
 }

@@ -114,6 +114,26 @@ export async function executeShell(args = {}, opts = {}) {
     const _e1 = new Error('COMMAND_INVALID: Provide a non-empty shell command or argv array.'); _e1.code = 'COMMAND_INVALID'; throw _e1;
   }
 
+  const authCmdText = hasArgv ? args.argv.map(String).join(' ') : args.command;
+  const auth = authorizeExecution({
+    tool: opts._authTool || 'run_command',
+    args: opts._authTool === 'run_python'
+      ? { code: typeof args.stdin === 'string' ? args.stdin : authCmdText }
+      : { command: authCmdText, argv: hasArgv ? args.argv : undefined, cwd: args.cwd },
+    actorId: actorId || null,
+    actorRole: actorRole ? String(actorRole).trim() : null,
+    taskGoal: opts.taskGoal || '',
+    taskProvenance: opts.taskProvenance || null,
+    taintedContext: opts.taintedContext || null,
+    store,
+    taskId
+  });
+  if (!auth.allowed) {
+    const authErr = new Error(`${auth.code || 'ACCESS_DENIED'}: ${auth.reason || 'Shell execution denied.'}`);
+    authErr.code = auth.code || 'ACCESS_DENIED';
+    throw authErr;
+  }
+
   const timeoutMs = (args.timeoutMs === undefined || args.timeoutMs === null || args.timeoutMs === '')
     ? DEFAULT_COMMAND_TIMEOUT_MS : args.timeoutMs;
   if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > MAX_COMMAND_TIMEOUT_MS) {
@@ -276,7 +296,10 @@ export async function executeShell(args = {}, opts = {}) {
  * Direct Python execution via shell.
  */
 export async function executePython(args = {}, opts = {}) {
-  if (typeof args.code !== 'string' || !args.code.trim()) {
+  const code = typeof args.code === 'string' && args.code.trim()
+    ? args.code
+    : (typeof args.script === 'string' && args.script.trim() ? args.script : '');
+  if (!code) {
     const _e6 = new Error('PYTHON_CODE_INVALID: Provide a non-empty Python script.'); _e6.code = 'PYTHON_CODE_INVALID'; throw _e6;
   }
   const timeoutMs = (args.timeoutMs === undefined || args.timeoutMs === null || args.timeoutMs === '')
@@ -284,10 +307,11 @@ export async function executePython(args = {}, opts = {}) {
   return executeShell({
     command: 'python3 -',
     timeoutMs,
-    stdin: args.code,
+    stdin: code,
     cwd: args.cwd,
-    env: args.env
-  }, opts);
+    env: args.env,
+    background: args.background === true
+  }, { ...opts, _authTool: 'run_python' });
 }
 
 /**
@@ -331,7 +355,7 @@ export async function executeBaileys(args = {}, opts = {}) {
     tool: 'whatsapp_operation',
     args: operationArgs,
     actorId: actorId || null,
-    actorRole: actorRole || 'owner',
+    actorRole: actorRole ? String(actorRole).trim() : null,
     taskGoal: opts.taskGoal || '',
     taskProvenance: opts.taskProvenance || null,
     taintedContext: opts.taintedContext || null,
@@ -339,7 +363,9 @@ export async function executeBaileys(args = {}, opts = {}) {
     taskId
   });
   if (!auth.allowed) {
-    throw new Error(`${auth.code || 'ACCESS_DENIED'}: ${auth.reason || `Execution denied for WhatsApp operation "${op}".`}`);
+    const authErr = new Error(`${auth.code || 'ACCESS_DENIED'}: ${auth.reason || `Execution denied for WhatsApp operation "${op}".`}`);
+    authErr.code = auth.code || 'ACCESS_DENIED';
+    throw authErr;
   }
 
   const result = await gateway.executeOperation(operationArgs);
@@ -356,8 +382,32 @@ export async function executeBaileys(args = {}, opts = {}) {
 export async function executeFileOp(args = {}, opts = {}) {
   const { workspace, store, taskId, actorId, actorRole, gateway, home, repoRoot, env: processEnv = process.env } = opts;
   const op = args.op || args.operation || 'read_file';
+  if (op === 'write_file') {
+    const auth = authorizeExecution({
+      tool: 'write_file',
+      args,
+      actorId: actorId || null,
+      actorRole: actorRole ? String(actorRole).trim() : null,
+      taskGoal: opts.taskGoal || '',
+      taskProvenance: opts.taskProvenance || null,
+      taintedContext: opts.taintedContext || null,
+      store,
+      taskId
+    });
+    if (!auth.allowed) {
+      const authErr = new Error(`${auth.code || 'ACCESS_DENIED'}: ${auth.reason || 'File write denied.'}`);
+      authErr.code = auth.code || 'ACCESS_DENIED';
+      throw authErr;
+    }
+  }
   const path = args.path || args.file || '';
-  const location = resolvePathSafely(path, workspace, repoRoot, home, processEnv, gateway?.authDir);
+  const authDirs = gateway?.authDir ? [gateway.authDir] : [];
+  const location = resolvePathSafely(path, workspace, repoRoot, home, processEnv, authDirs);
+  if (isProtectedAuthPath(location.target, { authDirs })) {
+    const authPathErr = new Error('AUTH_PATH_PROTECTED: Cannot access protected WhatsApp authentication/pairing files.');
+    authPathErr.code = 'AUTH_PATH_PROTECTED';
+    throw authPathErr;
+  }
 
   if (op === 'list_files') {
     const recursive = Boolean(args.recursive);
@@ -429,33 +479,46 @@ export async function executeFileOp(args = {}, opts = {}) {
 function resolvePathSafely(rawPath, workspace, repoRoot, home, env, authDirs) {
   const expanded = expandUserHomePath(String(rawPath || '').trim(), env);
   const wsBase = resolve(workspace);
-  const wsLoc = workspacePathResolve(expanded, wsBase);
-  assertNoSymlinkSync(wsLoc.target, wsLoc.base);
 
-  const wsInfo = statSyncSafe(wsLoc.target);
-  if (wsInfo) return { target: wsLoc.target, relative: wsLoc.relative, base: wsLoc.base, info: wsInfo };
-
-  if (repoRoot && resolve(repoRoot) !== wsBase) {
-    const repoLoc = workspacePathResolve(expanded, resolve(repoRoot));
-    assertNoSymlinkSync(repoLoc.target, repoLoc.base);
-    const repoInfo = statSyncSafe(repoLoc.target);
-    if (repoInfo) return { target: repoLoc.target, relative: repoLoc.relative, base: repoLoc.base, info: repoInfo };
-  }
-
-  if (home) {
-    const mediaInboundRoot = join(resolve(home), 'media', 'inbound');
-    const resolvedExpanded = isAbsolute(expanded) ? resolve(expanded) : null;
-    if (resolvedExpanded && (resolvedExpanded === mediaInboundRoot || resolvedExpanded.startsWith(mediaInboundRoot + sep))) {
-      const mediaLoc = workspacePathResolve(resolvedExpanded, mediaInboundRoot);
-      assertNoSymlinkSync(mediaLoc.target, mediaLoc.base);
-      const mediaInfo = statSyncSafe(mediaLoc.target);
-      if (mediaInfo) return { target: mediaLoc.target, relative: mediaLoc.relative, base: mediaLoc.base, info: mediaInfo };
+  try {
+    const wsLoc = workspacePathResolve(expanded, wsBase);
+    assertNoSymlinkSync(wsLoc.target, wsLoc.base);
+    const wsInfo = statSyncSafe(wsLoc.target);
+    if (wsInfo) return { target: wsLoc.target, relative: wsLoc.relative, base: wsLoc.base, info: wsInfo };
+    if (repoRoot && resolve(repoRoot) !== wsBase) {
+      const repoLoc = workspacePathResolve(expanded, resolve(repoRoot));
+      assertNoSymlinkSync(repoLoc.target, repoLoc.base);
+      const repoInfo = statSyncSafe(repoLoc.target);
+      if (repoInfo) return { target: repoLoc.target, relative: repoLoc.relative, base: repoLoc.base, info: repoInfo };
     }
-  }
+    return { target: wsLoc.target, relative: wsLoc.relative, base: wsLoc.base, info: null };
+  } catch (wsErr) {
+    if (wsErr?.code !== 'WORKSPACE_ACCESS_DENIED') throw wsErr;
 
-  // Path doesn't exist yet (e.g. new write_file target). Validate bounds anyway
-  // and return the workspace location so the caller can create it.
-  return { target: wsLoc.target, relative: wsLoc.relative, base: wsLoc.base, info: null };
+    if (repoRoot && resolve(repoRoot) !== wsBase) {
+      const repoBase = resolve(repoRoot);
+      const resolvedExpanded = isAbsolute(expanded) ? resolve(expanded) : null;
+      if (resolvedExpanded && (resolvedExpanded === repoBase || resolvedExpanded.startsWith(repoBase + sep))) {
+        const repoLoc = workspacePathResolve(resolvedExpanded, repoBase);
+        assertNoSymlinkSync(repoLoc.target, repoLoc.base);
+        const repoInfo = statSyncSafe(repoLoc.target);
+        return { target: repoLoc.target, relative: repoLoc.relative, base: repoLoc.base, info: repoInfo };
+      }
+    }
+
+    if (home) {
+      const mediaInboundRoot = join(resolve(home), 'media', 'inbound');
+      const resolvedExpanded = isAbsolute(expanded) ? resolve(expanded) : null;
+      if (resolvedExpanded && (resolvedExpanded === mediaInboundRoot || resolvedExpanded.startsWith(mediaInboundRoot + sep))) {
+        const mediaLoc = workspacePathResolve(resolvedExpanded, mediaInboundRoot);
+        assertNoSymlinkSync(mediaLoc.target, mediaLoc.base);
+        const mediaInfo = statSyncSafe(mediaLoc.target);
+        return { target: mediaLoc.target, relative: mediaLoc.relative, base: mediaLoc.base, info: mediaInfo };
+      }
+    }
+
+    throw wsErr;
+  }
 }
 
 function expandUserHomePath(p, env) {
@@ -467,7 +530,12 @@ function expandUserHomePath(p, env) {
 function workspacePathResolve(p, base) {
   const target = isAbsolute(p) ? resolve(p) : resolve(base, p);
   const rel = relative(base, target);
-  return { target, relative: rel.startsWith('..') ? p : rel, base };
+  if (rel.startsWith('..') || isAbsolute(rel)) {
+    const err = new Error(`WORKSPACE_ACCESS_DENIED: Path "${p}" is outside the authorized directory.`);
+    err.code = 'WORKSPACE_ACCESS_DENIED';
+    throw err;
+  }
+  return { target, relative: rel || '.', base };
 }
 
 function statSyncSafe(target) {
@@ -475,13 +543,16 @@ function statSyncSafe(target) {
 }
 
 function assertNoSymlinkSync(target, base) {
+  let info;
   try {
-    const info = lstatSync(target);
-    if (info.isSymbolicLink()) { const _e19 = new Error('WORKSPACE_SYMLINK_DENIED: Symlinked paths are not allowed.'); _e19.code = 'WORKSPACE_SYMLINK_DENIED'; throw _e19; }
-  } catch (e) {
-    if (!e.message || !e.message.includes('WORKSPACE_SYMLINK_DENIED')) {
-      // Path doesn't exist or other error — caller handles.
-    }
+    info = lstatSync(target);
+  } catch {
+    return;
+  }
+  if (info.isSymbolicLink()) {
+    const err = new Error('WORKSPACE_SYMLINK_DENIED: Symlinked paths are not allowed.');
+    err.code = 'WORKSPACE_SYMLINK_DENIED';
+    throw err;
   }
 }
 
@@ -489,10 +560,15 @@ function assertNoSymlinkSync(target, base) {
  * Async symlink guard (mirrors engine.mjs assertNoSymlink).
  */
 async function assertNoSymlink(target, base) {
+  let info;
   try {
-    const info = await lstatAsync(target);
-    if (info.isSymbolicLink()) { const _e19 = new Error('WORKSPACE_SYMLINK_DENIED: Symlinked paths are not allowed.'); _e19.code = 'WORKSPACE_SYMLINK_DENIED'; throw _e19; }
+    info = await lstatAsync(target);
   } catch {
-    // Path doesn't exist — caller handles.
+    return;
+  }
+  if (info.isSymbolicLink()) {
+    const err = new Error('WORKSPACE_SYMLINK_DENIED: Symlinked paths are not allowed.');
+    err.code = 'WORKSPACE_SYMLINK_DENIED';
+    throw err;
   }
 }
