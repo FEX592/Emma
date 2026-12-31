@@ -36,12 +36,13 @@ export function sanitizeChildEnv(env = process.env) {
 export function resolveShell(env = process.env) {
   const envShell = typeof env?.SHELL === 'string' ? env.SHELL.trim() : '';
   if (envShell && existsSync(envShell)) return envShell;
+  // Prefer /bin/sh (works inside proot/containers), then PREFIX path (native Termux)
+  if (existsSync('/bin/sh')) return '/bin/sh';
   const prefix = typeof env?.PREFIX === 'string' ? env.PREFIX.trim() : '';
   if (prefix) {
     const termuxSh = `${prefix}/bin/sh`;
     if (existsSync(termuxSh)) return termuxSh;
   }
-  if (existsSync('/bin/sh')) return '/bin/sh';
   if (existsSync('/usr/bin/sh')) return '/usr/bin/sh';
   return 'sh';
 }
