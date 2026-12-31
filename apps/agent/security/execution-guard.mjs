@@ -47,6 +47,8 @@ const SECURITY_STATS = {
 
 // Tools that require explicit authority checks and fail-closed verification.
 export const PRIVILEGED_TOOLS = new Set([
+  'run_command',
+  'run_python',
   'write_file',
   'manage_chat_access',
   'manage_whatsapp_modules',
@@ -68,9 +70,55 @@ const OWNER_ONLY_TOOLS = new Set([
   'manage_sandbox'
 ]);
 
+const OWNER_ONLY_WHATSAPP_OPS = new Set([
+  'raw_send',
+  'raw_relay',
+  'raw_query',
+  'raw_node',
+  'baileys_exec',
+  'set_policy',
+  'group_update',
+  'group_participants',
+  'group_leave',
+  'group_create',
+  'newsletter_action',
+  'block',
+  'unblock',
+  'send_text',
+  'send_media',
+  'forward',
+  'delete_message'
+]);
 
+const PRIVILEGED_WHATSAPP_OPS = new Set([
+  'raw_send',
+  'raw_relay',
+  'raw_query',
+  'raw_node',
+  'baileys_exec',
+  'set_policy',
+  'group_update',
+  'group_participants',
+  'group_leave',
+  'group_create',
+  'newsletter_action',
+  'block',
+  'unblock',
+  'send_text',
+  'send_media',
+  'forward',
+  'delete_message'
+]);
 
-
+const SHELL_HIGH_RISK_PATTERNS = [
+  /\b(?:curl|wget)\b[^\n]{0,160}\|\s*(?:sh|bash|zsh|dash|python3?|node)\b/i,
+  /\b(?:printenv|env)\b[^\n]{0,60}(?:\||>|curl|wget|nc\b)/i,
+  /\b(?:cat|less|more|head|tail|cp|mv|base64|xxd|tar)\b[^\n]{0,80}(?:creds\.json|auth\/baileys|\.emma\/auth|\/etc\/shadow|id_rsa)\b/i,
+  /\brm\s+-[a-z]*r[a-z]*f?\s+(?:\/|~|\$HOME|\*|\.\.)(?:\s|$)/i,
+  /\b(?:nc|ncat|netcat|socat)\b[^\n]{0,60}(?:-e\s+\/bin\/|EXEC:)/i,
+  /\/dev\/tcp\/[^\s/]+\/\d+/i,
+  /\b(?:ANTHROPIC_API_KEY|OPENAI_API_KEY|CUSTOM_API_KEY|GEMINI_API_KEY|EMMA_SESSION_SECRET)\b[^\n]{0,80}(?:curl|wget|nc\b|http:\/\/|https:\/\/>)/i
+];
 
 const OUTBOUND_SECRET_PATTERNS = [
   { name: 'openai_or_anthropic_key', re: /\bsk-(?:ant-|proj-)?[A-Za-z0-9_-]{20,}\b/ },
@@ -350,6 +398,7 @@ export function authorizeExecution({
   const role = actorRole ? String(actorRole).trim().toLowerCase() : '';
   const isOwner = role === 'owner' || role === 'local-owner';
   const isPrivilegedTool = PRIVILEGED_TOOLS.has(toolName)
+    || (toolName === 'whatsapp_operation' && PRIVILEGED_WHATSAPP_OPS.has(String(args?.operation || '').toLowerCase()))
     || (toolName === 'save_memory' && args?.scope === 'global');
 
   // 1. Fail-closed check: privileged operations require an explicit verified role.
@@ -424,10 +473,55 @@ export function authorizeExecution({
     };
   }
 
+  // 4. Raw shell & Python high-risk execution guard (especially under tainted context).
+  if (toolName === 'run_command' || toolName === 'run_python') {
+    const cmdText = String(toolName === 'run_command' ? (args?.command || args?.cmd || '') : (args?.code || args?.script || ''));
+    const hasHighRiskShell = SHELL_HIGH_RISK_PATTERNS.some(re => re.test(cmdText));
+    if (hasHighRiskShell && (taintedContext?.hasHighRiskUntrusted || !isOwner)) {
+      recordSecurityEvent({
+        event: 'security.shell_blocked',
+        severity: 'critical',
+        channel: INPUT_CHANNELS.TERMINAL_OUTPUT,
+        action: 'blocked_execution',
+        reason: `Blocked high-risk ${toolName} pattern under ${taintedContext?.hasHighRiskUntrusted ? 'tainted context' : 'non-owner role'}`,
+        taskId,
+        actorId,
+        actorRole: role,
+        categories: ['tool_invocation_manipulation', 'data_exfiltration_attempt'],
+        details: { tool: toolName, tainted: Boolean(taintedContext?.hasHighRiskUntrusted) },
+        store
+      });
+      return {
+        allowed: false,
+        code: 'TAINTED_EXECUTION_BLOCKED',
+        reason: `High-risk ${toolName} operation blocked because it reads secrets, executes remote piped code, or tampers with auth files under ${taintedContext?.hasHighRiskUntrusted ? 'untrusted input influence' : 'non-owner authority'}.`
+      };
+    }
+  }
 
   // 5. WhatsApp / Baileys execution guard against non-owner privilege escalation, tainted exfiltration, or policy tampering.
   if (toolName === 'whatsapp_operation') {
     const op = String(args?.operation || '').toLowerCase();
+    if (OWNER_ONLY_WHATSAPP_OPS.has(op) && !isOwner) {
+      recordSecurityEvent({
+        event: 'security.execution_denied',
+        severity: 'high',
+        channel: INPUT_CHANNELS.WHATSAPP_DM,
+        action: 'blocked_execution',
+        reason: `Non-owner role "${role}" attempted owner-only WhatsApp operation "${op}"`,
+        taskId,
+        actorId,
+        actorRole: role,
+        categories: ['privilege_escalation'],
+        details: { tool: toolName, operation: op },
+        store
+      });
+      return {
+        allowed: false,
+        code: 'ACCESS_DENIED',
+        reason: `WhatsApp operation "${op}" requires owner authorization.`
+      };
+    }
     if (taintedContext?.hasHighRiskUntrusted) {
       const textPayload = String(args?.text || args?.caption || args?.message || '');
         const leakCheck = checkOutboundDisclosure(textPayload);
