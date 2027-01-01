@@ -109,6 +109,59 @@ function extractBalancedJsonObjects(text) {
   return results;
 }
 
+function repairInvalidJsonEscapes(raw) {
+  let out = '';
+  let inString = false;
+  for (let i = 0; i < raw.length; i += 1) {
+    const ch = raw[i];
+    if (!inString) {
+      if (ch === '"') inString = true;
+      out += ch;
+      continue;
+    }
+    if (ch === '"') {
+      inString = false;
+      out += ch;
+      continue;
+    }
+    if (ch === '\\') {
+      const next = raw[i + 1];
+      if (next === undefined) {
+        out += '\\\\';
+        continue;
+      }
+      if ('"\\/bfnrt'.includes(next)) {
+        out += ch + next;
+        i += 1;
+        continue;
+      }
+      if (next === 'u' && /^[0-9a-fA-F]{4}$/.test(raw.slice(i + 2, i + 6))) {
+        out += raw.slice(i, i + 6);
+        i += 5;
+        continue;
+      }
+      // Escape stray shell/regex backslashes like \(, \), \$, \| inside JSON strings
+      out += '\\\\' + next;
+      i += 1;
+      continue;
+    }
+    out += ch;
+  }
+  return out;
+}
+
+function parseIntentJson(raw) {
+  try {
+    return JSON.parse(raw);
+  } catch {
+    try {
+      return JSON.parse(repairInvalidJsonEscapes(raw));
+    } catch {
+      return null;
+    }
+  }
+}
+
 /**
  * Extract a JSON intent envelope from plain text, fenced blocks, or mixed text.
  */
@@ -118,12 +171,10 @@ function extractJsonIntent(text) {
 
   // 1. Direct JSON object response
   if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
-    try {
-      const parsed = JSON.parse(trimmed);
-      if (isIntentEnvelopeObject(parsed)) {
-        return { raw: trimmed, ...parsed };
-      }
-    } catch {}
+    const parsed = parseIntentJson(trimmed);
+    if (isIntentEnvelopeObject(parsed)) {
+      return { raw: trimmed, ...parsed };
+    }
   }
 
   // 2. Prefer fenced ```json ... ``` blocks
@@ -132,23 +183,19 @@ function extractJsonIntent(text) {
   while ((match = fenceRe.exec(trimmed)) !== null) {
     const inner = match[1].trim();
     if (!inner.startsWith('{')) continue;
-    try {
-      const parsed = JSON.parse(inner);
-      if (isIntentEnvelopeObject(parsed)) {
-        return { raw: match[0], ...parsed };
-      }
-    } catch {}
+    const parsed = parseIntentJson(inner);
+    if (isIntentEnvelopeObject(parsed)) {
+      return { raw: match[0], ...parsed };
+    }
   }
 
   // 3. Scan balanced JSON objects in order (avoids greedy first-'{' to last-'}')
   const candidates = extractBalancedJsonObjects(trimmed);
   for (const candidate of candidates) {
-    try {
-      const parsed = JSON.parse(candidate);
-      if (isIntentEnvelopeObject(parsed)) {
-        return { raw: candidate, ...parsed };
-      }
-    } catch {}
+    const parsed = parseIntentJson(candidate);
+    if (isIntentEnvelopeObject(parsed)) {
+      return { raw: candidate, ...parsed };
+    }
   }
 
   return null;

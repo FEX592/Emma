@@ -1267,6 +1267,22 @@ export function isInternalAgentJsonObject(obj) {
   if (typeof obj.delivery === 'string' && ['silent', 'suppress', 'none'].includes(obj.delivery.trim().toLowerCase()) && ('reason' in obj || 'text' in obj || 'shouldSend' in obj)) return true;
   if (Array.isArray(obj.tool_calls) && obj.tool_calls.length > 0) return true;
   if (typeof obj.type === 'string' && PROPOSAL_TYPE_SET.has(obj.type.trim().toLowerCase())) return true;
+  if (typeof obj.intent === 'string') {
+    const intentLower = obj.intent.trim().toLowerCase();
+    if (new Set([
+      'shell', 'run_command', 'command', 'bash', 'sh',
+      'python', 'run_python', 'py',
+      'baileys', 'whatsapp', 'socket', 'raw_baileys', 'whatsapp_operation',
+      'file', 'read_file', 'write_file', 'list_files',
+      'skill', 'load_skill', 'quick_action', 'quickaction',
+      'final', 'pause', 'no_reply', 'noreply', 'skip'
+    ]).has(intentLower)) {
+      return true;
+    }
+    if ('command' in obj || 'operation' in obj || 'socketArgs' in obj || 'reasoning' in obj) {
+      return true;
+    }
+  }
   if (typeof obj.action === 'string' && ['send', 'silent', 'rethink', 'reply', 'no_reply', 'tool_call'].includes(obj.action.trim().toLowerCase())) {
     if ('text' in obj || 'reply' in obj || 'feedback' in obj || 'reason' in obj || 'tool' in obj || 'arguments' in obj || 'args' in obj) {
       return true;
@@ -1297,6 +1313,10 @@ export function detectLeakedInternalOutput(text) {
   if (/^(?:i(?:'ll| will| am going to)|let me)\s+(?:call|invoke|execute|use)\s+(?:the\s+)?(?:tool\s+)?`?[a-z0-9_.-]+`?(?:\s+with\b|\s*:)/i.test(trimmed)
     && trimmed.includes('{')) {
     return { leaked: true, reason: 'tool_call_narration' };
+  }
+
+  if (/\{\s*["']intent["']\s*:\s*["'](?:shell|run_command|command|bash|sh|python|run_python|py|baileys|whatsapp|socket|raw_baileys|whatsapp_operation|file|read_file|write_file|list_files|skill|load_skill|quick_action|quickaction|final|pause|no_reply|noreply|skip)["']/i.test(trimmed)) {
+    return { leaked: true, reason: 'internal_intent_envelope' };
   }
 
   for (const { value } of extractAllJsonObjects(trimmed)) {
