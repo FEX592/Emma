@@ -21,6 +21,53 @@ function maskKey(key) {
   return key.slice(0, 4) + '•'.repeat(Math.max(0, key.length - 8)) + key.slice(-4);
 }
 
+const REASONING_MODEL_RE = /(?:^|\/|-)(?:o1|o3|o4|gpt-5)(?:$|-|\.|_)|deepseek-r1|qwq|reasoner|thinking/i;
+const STRICT_OPENAI_REASONING_RE = /(?:^|\/)(?:o1|o3|o4|gpt-5)(?:$|-|\.)/i;
+
+export function isReasoningModel(model = '') {
+  return REASONING_MODEL_RE.test(String(model || '').trim());
+}
+
+export function buildRequestProfile({ purpose = 'task', model = '', requestOptions = {} } = {}) {
+  const opts = requestOptions && typeof requestOptions === 'object' ? requestOptions : {};
+  const p = String(purpose || 'task').toLowerCase();
+  const reasoning = isReasoningModel(model);
+  const strictReasoning = STRICT_OPENAI_REASONING_RE.test(String(model || '').trim());
+
+  let maxTokens = reasoning ? 8192 : 4096;
+  let temperature = 0.7;
+  let jsonMode = false;
+
+  if (p === 'screening' || p === 'triage' || p === 'classify') {
+    maxTokens = reasoning ? 1536 : 512;
+    temperature = 0.1;
+    jsonMode = true;
+  } else if (p === 'notification' || p === 'summary' || p === 'review' || p === 'comm') {
+    maxTokens = reasoning ? 2048 : 1024;
+    temperature = 0.3;
+    jsonMode = p === 'notification' || p === 'comm';
+  }
+
+  if (Number.isFinite(Number(opts.maxTokens)) && Number(opts.maxTokens) > 0) {
+    maxTokens = Math.min(32768, Math.max(64, Math.round(Number(opts.maxTokens))));
+  }
+  if (Number.isFinite(Number(opts.temperature))) {
+    temperature = Math.min(2, Math.max(0, Number(opts.temperature)));
+  }
+  if (typeof opts.jsonMode === 'boolean') {
+    jsonMode = opts.jsonMode;
+  }
+
+  return {
+    purpose: p,
+    maxTokens,
+    temperature: strictReasoning ? null : temperature,
+    jsonMode,
+    useMaxCompletionTokens: strictReasoning,
+    reasoning
+  };
+}
+
 export class ModelProvider {
   constructor({ settings, logger } = {}) {
     this.settings = settings || {};
@@ -69,14 +116,16 @@ export class ModelProvider {
     const poolMetadata = {};
     let estTokens = { inputTokens: 0, outputTokens: 4096, totalTokens: 4096 };
 
+    const profile = buildRequestProfile({ purpose, model, requestOptions });
+
     try {
       // Admission control via ApiTrafficRegulator
       if (rateRegulator && typeof rateRegulator.acquire === 'function') {
           // Native execution rate regulation
           estTokens = estimateRequestTokens(messages, tools, {
               provider, model, endpoint,
-              defaultOutputTokens: 4096,
-              effort: precisionSensitive ? 'high' : 'medium',
+              defaultOutputTokens: profile.maxTokens,
+              effort: precisionSensitive ? 'high' : (profile.purpose === 'screening' ? 'low' : 'medium'),
               purpose
             });
             reservation = await rateRegulator.acquire({
@@ -86,17 +135,17 @@ export class ModelProvider {
               estimatedInputTokens: estTokens.inputTokens,
               estimatedOutputTokens: estTokens.outputTokens,
               taskId,
-              priority: precisionSensitive ? 'interactive' : 'normal',
+              priority: (precisionSensitive || profile.purpose === 'screening') ? 'interactive' : 'normal',
               timeoutMs: requestTimeoutMs
             });
       }
 
       if (provider === 'anthropic') {
-        result = await this._completeAnthropic({ systemPrompt, userMessages, tools, model, endpoint, requestTimeoutMs, logger, abortSignal, rateRegulator, poolMetadata });
+        result = await this._completeAnthropic({ systemPrompt, userMessages, tools, model, endpoint, requestTimeoutMs, logger, abortSignal, profile, rateRegulator, poolMetadata });
       } else if (provider === 'custom') {
-        result = await this._completeOpenAICompatible({ systemPrompt, userMessages, tools, model, endpoint, requestTimeoutMs, logger, abortSignal, isCustom: true, rateRegulator, poolMetadata });
+        result = await this._completeOpenAICompatible({ systemPrompt, userMessages, tools, model, endpoint, requestTimeoutMs, logger, abortSignal, isCustom: true, profile, rateRegulator, poolMetadata });
       } else {
-        result = await this._completeOpenAICompatible({ systemPrompt, userMessages, tools, model, endpoint, requestTimeoutMs, logger, abortSignal, rateRegulator, poolMetadata });
+        result = await this._completeOpenAICompatible({ systemPrompt, userMessages, tools, model, endpoint, requestTimeoutMs, logger, abortSignal, profile, rateRegulator, poolMetadata });
       }
 
       // Reconcile actual token usage with the regulator
@@ -121,13 +170,19 @@ export class ModelProvider {
       throw err;
     }
 
-    return { text: result.text || '', toolCalls: result.toolCalls };
+    return {
+      text: result.text || '',
+      toolCalls: result.toolCalls,
+      ...(result.finishReason ? { finishReason: result.finishReason } : {}),
+      ...(result.hasReasoning ? { hasReasoning: true } : {}),
+      ...(result.refusal ? { refusal: result.refusal } : {})
+    };
   }
 
   // -------------------------------------------------------------------------
   // OpenAI-compatible (includes OpenAI official + any custom base URL)
   // -------------------------------------------------------------------------
-  async _completeOpenAICompatible({ systemPrompt, userMessages, tools = [], model, endpoint, requestTimeoutMs, logger, abortSignal, isCustom = false, rateRegulator, poolMetadata }) {
+  async _completeOpenAICompatible({ systemPrompt, userMessages, tools = [], model, endpoint, requestTimeoutMs, logger, abortSignal, isCustom = false, profile = null, rateRegulator, poolMetadata }) {
     const apiKey = isCustom ? process.env.CUSTOM_API_KEY : process.env.OPENAI_API_KEY;
     if (!apiKey) {
       const err = new Error(`API key not configured for ${isCustom ? 'custom' : 'openai'} provider`);
@@ -150,14 +205,19 @@ export class ModelProvider {
       else if (m.role === 'assistant' && typeof m.content === 'string') messages.push({ role: 'assistant', content: m.content });
     }
 
-    const body = JSON.stringify({
+    const activeProfile = profile || buildRequestProfile({ model });
+    const hasTools = Array.isArray(tools) && tools.length > 0;
+    const payload = {
       model,
       messages,
-      temperature: 0.7,
-      max_tokens: 4096,
       stream: false,
-      ...(tools && tools.length > 0 ? { tools: tools.map(t => ({ type: 'function', function: { name: t.name, description: t.description, parameters: t.arguments || { type: 'object', properties: {} } } })), tool_choice: 'required'} : {})
-    });
+      ...(activeProfile.useMaxCompletionTokens
+        ? { max_completion_tokens: activeProfile.maxTokens }
+        : { max_tokens: activeProfile.maxTokens }),
+      ...(activeProfile.temperature !== null ? { temperature: activeProfile.temperature } : {}),
+      ...(activeProfile.jsonMode && !hasTools ? { response_format: { type: 'json_object' } } : {}),
+      ...(hasTools ? { tools: tools.map(t => ({ type: 'function', function: { name: t.name, description: t.description, parameters: t.arguments || { type: 'object', properties: {} } } })), tool_choice: 'auto' } : {})
+    };
 
     const controller = new AbortController();
     let timedOut = false;
@@ -171,16 +231,51 @@ export class ModelProvider {
       controller.abort(new Error('Request timed out'));
     }, requestTimeoutMs);
 
+    const postOnce = async (reqPayload) => fetch(url, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Authorization': `Bearer ${apiKey}`
+      },
+      body: JSON.stringify(reqPayload),
+      signal: controller.signal
+    });
+
     try {
-      const res = await fetch(url, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'Authorization': `Bearer ${apiKey}`
-        },
-        body,
-        signal: controller.signal
-      });
+      let res = await postOnce(payload);
+
+      // Compatibility fallback: some OpenAI-compatible endpoints reject response_format, temperature, or max_completion_tokens
+      if (!res.ok && res.status === 400) {
+        const errText = await res.text().catch(() => '');
+        const fallbackPayload = { ...payload };
+        let modified = false;
+        if (/response_format|json_object/i.test(errText) && fallbackPayload.response_format) {
+          delete fallbackPayload.response_format;
+          modified = true;
+        }
+        if (/temperature/i.test(errText) && 'temperature' in fallbackPayload) {
+          delete fallbackPayload.temperature;
+          modified = true;
+        }
+        if (/max_completion_tokens/i.test(errText) && 'max_completion_tokens' in fallbackPayload) {
+          fallbackPayload.max_tokens = fallbackPayload.max_completion_tokens;
+          delete fallbackPayload.max_completion_tokens;
+          modified = true;
+        } else if (/max_tokens/i.test(errText) && /max_completion_tokens|unsupported/i.test(errText) && 'max_tokens' in fallbackPayload) {
+          fallbackPayload.max_completion_tokens = fallbackPayload.max_tokens;
+          delete fallbackPayload.max_tokens;
+          modified = true;
+        }
+        if (modified) {
+          logger?.warn?.('MODEL', 'Retrying provider request after removing unsupported parameter', { model, purpose: activeProfile.purpose });
+          res = await postOnce(fallbackPayload);
+        } else {
+          const err = new Error(`Provider returned ${res.status}: ${errText.slice(0, 200)}`);
+          err.code = 'PROVIDER_BAD_REQUEST';
+          err.status = res.status;
+          throw err;
+        }
+      }
 
       if (!res.ok) {
         const errText = await res.text().catch(() => '');
@@ -195,8 +290,20 @@ export class ModelProvider {
 
       const data = await res.json();
       const choice = data.choices?.[0];
-      const text = choice?.message?.content || '';
-      const toolCalls = Array.isArray(choice?.message?.tool_calls) ? choice.message.tool_calls : null;
+      const msg = choice?.message;
+      const rawContent = msg?.content;
+      const text = typeof rawContent === 'string'
+        ? rawContent
+        : Array.isArray(rawContent)
+          ? rawContent.map(part => (typeof part === 'string' ? part : (part?.type === 'text' && typeof part.text === 'string' ? part.text : ''))).join('')
+          : '';
+      const toolCalls = Array.isArray(msg?.tool_calls) ? msg.tool_calls : null;
+      const finishReason = typeof choice?.finish_reason === 'string' ? choice.finish_reason : null;
+      const hasReasoning = Boolean(
+        (typeof msg?.reasoning_content === 'string' && msg.reasoning_content.trim())
+        || (typeof msg?.reasoning === 'string' && msg.reasoning.trim())
+      );
+      const refusal = typeof msg?.refusal === 'string' && msg.refusal.trim() ? msg.refusal.trim().slice(0, 240) : null;
       const rawUsage = data.usage;
       const usage = rawUsage && typeof rawUsage === 'object'
         ? {
@@ -205,7 +312,17 @@ export class ModelProvider {
             totalTokens: Number(rawUsage.total_tokens) || ((Number(rawUsage.prompt_tokens) || 0) + (Number(rawUsage.completion_tokens) || 0))
           }
         : null;
-      return { text, toolCalls, ...(usage ? { usage } : {}) };
+      if (!text.trim() && (!toolCalls || toolCalls.length === 0)) {
+        logger?.warn?.('MODEL', 'Provider returned empty content', {
+          model,
+          purpose: activeProfile.purpose,
+          finishReason: finishReason || 'unknown',
+          hasReasoning,
+          ...(refusal ? { refusal } : {}),
+          ...(usage ? { inputTokens: usage.inputTokens, outputTokens: usage.outputTokens } : {})
+        });
+      }
+      return { text, toolCalls, finishReason, hasReasoning, refusal, ...(usage ? { usage } : {}) };
     } catch (err) {
       if (err?.code) throw err;
       if (timedOut) {
@@ -230,7 +347,7 @@ export class ModelProvider {
   // -------------------------------------------------------------------------
   // Anthropic
   // -------------------------------------------------------------------------
-  async _completeAnthropic({ systemPrompt, userMessages, tools = [], model, endpoint, requestTimeoutMs, logger, abortSignal }) {
+  async _completeAnthropic({ systemPrompt, userMessages, tools = [], model, endpoint, requestTimeoutMs, logger, abortSignal, profile = null }) {
     const apiKey = process.env.ANTHROPIC_API_KEY;
     if (!apiKey) {
       const err = new Error('API key not configured for anthropic provider');
@@ -244,12 +361,13 @@ export class ModelProvider {
     const messages = userMessages.filter(m => m.role === 'user' || m.role === 'assistant')
       .map(m => ({ role: m.role, content: m.content }));
 
+    const activeProfile = profile || buildRequestProfile({ model });
     const body = JSON.stringify({
       model,
       system: systemPrompt || undefined,
       messages,
-      max_tokens: 4096,
-      temperature: 0.7,
+      max_tokens: activeProfile.maxTokens,
+      ...(activeProfile.temperature !== null ? { temperature: activeProfile.temperature } : {}),
       ...(tools && tools.length > 0 ? { tools: tools.map(t => ({ name: t.name, description: t.description, input_schema: t.arguments || { type: 'object', properties: {} } }))} : {})
     });
 
@@ -265,17 +383,34 @@ export class ModelProvider {
       controller.abort(new Error('Request timed out'));
     }, requestTimeoutMs);
 
+    const postAnthropicOnce = async (reqObj) => fetch(url, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-api-key': apiKey,
+        'anthropic-version': '2023-06-01'
+      },
+      body: JSON.stringify(reqObj),
+      signal: controller.signal
+    });
+
     try {
-      const res = await fetch(url, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'x-api-key': apiKey,
-          'anthropic-version': '2023-06-01'
-        },
-        body,
-        signal: controller.signal
-      });
+      const payloadObj = JSON.parse(body);
+      let res = await postAnthropicOnce(payloadObj);
+
+      if (!res.ok && res.status === 400) {
+        const errText = await res.text().catch(() => '');
+        if (/temperature/i.test(errText) && 'temperature' in payloadObj) {
+          delete payloadObj.temperature;
+          logger?.warn?.('MODEL', 'Retrying Anthropic request without temperature', { model, purpose: activeProfile.purpose });
+          res = await postAnthropicOnce(payloadObj);
+        } else {
+          const err = new Error(`Provider returned ${res.status}: ${errText.slice(0, 200)}`);
+          err.code = 'PROVIDER_BAD_REQUEST';
+          err.status = res.status;
+          throw err;
+        }
+      }
 
       if (!res.ok) {
         const errText = await res.text().catch(() => '');
@@ -299,6 +434,8 @@ export class ModelProvider {
             type: 'function'
           }))
         : null;
+      const finishReason = typeof data.stop_reason === 'string' ? data.stop_reason : null;
+      const hasReasoning = Array.isArray(data.content) && data.content.some(c => c?.type === 'thinking');
       const rawUsage = data.usage;
       const usage = rawUsage && typeof rawUsage === 'object'
         ? {
@@ -307,7 +444,15 @@ export class ModelProvider {
             totalTokens: (Number(rawUsage.input_tokens) || 0) + (Number(rawUsage.output_tokens) || 0)
           }
         : null;
-      return { text, toolCalls: anthropicToolCalls, ...(usage ? { usage } : {}) };
+      if (!text.trim() && (!anthropicToolCalls || anthropicToolCalls.length === 0)) {
+        logger?.warn?.('MODEL', 'Anthropic provider returned empty content', {
+          model,
+          finishReason: finishReason || 'unknown',
+          hasReasoning,
+          ...(usage ? { inputTokens: usage.inputTokens, outputTokens: usage.outputTokens } : {})
+        });
+      }
+      return { text, toolCalls: anthropicToolCalls, finishReason, hasReasoning, ...(usage ? { usage } : {}) };
     } catch (err) {
       if (err?.code) throw err;
       if (timedOut) {

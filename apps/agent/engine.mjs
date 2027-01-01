@@ -370,6 +370,8 @@ Optional fields: "argv":["node","-v"], "cwd":"subdir", "env":{}, "stdin":"...", 
 Optional fields: "cwd":"subdir", "env":{}, "timeoutMs":120000, "background":true
 
 3. Raw Baileys / WhatsApp on the existing live paired socket (NO pairing/auth/logout/connect/ws/ev lifecycle methods):
+Prefer compact helpers first: "list_groups" (all groups: id/subject/size), "find_group" (search by name), "group_metadata", "contact_lookup", "read_chat_history", "resolve_jid". Avoid raw "groupFetchAllParticipating" unless full participant lists are required.
+{"intent":"baileys","operation":"list_groups","reasoning":"list all participating groups compactly"}
 {"intent":"baileys","operation":"socket_info","reasoning":"inspect live socket methods"}
 {"intent":"baileys","operation":"send_text","jid":"...","text":"...","reasoning":"..."}
 {"intent":"baileys","operation":"raw_send","jid":"...","content":{"text":"..."},"reasoning":"..."}
@@ -416,15 +418,26 @@ export function promptForTask(task, context, tools, workspace) {
   const goal = task?.goal || '(no goal)';
   const todoSummary = context?.todoList ? summarizeTodoList(context.todoList) : { open: 0, total: 0 };
   const recentResults = Array.isArray(context?.toolResults) ? context.toolResults.slice(-6) : [];
+  const lastIndexByKey = new Map();
+  for (let i = 0; i < recentResults.length; i += 1) {
+    const r = recentResults[i];
+    lastIndexByKey.set(`${r.tool}:${r.args || ''}`, i);
+  }
   const prior = recentResults.length > 0
-    ? recentResults.map(r => {
-        const resStr = typeof r.result === 'string' ? r.result : JSON.stringify(r.result);
-        const clipped = resStr.length > 8500 ? `${resStr.slice(0, 8500)}\n...[truncated ${resStr.length - 8500} chars]` : resStr;
+    ? recentResults.map((r, i) => {
+        const key = `${r.tool}:${r.args || ''}`;
+        const latestIdx = lastIndexByKey.get(key);
         const meta = [
           r.status || (r.ok === false ? 'error' : ''),
           Number.isFinite(r.exitCode) ? `exit=${r.exitCode}` : '',
           Number.isFinite(r.durationMs) ? `${r.durationMs}ms` : ''
         ].filter(Boolean).join(' ');
+        if (latestIdx !== undefined && latestIdx > i) {
+          const latestStep = recentResults[latestIdx].step;
+          return `  step ${r.step} [${r.tool}${meta ? ` ${meta}` : ''} ${r.args || ''}]: (repeated call — latest output shown in step ${latestStep} below)`;
+        }
+        const resStr = typeof r.result === 'string' ? r.result : JSON.stringify(r.result);
+        const clipped = resStr.length > 8500 ? `${resStr.slice(0, 8500)}\n...[truncated ${resStr.length - 8500} chars]` : resStr;
         return `  step ${r.step} [${r.tool}${meta ? ` ${meta}` : ''} ${r.args || ''}]:\n${clipped}`;
       }).join('\n\n')
     : '  (none yet)';
@@ -495,7 +508,7 @@ ${savedErrorsBlock ? `\nSAVED ERRORS (fetch full history anytime via GET /api/er
 RECENT EXECUTION RESULTS:
 ${prior}
 
-Respond with standard tool calls to execute the next step, OR emit a JSON intent envelope (\`{"intent":"shell","command":"..."}\`) for raw shell/Python/Baileys, OR respond with your final plain-text answer when done.`;
+Respond with at most ONE JSON intent envelope (\`{"intent":"shell","command":"..."}\` or \`{"intent":"baileys","operation":"..."}\`) to execute the next step, OR respond with your final plain-text answer when done. Do NOT repeat an identical read-only call whose result is already shown above.`;
 }
 
 /**
@@ -1743,35 +1756,57 @@ export class AgentRuntime {
             }
           }
 
-          const result = await executeTool(call.tool, effectiveArgs, {
-            workspace: _this.workspace,
-            store: _this.store,
-            taskId,
-            actorId: task.actorId,
-            actorRole: task.actorRole,
-            conversationId: task.conversationId,
-            gateway: _this.gateway,
-            waEventRuntime: _this.waEventRuntime,
-            scheduler: _this.scheduler,
-            updater: _this.updater,
-            settings: _this.settings,
-            logger: _this.logger,
-            activeChildren: _this.activeChildren,
-            triggerMessageId: context.triggerMessageId,
-            quotedMessageId: context.quotedMessageId,
-            launchTask,
-            runtimeDepth,
-            repoRoot: _this.repoRoot,
-            rateRegulator: _this.rateRegulator,
-            sandbox: _this.sandbox,
-            resources: _this.resources,
-            contextIntelligence: _this.contextIntelligence,
-            home: _this.home,
-            capabilities: _this.capabilities,
-            taskGoal: task.goal || '',
-            taskProvenance: context.taskProvenance,
-            taintedContext: context.taintedContext,
-          });
+          const readOnlyWaOps = new Set([
+            'list_groups', 'find_group', 'group_metadata', 'group_online', 'contact_lookup',
+            'profile_picture', 'fetch_status', 'privacy_settings', 'blocklist', 'poll_results',
+            'inspect_message', 'resolve_jid', 'socket_info', 'discover', 'groupfetchallparticipating',
+            'get_reading_priorities', 'list_events', 'list_media', 'read_chat_history'
+          ]);
+          const isCacheableReadOnly = call.tool === 'whatsapp_operation'
+            && readOnlyWaOps.has(waOpLower)
+            && effectiveArgs.fresh !== true;
+          if (!context._readOnlyToolCache) context._readOnlyToolCache = new Map();
+          const cachedEntry = isCacheableReadOnly ? context._readOnlyToolCache.get(signature) : null;
+          const cacheValid = Boolean(cachedEntry && (Date.now() - cachedEntry.at) < 60_000);
+
+          const result = cacheValid
+            ? {
+                ok: true,
+                cached: true,
+                originalStep: cachedEntry.step,
+                note: `Cached result from step ${cachedEntry.step} (identical read-only call skipped to prevent loops/rate limits). Use the existing data below or finish.`,
+                ...(cachedEntry.summary ? { summary: cachedEntry.summary } : {}),
+                ...(cachedEntry.spilledPath ? { fullOutputPath: cachedEntry.spilledPath } : {})
+              }
+            : await executeTool(call.tool, effectiveArgs, {
+                workspace: _this.workspace,
+                store: _this.store,
+                taskId,
+                actorId: task.actorId,
+                actorRole: task.actorRole,
+                conversationId: task.conversationId,
+                gateway: _this.gateway,
+                waEventRuntime: _this.waEventRuntime,
+                scheduler: _this.scheduler,
+                updater: _this.updater,
+                settings: _this.settings,
+                logger: _this.logger,
+                activeChildren: _this.activeChildren,
+                triggerMessageId: context.triggerMessageId,
+                quotedMessageId: context.quotedMessageId,
+                launchTask,
+                runtimeDepth,
+                repoRoot: _this.repoRoot,
+                rateRegulator: _this.rateRegulator,
+                sandbox: _this.sandbox,
+                resources: _this.resources,
+                contextIntelligence: _this.contextIntelligence,
+                home: _this.home,
+                capabilities: _this.capabilities,
+                taskGoal: task.goal || '',
+                taskProvenance: context.taskProvenance,
+                taintedContext: context.taintedContext,
+              });
 
           const durationMs = Date.now() - callStartedAt;
           _this._setTaskActivityPhase(taskId, { step, phase: 'after_tool', inFlightTools: [] });
@@ -1794,6 +1829,59 @@ export class AgentRuntime {
             try { return JSON.stringify(result); } catch { return String(result ?? ''); }
           })();
 
+          // Spill oversized outputs to a private temp file and return a compact summary so models don't loop trying to re-fetch truncated data.
+          let resultForModel = result;
+          let spilledPath = null;
+          let compactSummary = null;
+          if (!cacheValid && serializedResult.length > 8000) {
+            spilledPath = await spillLargeOutput(serializedResult, {
+              stream: 'stdout',
+              taskId: String(taskId || 'task').slice(0, 12),
+              baseDir: _this.home ? join(_this.home, 'spill') : null
+            });
+            const groupMap = waOpLower === 'groupfetchallparticipating' && isObj
+              ? (result.result && typeof result.result === 'object' && !Array.isArray(result.result) ? result.result : result)
+              : null;
+            if (groupMap && waOpLower === 'groupfetchallparticipating') {
+              const entries = Object.values(groupMap).filter(g => g && typeof g === 'object' && g.id);
+              const compactGroups = entries.map(g => ({
+                id: g.id,
+                subject: g.subject || '',
+                size: Array.isArray(g.participants) ? g.participants.length : (Number(g.size) || 0)
+              }));
+              compactSummary = {
+                ok: true,
+                operation: 'groupFetchAllParticipating',
+                totalGroups: compactGroups.length,
+                groups: compactGroups.slice(0, 100),
+                groupsTruncated: compactGroups.length > 100,
+                ...(spilledPath ? { fullOutputPath: spilledPath } : {}),
+                note: 'Full group/participant JSON was saved to fullOutputPath. Use shell/python on that file if you need full participant details, or answer directly from groups above.'
+              };
+              resultForModel = compactSummary;
+            } else {
+              compactSummary = {
+                truncated: true,
+                totalChars: serializedResult.length,
+                ...(spilledPath ? { fullOutputPath: spilledPath } : {}),
+                preview: serializedResult.slice(0, 4000),
+                note: spilledPath
+                  ? 'Output exceeded inline limit and was saved to fullOutputPath. Filter/inspect that file with shell or python instead of re-running this call.'
+                  : 'Output exceeded inline limit; showing first 4000 chars. Do not repeat this exact call.'
+              };
+              resultForModel = compactSummary;
+            }
+          }
+
+          if (!cacheValid && isCacheableReadOnly && succeeded) {
+            context._readOnlyToolCache.set(signature, {
+              at: Date.now(),
+              step,
+              spilledPath,
+              summary: compactSummary || (serializedResult.length <= 1500 ? resultForModel : serializedResult.slice(0, 1500))
+            });
+          }
+
           // Wrap execution outputs in trust boundary before entering model context.
           const resultProvenance = createProvenance({
             originalSource: `tool:${call.tool}`,
@@ -1810,7 +1898,7 @@ export class AgentRuntime {
             detectionSummary: null,
             content: serializedResult.slice(0, 4000)
           });
-          const boundedResult = wrapWithTrustBoundary(result, resultProvenance, {
+          const boundedResult = wrapWithTrustBoundary(resultForModel, resultProvenance, {
             label: `exec:${call.tool}`,
             maxChars: 8000
           });
@@ -1956,7 +2044,14 @@ export class AgentRuntime {
           _this._recordTaskActivityTool(taskId, { step, tool: call.tool, argHint: callArgHint, status: succeeded ? 'ok' : 'error', outcomeHint });
           updateToolCallLedger(context, ledgerId, { status: succeeded ? 'ok' : 'error', code: '', outcomeHint });
 
-          checkLeashAfterStep({ isTodoCall, isMetaOnly: isMetaCall, hadSubstantiveProgress: succeeded, isNovelOutcome: succeeded, step });
+          if (succeeded && totalForSig >= 2) {
+            const repeatHint = waOpLower === 'groupfetchallparticipating'
+              ? `Note: "groupFetchAllParticipating" has already been called ${totalForSig} times with the exact same arguments and returns a huge payload that gets truncated. Use {"intent":"baileys","operation":"list_groups","reasoning":"compact group list"} instead for all group IDs/names/sizes, or answer directly from the data already retrieved.`
+              : `Note: This exact ${call.tool} call (${callArgHint}) has already succeeded ${totalForSig} times. Do not repeat it again — use the existing output to take the next step or finish.`;
+            context._transientRetryHint = repeatHint;
+          }
+
+          checkLeashAfterStep({ isTodoCall, isMetaOnly: isMetaCall, hadSubstantiveProgress: succeeded && !cacheValid && totalForSig < 2, isNovelOutcome: succeeded && !cacheValid && totalForSig < 2, step });
 
           return { executed: true, ok: succeeded, rethought: false };
         } catch (rawError) {
@@ -2179,6 +2274,12 @@ export class AgentRuntime {
           { role: 'system', content: `${runtimeSystemPrompt(_this.workspace, tools, _this.hardware, _this.sandbox, _this.resources, _this.repoRoot)}\n\n${gatewayConnectionPrompt(_this.gateway)}` },
           { role: 'user', content: promptForTask(task, context, tools, _this.workspace) }
         ];
+        if (context._transientRetryHint) {
+          messages.push({ role: 'system', content: context._transientRetryHint });
+          context._transientRetryHint = '';
+        }
+        const transientReqOpts = context._nextRequestOptions || null;
+        context._nextRequestOptions = null;
 
         if (!_this.provider) {
           throw fail(new AgentError('PROVIDER_NOT_CONFIGURED', 'No AI provider is configured. Add an API key in the EMMA dashboard (Runtime Settings → Provider).'));
@@ -2187,7 +2288,7 @@ export class AgentRuntime {
         const activeAbortCtrl = _this.taskAbortControllers.get(taskId);
         try {
           _this._setTaskActivityPhase(taskId, { step, phase: 'model', inFlightTools: [] });
-          const modelPromise = completeModelRequest(messages, tools || [], { step });
+          const modelPromise = completeModelRequest(messages, tools || [], { step, requestOptions: transientReqOpts });
           if (activeAbortCtrl?.signal) {
             if (activeAbortCtrl.signal.aborted) {
               throw activeAbortCtrl.signal.reason || new AgentError('TASK_INTERRUPTED', 'Task interrupted.');
@@ -2218,8 +2319,14 @@ export class AgentRuntime {
         // Handle standard tool_call responses from the model provider
         let modelText = '';
         let toolCallResults = null;
+        let rawFinishReason = null;
+        let rawHasReasoning = false;
+        let rawRefusal = null;
         if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
           modelText = typeof raw.text === 'string' ? raw.text : '';
+          rawFinishReason = typeof raw.finishReason === 'string' ? raw.finishReason : null;
+          rawHasReasoning = Boolean(raw.hasReasoning);
+          rawRefusal = typeof raw.refusal === 'string' ? raw.refusal : null;
           if (Array.isArray(raw.toolCalls) && raw.toolCalls.length > 0) {
             const calls = [];
             for (const tc of raw.toolCalls) {
@@ -2284,6 +2391,20 @@ export class AgentRuntime {
           const replyText = String(parsed.text || '').trim();
           if (!replyText) {
             context.emptyModelReplies = (context.emptyModelReplies || 0) + 1;
+            const emptyDetail = [
+              `attempt=${context.emptyModelReplies}`,
+              rawFinishReason ? `finishReason=${rawFinishReason}` : null,
+              rawHasReasoning ? 'hasReasoning=true' : null,
+              rawRefusal ? `refusal=${rawRefusal.slice(0, 80)}` : null
+            ].filter(Boolean).join(' ');
+            _this.logger?.warn?.('MODEL', 'Model returned empty response', {
+              taskId: taskId.slice(0, 8),
+              step,
+              attempt: context.emptyModelReplies,
+              ...(rawFinishReason ? { finishReason: rawFinishReason } : {}),
+              ...(rawHasReasoning ? { hasReasoning: true } : {}),
+              ...(rawRefusal ? { refusal: rawRefusal.slice(0, 120) } : {})
+            });
             try {
               _this.store.recordSavedError?.({
                 taskId,
@@ -2291,14 +2412,20 @@ export class AgentRuntime {
                 step,
                 source: 'model',
                 code: 'MODEL_EMPTY_RESPONSE',
-                message: `Model returned an empty response on step ${step}.`
+                message: `Model returned an empty response on step ${step} (${emptyDetail}).`
               });
               context.savedErrors = _this.getSavedErrors({ conversationId: task.conversationId, limit: 20 });
             } catch {}
             if (context.emptyModelReplies <= 2) {
+              if (rawFinishReason === 'length' || rawHasReasoning) {
+                context._nextRequestOptions = { maxTokens: context.emptyModelReplies === 1 ? 8192 : 16384 };
+                context._transientRetryHint = 'Your previous reply was empty because you ran out of output tokens or spent them on hidden reasoning. Respond IMMEDIATELY with a very short plain-text final answer or a single small JSON intent object.';
+              } else {
+                context._transientRetryHint = 'Your previous reply was empty. Do NOT return an empty message or empty {"type":"final","text":""}. Respond now with a concise plain-text final answer or one valid JSON intent object.';
+              }
               continue;
             }
-            throw fail(new AgentError('MODEL_EMPTY_RESPONSE', 'Model returned empty responses repeatedly.'));
+            throw fail(new AgentError('MODEL_EMPTY_RESPONSE', `Model returned empty responses repeatedly (${emptyDetail}).`));
           }
           if (parsed.replyOptions) {
             _this.taskReplyOptions.set(taskId, parsed.replyOptions);
