@@ -571,9 +571,15 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
   };
 
   const resolveInboundMessageDetails = async message => {
-    const senderNumber = (typeof selectedAdapter?.resolvePhoneNumber === 'function'
-      ? await selectedAdapter.resolvePhoneNumber(message?.senderJid, { groupJid: isGroupJid(message?.chatId) ? message.chatId : null })
-      : null) || phoneNumberFromJid(message?.senderJid);
+    const senderIdentity = message?.meta?.senderIdentity || null;
+    const verifiedFromMeta = senderIdentity?.status === 'resolved' && senderIdentity?.pnJid
+      ? phoneNumberFromJid(senderIdentity.pnJid)
+      : null;
+    const senderNumber = verifiedFromMeta
+      || (typeof selectedAdapter?.resolvePhoneNumber === 'function'
+        ? await selectedAdapter.resolvePhoneNumber(message?.senderJid, { groupJid: isGroupJid(message?.chatId) ? message.chatId : null })
+        : null)
+      || phoneNumberFromJid(message?.senderJid);
     const isMediaOnly = Boolean((message?.meta?.isMediaOnly || !message?.text) && (message?.meta?.mediaKind || message?.mediaKind));
     if ((!message?.text && !isMediaOnly) || !message?.chatId) {
       return { valid: false };
@@ -651,7 +657,8 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
       repliedToSelf,
       effectiveQuotedText,
       transcriptContent,
-      inboundMessageEvent
+      inboundMessageEvent,
+      senderIdentity
     };
   };
 
@@ -674,7 +681,8 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
       repliedToSelf,
       effectiveQuotedText,
       transcriptContent,
-      inboundMessageEvent
+      inboundMessageEvent,
+      senderIdentity
     } = details;
 
     if (isSelfSender) {
@@ -864,6 +872,7 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
       effectiveQuotedText,
       transcriptContent,
       inboundMessageEvent,
+      senderIdentity,
       moduleResult
     };
   };
@@ -884,7 +893,8 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
       repliedToSelf,
       effectiveQuotedText,
       transcriptContent,
-      inboundMessageEvent
+      inboundMessageEvent,
+      senderIdentity
     } = ctx;
 
     const missingProviderReason = (!agentProvider || agentProvider.requiresEnvCredentials)
@@ -1124,6 +1134,7 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
         goal: taskGoal,
         actorId,
         actorRole: auth.role,
+        identityResolution: senderIdentity || message?.meta?.senderIdentity || null,
         conversationId: message.chatId,
         participants,
         attachments: message?.meta?.attachments || [],
@@ -1804,6 +1815,7 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
       goal,
       actorId,
       actorRole: auth.role,
+      identityResolution: event?.participants?.[0]?.identityResolution || event?.identityResolution || null,
       conversationId: event.chatId,
       participants,
       triggerMessageId: null,

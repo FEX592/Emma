@@ -493,7 +493,8 @@ function normalizeIntent(raw) {
 export async function validateIntent(directive, ctx = {}) {
   const {
     store, taskId, actorId, actorRole, taskGoal, taskProvenance, taintedContext,
-    conversationId, groupJid, participants, gateway, isGroupAdmin, ownerPermitted
+    conversationId, groupJid, participants, gateway, isGroupAdmin, ownerPermitted,
+    identityResolution, senderIdentity
   } = ctx;
 
   if (!directive || ['final', 'pause', 'clarification', 'plan_review'].includes(directive.category)) {
@@ -514,7 +515,8 @@ export async function validateIntent(directive, ctx = {}) {
     participants: Array.isArray(participants) ? participants : [],
     gateway: gateway || null,
     isGroupAdmin: typeof isGroupAdmin === 'boolean' ? isGroupAdmin : null,
-    ownerPermitted: Boolean(ownerPermitted)
+    ownerPermitted: Boolean(ownerPermitted),
+    identityResolution: identityResolution || senderIdentity || null
   };
 
   if (directive.category === 'shell') {

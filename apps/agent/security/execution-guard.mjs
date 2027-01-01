@@ -14,6 +14,10 @@ import {
   wrapWithTrustBoundary
 } from './trust-boundary.mjs';
 import { analyzePromptInjection } from './injection-detector.mjs';
+import {
+  classifyJid,
+  shouldFailClosedForPrivilege
+} from '../../gateway/identity-resolver.mjs';
 
 /**
  * Execution Boundary Enforcement, Authority Intelligence Integration,
@@ -202,14 +206,34 @@ export function isGroupAdminWhatsAppOperation(args = {}) {
 }
 
 function normalizeIdentityTokens(raw) {
-  const str = String(raw || '').trim().toLowerCase();
+  let str = String(raw || '').trim().toLowerCase();
   if (!str) return [];
-  const base = str.split('@')[0].split(':')[0];
-  const digits = base.replace(/\D/g, '');
-  const out = [str];
-  if (base && base !== str) out.push(base);
-  if (digits && digits.length >= 6 && digits !== base) out.push(digits);
-  return out;
+  if (str.startsWith('whatsapp:')) str = str.slice('whatsapp:'.length).trim();
+  if (!str) return [];
+
+  if (str.includes('@')) {
+    const info = classifyJid(str);
+    if (!info.valid) {
+      // Malformed JID: only match exact lowercased string, never strip to bare digits.
+      return [str];
+    }
+    const tokens = [info.canonicalJid];
+    if (info.originalJid && info.originalJid.toLowerCase() !== info.canonicalJid) {
+      tokens.push(info.originalJid.toLowerCase());
+    }
+    if (info.server === 'c.us' && info.user) {
+      tokens.push(`${info.user}@s.whatsapp.net`);
+    }
+    // Keep @lid, @hosted.lid, @hosted, and @s.whatsapp.net strictly domain-qualified.
+    // Never emit bare opaque digits that could collide across domains.
+    return [...new Set(tokens.filter(Boolean))];
+  }
+
+  const digits = str.replace(/^\+/, '').replace(/[\s().-]/g, '');
+  if (/^[1-9]\d{6,14}$/.test(digits)) {
+    return [`${digits}@s.whatsapp.net`, digits];
+  }
+  return [str];
 }
 
 function extractTargetGroupJid(args = {}, groupJid = null, conversationId = null) {
@@ -599,6 +623,8 @@ export function authorizeExecution({
   gateway = null,
   isGroupAdmin: explicitIsGroupAdmin = null,
   ownerPermitted = false,
+  identityResolution = null,
+  senderIdentity = null,
   requireExplicitVerification = false
 } = {}) {
   const toolName = String(tool || '').trim();
@@ -609,6 +635,7 @@ export function authorizeExecution({
   const isPrivilegedTool = PRIVILEGED_TOOLS.has(toolName)
     || (toolName === 'whatsapp_operation' && PRIVILEGED_WHATSAPP_OPS.has(waOp))
     || (toolName === 'save_memory' && args?.scope === 'global');
+  const effectiveIdentity = identityResolution || senderIdentity || null;
 
   // 1. Fail-closed check: privileged operations require an explicit verified role.
   if (isPrivilegedTool && !role) {
@@ -628,6 +655,33 @@ export function authorizeExecution({
       allowed: false,
       code: 'AUTHORITY_VERIFICATION_REQUIRED',
       reason: `Privileged operation "${toolName}" requires verified requester identity and role (fail-closed).`
+    };
+  }
+
+  // 1b. Fail-closed check: unresolved, invalid, unavailable, or errored identity resolution
+  // must NEVER allow privileged operations or bypass owner/admin checks.
+  if ((isPrivilegedTool || isGroupAdminOp) && shouldFailClosedForPrivilege(effectiveIdentity)) {
+    recordSecurityEvent({
+      event: 'security.execution_denied',
+      severity: 'high',
+      action: 'blocked_execution',
+      reason: `Identity resolution status "${effectiveIdentity?.status || 'unknown'}" blocked privileged tool "${toolName}" (fail-closed)`,
+      taskId,
+      actorId,
+      actorRole: role || 'missing',
+      categories: ['unresolved_identity'],
+      details: {
+        tool: toolName,
+        operation: waOp || null,
+        idType: effectiveIdentity?.idType || null,
+        resolutionStatus: effectiveIdentity?.status || null
+      },
+      store
+    });
+    return {
+      allowed: false,
+      code: 'IDENTITY_RESOLUTION_REQUIRED',
+      reason: `Privileged operation "${toolName}" requires verified identity resolution (status: ${effectiveIdentity?.status || 'unresolved'}).`
     };
   }
 

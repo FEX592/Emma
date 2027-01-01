@@ -531,7 +531,8 @@ export async function executeBaileys(args = {}, opts = {}) {
     participants: Array.isArray(opts.participants) ? opts.participants : [],
     gateway: gateway || null,
     isGroupAdmin: typeof opts.isGroupAdmin === 'boolean' ? opts.isGroupAdmin : null,
-    ownerPermitted: Boolean(opts.ownerPermitted)
+    ownerPermitted: Boolean(opts.ownerPermitted),
+    identityResolution: opts.identityResolution || opts.senderIdentity || null
   });
   if (!auth.allowed) {
     const authErr = new Error(`${auth.code || 'ACCESS_DENIED'}: ${auth.reason || `Execution denied for WhatsApp operation "${op}".`}`);

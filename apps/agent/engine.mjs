@@ -220,8 +220,10 @@ export async function executeTool(tool, args = {}, opts = {}) {
     scheduler, updater, settings, rateRegulator, sandbox, resources,
     contextIntelligence, triggerMessageId, quotedMessageId, launchTask,
     runtimeDepth, taskGoal, taskProvenance, taintedContext,
-    conversationId, participants, isGroupAdmin, ownerPermitted
+    conversationId, participants, isGroupAdmin, ownerPermitted,
+    identityResolution, senderIdentity
   } = opts;
+  const effectiveIdentity = identityResolution || senderIdentity || null;
 
   const executionOpts = {
     workspace, store, taskId, actorId, actorRole, gateway, home, repoRoot,
@@ -232,7 +234,8 @@ export async function executeTool(tool, args = {}, opts = {}) {
     conversationId: conversationId || null,
     participants: Array.isArray(participants) ? participants : [],
     isGroupAdmin: typeof isGroupAdmin === 'boolean' ? isGroupAdmin : null,
-    ownerPermitted: Boolean(ownerPermitted)
+    ownerPermitted: Boolean(ownerPermitted),
+    identityResolution: effectiveIdentity
   };
 
   if (tool !== 'read_file' && tool !== 'list_files') {
@@ -250,7 +253,8 @@ export async function executeTool(tool, args = {}, opts = {}) {
       participants: Array.isArray(participants) ? participants : [],
       gateway: gateway || null,
       isGroupAdmin: typeof isGroupAdmin === 'boolean' ? isGroupAdmin : null,
-      ownerPermitted: Boolean(ownerPermitted)
+      ownerPermitted: Boolean(ownerPermitted),
+      identityResolution: effectiveIdentity
     });
     if (!auth.allowed) {
       const authErr = new Error(`${auth.code || 'ACCESS_DENIED'}: ${auth.reason || `Execution denied for tool "${tool}".`}`);
@@ -940,7 +944,8 @@ export class AgentRuntime {
       conversationId: ctx.conversationId || null,
       participants: Array.isArray(ctx.participants) ? ctx.participants : [],
       gateway: this.gateway || null,
-      ownerPermitted: Boolean(ctx.ownerPermitted)
+      ownerPermitted: Boolean(ctx.ownerPermitted),
+      identityResolution: ctx.identityResolution || ctx.senderIdentity || null
     });
     if (!auth.allowed) {
       return { action: 'block', code: auth.code || 'ACCESS_DENIED', reason: auth.reason || 'Blocked by execution guard.', feedback: auth.reason || 'Blocked by execution guard.' };
@@ -2000,6 +2005,7 @@ export class AgentRuntime {
       })(),
       taskProvenance: task.taskProvenance,
       taintedContext,
+      identityResolution: options.identityResolution || options.senderIdentity || null,
       resumeBriefing,
       todoList: normalizeTodoList(task.todoList),
       executionPlan: normalizeExecutionPlan(task.executionPlan),
@@ -2377,7 +2383,8 @@ export class AgentRuntime {
               participants: Array.isArray(task.participants) ? task.participants : [],
               taskGoal: task.goal || '',
               taskProvenance: context.taskProvenance,
-              taintedContext: context.taintedContext
+              taintedContext: context.taintedContext,
+              identityResolution: context.identityResolution || null
             });
             if (!validation.allowed) {
               const deniedErr = new AgentError(validation.code || 'ACCESS_DENIED', validation.reason || 'Execution denied by security boundary.');
@@ -2436,6 +2443,7 @@ export class AgentRuntime {
                 taskProvenance: context.taskProvenance,
                 taintedContext: context.taintedContext,
                 participants: Array.isArray(task.participants) ? task.participants : [],
+                identityResolution: context.identityResolution || null
               });
 
           const durationMs = Date.now() - callStartedAt;

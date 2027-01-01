@@ -6,8 +6,8 @@ import { INPUT_CHANNELS, defaultTrustForChannel } from './security/trust-boundar
 
 export function phoneNumberFromJid(jid) {
   if (typeof jid !== 'string') return null;
-  const [user, domain, ...rest] = jid.split('@');
-  if (rest.length || !['s.whatsapp.net', 'c.us'].includes(domain)) return null;
+  const [user, domain, ...rest] = jid.trim().split('@');
+  if (rest.length || !domain || !['s.whatsapp.net', 'c.us', 'hosted'].includes(domain.toLowerCase())) return null;
   const number = user.split(':')[0];
   return /^[1-9]\d{7,14}$/.test(number) ? number : null;
 }

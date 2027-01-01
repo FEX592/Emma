@@ -40,6 +40,13 @@ import {
 } from '../agent/outbound-guard.mjs';
 import { inspectInstalledBaileysPackage } from '../agent/execution-orchestrator.mjs';
 import {
+  classifyJid,
+  createIdentityResolver,
+  getTrustedPhoneNumber,
+  isLidLikeType,
+  isPnLikeType
+} from './identity-resolver.mjs';
+import {
   MENTION_ALL_MEMBER_LIMIT,
   MENTION_OUTCOMES,
   evaluateMentionAllEligibility,
@@ -682,12 +689,27 @@ function canonicalPhoneJid(value) {
   const trimmed = value.trim();
   if (!trimmed) return null;
   if (/^\+?[1-9]\d{7,14}$/.test(trimmed)) return `${trimmed.replace(/^\+/, '')}@s.whatsapp.net`;
-  const match = trimmed.match(/^([1-9]\d{7,14})(?::\d+)?@(?:s\.whatsapp\.net|c\.us)$/i);
-  return match ? `${match[1]}@s.whatsapp.net` : null;
+  const match = trimmed.match(/^([1-9]\d{7,14})(?::\d+)?@(s\.whatsapp\.net|c\.us|hosted)$/i);
+  if (!match) return null;
+  const domain = match[2].toLowerCase() === 'hosted' ? 'hosted' : 's.whatsapp.net';
+  return `${match[1]}@${domain}`;
+}
+function isLidLikeJid(value) {
+  const info = classifyJid(value);
+  return info.valid && isLidLikeType(info.idType);
+}
+function isPnLikeJid(value) {
+  const info = classifyJid(value);
+  return info.valid && isPnLikeType(info.idType);
 }
 function identityJid(value) {
   if (typeof value !== 'string' || !value.trim()) return null;
   const trimmed = value.trim();
+  const info = classifyJid(trimmed);
+  if (info.valid) {
+    if (info.server === 'c.us') return `${info.user}@s.whatsapp.net`;
+    return info.canonicalJid;
+  }
   return canonicalPhoneJid(trimmed) || (trimmed.includes('@') ? trimmed.replace(/:\d+@/, '@') : null);
 }
 function participantIdentityJids(participant = {}) {
@@ -916,7 +938,7 @@ const ACTIVE_AUTH_DIR_OWNERS = new Map();
 
 export class BaileysAdapter {
   constructor({ home, onMessage = null, onEvent = null, onState = null, onHistorySync = null, getHistorySyncAnchors = null, historySync = undefined, historySyncProcessor = undefined, logger = undefined, appLogger = null, socketFactory = makeWASocket, authStateLoader = useMultiFileAuthState, mediaDownloader = undefined, versionFetcher = fetchLatestWaWebVersion, antiBan = undefined, browser = undefined, browserProfile = undefined } = {}) {
-    this.kind = 'baileys'; this.liveIntegration = true; this.home = resolve(home); this.authDir = resolve(this.home, 'auth', 'baileys'); this.mediaDir = resolve(this.home, 'media', 'inbound'); this.onMessage = onMessage; this.onEvent = onEvent; this.onState = onState; this.onHistorySync = onHistorySync; this.getHistorySyncAnchors = getHistorySyncAnchors; this.historySyncProcessor = typeof historySyncProcessor === 'function' ? historySyncProcessor : null; this.appLogger = appLogger; this.logger = createSafeLogger(logger || appLogger?.asBaileysLogger?.()); this.socketFactory = socketFactory; this.versionFetcher = versionFetcher; this.waVersion = null; this.versionRefreshPromise = null; this.lastVersionCheckAt = 0; this.browserOverridden = browser !== undefined; this.browserProfile = browserProfile || (String(process.env.EMMA_WA_BROWSER || 'android').trim().toLowerCase() === 'ubuntu' ? 'desktop' : 'android'); this.browser = browser || browserForProfile(this.browserProfile); this.authStateLoader = authStateLoader; this.customMediaDownloader = typeof mediaDownloader === 'function' ? mediaDownloader : null; this.mediaDownloader = this.customMediaDownloader || downloadMediaMessage; this.sock = null; this.authState = null; this.saveCreds = null; this.pendingCredSaves = new Set(); this.status = 'unpaired'; this.lastErrorCode = null; this.pendingPairing = null; this.connecting = null; this.reconnectTimer = null; this.reconnectAttempt = 0; this.pairingRetries = 0; this.pendingIdentitySwitch = false; this.identitySwitchAttempts = 0; this.hasConnectedOnce = false; this.preferIPv4 = process.env.EMMA_WA_FORCE_IPV4 === '1' || process.env.EMMA_WA_FORCE_IPV4 === 'true'; this.lidToPhone = new Map(); this.phoneToLid = new Map(); this.jidNames = new Map(); this.groupParticipants = new Map(); this.groupMetadataCache = new Map(); this.recentMessages = new Map(); this.pollVotes = new Map(); this.sentMessageIds = new Set(); this.readMessageIds = new Set(); this.recentEventKeys = new Map(); this.connectionWaiters = new Set(); this.rawEventListeners = new Set(); this.observedEventNames = new Set(ALL_WHATSAPP_INBOUND_EVENTS); this.selfProfileCache = { bio: null, bioSetAt: null, profilePicUrl: null, businessProfile: null, verifiedName: null, fetchedAt: null }; this._selfProfilePromise = null; this.stopped = false;
+    this.kind = 'baileys'; this.liveIntegration = true; this.home = resolve(home); this.authDir = resolve(this.home, 'auth', 'baileys'); this.mediaDir = resolve(this.home, 'media', 'inbound'); this.onMessage = onMessage; this.onEvent = onEvent; this.onState = onState; this.onHistorySync = onHistorySync; this.getHistorySyncAnchors = getHistorySyncAnchors; this.historySyncProcessor = typeof historySyncProcessor === 'function' ? historySyncProcessor : null; this.appLogger = appLogger; this.logger = createSafeLogger(logger || appLogger?.asBaileysLogger?.()); this.socketFactory = socketFactory; this.versionFetcher = versionFetcher; this.waVersion = null; this.versionRefreshPromise = null; this.lastVersionCheckAt = 0; this.browserOverridden = browser !== undefined; this.browserProfile = browserProfile || (String(process.env.EMMA_WA_BROWSER || 'android').trim().toLowerCase() === 'ubuntu' ? 'desktop' : 'android'); this.browser = browser || browserForProfile(this.browserProfile); this.authStateLoader = authStateLoader; this.customMediaDownloader = typeof mediaDownloader === 'function' ? mediaDownloader : null; this.mediaDownloader = this.customMediaDownloader || downloadMediaMessage; this.sock = null; this.authState = null; this.saveCreds = null; this.pendingCredSaves = new Set(); this.status = 'unpaired'; this.lastErrorCode = null; this.pendingPairing = null; this.connecting = null; this.reconnectTimer = null; this.reconnectAttempt = 0; this.pairingRetries = 0; this.pendingIdentitySwitch = false; this.identitySwitchAttempts = 0; this.hasConnectedOnce = false; this.preferIPv4 = process.env.EMMA_WA_FORCE_IPV4 === '1' || process.env.EMMA_WA_FORCE_IPV4 === 'true'; this.lidToPhone = new Map(); this.phoneToLid = new Map(); this.identityResolver = createIdentityResolver({ getSocket: () => this.sock }); this.jidNames = new Map(); this.groupParticipants = new Map(); this.groupMetadataCache = new Map(); this.recentMessages = new Map(); this.pollVotes = new Map(); this.sentMessageIds = new Set(); this.readMessageIds = new Set(); this.recentEventKeys = new Map(); this.connectionWaiters = new Set(); this.rawEventListeners = new Set(); this.observedEventNames = new Set(ALL_WHATSAPP_INBOUND_EVENTS); this.selfProfileCache = { bio: null, bioSetAt: null, profilePicUrl: null, businessProfile: null, verifiedName: null, fetchedAt: null }; this._selfProfilePromise = null; this.stopped = false;
     this.antiBan = antiBan instanceof WhatsAppAntiBanRegulator
       ? antiBan
       : new WhatsAppAntiBanRegulator({ logger: appLogger, ...(antiBan && typeof antiBan === 'object' ? antiBan : {}) });
@@ -1613,13 +1635,26 @@ export class BaileysAdapter {
     }
   }
 
-  rememberLidPhoneMapping(lid, phoneJid) {
-    if (typeof lid !== 'string' || !lid.endsWith('@lid')) return false;
-    const phone = canonicalPhoneJid(phoneJid);
-    if (!phone) return false;
-    this.lidToPhone.set(lid, phone);
-    this.phoneToLid.set(phone, lid);
+  rememberLidPhoneMapping(lid, phoneJid, { persist = true } = {}) {
+    if (typeof lid !== 'string' || typeof phoneJid !== 'string') return false;
+    const lidInfo = classifyJid(lid);
+    const pnInfo = classifyJid(phoneJid);
+    if (!lidInfo.valid || !pnInfo.valid) return false;
+    if (!isLidLikeType(lidInfo.idType) || !isPnLikeType(pnInfo.idType)) return false;
+    // Keep hosted and standard mappings strictly domain-qualified (never strip @hosted / @hosted.lid).
+    const lidKey = lidInfo.canonicalJid;
+    const phoneKey = pnInfo.server === 'c.us' ? `${pnInfo.user}@s.whatsapp.net` : pnInfo.canonicalJid;
+    this.lidToPhone.set(lidKey, phoneKey);
+    this.phoneToLid.set(phoneKey, lidKey);
+    // Forward standard @lid <-> @s.whatsapp.net pairs to gitplog's native persistent store.
+    if (persist && !lidInfo.isHosted && !pnInfo.isHosted && this.identityResolver?.hasNativeStore?.()) {
+      this.identityResolver.storeMappings([{ lid: lidInfo.originalJid, pn: pnInfo.originalJid }]).catch(() => {});
+    }
     return true;
+  }
+
+  async resolveIdentity(jid, options = {}) {
+    return this.identityResolver.resolveIdentity(jid, options);
   }
 
   async resolvePhoneNumber(value, { groupJid = null } = {}) {
@@ -1631,7 +1666,13 @@ export class BaileysAdapter {
     if (/^[1-9]\d{7,14}$/.test(barePhone)) return barePhone;
 
     const directJid = raw.replace(/^@/, '');
-    if (directJid.endsWith('@lid')) {
+    if (isLidLikeJid(directJid)) {
+      const resolution = await this.identityResolver.resolveIdentity(directJid);
+      const trusted = getTrustedPhoneNumber(resolution);
+      if (trusted) {
+        this.rememberLidPhoneMapping(directJid, resolution.pnJid, { persist: false });
+        return trusted;
+      }
       const resolved = await this.resolvePhoneJid(directJid, { groupJid });
       const number = canonicalPhoneJid(resolved);
       return number ? jidUser(number) : null; // Never mistake opaque LID digits for a phone number.
@@ -1664,41 +1705,47 @@ export class BaileysAdapter {
 
   async resolvePhoneJid(jid, { groupJid = null } = {}) {
     if (typeof jid !== 'string' || !jid) return jid;
-    const phoneJid = canonicalPhoneJid(jid);
-    if (phoneJid) return phoneJid;
-    if (!jid.endsWith('@lid')) return jid;
-    let cached = canonicalPhoneJid(this.lidToPhone.get(jid));
+    const info = classifyJid(jid);
+    if (!info.valid) return jid;
+    if (isPnLikeType(info.idType)) return jid;
+    if (!isLidLikeType(info.idType)) return jid;
+
+    // 1. Primary: gitplog's native LID -> PN mapping store (cache + persistent store).
+    try {
+      const resolution = await this.identityResolver.resolveIdentity(info.originalJid);
+      if (resolution.status === 'resolved' && resolution.pnJid) {
+        this.rememberLidPhoneMapping(info.originalJid, resolution.pnJid, { persist: false });
+        return resolution.pnJid;
+      }
+    } catch {}
+
+    // 2. Ephemeral gateway view (only when already learned from verified events/metadata).
+    const canonicalLid = info.canonicalJid;
+    let cached = canonicalPhoneJid(this.lidToPhone.get(canonicalLid));
     if (cached) return cached;
 
-    // Group metadata can carry the trusted PN↔LID pair even when an inbound
+    // 3. Group metadata can carry the trusted PN↔LID pair even when an inbound
     // message key omits participantAlt/participantPn and the signal cache is cold.
     if (typeof groupJid === 'string' && groupJid.endsWith('@g.us') && this.sock?.groupMetadata) {
       try {
         const metadata = this.getCachedGroupMetadata(groupJid) || await this.sock.groupMetadata(groupJid);
         if (metadata) this.rememberGroupMetadata(metadata);
       } catch {}
-      cached = canonicalPhoneJid(this.lidToPhone.get(jid));
+      cached = canonicalPhoneJid(this.lidToPhone.get(canonicalLid));
       if (cached) return cached;
     }
 
+    // 4. Optional socket fallback (findUserId) — only persists verified standard pairs.
     try {
-      const pn = await this.sock?.signalRepository?.lidMapping?.getPNForLID?.(jid);
-      const mappedPhone = canonicalPhoneJid(pn);
-      if (mappedPhone) {
-        this.rememberLidPhoneMapping(jid, mappedPhone);
-        return mappedPhone;
-      }
-    } catch {}
-
-    try {
-      const userId = await this.sock?.findUserId?.(jid);
+      const userId = await this.sock?.findUserId?.(info.originalJid);
       const resolvedPhone = canonicalPhoneJid(userId?.phoneNumber);
       if (resolvedPhone) {
-        this.rememberLidPhoneMapping(jid, resolvedPhone);
+        this.rememberLidPhoneMapping(info.originalJid, resolvedPhone, { persist: true });
         return resolvedPhone;
       }
     } catch {}
-    return jid;
+    // Never fabricate a phone number or strip the original LID/device/hosted domain.
+    return info.originalJid;
   }
 
   rememberGroupMetadata(group) {
@@ -1723,8 +1770,8 @@ export class BaileysAdapter {
       const aliases = participantIdentityJids(participant);
       if (!aliases.length) continue;
       const id = identityJid(participant?.id) || identityJid(participant?.jid) || aliases[0];
-      const lid = aliases.find(value => value.endsWith('@lid')) || this.phoneToLid.get(id) || null;
-      const rawPn = participant?.phoneNumber || participant?.pn || aliases.find(value => value.endsWith('@s.whatsapp.net'));
+      const lid = aliases.find(isLidLikeJid) || this.phoneToLid.get(id) || null;
+      const rawPn = participant?.phoneNumber || participant?.pn || aliases.find(isPnLikeJid);
       const pn = canonicalPhoneJid(rawPn) || this.lidToPhone.get(id) || null;
       if (lid && pn) this.rememberLidPhoneMapping(lid, pn);
 
@@ -1778,8 +1825,8 @@ export class BaileysAdapter {
       const aliases = participantIdentityJids(obj);
       const pId = identityJid(obj.id || obj.jid || obj.lid || obj.phoneNumber || obj.pn) || aliases[0];
       if (!pId) continue;
-      const lid = aliases.find(value => value.endsWith('@lid')) || this.phoneToLid.get(pId) || null;
-      const rawPn = obj.phoneNumber || obj.pn || aliases.find(value => value.endsWith('@s.whatsapp.net'));
+      const lid = aliases.find(isLidLikeJid) || this.phoneToLid.get(pId) || null;
+      const rawPn = obj.phoneNumber || obj.pn || aliases.find(isPnLikeJid);
       const pn = canonicalPhoneJid(rawPn) || this.lidToPhone.get(pId) || null;
       if (lid && pn) this.rememberLidPhoneMapping(lid, pn);
       const mergedAliases = [...new Set([...aliases, lid, pn].map(identityJid).filter(Boolean))];
@@ -1983,8 +2030,8 @@ export class BaileysAdapter {
       const rawId = identityJid(p.id || p.jid || p.lid || p.phoneNumber || p.pn);
       if (!rawId) return;
       const aliases = participantIdentityJids(p);
-      const lid = aliases.find(v => v.endsWith('@lid')) || (p.lid ? identityJid(p.lid) : null) || this.phoneToLid.get(rawId) || null;
-      const pn = canonicalPhoneJid(p.pn || p.phoneNumber || aliases.find(v => v.endsWith('@s.whatsapp.net'))) || this.lidToPhone.get(rawId) || null;
+      const lid = aliases.find(isLidLikeJid) || (p.lid ? identityJid(p.lid) : null) || this.phoneToLid.get(rawId) || null;
+      const pn = canonicalPhoneJid(p.pn || p.phoneNumber || aliases.find(isPnLikeJid)) || this.lidToPhone.get(rawId) || null;
       const mergedAliases = [...new Set([...aliases, rawId, lid, pn].map(identityJid).filter(Boolean))];
       if (mergedAliases.some(a => seenIds.has(a))) return;
       for (const a of mergedAliases) seenIds.add(a);
@@ -2258,8 +2305,15 @@ export class BaileysAdapter {
       sock.ev.on('lid-mapping.update', mapping => {
         if (sock !== this.sock || !mapping) return;
         const items = Array.isArray(mapping) ? mapping : [mapping];
+        const pairs = [];
         for (const item of items) {
-          if (item?.lid && item?.pn) this.rememberLidPhoneMapping(item.lid, item.pn);
+          if (item?.lid && item?.pn) {
+            this.rememberLidPhoneMapping(item.lid, item.pn, { persist: false });
+            pairs.push({ lid: item.lid, pn: item.pn });
+          }
+        }
+        if (pairs.length > 0) {
+          this.identityResolver.storeMappings(pairs).catch(() => {});
         }
       });
       sock.ev.on('messaging-history.set', history => { if (sock === this.sock) return this.handleHistorySyncPayload(history, { trigger: 'socket_history_set' }); });
@@ -2337,17 +2391,68 @@ export class BaileysAdapter {
       ? { id: rawParticipant }
       : (rawParticipant && typeof rawParticipant === 'object' ? rawParticipant : null);
     if (!obj) return null;
+    const rawPrimary = obj.id || obj.jid || obj.phoneNumber || obj.pn || obj.lid || null;
     const aliases = participantIdentityJids(obj);
-    const primary = identityJid(obj.id || obj.jid || obj.phoneNumber || obj.pn || obj.lid) || aliases[0];
+    const primary = identityJid(rawPrimary) || aliases[0];
     if (!primary) return null;
-    const lid = aliases.find(v => v.endsWith('@lid')) || this.phoneToLid.get(primary) || null;
-    const explicitPn = canonicalPhoneJid(obj.phoneNumber || obj.pn || aliases.find(v => v.endsWith('@s.whatsapp.net')));
-    const resolvedJid = explicitPn
-      || (primary.endsWith('@lid') ? await this.resolvePhoneJid(primary, { groupJid }) : null)
-      || primary;
-    if (lid && canonicalPhoneJid(resolvedJid)) this.rememberLidPhoneMapping(lid, resolvedJid);
-    const pn = canonicalPhoneJid(resolvedJid) || canonicalPhoneJid(this.lidToPhone.get(lid || '') || '');
-    const phoneNumber = pn ? jidUser(pn) : null;
+    const primaryInfo = classifyJid(rawPrimary || primary);
+    const lid = aliases.find(isLidLikeJid) || this.phoneToLid.get(primary) || null;
+    const explicitPn = canonicalPhoneJid(obj.phoneNumber || obj.pn || aliases.find(isPnLikeJid));
+    let identityResolution = primaryInfo.valid
+      ? {
+          originalJid: primaryInfo.originalJid,
+          resolvedJid: explicitPn || null,
+          idType: primaryInfo.idType,
+          resolvedIdType: explicitPn ? classifyJid(explicitPn).idType : null,
+          pnJid: explicitPn || (isPnLikeType(primaryInfo.idType) ? primaryInfo.originalJid : null),
+          lidJid: lid || (isLidLikeType(primaryInfo.idType) ? primaryInfo.originalJid : null),
+          isHosted: primaryInfo.isHosted,
+          isDeviceSpecific: primaryInfo.isDeviceSpecific,
+          status: explicitPn ? 'resolved' : (isPnLikeType(primaryInfo.idType) ? 'resolved' : 'unresolved'),
+          source: explicitPn ? 'event' : 'input',
+          error: null
+        }
+      : {
+          originalJid: rawPrimary,
+          resolvedJid: null,
+          idType: 'invalid',
+          resolvedIdType: null,
+          pnJid: null,
+          lidJid: null,
+          isHosted: false,
+          isDeviceSpecific: false,
+          status: 'invalid',
+          source: 'none',
+          error: null
+        };
+    let resolvedJid = explicitPn;
+    if (!resolvedJid && isLidLikeJid(rawPrimary || primary)) {
+      const lookup = await this.identityResolver.resolveIdentity(rawPrimary || primary);
+      if (lookup.status === 'resolved' && lookup.pnJid) {
+        resolvedJid = lookup.pnJid;
+        identityResolution = lookup;
+      } else {
+        const fallback = await this.resolvePhoneJid(rawPrimary || primary, { groupJid });
+        const fallbackPn = canonicalPhoneJid(fallback);
+        if (fallbackPn) {
+          resolvedJid = fallbackPn;
+          identityResolution = {
+            ...lookup,
+            resolvedJid: fallbackPn,
+            resolvedIdType: classifyJid(fallbackPn).idType,
+            pnJid: fallbackPn,
+            status: 'resolved',
+            source: 'group_metadata'
+          };
+        } else {
+          identityResolution = lookup;
+        }
+      }
+    }
+    const effectiveJid = resolvedJid || primary;
+    if (lid && canonicalPhoneJid(effectiveJid)) this.rememberLidPhoneMapping(lid, effectiveJid, { persist: true });
+    const pn = canonicalPhoneJid(effectiveJid) || canonicalPhoneJid(this.lidToPhone.get(lid || '') || '');
+    const phoneNumber = pn ? getTrustedPhoneNumber(pn) : null;
     const name = obj.notify || obj.name || obj.verifiedName || obj.pushName
       || [primary, lid, pn, ...aliases].map(a => this.lookupName(a)).find(Boolean)
       || (phoneNumber ? `+${phoneNumber}` : '');
@@ -2357,8 +2462,10 @@ export class BaileysAdapter {
     const isSelf = this.isSelfUser(primary) || (lid ? this.isSelfUser(lid) : false) || (pn ? this.isSelfUser(pn) : false);
     return {
       jid: pn || primary,
+      rawJid: rawPrimary || primary,
       ...(lid ? { lid } : {}),
       ...(phoneNumber ? { phoneNumber } : {}),
+      identityResolution,
       name: name || (isSelf ? 'EMMA' : ''),
       ...(obj.admin ? { admin: obj.admin } : {}),
       isSelf
@@ -4259,36 +4366,172 @@ export class BaileysAdapter {
     const rawParticipant = key.participant || key.participantLid || null;
     const participantAliases = [key.participantAlt, key.participantPn, key.senderPn, key.senderLid].filter(Boolean);
     const alternateParticipantJid = participantAliases.find(value => canonicalPhoneJid(value)) || participantAliases[0] || null;
-    if (rawJid.endsWith('@lid')) this.rememberLidPhoneMapping(rawJid, alternateJid);
-    if (rawParticipant?.endsWith('@lid')) this.rememberLidPhoneMapping(rawParticipant, alternateParticipantJid || key.senderPn || key.participantPn);
-    if (key.senderLid?.endsWith('@lid')) this.rememberLidPhoneMapping(key.senderLid, key.senderPn || alternateParticipantJid);
-    if (key.participantLid?.endsWith('@lid')) this.rememberLidPhoneMapping(key.participantLid, key.participantPn || alternateParticipantJid);
+    if (isLidLikeJid(rawJid)) this.rememberLidPhoneMapping(rawJid, alternateJid);
+    if (rawParticipant && isLidLikeJid(rawParticipant)) this.rememberLidPhoneMapping(rawParticipant, alternateParticipantJid || key.senderPn || key.participantPn);
+    if (key.senderLid && isLidLikeJid(key.senderLid)) this.rememberLidPhoneMapping(key.senderLid, key.senderPn || alternateParticipantJid);
+    if (key.participantLid && isLidLikeJid(key.participantLid)) this.rememberLidPhoneMapping(key.participantLid, key.participantPn || alternateParticipantJid);
 
-    const jid = rawJid.endsWith('@lid')
-      ? (canonicalPhoneJid(alternateJid) || canonicalPhoneJid(this.lidToPhone.get(rawJid) || '') || (allowRemoteLookup ? await this.resolvePhoneJid(rawJid) : rawJid))
-      : rawJid;
+    const rawJidInfo = classifyJid(rawJid);
+    let chatIdentity = null;
+    let jid = rawJid;
+    if (isLidLikeJid(rawJid)) {
+      const altPn = canonicalPhoneJid(alternateJid);
+      if (altPn) {
+        jid = altPn;
+        chatIdentity = {
+          originalJid: rawJid,
+          resolvedJid: altPn,
+          idType: rawJidInfo.idType,
+          resolvedIdType: classifyJid(altPn).idType,
+          pnJid: altPn,
+          lidJid: rawJid,
+          isHosted: rawJidInfo.isHosted,
+          isDeviceSpecific: rawJidInfo.isDeviceSpecific,
+          status: 'resolved',
+          source: 'message_key',
+          error: null
+        };
+      } else if (allowRemoteLookup) {
+        const res = await this.identityResolver.resolveIdentity(rawJid);
+        if (res.status === 'resolved' && res.pnJid) {
+          this.rememberLidPhoneMapping(rawJid, res.pnJid, { persist: false });
+          jid = res.pnJid;
+          chatIdentity = res;
+        } else {
+          const fallback = canonicalPhoneJid(this.lidToPhone.get(rawJidInfo.canonicalJid) || '');
+          if (fallback) {
+            jid = fallback;
+            chatIdentity = { ...res, resolvedJid: fallback, resolvedIdType: classifyJid(fallback).idType, pnJid: fallback, status: 'resolved', source: 'cache' };
+          } else {
+            const remoteFallback = canonicalPhoneJid(await this.resolvePhoneJid(rawJid));
+            if (remoteFallback) {
+              jid = remoteFallback;
+              chatIdentity = { ...res, resolvedJid: remoteFallback, resolvedIdType: classifyJid(remoteFallback).idType, pnJid: remoteFallback, status: 'resolved', source: 'fallback' };
+            } else {
+              chatIdentity = res;
+            }
+          }
+        }
+      } else {
+        const cached = canonicalPhoneJid(this.lidToPhone.get(rawJidInfo.canonicalJid) || '');
+        if (cached) {
+          jid = cached;
+          chatIdentity = {
+            originalJid: rawJid,
+            resolvedJid: cached,
+            idType: rawJidInfo.idType,
+            resolvedIdType: classifyJid(cached).idType,
+            pnJid: cached,
+            lidJid: rawJid,
+            isHosted: rawJidInfo.isHosted,
+            isDeviceSpecific: rawJidInfo.isDeviceSpecific,
+            status: 'resolved',
+            source: 'cache',
+            error: null
+          };
+        } else {
+          chatIdentity = await this.identityResolver.resolveIdentity(rawJid, { allowLookup: true });
+          if (chatIdentity.status === 'resolved' && chatIdentity.pnJid) {
+            this.rememberLidPhoneMapping(rawJid, chatIdentity.pnJid, { persist: false });
+            jid = chatIdentity.pnJid;
+          }
+        }
+      }
+    } else {
+      chatIdentity = {
+        originalJid: rawJid,
+        resolvedJid: rawJidInfo.valid ? rawJid : null,
+        idType: rawJidInfo.idType,
+        resolvedIdType: rawJidInfo.valid ? rawJidInfo.idType : null,
+        pnJid: isPnLikeType(rawJidInfo.idType) ? rawJid : null,
+        lidJid: null,
+        isHosted: rawJidInfo.isHosted,
+        isDeviceSpecific: rawJidInfo.isDeviceSpecific,
+        status: rawJidInfo.valid ? (isPnLikeType(rawJidInfo.idType) ? 'resolved' : 'passthrough') : 'invalid',
+        source: 'input',
+        error: null
+      };
+    }
+
     if (key.id) {
       this.rememberMessageKey(key, message, jid || undefined);
     }
 
     const rawSender = alternateParticipantJid || rawParticipant || alternateJid || jid;
+    const rawSenderInfo = classifyJid(rawSender);
     let senderJid = canonicalPhoneJid(rawSender) || rawSender;
-    if (rawSender?.endsWith('@lid')) {
-      const cachedSenderPn = canonicalPhoneJid(this.lidToPhone.get(rawSender) || '');
+    let senderIdentity = null;
+    if (isLidLikeJid(rawSender)) {
+      const cachedSenderPn = canonicalPhoneJid(this.lidToPhone.get(rawSenderInfo.canonicalJid) || '');
       if (cachedSenderPn) {
         senderJid = cachedSenderPn;
-      } else if (allowRemoteLookup) {
-        senderJid = await this.resolvePhoneJid(rawSender, { groupJid: jid?.endsWith('@g.us') ? jid : null });
+        senderIdentity = {
+          originalJid: rawSender,
+          resolvedJid: cachedSenderPn,
+          idType: rawSenderInfo.idType,
+          resolvedIdType: classifyJid(cachedSenderPn).idType,
+          pnJid: cachedSenderPn,
+          lidJid: rawSender,
+          isHosted: rawSenderInfo.isHosted,
+          isDeviceSpecific: rawSenderInfo.isDeviceSpecific,
+          status: 'resolved',
+          source: 'cache',
+          error: null
+        };
       } else {
-        try {
-          const mappedPn = await this.sock?.signalRepository?.lidMapping?.getPNForLID?.(rawSender);
-          const normPn = canonicalPhoneJid(mappedPn);
-          if (normPn) {
-            this.rememberLidPhoneMapping(rawSender, normPn);
-            senderJid = normPn;
+        const res = await this.identityResolver.resolveIdentity(rawSender);
+        if (res.status === 'resolved' && res.pnJid) {
+          this.rememberLidPhoneMapping(rawSender, res.pnJid, { persist: false });
+          senderJid = res.pnJid;
+          senderIdentity = res;
+        } else if (allowRemoteLookup) {
+          const fallback = await this.resolvePhoneJid(rawSender, { groupJid: jid?.endsWith('@g.us') ? jid : null });
+          const fallbackPn = canonicalPhoneJid(fallback);
+          if (fallbackPn) {
+            senderJid = fallbackPn;
+            senderIdentity = {
+              ...res,
+              resolvedJid: fallbackPn,
+              resolvedIdType: classifyJid(fallbackPn).idType,
+              pnJid: fallbackPn,
+              status: 'resolved',
+              source: 'group_metadata'
+            };
+          } else {
+            senderIdentity = res;
           }
-        } catch {}
+        } else {
+          senderIdentity = res;
+        }
       }
+    } else if (rawSenderInfo.valid && isPnLikeType(rawSenderInfo.idType)) {
+      senderIdentity = {
+        originalJid: rawSender,
+        resolvedJid: rawSender,
+        idType: rawSenderInfo.idType,
+        resolvedIdType: rawSenderInfo.idType,
+        pnJid: rawSender,
+        lidJid: isLidLikeJid(rawParticipant) ? rawParticipant : (isLidLikeJid(key.senderLid) ? key.senderLid : null),
+        isHosted: rawSenderInfo.isHosted,
+        isDeviceSpecific: rawSenderInfo.isDeviceSpecific,
+        status: 'resolved',
+        source: 'input',
+        error: null
+      };
+    } else {
+      senderIdentity = {
+        originalJid: rawSender || null,
+        resolvedJid: null,
+        idType: rawSenderInfo.idType,
+        resolvedIdType: null,
+        pnJid: null,
+        lidJid: null,
+        isHosted: rawSenderInfo.isHosted,
+        isDeviceSpecific: rawSenderInfo.isDeviceSpecific,
+        status: rawSenderInfo.valid ? 'passthrough' : 'invalid',
+        source: 'input',
+        error: null
+      };
     }
 
     const inboundPollCreation = key.id && jid ? extractPollCreationData(message) : null;
@@ -4569,7 +4812,11 @@ export class BaileysAdapter {
         wrapperTypes: shape.wrapperTypes,
         isVoiceNote: shape.isVoiceNote,
         pushName,
-        senderLid: rawParticipant?.endsWith('@lid') ? rawParticipant : (rawJid.endsWith('@lid') ? rawJid : null),
+        rawRemoteJid: rawJid,
+        rawParticipant: rawParticipant || null,
+        senderLid: (rawParticipant && isLidLikeJid(rawParticipant)) ? rawParticipant : (isLidLikeJid(rawJid) ? rawJid : (isLidLikeJid(key.senderLid) ? key.senderLid : null)),
+        senderIdentity,
+        chatIdentity,
         quotedMessageId,
         quotedText: quotedText ? String(quotedText).slice(0, 500) : '',
         quotedSenderName,
@@ -4790,7 +5037,7 @@ export class BaileysAdapter {
               const processor = this.historySyncProcessor || downloadAndProcessHistorySyncNotification;
               const data = await processor(histNotification, this.sock?.options || {}, this.logger);
               if (data?.lidPnMappings?.length) {
-                await this.sock?.signalRepository?.lidMapping?.storeLIDPNMappings?.(data.lidPnMappings).catch(() => {});
+                await this.identityResolver.storeMappings(data.lidPnMappings).catch(() => {});
               }
               if (data) {
                 await this.handleHistorySyncPayload(data, { trigger: 'socket_history_notification' });
