@@ -21,8 +21,16 @@ function maskKey(key) {
   return key.slice(0, 4) + '•'.repeat(Math.max(0, key.length - 8)) + key.slice(-4);
 }
 
-const REASONING_MODEL_RE = /(?:^|\/|-)(?:o1|o3|o4|gpt-5|gpt-oss|nemotron|r1)(?:$|-|\.|_)|deepseek-r1|qwq|reasoner|thinking|kimi-k2|glm-[45]\./i;
+const REASONING_MODEL_RE = /(?:^|\/|-)(?:o1|o3|o4|gpt-5|gpt-oss|nemotron|r1)(?:$|-|\.|_)|deepseek-r1|qwq|reasoner|thinking|kimi-k2|glm-[45]\.|gemini-(?:2\.5|3)|qwen3|grok-3-mini/i;
 const STRICT_OPENAI_REASONING_RE = /(?:^|\/)(?:o1|o3|o4|gpt-5)(?:$|-|\.)/i;
+
+function stripThinkingForRetryCheck(text = '') {
+  return String(text || '')
+    .replace(/<(?:think|thinking|thought|reasoning|analysis|scratchpad|reflection|inner_monologue)\b[^>]*>[\s\S]*?<\/(?:think|thinking|thought|reasoning|analysis|scratchpad|reflection|inner_monologue)>/gi, '')
+    .replace(/<(?:think|thinking|thought|reasoning|analysis|scratchpad|reflection|inner_monologue)\b[^>]*>[\s\S]*$/gi, '')
+    .replace(/^[\s\S]*<\/(?:think|thinking|thought|reasoning|analysis|scratchpad|reflection|inner_monologue)\s*>/i, '')
+    .trim();
+}
 
 export function isReasoningModel(model = '', learnedModels = null) {
   const m = String(model || '').trim();
@@ -42,7 +50,7 @@ export function buildRequestProfile({ purpose = 'task', model = '', requestOptio
   let jsonMode = false;
 
   if (p === 'screening' || p === 'triage' || p === 'classify') {
-    maxTokens = reasoning ? 2048 : 512;
+    maxTokens = reasoning ? 4096 : 1024;
     temperature = 0.1;
     jsonMode = true;
   } else if (p === 'notification' || p === 'summary' || p === 'review' || p === 'comm') {
@@ -293,22 +301,32 @@ export class ModelProvider {
       }
 
       const extractChoice = (data) => {
-        const choice = data.choices?.[0];
+        const choice = data?.choices?.[0];
         const msg = choice?.message;
         const rawContent = msg?.content;
-        const text = typeof rawContent === 'string'
+        let text = typeof rawContent === 'string'
           ? rawContent
           : Array.isArray(rawContent)
-            ? rawContent.map(part => (typeof part === 'string' ? part : (part?.type === 'text' && typeof part.text === 'string' ? part.text : ''))).join('')
+            ? rawContent.map(part => {
+                if (typeof part === 'string') return part;
+                if (part && typeof part.text === 'string' && part.type !== 'thinking' && part.type !== 'reasoning') return part.text;
+                return '';
+              }).join('')
             : '';
+        if (!text.trim()) {
+          if (typeof choice?.text === 'string' && choice.text.trim()) text = choice.text;
+          else if (typeof data?.output_text === 'string' && data.output_text.trim()) text = data.output_text;
+          else if (typeof data?.text === 'string' && data.text.trim()) text = data.text;
+        }
         const toolCalls = Array.isArray(msg?.tool_calls) ? msg.tool_calls : null;
         const finishReason = typeof choice?.finish_reason === 'string' ? choice.finish_reason : null;
         const hasReasoning = Boolean(
           (typeof msg?.reasoning_content === 'string' && msg.reasoning_content.trim())
           || (typeof msg?.reasoning === 'string' && msg.reasoning.trim())
+          || /<(?:think|thinking|reasoning)\b/i.test(text)
         );
         const refusal = typeof msg?.refusal === 'string' && msg.refusal.trim() ? msg.refusal.trim().slice(0, 240) : null;
-        const rawUsage = data.usage;
+        const rawUsage = data?.usage;
         const usage = rawUsage && typeof rawUsage === 'object'
           ? {
               inputTokens: Number(rawUsage.prompt_tokens) || 0,
@@ -324,18 +342,18 @@ export class ModelProvider {
         this._reasoningModels?.add(String(model).trim().toLowerCase());
       }
 
-      // If a reasoning/unknown model hit length while thinking on a short JSON call, retry once with a larger budget
+      // If a reasoning/unknown model hit length OR returned empty/thinking-only output on a short JSON call, retry once with a larger budget
       const isShortStructuredPurpose = ['screening', 'triage', 'classify', 'notification', 'comm'].includes(activeProfile.purpose);
+      const visibleText = stripThinkingForRetryCheck(parsed.text);
       if (
         isShortStructuredPurpose
-        && !parsed.text.trim()
         && (!parsed.toolCalls || parsed.toolCalls.length === 0)
-        && (parsed.finishReason === 'length' || parsed.hasReasoning)
+        && (parsed.finishReason === 'length' || (!visibleText && (parsed.hasReasoning || parsed.finishReason !== 'content_filter')))
       ) {
-        const nextMaxTokens = Math.min(8192, Math.max(2048, activeProfile.maxTokens * 4));
+        const nextMaxTokens = Math.min(8192, Math.max(2048, activeProfile.maxTokens * 2));
         const retryMessages = [
           ...messages,
-          { role: 'system', content: 'Keep internal reasoning minimal and output ONLY the final JSON object immediately.' }
+          { role: 'system', content: 'Keep internal reasoning minimal and output ONLY a single compact valid JSON object immediately. No markdown fences, no commentary.' }
         ];
         const retryPayload = {
           ...payload,
@@ -344,15 +362,19 @@ export class ModelProvider {
             ? { max_completion_tokens: nextMaxTokens }
             : { max_tokens: nextMaxTokens })
         };
-        logger?.warn?.('MODEL', 'Retrying empty reasoning response with larger token budget', {
+        logger?.warn?.('MODEL', 'Retrying empty or truncated structured response with larger token budget', {
           model,
           purpose: activeProfile.purpose,
+          finishReason: parsed.finishReason || 'unknown',
           previousMaxTokens: activeProfile.maxTokens,
           nextMaxTokens
         });
         const retryRes = await postOnce(retryPayload);
         if (retryRes.ok) {
-          parsed = extractChoice(await retryRes.json());
+          const retryParsed = extractChoice(await retryRes.json());
+          if (stripThinkingForRetryCheck(retryParsed.text) || (retryParsed.toolCalls && retryParsed.toolCalls.length > 0)) {
+            parsed = retryParsed;
+          }
         }
       }
 
@@ -468,27 +490,58 @@ export class ModelProvider {
         throw err;
       }
 
-      const data = await res.json();
-      const text = Array.isArray(data.content)
-        ? data.content.map(c => c.type === 'text' ? (c.text || '') : '').join('')
-        : (data.content || '');
-      const anthropicToolCalls = Array.isArray(data.content)
-        ? data.content.filter(c => c.type === 'tool_use').map(c => ({
-            id: c.id,
-            function: { name: c.name, arguments: JSON.stringify(c.input || {}) },
-            type: 'function'
-          }))
-        : null;
-      const finishReason = typeof data.stop_reason === 'string' ? data.stop_reason : null;
-      const hasReasoning = Array.isArray(data.content) && data.content.some(c => c?.type === 'thinking');
-      const rawUsage = data.usage;
-      const usage = rawUsage && typeof rawUsage === 'object'
-        ? {
-            inputTokens: Number(rawUsage.input_tokens) || 0,
-            outputTokens: Number(rawUsage.output_tokens) || 0,
-            totalTokens: (Number(rawUsage.input_tokens) || 0) + (Number(rawUsage.output_tokens) || 0)
+      const extractAnthropic = (data) => {
+        const text = Array.isArray(data?.content)
+          ? data.content.map(c => (c?.type === 'text' ? (c.text || '') : '')).join('')
+          : (typeof data?.content === 'string' ? data.content : '');
+        const anthropicToolCalls = Array.isArray(data?.content)
+          ? data.content.filter(c => c?.type === 'tool_use').map(c => ({
+              id: c.id,
+              function: { name: c.name, arguments: JSON.stringify(c.input || {}) },
+              type: 'function'
+            }))
+          : null;
+        const finishReason = typeof data?.stop_reason === 'string' ? data.stop_reason : null;
+        const hasReasoning = Array.isArray(data?.content) && data.content.some(c => c?.type === 'thinking');
+        const rawUsage = data?.usage;
+        const usage = rawUsage && typeof rawUsage === 'object'
+          ? {
+              inputTokens: Number(rawUsage.input_tokens) || 0,
+              outputTokens: Number(rawUsage.output_tokens) || 0,
+              totalTokens: (Number(rawUsage.input_tokens) || 0) + (Number(rawUsage.output_tokens) || 0)
+            }
+          : null;
+        return { text, toolCalls: anthropicToolCalls, finishReason, hasReasoning, usage };
+      };
+
+      let parsed = extractAnthropic(await res.json());
+      const isShortStructuredPurpose = ['screening', 'triage', 'classify', 'notification', 'comm'].includes(activeProfile.purpose);
+      if (
+        isShortStructuredPurpose
+        && (!parsed.toolCalls || parsed.toolCalls.length === 0)
+        && (parsed.finishReason === 'max_tokens' || !stripThinkingForRetryCheck(parsed.text))
+      ) {
+        const nextMaxTokens = Math.min(8192, Math.max(2048, activeProfile.maxTokens * 2));
+        const retryObj = {
+          ...payloadObj,
+          max_tokens: nextMaxTokens,
+          system: `${payloadObj.system || ''}\nOutput ONLY a single compact valid JSON object immediately. No markdown fences, no commentary.`.trim()
+        };
+        logger?.warn?.('MODEL', 'Retrying empty or truncated Anthropic structured response', {
+          model,
+          purpose: activeProfile.purpose,
+          finishReason: parsed.finishReason || 'unknown',
+          nextMaxTokens
+        });
+        const retryRes = await postAnthropicOnce(retryObj);
+        if (retryRes.ok) {
+          const retryParsed = extractAnthropic(await retryRes.json());
+          if (stripThinkingForRetryCheck(retryParsed.text) || (retryParsed.toolCalls && retryParsed.toolCalls.length > 0)) {
+            parsed = retryParsed;
           }
-        : null;
+        }
+      }
+      const { text, toolCalls: anthropicToolCalls, finishReason, hasReasoning, usage } = parsed;
       if (!text.trim() && (!anthropicToolCalls || anthropicToolCalls.length === 0)) {
         logger?.warn?.('MODEL', 'Anthropic provider returned empty content', {
           model,

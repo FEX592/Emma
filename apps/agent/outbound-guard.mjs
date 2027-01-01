@@ -1065,6 +1065,17 @@ export function stripPrivateReasoning(value) {
     .replace(BRACKET_THINKING_RE, '')
     .trim();
 
+  // Some gateways prefill "<think>" so only a closing "</think>" arrives in content.
+  const orphanCloseRe = /<\/(?:think|thinking|thought|reasoning|analysis|scratchpad|reflection|inner_monologue)\s*>/gi;
+  let lastClose = null;
+  let match;
+  while ((match = orphanCloseRe.exec(text)) !== null) {
+    lastClose = match.index + match[0].length;
+  }
+  if (lastClose !== null) {
+    text = text.slice(lastClose).trim();
+  }
+
   // Strip ReAct-style leading private narration lines when followed by a real answer or JSON payload.
   const lines = text.split(/\r?\n/);
   while (lines.length > 1 && /^(?:thought|thinking|reasoning|internal(?:\s+note|\s+monologue)?|scratchpad|analysis|reflection)\s*:/i.test(lines[0].trim())) {
@@ -1096,9 +1107,16 @@ function escapeLiteralNewlinesInStrings(jsonText) {
         inString = false;
         continue;
       }
+      const code = ch.charCodeAt(0);
       if (ch === '\n') { out += '\\n'; continue; }
       if (ch === '\r') { out += '\\r'; continue; }
       if (ch === '\t') { out += '\\t'; continue; }
+      if (ch === '\b') { out += '\\b'; continue; }
+      if (ch === '\f') { out += '\\f'; continue; }
+      if (code < 0x20) {
+        out += `\\u${code.toString(16).padStart(4, '0')}`;
+        continue;
+      }
       out += ch;
     } else {
       if (ch === '"') inString = true;
@@ -1108,23 +1126,251 @@ function escapeLiteralNewlinesInStrings(jsonText) {
   return out;
 }
 
-export function parseLooseJson(text) {
+function stripJsonCommentsOutsideStrings(input) {
+  let out = '';
+  let inString = false;
+  let escaped = false;
+  for (let i = 0; i < input.length; i += 1) {
+    const ch = input[i];
+    const next = input[i + 1];
+    if (inString) {
+      out += ch;
+      if (escaped) escaped = false;
+      else if (ch === '\\') escaped = true;
+      else if (ch === '"') inString = false;
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      out += ch;
+      continue;
+    }
+    if (ch === '/' && next === '/') {
+      while (i < input.length && input[i] !== '\n') i += 1;
+      if (i < input.length) out += '\n';
+      continue;
+    }
+    if (ch === '/' && next === '*') {
+      i += 2;
+      while (i < input.length && !(input[i] === '*' && input[i + 1] === '/')) i += 1;
+      i += 1;
+      continue;
+    }
+    out += ch;
+  }
+  return out;
+}
+
+function normalizeSmartQuotes(text) {
+  return String(text || '')
+    .replace(/[\u201C\u201D\u201E\u201F\u00AB\u00BB]/g, '"')
+    .replace(/[\u2018\u2019\u201A\u201B]/g, "'");
+}
+
+function normalizeLooseObjectSyntax(text) {
+  const s = stripJsonCommentsOutsideStrings(escapeLiteralNewlinesInStrings(normalizeSmartQuotes(text)));
+  let out = '';
+  let inString = false;
+  let escaped = false;
+  for (let i = 0; i < s.length; i += 1) {
+    const ch = s[i];
+    if (inString) {
+      out += ch;
+      if (escaped) escaped = false;
+      else if (ch === '\\') escaped = true;
+      else if (ch === '"') inString = false;
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      out += ch;
+      continue;
+    }
+    // Skip trailing comma directly before '}' or ']' (ignoring whitespace)
+    if (ch === ',') {
+      let j = i + 1;
+      while (j < s.length && /\s/.test(s[j])) j += 1;
+      if (s[j] === '}' || s[j] === ']') continue;
+      out += ch;
+      continue;
+    }
+    out += ch;
+  }
+  // Quote unquoted object keys & normalize Python literals only outside double-quoted strings.
+  return out
+    .replace(/("(?:\\.|[^"\\])*")|([{,]\s*)([A-Za-z_$][A-Za-z0-9_$]*)\s*:/g, (m, str, prefix, key) => {
+      if (str) return str;
+      return `${prefix}"${key}":`;
+    })
+    .replace(/("(?:\\.|[^"\\])*")|\b(True|False|None)\b/g, (m, str, lit) => {
+      if (str) return str;
+      if (lit === 'True') return 'true';
+      if (lit === 'False') return 'false';
+      return 'null';
+    });
+}
+
+function convertSingleQuotedJson(text) {
+  // Converts single-quoted keys/values to double-quoted JSON strings safely without touching apostrophes inside double-quoted strings.
+  let out = '';
+  let i = 0;
+  while (i < text.length) {
+    const ch = text[i];
+    if (ch === '"') {
+      out += ch;
+      i += 1;
+      while (i < text.length) {
+        const c = text[i];
+        out += c;
+        if (c === '\\' && i + 1 < text.length) {
+          i += 1;
+          out += text[i];
+        } else if (c === '"') {
+          break;
+        }
+        i += 1;
+      }
+      i += 1;
+      continue;
+    }
+    if (ch === "'") {
+      out += '"';
+      i += 1;
+      while (i < text.length) {
+        const c = text[i];
+        if (c === '\\' && i + 1 < text.length) {
+          const next = text[i + 1];
+          out += next === "'" ? "'" : `\\${next}`;
+          i += 2;
+          continue;
+        }
+        if (c === "'") break;
+        out += c === '"' ? '\\"' : c;
+        i += 1;
+      }
+      out += '"';
+      i += 1;
+      continue;
+    }
+    out += ch;
+    i += 1;
+  }
+  return out;
+}
+
+function tryParseObjectStrictOrLoose(candidate) {
+  const s = String(candidate || '').trim();
+  if (!s || (s[0] !== '{' && s[0] !== '[')) return null;
+  try {
+    const parsed = JSON.parse(s);
+    if (parsed && typeof parsed === 'object') return parsed;
+  } catch {}
+  try {
+    const escaped = escapeLiteralNewlinesInStrings(s).replace(/,\s*([}\]])/g, '$1');
+    const parsed = JSON.parse(escaped);
+    if (parsed && typeof parsed === 'object') return parsed;
+  } catch {}
+  try {
+    const normalized = normalizeLooseObjectSyntax(s);
+    const parsed = JSON.parse(normalized);
+    if (parsed && typeof parsed === 'object') return parsed;
+  } catch {}
+  try {
+    const singleFixed = normalizeLooseObjectSyntax(convertSingleQuotedJson(s));
+    const parsed = JSON.parse(singleFixed);
+    if (parsed && typeof parsed === 'object') return parsed;
+  } catch {}
+  return null;
+}
+
+export function repairTruncatedJson(text) {
   const cleaned = stripPrivateReasoning(text)
     .replace(/^\uFEFF/, '')
     .replace(/^```(?:json|tool_call)?\s*/i, '')
     .replace(/\s*```$/i, '')
     .trim();
-  if (!cleaned) return null;
-  try {
-    const parsed = JSON.parse(cleaned);
-    if (parsed && typeof parsed === 'object') return parsed;
-  } catch {}
-  try {
-    const repaired = escapeLiteralNewlinesInStrings(cleaned)
-      .replace(/,\s*([}\]])/g, '$1');
-    const parsed = JSON.parse(repaired);
-    if (parsed && typeof parsed === 'object') return parsed;
-  } catch {}
+  const start = cleaned.indexOf('{');
+  if (start === -1) return null;
+  let body = escapeLiteralNewlinesInStrings(normalizeSmartQuotes(cleaned.slice(start)));
+
+  // First try direct parse/loose parse in case closing brace is present.
+  const direct = tryParseObjectStrictOrLoose(body);
+  if (direct) return direct;
+
+  // Walk string/container state to close truncated strings and brackets.
+  const stack = [];
+  let inString = false;
+  let escaped = false;
+  for (let i = 0; i < body.length; i += 1) {
+    const ch = body[i];
+    if (inString) {
+      if (escaped) escaped = false;
+      else if (ch === '\\') escaped = true;
+      else if (ch === '"') inString = false;
+      continue;
+    }
+    if (ch === '"') inString = true;
+    else if (ch === '{') stack.push('}');
+    else if (ch === '[') stack.push(']');
+    else if ((ch === '}' || ch === ']') && stack.length > 0 && stack[stack.length - 1] === ch) stack.pop();
+  }
+
+  let repaired = body;
+  if (inString) {
+    if (escaped) repaired = repaired.slice(0, -1);
+    repaired += '"';
+  }
+  // Remove trailing dangling key/colon/comma (e.g. `,"reply":` or `,"emo` or `,`)
+  repaired = repaired
+    .replace(/,\s*"(?:\\.|[^"\\])*"\s*:\s*$/s, '')
+    .replace(/,\s*"(?:\\.|[^"\\])*"\s*$/s, '')
+    .replace(/:\s*$/s, ':null')
+    .replace(/,\s*$/s, '')
+    .replace(/,\s*([}\]])/g, '$1');
+
+  // Trim truncated literal keywords at end (e.g. `tru`, `fal`, `nul`)
+  repaired = repaired
+    .replace(/:\s*(?:t|tr|tru)$/i, ':true')
+    .replace(/:\s*(?:f|fa|fal|fals)$/i, ':false')
+    .replace(/:\s*(?:n|nu|nul)$/i, ':null');
+
+  repaired += stack.reverse().join('');
+  return tryParseObjectStrictOrLoose(repaired);
+}
+
+export function parseLooseJson(text) {
+  const stripped = stripPrivateReasoning(text).replace(/^\uFEFF/, '').trim();
+  if (!stripped) return null;
+
+  // 1. Direct trimmed or whole-string fenced JSON
+  const fenceStripped = stripped
+    .replace(/^```(?:json|tool_call|javascript|js)?\s*/i, '')
+    .replace(/\s*```$/i, '')
+    .trim();
+  const direct = tryParseObjectStrictOrLoose(fenceStripped);
+  if (direct) return direct;
+
+  // 2. Any fenced code block embedded inside prose
+  const fencedMatches = [...stripped.matchAll(/```(?:json|tool_call|javascript|js)?\s*([\s\S]*?)```/gi)];
+  for (let i = fencedMatches.length - 1; i >= 0; i -= 1) {
+    const candidate = tryParseObjectStrictOrLoose(fencedMatches[i][1]);
+    if (candidate) return candidate;
+  }
+
+  // 3. Balanced JSON object/array embedded inside surrounding prose (prefer last valid object)
+  const embedded = extractAllJsonObjects(stripped);
+  if (embedded.length > 0) {
+    return embedded[embedded.length - 1].value;
+  }
+
+  // 4. First '{' to last '}' substring with loose normalization (e.g. single quotes / unquoted keys / comments)
+  const firstBrace = stripped.indexOf('{');
+  const lastBrace = stripped.lastIndexOf('}');
+  if (firstBrace !== -1 && lastBrace > firstBrace) {
+    const sliced = tryParseObjectStrictOrLoose(stripped.slice(firstBrace, lastBrace + 1));
+    if (sliced) return sliced;
+  }
+
   return null;
 }
 
@@ -1162,7 +1408,7 @@ export function extractAllJsonObjects(text) {
       }
     }
     if (end > index) {
-      const candidate = parseLooseJson(source.slice(index, end + 1));
+      const candidate = tryParseObjectStrictOrLoose(source.slice(index, end + 1));
       if (candidate && typeof candidate === 'object') {
         results.push({ value: candidate, start: index, end });
         index = end + 1;

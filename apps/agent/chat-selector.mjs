@@ -1617,7 +1617,11 @@ export class ChatSelector {
         priority,
         reason: isReactOnlyMode ? 'custom_policy_react_only' : (screening?.reason || (screening?.invalid ? 'invalid_screening_output' : 'watching')),
         ...(screening?.errorCode ? { errorCode: screening.errorCode } : {}),
-        ...(screening?.errorMessage ? { error: screening.errorMessage } : {})
+        ...(screening?.errorMessage ? { error: screening.errorMessage } : {}),
+        ...(screening?.finishReason ? { finishReason: screening.finishReason } : {}),
+        ...(screening?.hasReasoning ? { hasReasoning: true } : {}),
+        ...(screening?.refusal ? { refusal: screening.refusal } : {}),
+        ...(screening?.rawPreview ? { rawPreview: screening.rawPreview } : {})
       });
       return {
         engage: false,

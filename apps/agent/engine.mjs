@@ -155,6 +155,7 @@ import {
   normalizeToolKeyName,
   stripPrivateReasoning,
   parseLooseJson,
+  repairTruncatedJson,
   extractAllJsonObjects,
   extractXmlToolCalls,
   extractToolKeyedCall,
@@ -1064,11 +1065,16 @@ export class AgentRuntime {
           content: JSON.stringify({ kind, chatId, event, hasQuote: Boolean(quoteMessageId), allowSuppress, allowVoice, allowReaction, fallbackText: safeFallback })
         }
       ], [], { purpose: 'system_notification', settings: this.settings, rateRegulator: this.rateRegulator });
+      const hasDirectNotificationFields = raw && typeof raw === 'object' && !Array.isArray(raw)
+        && ('shouldSend' in raw || 'delivery' in raw || 'reactionEmoji' in raw);
       const rawText = typeof raw === 'string' ? raw : String(raw?.text || '');
-      const parsed = parseLooseJson(rawText);
-      if (!parsed || typeof parsed !== 'object') return fallbackDecision();
+      const parsed = hasDirectNotificationFields
+        ? raw
+        : (parseLooseJson(rawText) || repairTruncatedJson(rawText));
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return fallbackDecision();
+      const isNewsletter = String(chatId || '').trim().toLowerCase().endsWith('@newsletter');
       const delivery = ['text', 'voice', 'react', 'silent'].includes(parsed.delivery) ? parsed.delivery : (parsed.shouldSend === false ? 'silent' : 'text');
-      const finalDelivery = (delivery === 'voice' && !allowVoice) ? 'text' : ((delivery === 'react' && !allowReaction) ? 'text' : delivery);
+      const finalDelivery = (delivery === 'voice' && (!allowVoice || isNewsletter)) ? 'text' : ((delivery === 'react' && !allowReaction) ? 'text' : delivery);
       const text = String(parsed.text || '').trim() || (!allowSuppress ? safeFallback : '');
       const shouldSend = allowSuppress ? (parsed.shouldSend !== false && finalDelivery !== 'silent' && (Boolean(text) || finalDelivery === 'react')) : true;
       return {
@@ -1197,44 +1203,420 @@ export class AgentRuntime {
         },
         { role: 'user', content: JSON.stringify(promptPayload) }
       ];
+      const SCREENING_KEYS = new Set([
+        'shouldreply', 'should_reply', 'reply', 'decision', 'istask', 'is_task',
+        'needsaction', 'needs_action', 'quietaction', 'quiet_action', 'ack',
+        'thought', 'thinking', 'reasoning', 'delivery', 'speechtext', 'speech_text',
+        'emotion', 'mood', 'reactionemoji', 'reaction_emoji', 'reaction',
+        'memorynote', 'memory_note', 'reason', 'delayms', 'delay_ms', 'safetyrefusal'
+      ]);
+
+      const toBool = (v, fallback = undefined) => {
+        if (typeof v === 'boolean') return v;
+        if (typeof v === 'number') return v !== 0;
+        if (typeof v === 'string') {
+          const low = v.trim().toLowerCase();
+          if (['true', 'yes', '1', 'y'].includes(low)) return true;
+          if (['false', 'no', '0', 'n', 'none', 'null'].includes(low)) return false;
+        }
+        return fallback;
+      };
+
+      const cleanOptString = (v, max = 60) => {
+        if (v === null || v === undefined) return null;
+        const s = String(v).trim();
+        if (!s || ['null', 'none', 'undefined', 'n/a'].includes(s.toLowerCase())) return null;
+        return s.slice(0, max);
+      };
+
+      const normalizeDecisionWord = (v) => {
+        const low = String(v || '').trim().toLowerCase().replace(/[\s-]+/g, '_');
+        if (['engage', 'act', 'reply', 'watch', 'ignore', 'delay'].includes(low)) return low;
+        if (['respond', 'chat', 'answer', 'send', 'speak', 'voice', 'talk', 'greet'].includes(low)) return 'reply';
+        if (['task', 'handle', 'run', 'execute', 'tool', 'work', 'do', 'process', 'start', 'help'].includes(low)) return 'engage';
+        if (['quiet_act', 'quiet_action', 'background', 'silent_act', 'autonomous'].includes(low)) return 'act';
+        if (['pause', 'wait', 'later', 'defer', 'snooze'].includes(low)) return 'delay';
+        if (['silent', 'skip', 'drop', 'none', 'no_reply', 'noreply', 'quiet', 'lurk', 'observe', 'pass'].includes(low)) return 'watch';
+        return null;
+      };
+
+      const scoreScreeningCandidate = (obj) => {
+        if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return 0;
+        let score = 0;
+        for (const k of Object.keys(obj)) {
+          if (SCREENING_KEYS.has(k.toLowerCase())) score += 2;
+        }
+        if ('shouldReply' in obj || 'should_reply' in obj) score += 3;
+        if ('decision' in obj) score += 3;
+        if ('type' in obj && (obj.type === 'tool_call' || obj.type === 'final' || obj.type === 'no_reply')) score += 4;
+        if ('intent' in obj && ['shell', 'python', 'baileys'].includes(String(obj.intent || '').toLowerCase())) score += 4;
+        return score;
+      };
+
+      const unwrapScreeningObject = (obj, depth = 0) => {
+        if (!obj || typeof obj !== 'object' || Array.isArray(obj) || depth > 3) return null;
+        if (scoreScreeningCandidate(obj) > 0) return obj;
+        for (const wrapKey of ['result', 'response', 'data', 'output', 'payload', 'json']) {
+          const inner = obj[wrapKey];
+          if (inner && typeof inner === 'object' && !Array.isArray(inner)) {
+            const unwrapped = unwrapScreeningObject(inner, depth + 1);
+            if (unwrapped) return unwrapped;
+          }
+        }
+        return null;
+      };
+
+      const salvageScreeningFieldsFromText = (text) => {
+        const s = String(text || '');
+        if (!s || !/(?:"|')?(?:should_?[Rr]eply|decision|is_?[Tt]ask|needs_?[Aa]ction|reaction_?[Ee]moji|speech_?[Tt]ext)(?:"|')?\s*:/.test(s)) {
+          return null;
+        }
+        const readStr = (keyPattern) => {
+          const re = new RegExp(`(?:"|')?(?:${keyPattern})(?:"|')?\\s*:\\s*"((?:\\\\.|[^"\\\\])*)"`, 'i');
+          const m = s.match(re);
+          if (m) {
+            try { return JSON.parse(`"${m[1]}"`); } catch { return m[1]; }
+          }
+          const reSingle = new RegExp(`(?:"|')?(?:${keyPattern})(?:"|')?\\s*:\\s*'((?:\\\\.|[^'\\\\])*)'`, 'i');
+          const m2 = s.match(reSingle);
+          return m2 ? m2[1] : undefined;
+        };
+        const readBool = (keyPattern) => {
+          const re = new RegExp(`(?:"|')?(?:${keyPattern})(?:"|')?\\s*:\\s*(true|false|yes|no|"true"|"false")`, 'i');
+          const m = s.match(re);
+          return m ? toBool(m[1].replace(/^"|"$/g, '')) : undefined;
+        };
+        const readNum = (keyPattern) => {
+          const re = new RegExp(`(?:"|')?(?:${keyPattern})(?:"|')?\\s*:\\s*(\\d+(?:\\.\\d+)?)`, 'i');
+          const m = s.match(re);
+          return m ? Number(m[1]) : undefined;
+        };
+        const out = {};
+        const sr = readBool('shouldReply|should_reply');
+        if (sr !== undefined) out.shouldReply = sr;
+        const dec = readStr('decision');
+        if (dec !== undefined) out.decision = dec;
+        const it = readBool('isTask|is_task');
+        if (it !== undefined) out.isTask = it;
+        const na = readBool('needsAction|needs_action');
+        if (na !== undefined) out.needsAction = na;
+        const qa = readBool('quietAction|quiet_action');
+        if (qa !== undefined) out.quietAction = qa;
+        const reply = readStr('reply');
+        if (reply !== undefined) out.reply = reply;
+        const ack = readStr('ack');
+        if (ack !== undefined) out.ack = ack;
+        const thought = readStr('thought|thinking');
+        if (thought !== undefined) out.thought = thought;
+        const delivery = readStr('delivery');
+        if (delivery !== undefined) out.delivery = delivery;
+        const speechText = readStr('speechText|speech_text');
+        if (speechText !== undefined) out.speechText = speechText;
+        const emotion = readStr('emotion|mood');
+        if (emotion !== undefined) out.emotion = emotion;
+        const reactionEmoji = readStr('reactionEmoji|reaction_emoji|reaction');
+        if (reactionEmoji !== undefined) out.reactionEmoji = reactionEmoji;
+        const reason = readStr('reason');
+        if (reason !== undefined) out.reason = reason;
+        const delayMs = readNum('delayMs|delay_ms');
+        if (delayMs !== undefined) out.delayMs = delayMs;
+        return scoreScreeningCandidate(out) > 0 ? out : null;
+      };
+
+      const isEagerToolCall = (obj) => {
+        if (!obj || typeof obj !== 'object') return false;
+        if (obj.type === 'tool_call' || Boolean(obj.tool) || Boolean(obj.function_call)) return true;
+        if (Array.isArray(obj.toolCalls) && obj.toolCalls.length > 0) return true;
+        if (typeof obj.intent === 'string' && ['shell', 'python', 'baileys'].includes(obj.intent.toLowerCase())) return true;
+        return false;
+      };
+
+      const extractFromCandidateText = (candidateText) => {
+        const text = String(candidateText || '').trim();
+        if (!text) return null;
+
+        // 1. Standard hardened loose JSON parse
+        const loose = unwrapScreeningObject(parseLooseJson(text));
+        if (loose) return loose;
+
+        // 2. Scan all balanced JSON objects and pick the highest-scoring screening object
+        const all = extractAllJsonObjects(text);
+        let best = null;
+        let bestScore = 0;
+        for (const item of all) {
+          const candidate = unwrapScreeningObject(item.value);
+          const sc = scoreScreeningCandidate(candidate);
+          if (sc > bestScore) {
+            best = candidate;
+            bestScore = sc;
+          }
+        }
+        if (best) return best;
+
+        // 3. Repair truncated JSON (e.g. cut off mid-string by max_tokens)
+        const repaired = unwrapScreeningObject(repairTruncatedJson(text));
+        if (repaired) return repaired;
+
+        // 4. Regex salvage from severely broken JSON-like output
+        return salvageScreeningFieldsFromText(text);
+      };
+
+      const normalizeParsedScreening = (parsedObj, meta = {}) => {
+        if (isEagerToolCall(parsedObj)) {
+          const toolName = parsedObj.tool || parsedObj.intent || parsedObj.toolCalls?.[0]?.function?.name || 'action';
+          return {
+            thought: String(parsedObj.reasoning || parsedObj.thought || `Needs ${toolName}`).trim().slice(0, 320),
+            shouldReply: true,
+            decision: 'engage',
+            safetyRefusal: false,
+            isTask: true,
+            needsAction: true,
+            quietAction: false,
+            reply: '',
+            ack: '',
+            delivery: 'text',
+            speechText: '',
+            emotion: null,
+            reactionEmoji: null,
+            memoryNote: null,
+            reason: 'eager_tool_call_recovered',
+            injectionDetection,
+            parseRecovered: true,
+            invalid: false
+          };
+        }
+
+        // Support nested `{ decision: { ... } }` accidentally emitted by some models
+        const obj = (parsedObj.decision && typeof parsedObj.decision === 'object' && !Array.isArray(parsedObj.decision))
+          ? { ...parsedObj, ...parsedObj.decision }
+          : parsedObj;
+
+        // Support `{ type: "no_reply" }` or `{ type: "final", text: "..." }`
+        if (obj.type === 'no_reply') {
+          return {
+            thought: String(obj.thought || obj.thinking || '').trim().slice(0, 320),
+            shouldReply: false,
+            decision: 'ignore',
+            safetyRefusal: false,
+            isTask: false,
+            needsAction: false,
+            quietAction: false,
+            reply: '',
+            ack: '',
+            delivery: 'text',
+            speechText: '',
+            emotion: null,
+            reactionEmoji: cleanOptString(obj.reactionEmoji ?? obj.reaction_emoji ?? obj.reaction, 12),
+            memoryNote: null,
+            reason: String(obj.reason || 'no_reply').slice(0, 160),
+            injectionDetection,
+            ...(meta.parseRecovered ? { parseRecovered: true } : {}),
+            invalid: false
+          };
+        }
+
+        const rawReply = String(obj.reply ?? obj.text ?? '').trim();
+        const rawDec = normalizeDecisionWord(obj.decision);
+        const explicitShouldReply = toBool(obj.shouldReply ?? obj.should_reply);
+        const isTask = toBool(obj.isTask ?? obj.is_task, false);
+        const needsAction = toBool(obj.needsAction ?? obj.needs_action, rawDec === 'act' || isTask);
+        const shouldReply = explicitShouldReply !== undefined
+          ? explicitShouldReply
+          : (rawDec ? ['engage', 'act', 'reply', 'delay'].includes(rawDec) : Boolean(rawReply || isTask || needsAction));
+        const decision = rawDec || (needsAction ? 'act' : (isTask ? 'engage' : (shouldReply ? (rawReply ? 'reply' : 'engage') : 'watch')));
+        const thought = String(obj.thought ?? obj.thinking ?? obj.reasoning ?? '').trim().slice(0, 320);
+        const rawDelivery = String(obj.delivery || 'text').trim().toLowerCase();
+        const delivery = ['voice', 'audio', 'ptt', 'voice_note'].includes(rawDelivery) ? 'voice' : 'text';
+        const rawDelay = Number(obj.delayMs ?? obj.delay_ms ?? 0);
+        const delayMs = Number.isFinite(rawDelay) && rawDelay > 0 ? Math.min(15_000, Math.round(rawDelay)) : 0;
+        const mem = obj.memoryNote ?? obj.memory_note;
+        const memoryNote = mem && typeof mem === 'object' && !Array.isArray(mem) && String(mem.key || '').trim() && String(mem.content || '').trim()
+          ? {
+              ...mem,
+              key: String(mem.key).trim().slice(0, 80),
+              content: String(mem.content).trim().slice(0, 800)
+            }
+          : null;
+
+        return {
+          thought,
+          shouldReply: Boolean(shouldReply),
+          decision,
+          safetyRefusal: toBool(obj.safetyRefusal ?? obj.safety_refusal, false),
+          isTask: Boolean(isTask),
+          needsAction: Boolean(needsAction || decision === 'act'),
+          quietAction: toBool(obj.quietAction ?? obj.quiet_action, false),
+          reply: rawReply,
+          ack: String(obj.ack ?? '').trim(),
+          delivery,
+          speechText: String(obj.speechText ?? obj.speech_text ?? '').trim(),
+          emotion: cleanOptString(obj.emotion ?? obj.mood, 60),
+          reactionEmoji: cleanOptString(obj.reactionEmoji ?? obj.reaction_emoji ?? obj.reaction, 12),
+          memoryNote,
+          ...(delayMs > 0 ? { delayMs } : {}),
+          reason: String(obj.reason || thought || decision).slice(0, 160),
+          injectionDetection,
+          ...(meta.parseRecovered ? { parseRecovered: true } : {}),
+          invalid: false
+        };
+      };
+
+      const extractScreeningFromRaw = (rawVal) => {
+        if (!rawVal) return { parsed: null, rawText: '', finishReason: null, hasReasoning: false, refusal: null };
+        if (typeof rawVal === 'object') {
+          if (isEagerToolCall(rawVal)) {
+            return { parsed: rawVal, rawText: '', finishReason: rawVal.finishReason || null, hasReasoning: Boolean(rawVal.hasReasoning), refusal: rawVal.refusal || null };
+          }
+          if (!('text' in rawVal) && unwrapScreeningObject(rawVal)) {
+            return { parsed: unwrapScreeningObject(rawVal), rawText: '', finishReason: rawVal.finishReason || null, hasReasoning: Boolean(rawVal.hasReasoning), refusal: rawVal.refusal || null };
+          }
+          const rawText = typeof rawVal.text === 'string'
+            ? rawVal.text
+            : (typeof rawVal.content === 'string'
+              ? rawVal.content
+              : (typeof rawVal.output_text === 'string'
+                ? rawVal.output_text
+                : (typeof rawVal.message?.content === 'string' ? rawVal.message.content : '')));
+          const parsed = extractFromCandidateText(rawText)
+            || (typeof rawVal.reasoning_content === 'string' ? extractFromCandidateText(rawVal.reasoning_content) : null);
+          return {
+            parsed,
+            rawText,
+            finishReason: rawVal.finishReason || null,
+            hasReasoning: Boolean(rawVal.hasReasoning),
+            refusal: rawVal.refusal || null
+          };
+        }
+        const rawText = String(rawVal);
+        return { parsed: extractFromCandidateText(rawText), rawText, finishReason: null, hasReasoning: false, refusal: null };
+      };
+
       const screenFn = typeof this.provider.screenInbound === 'function'
         ? this.provider.screenInbound.bind(this.provider)
         : this.provider.complete.bind(this.provider);
-      const raw = await screenFn(screeningMessages, [], { purpose: 'screening', settings: this.settings, rateRegulator: this.rateRegulator });
+      let raw = await screenFn(screeningMessages, [], {
+        purpose: 'screening',
+        settings: this.settings,
+        rateRegulator: this.rateRegulator
+      });
+      let extracted = extractScreeningFromRaw(raw);
+      let parseRecovered = false;
 
-      if (raw && typeof raw === 'object' && !('text' in raw) && ('shouldReply' in raw || 'decision' in raw)) {
-        const decision = String(raw.decision || (raw.shouldReply ? 'engage' : 'watch')).toLowerCase();
-        const thought = String(raw.thought || raw.thinking || '').trim().slice(0, 320);
-        return {
-          thought,
-          shouldReply: Boolean(raw.shouldReply),
-          decision,
-          safetyRefusal: Boolean(raw.safetyRefusal),
-          isTask: Boolean(raw.isTask),
-          needsAction: Boolean(raw.needsAction || decision === 'act'),
-          quietAction: Boolean(raw.quietAction),
-          reply: String(raw.reply || '').trim(),
-          ack: String(raw.ack || '').trim(),
-          delivery: raw.delivery === 'voice' ? 'voice' : 'text',
-          speechText: String(raw.speechText || '').trim(),
-          emotion: raw.emotion ? String(raw.emotion).slice(0, 60) : null,
-          reactionEmoji: raw.reactionEmoji ? String(raw.reactionEmoji).slice(0, 12) : null,
-          memoryNote: raw.memoryNote && typeof raw.memoryNote === 'object' ? raw.memoryNote : null,
-          reason: String(raw.reason || thought || decision).slice(0, 160),
-          injectionDetection,
-          invalid: false
-        };
+      // Retry once with a strict, minimal JSON-only repair prompt if the first response was empty/truncated/unparseable.
+      if (!extracted.parsed && !extracted.refusal) {
+        try {
+          const badSnippet = stripPrivateReasoning(extracted.rawText || '').slice(0, 600);
+          const repairMessages = [
+            {
+              role: 'system',
+              content: 'You MUST output ONLY a single minified valid JSON object with NO markdown fences, NO commentary, and NO extra keys. Format: {"thought":"short","shouldReply":boolean,"decision":"engage"|"act"|"reply"|"watch"|"ignore","isTask":boolean,"needsAction":boolean,"quietAction":boolean,"reply":"short string","ack":"","delivery":"text"|"voice","speechText":"","emotion":"playful|warm|curious|calm|...","reactionEmoji":null,"memoryNote":null,"reason":"short"}.'
+            },
+            {
+              role: 'user',
+              content: JSON.stringify({
+                inbound: {
+                  text: promptPayload.text.slice(0, 1000),
+                  isGroup: promptPayload.isGroup,
+                  isTagged: promptPayload.isTagged,
+                  isOwner: promptPayload.isOwner,
+                  priority: promptPayload.priority,
+                  senderName: promptPayload.senderName
+                },
+                ...(badSnippet ? { previousInvalidOutput: badSnippet } : {}),
+                instruction: 'Return valid JSON only for this inbound message.'
+              })
+            }
+          ];
+          const retryRaw = await screenFn(repairMessages, [], {
+            purpose: 'screening',
+            settings: this.settings,
+            rateRegulator: this.rateRegulator,
+            requestOptions: { maxTokens: 2048, temperature: 0, jsonMode: true }
+          });
+          const retryExtracted = extractScreeningFromRaw(retryRaw);
+          if (retryExtracted.parsed) {
+            extracted = retryExtracted;
+            parseRecovered = true;
+          } else {
+            extracted = retryExtracted.rawText ? retryExtracted : extracted;
+          }
+        } catch (retryErr) {
+          this.logger?.warn?.('MODEL', 'Screening JSON repair retry failed', {
+            chat: input?.chatId || undefined,
+            error: redact(retryErr?.message || String(retryErr)).slice(0, 200)
+          });
+        }
       }
 
-      const rawText = typeof raw === 'string' ? raw : String(raw?.text || '');
-      const parsed = parseLooseJson(rawText);
-      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      if (extracted.parsed) {
+        let normalized = normalizeParsedScreening(extracted.parsed, { parseRecovered });
+
+        // Recheck if an owner explicitly tagged Emma with an actionable request but screening returned watch/ignore.
+        const looksActionableOwnerTag = Boolean(
+          input?.isOwner
+          && (input?.isTagged || input?.priority === 'tagged_group')
+          && !normalized.shouldReply
+          && !normalized.needsAction
+          && !normalized.safetyRefusal
+          && normalized.decision !== 'ignore'
+          && String(input?.text || '').trim().length >= 6
+        );
+        if (looksActionableOwnerTag) {
+          try {
+            const recheckMessages = [
+              ...screeningMessages,
+              {
+                role: 'user',
+                content: 'Independent relevance recheck: The owner directly tagged Emma in a group message. Does this message deserve a reply or task action? Output ONLY valid JSON: {"thought":"short","shouldReply":boolean,"decision":"engage"|"act"|"reply"|"watch"|"ignore","isTask":boolean,"needsAction":boolean,"ack":"short","reply":"short","emotion":"...","reason":"short"}.'
+              }
+            ];
+            const recheckRaw = await screenFn(recheckMessages, [], {
+              purpose: 'screening',
+              settings: this.settings,
+              rateRegulator: this.rateRegulator,
+              requestOptions: { maxTokens: 1024, temperature: 0, jsonMode: true }
+            });
+            const recheckExtracted = extractScreeningFromRaw(recheckRaw);
+            if (recheckExtracted.parsed) {
+              const rechecked = normalizeParsedScreening(recheckExtracted.parsed, { parseRecovered: true });
+              if (rechecked.shouldReply || rechecked.needsAction || rechecked.isTask) {
+                normalized = rechecked;
+              }
+            }
+          } catch {}
+        }
+
+        return normalized;
+      }
+
+      // Still unparseable after repair + retry: log diagnostics so errors are never blind.
+      const rawPreview = redact(String(extracted.rawText || '')).replace(/\s+/g, ' ').trim().slice(0, 240);
+      this.logger?.warn?.('MODEL', 'Inbound screening output could not be parsed after repair retry', {
+        chat: input?.chatId || undefined,
+        priority: input?.priority || 'normal',
+        isTagged: Boolean(input?.isTagged),
+        isOwner: Boolean(input?.isOwner),
+        finishReason: extracted.finishReason || 'unknown',
+        hasReasoning: extracted.hasReasoning,
+        ...(extracted.refusal ? { refusal: extracted.refusal } : {}),
+        rawLength: String(extracted.rawText || '').length,
+        ...(rawPreview ? { rawPreview } : {})
+      });
+
+      // Never silently drop directly addressed messages (owner, tagged group, or DM) on a formatting glitch!
+      const isDirectlyAddressed = Boolean(
+        input?.isOwner
+        || input?.isTagged
+        || input?.priority === 'tagged_group'
+        || !input?.isGroup
+      );
+      if (isDirectlyAddressed && !extracted.refusal) {
         return {
-          thought: '',
-          shouldReply: false,
-          decision: 'watch',
+          thought: 'Screening JSON was malformed after retry; routing directly to the main agent loop so the message is not dropped.',
+          shouldReply: true,
+          decision: 'engage',
           safetyRefusal: false,
-          isTask: false,
+          isTask: true,
           needsAction: false,
           quietAction: false,
           reply: '',
@@ -1244,35 +1626,37 @@ export class AgentRuntime {
           emotion: null,
           reactionEmoji: null,
           memoryNote: null,
-          reason: 'invalid_screening_output',
+          reason: 'screening_parse_fallback_engage',
+          parseRecovered: true,
+          finishReason: extracted.finishReason || undefined,
+          hasReasoning: extracted.hasReasoning || undefined,
           injectionDetection,
-          invalid: true
+          invalid: false
         };
       }
-      const decision = ['engage', 'act', 'reply', 'watch', 'ignore'].includes(String(parsed.decision || '').toLowerCase())
-        ? String(parsed.decision).toLowerCase()
-        : (parsed.shouldReply ? 'engage' : 'watch');
-      const thought = String(parsed.thought || parsed.thinking || '').trim().slice(0, 320);
+
       return {
-        thought,
-        shouldReply: Boolean(parsed.shouldReply),
-        decision,
-        safetyRefusal: Boolean(parsed.safetyRefusal),
-        isTask: Boolean(parsed.isTask),
-        needsAction: Boolean(parsed.needsAction || decision === 'act'),
-        quietAction: Boolean(parsed.quietAction),
-        reply: String(parsed.reply || '').trim(),
-        ack: String(parsed.ack || '').trim(),
-        delivery: parsed.delivery === 'voice' ? 'voice' : 'text',
-        speechText: String(parsed.speechText || '').trim(),
-        emotion: parsed.emotion ? String(parsed.emotion).slice(0, 60) : null,
-        reactionEmoji: parsed.reactionEmoji ? String(parsed.reactionEmoji).slice(0, 12) : null,
-        memoryNote: parsed.memoryNote && typeof parsed.memoryNote === 'object' && parsed.memoryNote.key && parsed.memoryNote.content
-          ? parsed.memoryNote
-          : null,
-        reason: String(parsed.reason || thought || decision).slice(0, 160),
+        thought: '',
+        shouldReply: false,
+        decision: 'watch',
+        safetyRefusal: false,
+        isTask: false,
+        needsAction: false,
+        quietAction: false,
+        reply: '',
+        ack: '',
+        delivery: 'text',
+        speechText: '',
+        emotion: null,
+        reactionEmoji: null,
+        memoryNote: null,
+        reason: 'invalid_screening_output',
+        finishReason: extracted.finishReason || undefined,
+        hasReasoning: extracted.hasReasoning || undefined,
+        ...(extracted.refusal ? { refusal: extracted.refusal } : {}),
+        ...(rawPreview ? { rawPreview } : {}),
         injectionDetection,
-        invalid: false
+        invalid: true
       };
     } catch (err) {
       const errorCode = err?.code ? String(err.code).slice(0, 64) : 'SCREENING_ERROR';
