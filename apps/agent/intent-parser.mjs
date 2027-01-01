@@ -483,65 +483,47 @@ function normalizeIntent(raw) {
  * Returns { allowed: true, directive } or { allowed: false, code, reason }.
  */
 export async function validateIntent(directive, ctx = {}) {
-  const { store, taskId, actorId, actorRole, taskGoal, taskProvenance, taintedContext } = ctx;
+  const {
+    store, taskId, actorId, actorRole, taskGoal, taskProvenance, taintedContext,
+    conversationId, groupJid, participants, gateway, isGroupAdmin, ownerPermitted
+  } = ctx;
 
   if (!directive || ['final', 'pause', 'clarification', 'plan_review'].includes(directive.category)) {
     return { allowed: true, directive };
   }
 
   const effectiveRole = actorRole ? String(actorRole).trim() : null;
+  const authBase = {
+    actorId: actorId || null,
+    actorRole: effectiveRole,
+    taskGoal: taskGoal || '',
+    taskProvenance,
+    taintedContext,
+    store,
+    taskId,
+    conversationId: conversationId || null,
+    groupJid: groupJid || null,
+    participants: Array.isArray(participants) ? participants : [],
+    gateway: gateway || null,
+    isGroupAdmin: typeof isGroupAdmin === 'boolean' ? isGroupAdmin : null,
+    ownerPermitted: Boolean(ownerPermitted)
+  };
 
   if (directive.category === 'shell') {
-    const auth = authorizeExecution({
-      tool: 'run_command',
-      args: directive.cleanArgs || {},
-      actorId: actorId || null,
-      actorRole: effectiveRole,
-      taskGoal: taskGoal || '',
-      taskProvenance,
-      taintedContext,
-      store,
-      taskId
-    });
-    if (!auth.allowed) {
-      return { allowed: false, code: auth.code || 'ACCESS_DENIED', reason: auth.reason };
-    }
+    const auth = authorizeExecution({ tool: 'run_command', args: directive.cleanArgs || {}, ...authBase });
+    if (!auth.allowed) return { allowed: false, code: auth.code || 'ACCESS_DENIED', reason: auth.reason };
     return { allowed: true, directive };
   }
 
   if (directive.category === 'python') {
-    const auth = authorizeExecution({
-      tool: 'run_python',
-      args: directive.cleanArgs || { code: directive.code },
-      actorId: actorId || null,
-      actorRole: effectiveRole,
-      taskGoal: taskGoal || '',
-      taskProvenance,
-      taintedContext,
-      store,
-      taskId
-    });
-    if (!auth.allowed) {
-      return { allowed: false, code: auth.code || 'ACCESS_DENIED', reason: auth.reason };
-    }
+    const auth = authorizeExecution({ tool: 'run_python', args: directive.cleanArgs || { code: directive.code }, ...authBase });
+    if (!auth.allowed) return { allowed: false, code: auth.code || 'ACCESS_DENIED', reason: auth.reason };
     return { allowed: true, directive };
   }
 
   if (directive.category === 'baileys') {
-    const auth = authorizeExecution({
-      tool: 'whatsapp_operation',
-      args: directive.cleanArgs || directive,
-      actorId: actorId || null,
-      actorRole: effectiveRole,
-      taskGoal: taskGoal || '',
-      taskProvenance,
-      taintedContext,
-      store,
-      taskId
-    });
-    if (!auth.allowed) {
-      return { allowed: false, code: auth.code || 'ACCESS_DENIED', reason: auth.reason };
-    }
+    const auth = authorizeExecution({ tool: 'whatsapp_operation', args: directive.cleanArgs || directive, ...authBase });
+    if (!auth.allowed) return { allowed: false, code: auth.code || 'ACCESS_DENIED', reason: auth.reason };
     return { allowed: true, directive };
   }
 
@@ -550,17 +532,9 @@ export async function validateIntent(directive, ctx = {}) {
     const auth = authorizeExecution({
       tool: op === 'write_file' ? 'write_file' : (op === 'list_files' ? 'list_files' : 'read_file'),
       args: directive.cleanArgs || directive,
-      actorId: actorId || null,
-      actorRole: effectiveRole,
-      taskGoal: taskGoal || '',
-      taskProvenance,
-      taintedContext,
-      store,
-      taskId
+      ...authBase
     });
-    if (!auth.allowed) {
-      return { allowed: false, code: auth.code || 'ACCESS_DENIED', reason: auth.reason };
-    }
+    if (!auth.allowed) return { allowed: false, code: auth.code || 'ACCESS_DENIED', reason: auth.reason };
     return { allowed: true, directive };
   }
 

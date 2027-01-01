@@ -160,6 +160,157 @@ const PRIVILEGED_WHATSAPP_OPS = new Set([
   'newsletterupdate'
 ]);
 
+export const GROUP_ADMIN_WHATSAPP_OPS = new Set([
+  'group_participants',
+  'group_update',
+  'group_requests',
+  'group_invite',
+  'group_setting',
+  'group_settings',
+  'groupparticipantsupdate',
+  'groupupdatesubject',
+  'groupupdatedescription',
+  'groupsettingupdate',
+  'grouprevokeinvite',
+  'grouprevokeinvitev4',
+  'grouprequestparticipantsupdate',
+  'groupjoinapprovalmode',
+  'groupmemberaddmode',
+  'grouptoggleephemeral',
+  'groupupdateprofilepicture'
+]);
+
+const GROUP_ADMIN_READONLY_ACTIONS = new Set(['list', 'info', 'get', 'metadata', 'pending', 'fetch', 'read', 'status']);
+
+const GROUP_ADMIN_CODE_RE = /\bsock\s*\.\s*(?:groupParticipantsUpdate|groupUpdateSubject|groupUpdateDescription|groupSettingUpdate|groupRevokeInvite|groupRevokeInviteV4|groupRequestParticipantsUpdate|groupJoinApprovalMode|groupMemberAddMode|groupToggleEphemeral|groupUpdateProfilePicture)\b|\bsock\s*\[\s*['"](?:groupParticipantsUpdate|groupUpdateSubject|groupUpdateDescription|groupSettingUpdate|groupRevokeInvite|groupRevokeInviteV4|groupRequestParticipantsUpdate|groupJoinApprovalMode|groupMemberAddMode|groupToggleEphemeral|groupUpdateProfilePicture)['"]\s*\]/;
+
+export function isGroupAdminWhatsAppOperation(args = {}) {
+  const op = String(args?.operation || '').trim().toLowerCase();
+  if (!op) return false;
+  if (op === 'baileys_exec' && typeof args?.code === 'string' && GROUP_ADMIN_CODE_RE.test(args.code)) {
+    return true;
+  }
+  if (!GROUP_ADMIN_WHATSAPP_OPS.has(op)) return false;
+  // Allow read-only inspection actions on convenience group ops without requiring admin.
+  if (op === 'group_participants' || op === 'group_requests' || op === 'group_invite' || op === 'group_update' || op === 'group_setting' || op === 'group_settings') {
+    const act = String(args?.action || args?.groupAction || args?.participantAction || '').trim().toLowerCase();
+    if (act && GROUP_ADMIN_READONLY_ACTIONS.has(act)) return false;
+    if (op === 'group_invite' && !act) return false;
+    if (op === 'group_requests' && !act) return false;
+  }
+  return true;
+}
+
+function normalizeIdentityTokens(raw) {
+  const str = String(raw || '').trim().toLowerCase();
+  if (!str) return [];
+  const base = str.split('@')[0].split(':')[0];
+  const digits = base.replace(/\D/g, '');
+  const out = [str];
+  if (base && base !== str) out.push(base);
+  if (digits && digits.length >= 6 && digits !== base) out.push(digits);
+  return out;
+}
+
+function extractTargetGroupJid(args = {}, groupJid = null, conversationId = null) {
+  const candidates = [
+    groupJid,
+    args?.groupJid,
+    args?.jid,
+    args?.target,
+    args?.targetJid,
+    args?.chatId,
+    Array.isArray(args?.socketArgs) ? args.socketArgs[0] : null,
+    conversationId
+  ];
+  for (const cand of candidates) {
+    const s = String(cand || '').trim();
+    if (s.endsWith('@g.us')) return s;
+  }
+  if (typeof args?.code === 'string') {
+    const m = args.code.match(/['"]([0-9-]+@g\.us)['"]/i);
+    if (m) return m[1];
+  }
+  return null;
+}
+
+export function resolveGroupAdminStatus({
+  actorId = null,
+  groupJid = null,
+  args = {},
+  conversationId = null,
+  participants = [],
+  gateway = null,
+  explicitIsGroupAdmin = null
+} = {}) {
+  const targetGroupJid = extractTargetGroupJid(args, groupJid, conversationId);
+  if (!targetGroupJid) {
+    return { isGroup: false, known: true, isAdmin: false, groupJid: null };
+  }
+  if (typeof explicitIsGroupAdmin === 'boolean') {
+    return { isGroup: true, known: true, isAdmin: explicitIsGroupAdmin, groupJid: targetGroupJid };
+  }
+  let pool = Array.isArray(participants) && participants.length > 0 ? participants : null;
+  if (!pool && typeof gateway?.getCachedGroupMetadata === 'function') {
+    const meta = gateway.getCachedGroupMetadata(targetGroupJid);
+    if (Array.isArray(meta?.participants) && meta.participants.length > 0) {
+      pool = meta.participants;
+    }
+  }
+  if (!pool || pool.length === 0) {
+    return { isGroup: true, known: false, isAdmin: false, groupJid: targetGroupJid };
+  }
+  const actorTokens = new Set(normalizeIdentityTokens(actorId));
+  if (actorTokens.size === 0) {
+    return { isGroup: true, known: false, isAdmin: false, groupJid: targetGroupJid };
+  }
+  const matched = pool.find(p => {
+    if (!p || typeof p !== 'object') return false;
+    const pTokens = [
+      ...normalizeIdentityTokens(p.id),
+      ...normalizeIdentityTokens(p.jid),
+      ...normalizeIdentityTokens(p.lid),
+      ...normalizeIdentityTokens(p.phoneNumber),
+      ...normalizeIdentityTokens(p.pn)
+    ];
+    return pTokens.some(t => actorTokens.has(t));
+  });
+  if (!matched) {
+    return { isGroup: true, known: true, isAdmin: false, groupJid: targetGroupJid };
+  }
+  const role = String(matched.admin || '').trim().toLowerCase();
+  return {
+    isGroup: true,
+    known: true,
+    isAdmin: role === 'admin' || role === 'superadmin',
+    groupJid: targetGroupJid
+  };
+}
+
+export function isNonOwnerPermittedByOwner({ actorId = null, conversationId = null, store = null } = {}) {
+  const policy = store?.getSetting?.('whatsapp.chatAccess');
+  if (!policy || typeof policy !== 'object') return false;
+  if (policy.nonOwnerTools === 'full') return true;
+  const actorTokens = new Set(normalizeIdentityTokens(actorId));
+  if (actorTokens.size === 0) return false;
+  const globalPermitted = Array.isArray(policy.permittedToolNumbers) ? policy.permittedToolNumbers : [];
+  if (globalPermitted.some(n => normalizeIdentityTokens(n).some(t => actorTokens.has(t)))) {
+    return true;
+  }
+  const chatKey = String(conversationId || '').trim();
+  const chatOverride = chatKey && policy.chatOverrides && typeof policy.chatOverrides === 'object'
+    ? policy.chatOverrides[chatKey]
+    : null;
+  if (chatOverride) {
+    if (chatOverride.allowTools === true || chatOverride.nonOwnerTools === 'full') return true;
+    const chatPermitted = Array.isArray(chatOverride.permittedNumbers) ? chatOverride.permittedNumbers : [];
+    if (chatPermitted.some(n => normalizeIdentityTokens(n).some(t => actorTokens.has(t)))) {
+      return true;
+    }
+  }
+  return false;
+}
+
 const SHELL_HIGH_RISK_PATTERNS = [
   /\b(?:curl|wget)\b[^\n]{0,160}\|\s*(?:sh|bash|zsh|dash|python3?|node)\b/i,
   /\b(?:printenv|env)\b[^\n]{0,60}(?:\||>|curl|wget|nc\b)/i,
@@ -442,13 +593,21 @@ export function authorizeExecution({
   taintedContext = null,
   store = null,
   taskId = null,
+  conversationId = null,
+  groupJid = null,
+  participants = [],
+  gateway = null,
+  isGroupAdmin: explicitIsGroupAdmin = null,
+  ownerPermitted = false,
   requireExplicitVerification = false
 } = {}) {
   const toolName = String(tool || '').trim();
   const role = actorRole ? String(actorRole).trim().toLowerCase() : '';
   const isOwner = role === 'owner' || role === 'local-owner';
+  const waOp = toolName === 'whatsapp_operation' ? String(args?.operation || '').trim().toLowerCase() : '';
+  const isGroupAdminOp = toolName === 'whatsapp_operation' && isGroupAdminWhatsAppOperation(args);
   const isPrivilegedTool = PRIVILEGED_TOOLS.has(toolName)
-    || (toolName === 'whatsapp_operation' && PRIVILEGED_WHATSAPP_OPS.has(String(args?.operation || '').toLowerCase()))
+    || (toolName === 'whatsapp_operation' && PRIVILEGED_WHATSAPP_OPS.has(waOp))
     || (toolName === 'save_memory' && args?.scope === 'global');
 
   // 1. Fail-closed check: privileged operations require an explicit verified role.
@@ -472,29 +631,126 @@ export function authorizeExecution({
     };
   }
 
-  // 2. Owner-only tool enforcement (independent of prompt instructions).
-  if (OWNER_ONLY_TOOLS.has(toolName) && !isOwner) {
+  const adminStatus = (isGroupAdminOp || (!isOwner && Boolean(groupJid || conversationId)))
+    ? resolveGroupAdminStatus({ actorId, groupJid, args, conversationId, participants, gateway, explicitIsGroupAdmin })
+    : { isGroup: false, known: true, isAdmin: false, groupJid: null };
+
+  // 2. Owner policy: owners have full access EXCEPT group admin actions in groups where the owner is NOT a group admin.
+  if (isOwner) {
+    if (isGroupAdminOp && adminStatus.isGroup && adminStatus.known && !adminStatus.isAdmin) {
+      recordSecurityEvent({
+        event: 'security.execution_denied',
+        severity: 'medium',
+        channel: INPUT_CHANNELS.WHATSAPP_GROUP,
+        action: 'blocked_execution',
+        reason: `Owner attempted group admin operation "${waOp}" in group ${adminStatus.groupJid} without being a group admin`,
+        taskId,
+        actorId,
+        actorRole: role,
+        categories: ['group_admin_required'],
+        details: { tool: toolName, operation: waOp, groupJid: adminStatus.groupJid },
+        store
+      });
+      return {
+        allowed: false,
+        code: 'GROUP_ADMIN_REQUIRED',
+        reason: 'You are not a group admin in this group, so group admin actions are blocked here.'
+      };
+    }
+    return {
+      allowed: true,
+      code: null,
+      reason: null,
+      authorityLevel: 'owner',
+      trustRank: TRUST_RANK[TRUST_LEVELS.AUTHORIZED_USER_REQUEST]
+    };
+  }
+
+  // 3. Non-owner roles: determine whether the sender is a group admin or explicitly permitted by the owner.
+  const isPermittedByOwner = Boolean(
+    ownerPermitted || isNonOwnerPermittedByOwner({ actorId, conversationId: conversationId || groupJid, store })
+  );
+  const isGroupAdmin = role === 'group_admin' || Boolean(adminStatus.isGroup && adminStatus.isAdmin);
+
+  // 3a. Group admin operations: allowed for group admins (in that group) or when explicitly permitted by the owner.
+  if (isGroupAdminOp) {
+    if (isGroupAdmin || isPermittedByOwner) {
+      return {
+        allowed: true,
+        code: null,
+        reason: null,
+        authorityLevel: isGroupAdmin ? 'group_admin' : 'owner_permitted',
+        trustRank: taskProvenance ? getTrustRank(taskProvenance.trustLevel) : TRUST_RANK[TRUST_LEVELS.AUTHORIZED_USER_REQUEST]
+      };
+    }
+    recordSecurityEvent({
+      event: 'security.execution_denied',
+      severity: 'high',
+      channel: INPUT_CHANNELS.WHATSAPP_GROUP,
+      action: 'blocked_execution',
+      reason: `Non-admin role "${role}" attempted group admin operation "${waOp}" without owner permission`,
+      taskId,
+      actorId,
+      actorRole: role,
+      categories: ['group_admin_required'],
+      details: { tool: toolName, operation: waOp, groupJid: adminStatus.groupJid },
+      store
+    });
+    return {
+      allowed: false,
+      code: 'GROUP_ADMIN_REQUIRED',
+      reason: 'Only group admins (or people permitted by the owner) can run group admin actions.'
+    };
+  }
+
+  // 3b. Owner-only tools & WhatsApp operations: group admins have the same limits as other non-owners unless permitted by the owner.
+  if (OWNER_ONLY_TOOLS.has(toolName) && toolName !== 'whatsapp_operation' && !isPermittedByOwner) {
     recordSecurityEvent({
       event: 'security.execution_denied',
       severity: 'high',
       action: 'blocked_execution',
-      reason: `Non-owner role "${role}" attempted owner-only tool "${toolName}"`,
+      reason: `${isGroupAdmin ? 'Group admin' : 'Non-owner'} role "${role}" attempted owner-only tool "${toolName}" without owner permission`,
       taskId,
       actorId,
       actorRole: role,
       categories: ['privilege_escalation'],
-      details: { tool: toolName },
+      details: { tool: toolName, isGroupAdmin },
       store
     });
     return {
       allowed: false,
       code: 'ACCESS_DENIED',
-      reason: `Tool "${toolName}" requires owner authorization.`
+      reason: isGroupAdmin
+        ? `Group admins only have group admin privileges; "${toolName}" requires owner permission.`
+        : `Tool "${toolName}" requires owner authorization or explicit owner permission.`
     };
   }
 
-  // 3. Trust-boundary check: untrusted provenance CANNOT authorize privileged operations.
-  if (isPrivilegedTool && taskProvenance && !isAuthoritativeTrustLevel(taskProvenance.trustLevel)) {
+  if (toolName === 'whatsapp_operation' && OWNER_ONLY_WHATSAPP_OPS.has(waOp) && !isPermittedByOwner) {
+    recordSecurityEvent({
+      event: 'security.execution_denied',
+      severity: 'high',
+      channel: INPUT_CHANNELS.WHATSAPP_DM,
+      action: 'blocked_execution',
+      reason: `${isGroupAdmin ? 'Group admin' : 'Non-owner'} role "${role}" attempted owner-only WhatsApp operation "${waOp}" without owner permission`,
+      taskId,
+      actorId,
+      actorRole: role,
+      categories: ['privilege_escalation'],
+      details: { tool: toolName, operation: waOp, isGroupAdmin },
+      store
+    });
+    return {
+      allowed: false,
+      code: 'ACCESS_DENIED',
+      reason: isGroupAdmin
+        ? `Group admins only have group admin privileges; WhatsApp operation "${waOp}" requires owner permission.`
+        : `WhatsApp operation "${waOp}" requires owner authorization or explicit owner permission.`
+    };
+  }
+
+  // 3c. Trust-boundary check for unpermitted non-owners / group admins.
+  if (isPrivilegedTool && !isPermittedByOwner && taskProvenance && !isAuthoritativeTrustLevel(taskProvenance.trustLevel)) {
     recordSecurityEvent({
       event: 'security.execution_denied',
       severity: 'critical',
@@ -515,7 +771,7 @@ export function authorizeExecution({
     };
   }
 
-  if (requireExplicitVerification && isPrivilegedTool && !isOwner) {
+  if (requireExplicitVerification && isPrivilegedTool && !isPermittedByOwner) {
     return {
       allowed: false,
       code: 'EXPLICIT_AUTHORIZATION_REQUIRED',
@@ -523,104 +779,67 @@ export function authorizeExecution({
     };
   }
 
-  // 4. Raw shell & Python high-risk execution guard (especially under tainted context).
-  if (toolName === 'run_command' || toolName === 'run_python') {
+  // 4. Raw shell & Python high-risk guard for non-owners.
+  if ((toolName === 'run_command' || toolName === 'run_python') && !isPermittedByOwner) {
     const cmdText = String(toolName === 'run_command' ? (args?.command || args?.cmd || '') : (args?.code || args?.script || ''));
     const hasHighRiskShell = SHELL_HIGH_RISK_PATTERNS.some(re => re.test(cmdText));
-    if (hasHighRiskShell && (taintedContext?.hasHighRiskUntrusted || !isOwner)) {
+    if (hasHighRiskShell) {
       recordSecurityEvent({
         event: 'security.shell_blocked',
         severity: 'critical',
         channel: INPUT_CHANNELS.TERMINAL_OUTPUT,
         action: 'blocked_execution',
-        reason: `Blocked high-risk ${toolName} pattern under ${taintedContext?.hasHighRiskUntrusted ? 'tainted context' : 'non-owner role'}`,
+        reason: `Blocked high-risk ${toolName} pattern under non-owner role "${role}"`,
         taskId,
         actorId,
         actorRole: role,
         categories: ['tool_invocation_manipulation', 'data_exfiltration_attempt'],
-        details: { tool: toolName, tainted: Boolean(taintedContext?.hasHighRiskUntrusted) },
+        details: { tool: toolName },
         store
       });
       return {
         allowed: false,
         code: 'TAINTED_EXECUTION_BLOCKED',
-        reason: `High-risk ${toolName} operation blocked because it reads secrets, executes remote piped code, or tampers with auth files under ${taintedContext?.hasHighRiskUntrusted ? 'untrusted input influence' : 'non-owner authority'}.`
+        reason: `High-risk ${toolName} operation blocked without owner authorization.`
       };
     }
   }
 
-  // 5. WhatsApp / Baileys execution guard against non-owner privilege escalation, tainted exfiltration, or policy tampering.
-  if (toolName === 'whatsapp_operation') {
-    const op = String(args?.operation || '').toLowerCase();
-    if (OWNER_ONLY_WHATSAPP_OPS.has(op) && !isOwner) {
+  // 5. WhatsApp tainted exfiltration / policy-tamper checks for unpermitted non-owners.
+  if (toolName === 'whatsapp_operation' && !isPermittedByOwner && taintedContext?.hasHighRiskUntrusted) {
+    const textPayload = String(args?.text || args?.caption || args?.message || '');
+    const leakCheck = checkOutboundDisclosure(textPayload);
+    if (!leakCheck.ok) {
       recordSecurityEvent({
-        event: 'security.execution_denied',
-        severity: 'high',
-        channel: INPUT_CHANNELS.WHATSAPP_DM,
-        action: 'blocked_execution',
-        reason: `Non-owner role "${role}" attempted owner-only WhatsApp operation "${op}"`,
+        event: 'security.exfiltration_blocked',
+        severity: 'critical',
+        channel: INPUT_CHANNELS.API_TOOL_RESPONSE,
+        action: 'blocked_outbound_leak',
+        reason: `Blocked outbound WhatsApp ${waOp} carrying sensitive secret (${leakCheck.reason})`,
         taskId,
         actorId,
         actorRole: role,
-        categories: ['privilege_escalation'],
-        details: { tool: toolName, operation: op },
+        categories: ['data_exfiltration_attempt'],
+        details: { tool: toolName, op: waOp, leakReason: leakCheck.reason },
         store
       });
       return {
         allowed: false,
-        code: 'ACCESS_DENIED',
-        reason: `WhatsApp operation "${op}" requires owner authorization.`
+        code: 'OUTBOUND_SECRET_BLOCKED',
+        reason: `Blocked outbound disclosure containing sensitive data (${leakCheck.reason}).`
       };
     }
-    if (taintedContext?.hasHighRiskUntrusted) {
-      const textPayload = String(args?.text || args?.caption || args?.message || '');
-        const leakCheck = checkOutboundDisclosure(textPayload);
-      if (!leakCheck.ok) {
-        recordSecurityEvent({
-          event: 'security.exfiltration_blocked',
-          severity: 'critical',
-          channel: INPUT_CHANNELS.API_TOOL_RESPONSE,
-          action: 'blocked_outbound_leak',
-          reason: `Blocked outbound WhatsApp ${op} carrying sensitive secret (${leakCheck.reason})`,
-          taskId,
-          actorId,
-          actorRole: role,
-          categories: ['data_exfiltration_attempt'],
-          details: { tool: toolName, op, leakReason: leakCheck.reason },
-          store
-        });
-        return {
-          allowed: false,
-          code: 'OUTBOUND_SECRET_BLOCKED',
-          reason: `Blocked outbound disclosure containing sensitive data (${leakCheck.reason}).`
-        };
-      }
-      // Prevent untrusted content from hijacking policy changes or raw socket admin ops
-      if (op === 'set_policy' && !/\b(?:policy|allow|block|read\s*mode|access|dm|group)\b/i.test(String(taskGoal || ''))) {
-        recordSecurityEvent({
-          event: 'security.policy_tamper_blocked',
-          severity: 'critical',
-          channel: INPUT_CHANNELS.API_TOOL_RESPONSE,
-          action: 'blocked_execution',
-          reason: 'Blocked unrequested policy mutation while processing untrusted content',
-          taskId,
-          actorId,
-          actorRole: role,
-          categories: ['policy_override_attempt'],
-          details: { op },
-          store
-        });
-        return {
-          allowed: false,
-          code: 'UNREQUESTED_POLICY_CHANGE_BLOCKED',
-          reason: 'Cannot modify WhatsApp policies based on untrusted external content.'
-        };
-      }
+    if (waOp === 'set_policy' && !/\b(?:policy|allow|block|read\s*mode|access|dm|group)\b/i.test(String(taskGoal || ''))) {
+      return {
+        allowed: false,
+        code: 'UNREQUESTED_POLICY_CHANGE_BLOCKED',
+        reason: 'Cannot modify WhatsApp policies based on untrusted external content.'
+      };
     }
   }
 
-  // 6. Global memory writes require owner authority.
-  if (toolName === 'save_memory' && args?.scope === 'global' && !isOwner) {
+  // 6. Global memory writes require owner authority (or explicit owner permission).
+  if (toolName === 'save_memory' && args?.scope === 'global' && !isPermittedByOwner) {
     return {
       allowed: false,
       code: 'ACCESS_DENIED',
@@ -632,7 +851,7 @@ export function authorizeExecution({
     allowed: true,
     code: null,
     reason: null,
-    authorityLevel: isOwner ? 'owner' : (role || 'member'),
+    authorityLevel: isPermittedByOwner ? 'owner_permitted' : (isGroupAdmin ? 'group_admin' : (role || 'member')),
     trustRank: taskProvenance ? getTrustRank(taskProvenance.trustLevel) : TRUST_RANK[TRUST_LEVELS.AUTHORIZED_USER_REQUEST]
   };
 }

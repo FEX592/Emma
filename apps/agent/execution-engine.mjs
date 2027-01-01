@@ -110,7 +110,11 @@ export async function executeShell(args = {}, opts = {}) {
       taskProvenance: opts.taskProvenance || null,
       taintedContext: opts.taintedContext || null,
       store,
-      taskId
+      taskId,
+      conversationId: opts.conversationId || null,
+      participants: Array.isArray(opts.participants) ? opts.participants : [],
+      gateway: gateway || null,
+      ownerPermitted: Boolean(opts.ownerPermitted)
     });
     if (!auth.allowed) {
       const authErr = new Error(`${auth.code || 'ACCESS_DENIED'}: ${auth.reason || 'Process management denied.'}`);
@@ -144,7 +148,11 @@ export async function executeShell(args = {}, opts = {}) {
     taskProvenance: opts.taskProvenance || null,
     taintedContext: opts.taintedContext || null,
     store,
-    taskId
+    taskId,
+    conversationId: opts.conversationId || null,
+    participants: Array.isArray(opts.participants) ? opts.participants : [],
+    gateway: gateway || null,
+    ownerPermitted: Boolean(opts.ownerPermitted)
   });
   if (!auth.allowed) {
     const authErr = new Error(`${auth.code || 'ACCESS_DENIED'}: ${auth.reason || 'Shell execution denied.'}`);
@@ -491,7 +499,12 @@ export async function executeBaileys(args = {}, opts = {}) {
     taskProvenance: opts.taskProvenance || null,
     taintedContext: opts.taintedContext || null,
     store,
-    taskId
+    taskId,
+    conversationId: conversationId || null,
+    participants: Array.isArray(opts.participants) ? opts.participants : [],
+    gateway: gateway || null,
+    isGroupAdmin: typeof opts.isGroupAdmin === 'boolean' ? opts.isGroupAdmin : null,
+    ownerPermitted: Boolean(opts.ownerPermitted)
   });
   if (!auth.allowed) {
     const authErr = new Error(`${auth.code || 'ACCESS_DENIED'}: ${auth.reason || `Execution denied for WhatsApp operation "${op}".`}`);
@@ -549,7 +562,11 @@ export async function executeFileOp(args = {}, opts = {}) {
       taskProvenance: opts.taskProvenance || null,
       taintedContext: opts.taintedContext || null,
       store,
-      taskId
+      taskId,
+      conversationId: opts.conversationId || null,
+      participants: Array.isArray(opts.participants) ? opts.participants : [],
+      gateway: gateway || null,
+      ownerPermitted: Boolean(opts.ownerPermitted)
     });
     if (!auth.allowed) {
       const authErr = new Error(`${auth.code || 'ACCESS_DENIED'}: ${auth.reason || 'File write denied.'}`);

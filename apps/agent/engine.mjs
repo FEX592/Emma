@@ -218,7 +218,8 @@ export async function executeTool(tool, args = {}, opts = {}) {
     activeChildren, capabilities, logger, env: processEnv = process.env,
     scheduler, updater, settings, rateRegulator, sandbox, resources,
     contextIntelligence, triggerMessageId, quotedMessageId, launchTask,
-    runtimeDepth, taskGoal, taskProvenance, taintedContext
+    runtimeDepth, taskGoal, taskProvenance, taintedContext,
+    conversationId, participants, isGroupAdmin, ownerPermitted
   } = opts;
 
   const executionOpts = {
@@ -226,7 +227,11 @@ export async function executeTool(tool, args = {}, opts = {}) {
     activeChildren, capabilities, logger, env: processEnv,
     scheduler, updater, settings, rateRegulator, sandbox, resources,
     contextIntelligence, triggerMessageId, quotedMessageId, launchTask,
-    runtimeDepth, taskGoal: taskGoal || '', taskProvenance, taintedContext
+    runtimeDepth, taskGoal: taskGoal || '', taskProvenance, taintedContext,
+    conversationId: conversationId || null,
+    participants: Array.isArray(participants) ? participants : [],
+    isGroupAdmin: typeof isGroupAdmin === 'boolean' ? isGroupAdmin : null,
+    ownerPermitted: Boolean(ownerPermitted)
   };
 
   if (tool !== 'read_file' && tool !== 'list_files') {
@@ -239,7 +244,12 @@ export async function executeTool(tool, args = {}, opts = {}) {
       taskProvenance: taskProvenance || null,
       taintedContext: taintedContext || null,
       store,
-      taskId
+      taskId,
+      conversationId: conversationId || null,
+      participants: Array.isArray(participants) ? participants : [],
+      gateway: gateway || null,
+      isGroupAdmin: typeof isGroupAdmin === 'boolean' ? isGroupAdmin : null,
+      ownerPermitted: Boolean(ownerPermitted)
     });
     if (!auth.allowed) {
       const authErr = new Error(`${auth.code || 'ACCESS_DENIED'}: ${auth.reason || `Execution denied for tool "${tool}".`}`);
@@ -424,11 +434,11 @@ export function gatewayConnectionPrompt(gateway = null) {
 /**
  * Build the user-facing task prompt from task + context.
  */
-const SAFETY_FILTER_CODE_RE = /^(?:ACCESS_DENIED|POLICY_DENIED|SAFETY_|SECURITY_|INJECTION_|AUTH_PATH|WORKSPACE_SYMLINK|PATH_TRAVERSAL|OWNER_ONLY|SHELL_DENIED|COMMAND_BLOCKED|SANDBOX_PATH_DENIED|SANDBOX_MOUNT_DENIED|RESOURCE_POLICY_BLOCKED|SKILL_SECURITY_BLOCKED|WHATSAPP_OPERATION_UNSUPPORTED)/i;
+const SAFETY_FILTER_CODE_RE = /^(?:ACCESS_DENIED|GROUP_ADMIN_REQUIRED|POLICY_DENIED|SAFETY_|SECURITY_|INJECTION_|AUTH_PATH|WORKSPACE_SYMLINK|PATH_TRAVERSAL|OWNER_ONLY|SHELL_DENIED|COMMAND_BLOCKED|SANDBOX_PATH_DENIED|SANDBOX_MOUNT_DENIED|RESOURCE_POLICY_BLOCKED|SKILL_SECURITY_BLOCKED|WHATSAPP_OPERATION_UNSUPPORTED)/i;
 
 export function isSafetyFilterFailure(code = '', message = '') {
   if (SAFETY_FILTER_CODE_RE.test(String(code || '').trim())) return true;
-  return /\b(?:security boundary|safety filter|safety policy|execution guard|prompt injection|auth\/pairing|protected path|owner[- ]only|symlink.*not allowed)\b/i.test(String(message || ''));
+  return /\b(?:security boundary|safety filter|safety policy|execution guard|prompt injection|auth\/pairing|protected path|owner[- ]only|group admin|symlink.*not allowed)\b/i.test(String(message || ''));
 }
 
 export function buildSafetyRethinkBlock(task, context = {}) {
@@ -451,7 +461,8 @@ export function buildSafetyRethinkBlock(task, context = {}) {
       lines.push(`    • s${h.step ?? '?'} [${h.tool || 'action'}] ${h.code || 'SAFETY_BLOCK'}: ${String(h.reason || '').slice(0, 140)}`);
     }
   }
-  lines.push('  - Rule: Before every action, check safety/trust boundaries. If blocked or unsafe, adapt safely or reply briefly explaining why you held off (do not stay silent in a direct DM/owner chat).');
+  lines.push('  - Access policy: Owners have full tool access EXCEPT group admin actions in groups where the owner is not a group admin. Group admins (non-owners) only have group admin privileges in their group unless permitted by the owner. Other people require explicit owner permission.');
+  lines.push('  - Rule: Before every action, check these boundaries. If blocked, adapt safely or reply briefly explaining why you held off (do not stay silent in a direct DM/owner chat).');
   return `\nSAFETY & RETHINK CHECK (every step):\n${lines.join('\n')}\n`;
 }
 
@@ -815,7 +826,11 @@ export class AgentRuntime {
       actorRole: ctx.actorRole || null,
       taskGoal: ctx.goal || '',
       store: this.store,
-      taskId: ctx.taskId || null
+      taskId: ctx.taskId || null,
+      conversationId: ctx.conversationId || null,
+      participants: Array.isArray(ctx.participants) ? ctx.participants : [],
+      gateway: this.gateway || null,
+      ownerPermitted: Boolean(ctx.ownerPermitted)
     });
     if (!auth.allowed) {
       return { action: 'block', code: auth.code || 'ACCESS_DENIED', reason: auth.reason || 'Blocked by execution guard.', feedback: auth.reason || 'Blocked by execution guard.' };
@@ -1814,6 +1829,7 @@ export class AgentRuntime {
               actorId: task.actorId,
               actorRole: task.actorRole,
               conversationId: task.conversationId,
+              participants: Array.isArray(task.participants) ? task.participants : [],
               taskGoal: task.goal || '',
               taskProvenance: context.taskProvenance,
               taintedContext: context.taintedContext
@@ -1874,6 +1890,7 @@ export class AgentRuntime {
                 taskGoal: task.goal || '',
                 taskProvenance: context.taskProvenance,
                 taintedContext: context.taintedContext,
+                participants: Array.isArray(task.participants) ? task.participants : [],
               });
 
           const durationMs = Date.now() - callStartedAt;
