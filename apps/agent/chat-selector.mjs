@@ -1,4 +1,4 @@
-import { DEFAULT_CHAT_ACCESS, normalizeChannelJid, normalizeGroupJid, policyForConversation, validateChatAccess } from '../server/lib/settings.mjs';
+import { DEFAULT_CHAT_ACCESS, normalizeActiveDays, normalizeChannelJid, normalizeGroupJid, normalizeTimeWindow, policyForConversation, resolveChatScenarioPreset, validateChatAccess } from '../server/lib/settings.mjs';
 import { parseBotLaunchCommand } from './quick-actions.mjs';
 import { validateMemoryWrite } from './security/execution-guard.mjs';
 import { analyzePromptInjection } from './security/injection-detector.mjs';
@@ -193,6 +193,137 @@ function normalizeMediaFilterList(input) {
   return out;
 }
 
+const DAY_KEYS = ['sun', 'mon', 'tue', 'wed', 'thu', 'fri', 'sat'];
+
+function getZonedClockParts(nowMs = Date.now(), timezone = 'UTC') {
+  const safeTz = (() => {
+    try {
+      Intl.DateTimeFormat(undefined, { timeZone: timezone || 'UTC' });
+      return timezone || 'UTC';
+    } catch {
+      return 'UTC';
+    }
+  })();
+  const parts = new Intl.DateTimeFormat('en-US', {
+    timeZone: safeTz,
+    weekday: 'short',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false
+  }).formatToParts(new Date(nowMs));
+  const map = Object.fromEntries(parts.map(p => [p.type, p.value]));
+  const weekdayRaw = String(map.weekday || '').toLowerCase().slice(0, 3);
+  const hour = Number(map.hour) === 24 ? 0 : Number(map.hour || 0);
+  const minute = Number(map.minute || 0);
+  return {
+    day: DAY_KEYS.includes(weekdayRaw) ? weekdayRaw : DAY_KEYS[new Date(nowMs).getUTCDay()],
+    minutes: hour * 60 + minute
+  };
+}
+
+function parseHHMMToMinutes(hhmm) {
+  const m = String(hhmm || '').match(/^([01]\d|2[0-3]):([0-5]\d)$/);
+  if (!m) return null;
+  return Number(m[1]) * 60 + Number(m[2]);
+}
+
+export function isWithinTimeWindow(windowSpec, nowMs = Date.now()) {
+  if (!windowSpec || typeof windowSpec !== 'object') return false;
+  const startMin = parseHHMMToMinutes(windowSpec.start);
+  const endMin = parseHHMMToMinutes(windowSpec.end);
+  if (startMin === null || endMin === null) return false;
+  if (startMin === endMin) return true;
+  const { minutes } = getZonedClockParts(nowMs, windowSpec.timezone || 'UTC');
+  if (startMin < endMin) return minutes >= startMin && minutes < endMin;
+  return minutes >= startMin || minutes < endMin;
+}
+
+export function isWithinActiveDays(days, nowMs = Date.now(), timezone = 'UTC') {
+  if (!Array.isArray(days) || days.length === 0) return true;
+  const { day } = getZonedClockParts(nowMs, timezone || 'UTC');
+  return days.includes(day);
+}
+
+function safeNormalizeTimeWindow(input, fallbackTz = null) {
+  try {
+    const parsed = normalizeTimeWindow(input, 'timeWindow');
+    if (!parsed) return null;
+    if (fallbackTz && (!parsed.timezone || parsed.timezone === 'UTC') && (typeof input === 'string' || !input?.timezone)) {
+      try {
+        Intl.DateTimeFormat(undefined, { timeZone: fallbackTz });
+        return { ...parsed, timezone: fallbackTz };
+      } catch {}
+    }
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+function safeNormalizeActiveDays(input) {
+  try {
+    return normalizeActiveDays(input, 'activeDays') || null;
+  } catch {
+    return null;
+  }
+}
+
+function parseSampleRateValue(raw) {
+  const text = String(raw ?? '').trim();
+  if (!text) return null;
+  const pct = text.match(/^(\d+(?:\.\d+)?)\s*%$/);
+  if (pct) {
+    const n = Number(pct[1]);
+    return Number.isFinite(n) && n >= 0 && n <= 100 ? n / 100 : null;
+  }
+  const num = Number(text);
+  if (!Number.isFinite(num) || num < 0) return null;
+  if (num <= 1) return num;
+  if (num <= 100) return num / 100;
+  return null;
+}
+
+function parseDurationMsValue(raw, defaultUnit = 'ms') {
+  if (typeof raw === 'number' && Number.isFinite(raw) && raw >= 0) {
+    return defaultUnit === 's' ? Math.round(raw * 1000) : Math.round(raw);
+  }
+  const text = String(raw ?? '').trim().toLowerCase();
+  const match = text.match(/^(\d+(?:\.\d+)?)\s*(ms|s|sec|secs|second|seconds|m|min|mins|minute|minutes|h|hr|hrs|hour|hours)?$/);
+  if (!match) return null;
+  const n = Number(match[1]);
+  const unit = match[2] || defaultUnit;
+  if (!Number.isFinite(n) || n < 0) return null;
+  if (unit === 'ms') return Math.round(n);
+  if (unit.startsWith('s')) return Math.round(n * 1000);
+  if (unit.startsWith('m')) return Math.round(n * 60_000);
+  if (unit.startsWith('h')) return Math.round(n * 3_600_000);
+  return null;
+}
+
+const VALID_REPLY_MODES = new Set(['normal', 'react_only', 'quiet', 'muted']);
+const VALID_VOICE_MODES = new Set(['auto', 'text', 'voice', 'prefer_voice']);
+const VALID_QUOTE_MODES = new Set(['auto', 'always', 'never']);
+const VALID_JP_LEVELS = new Set(['auto', 'none', 'subtle', 'natural', 'heavy']);
+const VALID_MAX_REPLY_LENGTHS = new Set(['short', 'normal', 'detailed']);
+
+function normalizeVoiceModeValue(raw) {
+  const low = String(raw ?? '').trim().toLowerCase().replace(/[\s-]+/g, '_');
+  if (VALID_VOICE_MODES.has(low)) return low;
+  if (['voice_only', 'always_voice', 'audio', 'ptt'].includes(low)) return 'voice';
+  if (['text_only', 'no_voice', 'never_voice'].includes(low)) return 'text';
+  if (['voice_first', 'mostly_voice', 'prefer_audio'].includes(low)) return 'prefer_voice';
+  return null;
+}
+
+function normalizeReplyModeValue(raw) {
+  const low = String(raw ?? '').trim().toLowerCase().replace(/[\s-]+/g, '_');
+  if (VALID_REPLY_MODES.has(low)) return low;
+  if (['react', 'emoji_only', 'reactions_only'].includes(low)) return 'react_only';
+  if (['silent', 'mute', 'off', 'disabled'].includes(low)) return 'muted';
+  if (['low_noise', 'minimal'].includes(low)) return 'quiet';
+  return null;
+}
+
 function parseSingleCustomPolicyText(text = '') {
   const state = {
     muted: null,
@@ -201,6 +332,25 @@ function parseSingleCustomPolicyText(text = '') {
     ownersOnly: null,
     readMode: null,
     taggerMode: null,
+    replyMode: null,
+    voiceMode: null,
+    quoteMode: null,
+    ambientSampleRate: null,
+    minAmbientIntervalMs: null,
+    cooldownMs: null,
+    maxRepliesPerHour: null,
+    quietHours: null,
+    activeHours: null,
+    activeDays: null,
+    timezone: null,
+    scenario: null,
+    tone: null,
+    style: null,
+    emotionHint: null,
+    japaneseLevel: null,
+    maxReplyLength: null,
+    ignoreForwarded: null,
+    ignoreRepliesToOthers: null,
     questionsOnly: null,
     blockMediaOnly: null,
     blockedMedia: new Set(),
@@ -217,6 +367,7 @@ function parseSingleCustomPolicyText(text = '') {
     maxLength: null,
     matchRegexes: [],
     ignoreRegexes: [],
+    instructions: [],
     matchedClauses: []
   };
   const clauses = splitCustomPolicyClauses(text);
@@ -266,6 +417,42 @@ function parseSingleCustomPolicyText(text = '') {
               if (String(ev || '').trim()) state.blockedEventTypes.add(String(ev).trim().toLowerCase());
             }
           }
+          if (typeof obj.timezone === 'string' && obj.timezone.trim()) state.timezone = obj.timezone.trim();
+          const qh = safeNormalizeTimeWindow(obj.quietHours ?? obj.quiet_hours, state.timezone);
+          if (qh) state.quietHours = qh;
+          const ah = safeNormalizeTimeWindow(obj.activeHours ?? obj.active_hours, state.timezone);
+          if (ah) state.activeHours = ah;
+          const ad = safeNormalizeActiveDays(obj.activeDays ?? obj.active_days);
+          if (ad) state.activeDays = ad;
+          const cdMs = obj.cooldownMs ?? obj.cooldown_ms;
+          if (cdMs !== undefined) { const d = parseDurationMsValue(cdMs, 'ms'); if (d !== null) state.cooldownMs = d; }
+          const cdSec = obj.cooldownSeconds ?? obj.cooldown_sec ?? obj.cooldown_seconds;
+          if (cdSec !== undefined) { const d = parseDurationMsValue(cdSec, 's'); if (d !== null) state.cooldownMs = d; }
+          const mrph = Number(obj.maxRepliesPerHour ?? obj.max_replies_per_hour);
+          if (Number.isInteger(mrph) && mrph >= 1 && mrph <= 500) state.maxRepliesPerHour = mrph;
+          const sr = obj.ambientSampleRate ?? obj.sampleRate ?? obj.sample_rate;
+          if (sr !== undefined) { const parsedSr = parseSampleRateValue(sr); if (parsedSr !== null) state.ambientSampleRate = parsedSr; }
+          const minInt = obj.minAmbientIntervalMs ?? obj.min_ambient_interval_ms ?? obj.minIntervalMs;
+          if (minInt !== undefined) { const d = parseDurationMsValue(minInt, 'ms'); if (d !== null) state.minAmbientIntervalMs = d; }
+          const rmMode = normalizeReplyModeValue(obj.replyMode ?? obj.reply_mode);
+          if (rmMode) state.replyMode = rmMode;
+          const vMode = normalizeVoiceModeValue(obj.voiceMode ?? obj.voice_mode ?? obj.voice ?? obj.delivery);
+          if (vMode) state.voiceMode = vMode;
+          const qMode = String(obj.quoteMode ?? obj.quote_mode ?? '').trim().toLowerCase();
+          if (VALID_QUOTE_MODES.has(qMode)) state.quoteMode = qMode;
+          const jpLvl = String(obj.japaneseLevel ?? obj.japanese_level ?? obj.japanese ?? '').trim().toLowerCase();
+          if (VALID_JP_LEVELS.has(jpLvl)) state.japaneseLevel = jpLvl;
+          const mLen = String(obj.maxReplyLength ?? obj.max_reply_length ?? '').trim().toLowerCase();
+          if (VALID_MAX_REPLY_LENGTHS.has(mLen)) state.maxReplyLength = mLen;
+          if (typeof obj.scenario === 'string' && obj.scenario.trim()) state.scenario = obj.scenario.trim().toLowerCase().replace(/[\s-]+/g, '_');
+          if (typeof obj.tone === 'string' && obj.tone.trim()) state.tone = obj.tone.trim().slice(0, 160);
+          if (typeof obj.style === 'string' && obj.style.trim()) state.style = obj.style.trim().slice(0, 160);
+          if (typeof (obj.emotionHint ?? obj.emotion_hint ?? obj.emotion) === 'string' && String(obj.emotionHint ?? obj.emotion_hint ?? obj.emotion).trim()) {
+            state.emotionHint = String(obj.emotionHint ?? obj.emotion_hint ?? obj.emotion).trim().slice(0, 120);
+          }
+          if (typeof (obj.ignoreForwarded ?? obj.ignore_forwarded) === 'boolean') state.ignoreForwarded = Boolean(obj.ignoreForwarded ?? obj.ignore_forwarded);
+          if (typeof (obj.ignoreRepliesToOthers ?? obj.ignore_replies_to_others) === 'boolean') state.ignoreRepliesToOthers = Boolean(obj.ignoreRepliesToOthers ?? obj.ignore_replies_to_others);
+          if (typeof obj.instructions === 'string' && obj.instructions.trim()) state.instructions.push(obj.instructions.trim().slice(0, 600));
           state.matchedClauses.push(clause);
           continue;
         }
@@ -337,6 +524,85 @@ function parseSingleCustomPolicyText(text = '') {
       if (['ignore_regex', 'ignoreregex'].includes(k)) {
         const ir = compileSafeRegex(v);
         if (ir) { state.ignoreRegexes.push(ir); state.matchedClauses.push(clause); continue; }
+      }
+      if (['timezone', 'tz'].includes(k)) {
+        try {
+          Intl.DateTimeFormat(undefined, { timeZone: v });
+          state.timezone = v;
+          state.matchedClauses.push(clause);
+          continue;
+        } catch {}
+      }
+      if (['quiet_hours', 'quiethours'].includes(k)) {
+        const qh = safeNormalizeTimeWindow(v, state.timezone);
+        if (qh) { state.quietHours = qh; state.matchedClauses.push(clause); continue; }
+      }
+      if (['active_hours', 'activehours'].includes(k)) {
+        const ah = safeNormalizeTimeWindow(v, state.timezone);
+        if (ah) { state.activeHours = ah; state.matchedClauses.push(clause); continue; }
+      }
+      if (['active_days', 'activedays', 'days'].includes(k)) {
+        const ad = safeNormalizeActiveDays(v);
+        if (ad) { state.activeDays = ad; state.matchedClauses.push(clause); continue; }
+      }
+      if (['cooldown_ms', 'cooldownms'].includes(k)) {
+        const d = parseDurationMsValue(v, 'ms');
+        if (d !== null) { state.cooldownMs = d; state.matchedClauses.push(clause); continue; }
+      }
+      if (['cooldown', 'cooldown_sec', 'cooldown_seconds'].includes(k)) {
+        const d = parseDurationMsValue(v, 's');
+        if (d !== null) { state.cooldownMs = d; state.matchedClauses.push(clause); continue; }
+      }
+      if (['max_replies_per_hour', 'maxrepliesperhour', 'rate_limit'].includes(k) && /^\d+$/.test(v)) {
+        const n = Number(v);
+        if (n >= 1 && n <= 500) { state.maxRepliesPerHour = n; state.matchedClauses.push(clause); continue; }
+      }
+      if (['sample_rate', 'samplerate', 'ambient_sample_rate'].includes(k)) {
+        const sr = parseSampleRateValue(v);
+        if (sr !== null) { state.ambientSampleRate = sr; state.matchedClauses.push(clause); continue; }
+      }
+      if (['min_interval_sec', 'min_interval_seconds'].includes(k)) {
+        const d = parseDurationMsValue(v, 's');
+        if (d !== null) { state.minAmbientIntervalMs = d; state.matchedClauses.push(clause); continue; }
+      }
+      if (['min_interval_ms', 'min_ambient_interval_ms'].includes(k)) {
+        const d = parseDurationMsValue(v, 'ms');
+        if (d !== null) { state.minAmbientIntervalMs = d; state.matchedClauses.push(clause); continue; }
+      }
+      if (['reply_mode', 'replymode'].includes(k)) {
+        const rmMode = normalizeReplyModeValue(v);
+        if (rmMode) { state.replyMode = rmMode; state.matchedClauses.push(clause); continue; }
+      }
+      if (['voice_mode', 'voicemode', 'voice', 'delivery'].includes(k)) {
+        const vMode = normalizeVoiceModeValue(v);
+        if (vMode) { state.voiceMode = vMode; state.matchedClauses.push(clause); continue; }
+      }
+      if (['quote_mode', 'quotemode'].includes(k) && VALID_QUOTE_MODES.has(lowerV)) {
+        state.quoteMode = lowerV; state.matchedClauses.push(clause); continue;
+      }
+      if (['japanese', 'japanese_level', 'japaneselevel', 'jp_level'].includes(k) && VALID_JP_LEVELS.has(lowerV)) {
+        state.japaneseLevel = lowerV; state.matchedClauses.push(clause); continue;
+      }
+      if (['max_reply_length', 'maxreplylength', 'reply_length'].includes(k) && VALID_MAX_REPLY_LENGTHS.has(lowerV)) {
+        state.maxReplyLength = lowerV; state.matchedClauses.push(clause); continue;
+      }
+      if (['scenario', 'preset'].includes(k)) {
+        state.scenario = lowerV.replace(/[\s-]+/g, '_'); state.matchedClauses.push(clause); continue;
+      }
+      if (['tone'].includes(k) && v) {
+        state.tone = v.replace(/^["'`]|["'`]$/g, '').slice(0, 160); state.matchedClauses.push(clause); continue;
+      }
+      if (['style'].includes(k) && v) {
+        state.style = v.replace(/^["'`]|["'`]$/g, '').slice(0, 160); state.matchedClauses.push(clause); continue;
+      }
+      if (['emotion', 'emotion_hint', 'emotionhint'].includes(k) && v) {
+        state.emotionHint = v.replace(/^["'`]|["'`]$/g, '').slice(0, 120); state.matchedClauses.push(clause); continue;
+      }
+      if (['ignore_forwarded', 'ignoreforwarded', 'no_forwarded'].includes(k) && ['true', 'false', 'yes', 'no'].includes(lowerV)) {
+        state.ignoreForwarded = ['true', 'yes'].includes(lowerV); state.matchedClauses.push(clause); continue;
+      }
+      if (['ignore_replies_to_others', 'ignorerepliestoothers'].includes(k) && ['true', 'false', 'yes', 'no'].includes(lowerV)) {
+        state.ignoreRepliesToOthers = ['true', 'yes'].includes(lowerV); state.matchedClauses.push(clause); continue;
       }
     }
 
@@ -469,9 +735,85 @@ function parseSingleCustomPolicyText(text = '') {
       matched = true;
     }
 
+    const quietFromMatch = clause.match(/\bquiet(?:\s+hours)?\s+(?:from\s+)?(\d{1,2}(?::\d{2})?\s*(?:am|pm)?)\s*(?:to|-|–)\s*(\d{1,2}(?::\d{2})?\s*(?:am|pm)?)(?:\s+([A-Za-z_/+:-]{2,64}))?/i);
+    if (quietFromMatch) {
+      const qh = safeNormalizeTimeWindow({ start: quietFromMatch[1], end: quietFromMatch[2], timezone: quietFromMatch[3] || state.timezone || 'UTC' }, state.timezone);
+      if (qh) { state.quietHours = qh; matched = true; }
+    }
+    const activeFromMatch = clause.match(/\bonly\s+(?:reply|respond|active|chat)\s+(?:between|from)\s+(\d{1,2}(?::\d{2})?\s*(?:am|pm)?)\s*(?:and|to|-|–)\s*(\d{1,2}(?::\d{2})?\s*(?:am|pm)?)(?:\s+([A-Za-z_/+:-]{2,64}))?/i);
+    if (activeFromMatch) {
+      const ah = safeNormalizeTimeWindow({ start: activeFromMatch[1], end: activeFromMatch[2], timezone: activeFromMatch[3] || state.timezone || 'UTC' }, state.timezone);
+      if (ah) { state.activeHours = ah; matched = true; }
+    }
+    if (/\bweekdays?\s+only\b/i.test(clause)) { state.activeDays = ['mon', 'tue', 'wed', 'thu', 'fri']; matched = true; }
+    else if (/\bweekends?\s+only\b/i.test(clause)) { state.activeDays = ['sat', 'sun']; matched = true; }
+
+    if (/\b(?:always\s+reply\s+(?:in|with)\s+voice|voice\s+only|always\s+use\s+voice\s+notes?)\b/i.test(clause)) {
+      state.voiceMode = 'voice'; matched = true;
+    } else if (/\b(?:prefer\s+voice(?:\s+notes?)?|voice\s+first|mostly\s+voice)\b/i.test(clause)) {
+      state.voiceMode = 'prefer_voice'; matched = true;
+    } else if (/\b(?:no\s+voice\s+(?:notes?|replies)|never\s+(?:send|reply\s+(?:in|with))\s+voice(?:\s+notes?)?|text\s+replies?\s+only)\b/i.test(clause)) {
+      state.voiceMode = 'text'; matched = true;
+    }
+
+    if (/\b(?:react(?:ions?)?\s+only|only\s+react(?:\s+with\s+emojis?)?|emoji\s+reactions?\s+only)\b/i.test(clause)) {
+      state.replyMode = 'react_only'; matched = true;
+    }
+
+    if (/\b(?:ignore|skip|block|(?:do\s+not|don't|never)\s+(?:reply|respond)(?:\s+to)?)\s+forwarded(?:\s+messages?)?\b/i.test(clause)) {
+      state.ignoreForwarded = true; matched = true;
+    }
+    if (/\b(?:ignore|skip|block|(?:do\s+not|don't|never)\s+(?:reply|respond)(?:\s+to)?)\s+replies\s+to\s+others\b/i.test(clause)) {
+      state.ignoreRepliesToOthers = true; matched = true;
+    }
+
     if (matched) state.matchedClauses.push(clause);
+    else if (clause) state.instructions.push(clause);
   }
   return state;
+}
+
+export function buildEffectiveChatConfig({ chatSettings = null, customRules = null } = {}) {
+  const override = chatSettings?.activeChatOverride && typeof chatSettings.activeChatOverride === 'object'
+    ? chatSettings.activeChatOverride
+    : {};
+  const preset = customRules?.scenario ? resolveChatScenarioPreset(customRules.scenario)?.settings || {} : {};
+  const base = { ...preset, ...override };
+  const pick = (ruleVal, baseVal, fallback = null) => (ruleVal !== null && ruleVal !== undefined ? ruleVal : (baseVal !== undefined ? baseVal : fallback));
+  const replyMode = pick(customRules?.replyMode, base.replyMode, 'normal');
+  const voiceMode = pick(customRules?.voiceMode, base.voiceMode, 'auto');
+  const quoteMode = pick(customRules?.quoteMode, base.quoteMode, 'auto');
+  const timezone = customRules?.timezone || base.quietHours?.timezone || base.activeHours?.timezone || 'UTC';
+  const rawQuiet = pick(customRules?.quietHours, base.quietHours, null);
+  const rawActive = pick(customRules?.activeHours, base.activeHours, null);
+  const quietHours = rawQuiet ? { ...rawQuiet, timezone: rawQuiet.timezone || timezone } : null;
+  const activeHours = rawActive ? { ...rawActive, timezone: rawActive.timezone || timezone } : null;
+  const activeDays = pick(customRules?.activeDays, base.activeDays, null);
+  const instructions = [
+    ...(typeof base.instructions === 'string' && base.instructions.trim() ? [base.instructions.trim()] : []),
+    ...(Array.isArray(customRules?.instructions) ? customRules.instructions : [])
+  ];
+  return {
+    scenario: pick(customRules?.scenario, base.scenario, null),
+    replyMode,
+    reactOnly: replyMode === 'react_only',
+    voiceMode,
+    quoteMode,
+    ambientSampleRate: pick(customRules?.ambientSampleRate, base.ambientSampleRate, null),
+    minAmbientIntervalMs: pick(customRules?.minAmbientIntervalMs, base.minAmbientIntervalMs, null),
+    cooldownMs: pick(customRules?.cooldownMs, base.cooldownMs, null),
+    maxRepliesPerHour: pick(customRules?.maxRepliesPerHour, base.maxRepliesPerHour, null),
+    quietHours,
+    activeHours,
+    activeDays,
+    timezone,
+    tone: pick(customRules?.tone, base.tone, null),
+    style: pick(customRules?.style, base.style, null),
+    emotionHint: pick(customRules?.emotionHint, base.emotionHint, null),
+    japaneseLevel: pick(customRules?.japaneseLevel, base.japaneseLevel, 'auto'),
+    maxReplyLength: pick(customRules?.maxReplyLength, base.maxReplyLength, 'normal'),
+    instructions: [...new Set(instructions)].slice(0, 12)
+  };
 }
 
 export function parseCustomChatPolicies({ globalPolicy = '', chatPolicy = '' } = {}) {
@@ -485,6 +827,11 @@ export function parseCustomChatPolicies({ globalPolicy = '', chatPolicy = '' } =
   if (chatState.ignoreLinks === true && chatState.requireLinks !== true) requireLinks = false;
   let effectiveIgnoreLinks = ignoreLinks;
   if (chatState.requireLinks === true && chatState.ignoreLinks !== true) effectiveIgnoreLinks = false;
+  const timezone = pick(globalState.timezone, chatState.timezone);
+  const rawQuiet = pick(globalState.quietHours, chatState.quietHours);
+  const rawActive = pick(globalState.activeHours, chatState.activeHours);
+  const quietHours = rawQuiet ? { ...rawQuiet, timezone: rawQuiet.timezone && rawQuiet.timezone !== 'UTC' ? rawQuiet.timezone : (timezone || rawQuiet.timezone || 'UTC') } : null;
+  const activeHours = rawActive ? { ...rawActive, timezone: rawActive.timezone && rawActive.timezone !== 'UTC' ? rawActive.timezone : (timezone || rawActive.timezone || 'UTC') } : null;
   return {
     muted: pick(globalState.muted, chatState.muted) === true,
     groupsDisabled: pick(globalState.groupsDisabled, chatState.groupsDisabled) === true,
@@ -492,6 +839,25 @@ export function parseCustomChatPolicies({ globalPolicy = '', chatPolicy = '' } =
     ownersOnly: pick(globalState.ownersOnly, chatState.ownersOnly) === true,
     readMode: pick(globalState.readMode, chatState.readMode),
     taggerMode: pick(globalState.taggerMode, chatState.taggerMode),
+    replyMode: pick(globalState.replyMode, chatState.replyMode),
+    voiceMode: pick(globalState.voiceMode, chatState.voiceMode),
+    quoteMode: pick(globalState.quoteMode, chatState.quoteMode),
+    ambientSampleRate: pick(globalState.ambientSampleRate, chatState.ambientSampleRate),
+    minAmbientIntervalMs: pick(globalState.minAmbientIntervalMs, chatState.minAmbientIntervalMs),
+    cooldownMs: pick(globalState.cooldownMs, chatState.cooldownMs),
+    maxRepliesPerHour: pick(globalState.maxRepliesPerHour, chatState.maxRepliesPerHour),
+    quietHours,
+    activeHours,
+    activeDays: pick(globalState.activeDays, chatState.activeDays),
+    timezone,
+    scenario: pick(globalState.scenario, chatState.scenario),
+    tone: pick(globalState.tone, chatState.tone),
+    style: pick(globalState.style, chatState.style),
+    emotionHint: pick(globalState.emotionHint, chatState.emotionHint),
+    japaneseLevel: pick(globalState.japaneseLevel, chatState.japaneseLevel),
+    maxReplyLength: pick(globalState.maxReplyLength, chatState.maxReplyLength),
+    ignoreForwarded: pick(globalState.ignoreForwarded, chatState.ignoreForwarded) === true,
+    ignoreRepliesToOthers: pick(globalState.ignoreRepliesToOthers, chatState.ignoreRepliesToOthers) === true,
     questionsOnly: pick(globalState.questionsOnly, chatState.questionsOnly) === true,
     blockMediaOnly: pick(globalState.blockMediaOnly, chatState.blockMediaOnly) === true,
     blockedMedia,
@@ -508,6 +874,7 @@ export function parseCustomChatPolicies({ globalPolicy = '', chatPolicy = '' } =
     maxLength: pick(globalState.maxLength, chatState.maxLength),
     matchRegexes: [...globalState.matchRegexes, ...chatState.matchRegexes],
     ignoreRegexes: [...globalState.ignoreRegexes, ...chatState.ignoreRegexes],
+    instructions: [...new Set([...globalState.instructions, ...chatState.instructions])],
     hasGatingRules: globalState.matchedClauses.length > 0 || chatState.matchedClauses.length > 0
   };
 }
@@ -535,7 +902,8 @@ export function evaluateInboundChatPolicy({
   isVoiceNote = null,
   isMediaOnly = null,
   mentionedOther = null,
-  isGroup: explicitIsGroup = null
+  isGroup: explicitIsGroup = null,
+  nowMs = Date.now()
 } = {}) {
   const isGroup = explicitIsGroup !== null ? Boolean(explicitIsGroup) : isGroupJid(chatId);
   const isChannel = isChannelJid(chatId);
@@ -599,6 +967,7 @@ export function evaluateInboundChatPolicy({
     globalPolicy: chatSettings?.customPolicies?.global || '',
     chatPolicy: chatSettings?.customPolicies?.chat || ''
   });
+  const effectiveChatConfig = buildEffectiveChatConfig({ chatSettings, customRules });
 
   const taggerPolicy = customRules.taggerMode
     ? { mode: customRules.taggerMode, numbers: chatSettings?.groupTagging?.numbers || [] }
@@ -639,14 +1008,24 @@ export function evaluateInboundChatPolicy({
       priority,
       chatSettings,
       customRules,
+      effectiveChatConfig,
       auth,
       ownerPolicyInstruction: true
     };
   }
 
-  // Deterministic custom policy gating (global + per-chat)
-  if (customRules.muted) {
-    return { allowed: true, filtered: true, source: 'custom_policy', reason: 'custom_policy_muted', isOwner, isGroup, isChannel, isBroadcast, isTagged, priority, chatSettings, customRules, auth };
+  // Deterministic custom policy gating (global + per-chat + scenario overrides)
+  if (customRules.muted || effectiveChatConfig.replyMode === 'muted') {
+    return { allowed: true, filtered: true, source: 'custom_policy', reason: 'custom_policy_muted', isOwner, isGroup, isChannel, isBroadcast, isTagged, priority, chatSettings, customRules, effectiveChatConfig, auth };
+  }
+  if (effectiveChatConfig.activeDays && !isWithinActiveDays(effectiveChatConfig.activeDays, nowMs, effectiveChatConfig.timezone)) {
+    return { allowed: true, filtered: true, source: 'custom_policy', reason: 'custom_policy_inactive_day', isOwner, isGroup, isChannel, isBroadcast, isTagged, priority, chatSettings, customRules, effectiveChatConfig, auth };
+  }
+  if (effectiveChatConfig.activeHours && !isWithinTimeWindow(effectiveChatConfig.activeHours, nowMs)) {
+    return { allowed: true, filtered: true, source: 'custom_policy', reason: 'custom_policy_outside_active_hours', isOwner, isGroup, isChannel, isBroadcast, isTagged, priority, chatSettings, customRules, effectiveChatConfig, auth };
+  }
+  if (effectiveChatConfig.quietHours && isWithinTimeWindow(effectiveChatConfig.quietHours, nowMs)) {
+    return { allowed: true, filtered: true, source: 'custom_policy', reason: 'custom_policy_quiet_hours', isOwner, isGroup, isChannel, isBroadcast, isTagged, priority, chatSettings, customRules, effectiveChatConfig, auth };
   }
   if (isGroup && customRules.groupsDisabled) {
     return { allowed: true, filtered: true, source: 'custom_policy', reason: 'custom_policy_groups_disabled', isOwner, isGroup, isChannel, isBroadcast, isTagged, priority, chatSettings, customRules, auth };
@@ -714,47 +1093,56 @@ export function evaluateInboundChatPolicy({
   const resolvedVoice = Boolean(isVoiceNote ?? message?.meta?.isVoiceNote);
   const resolvedMediaOnly = Boolean(isMediaOnly ?? ((message?.meta?.isMediaOnly || !cleanBody) && resolvedMediaKind));
   const resolvedMentionedOther = Boolean(mentionedOther ?? message?.meta?.mentionedOther);
+  const resolvedIsForwarded = Boolean(message?.meta?.isForwarded || message?.meta?.forwardingScore > 0);
+  const resolvedRepliedToOther = Boolean(message?.meta?.quotedMessageId && !message?.meta?.repliedToSelf);
+
+  if (customRules.ignoreForwarded && resolvedIsForwarded) {
+    return { allowed: true, filtered: true, source: 'custom_policy', reason: 'custom_policy_forwarded_blocked', isOwner, isGroup, isTagged, priority, chatSettings, customRules, effectiveChatConfig, auth };
+  }
+  if (customRules.ignoreRepliesToOthers && resolvedRepliedToOther) {
+    return { allowed: true, filtered: true, source: 'custom_policy', reason: 'custom_policy_reply_to_other_blocked', isOwner, isGroup, isTagged, priority, chatSettings, customRules, effectiveChatConfig, auth };
+  }
 
   if (customRules.blockMediaOnly && resolvedMediaOnly) {
-    return { allowed: true, filtered: true, source: 'custom_policy', reason: 'custom_policy_media_only_blocked', isOwner, isGroup, isTagged, priority, chatSettings, customRules, auth };
+    return { allowed: true, filtered: true, source: 'custom_policy', reason: 'custom_policy_media_only_blocked', isOwner, isGroup, isTagged, priority, chatSettings, customRules, effectiveChatConfig, auth };
   }
   if (customRules.blockedMedia.size > 0 && resolvedMediaKind) {
     const normalizedKind = String(resolvedMediaKind).toLowerCase();
     if (customRules.blockedMedia.has('all') || customRules.blockedMedia.has(normalizedKind) || (resolvedVoice && customRules.blockedMedia.has('audio'))) {
-      return { allowed: true, filtered: true, source: 'custom_policy', reason: 'custom_policy_media_filtered', isOwner, isGroup, isTagged, priority, chatSettings, customRules, auth };
+      return { allowed: true, filtered: true, source: 'custom_policy', reason: 'custom_policy_media_filtered', isOwner, isGroup, isTagged, priority, chatSettings, customRules, effectiveChatConfig, auth };
     }
   }
 
   const hasUrl = /\b(?:https?:\/\/|www\.)\S+/i.test(cleanBody);
   if (customRules.ignoreLinks && hasUrl) {
-    return { allowed: true, filtered: true, source: 'custom_policy', reason: 'custom_policy_links_blocked', isOwner, isGroup, isTagged, priority, chatSettings, customRules, auth };
+    return { allowed: true, filtered: true, source: 'custom_policy', reason: 'custom_policy_links_blocked', isOwner, isGroup, isTagged, priority, chatSettings, customRules, effectiveChatConfig, auth };
   }
   if (customRules.requireLinks && !hasUrl) {
-    return { allowed: true, filtered: true, source: 'custom_policy', reason: 'custom_policy_links_required', isOwner, isGroup, isTagged, priority, chatSettings, customRules, auth };
+    return { allowed: true, filtered: true, source: 'custom_policy', reason: 'custom_policy_links_required', isOwner, isGroup, isTagged, priority, chatSettings, customRules, effectiveChatConfig, auth };
   }
 
   if (customRules.minLength !== null && cleanBody.length < customRules.minLength) {
-    return { allowed: true, filtered: true, source: 'custom_policy', reason: 'custom_policy_length_filtered', isOwner, isGroup, isTagged, priority, chatSettings, customRules, auth };
+    return { allowed: true, filtered: true, source: 'custom_policy', reason: 'custom_policy_length_filtered', isOwner, isGroup, isTagged, priority, chatSettings, customRules, effectiveChatConfig, auth };
   }
   if (customRules.maxLength !== null && cleanBody.length > customRules.maxLength) {
-    return { allowed: true, filtered: true, source: 'custom_policy', reason: 'custom_policy_length_filtered', isOwner, isGroup, isTagged, priority, chatSettings, customRules, auth };
+    return { allowed: true, filtered: true, source: 'custom_policy', reason: 'custom_policy_length_filtered', isOwner, isGroup, isTagged, priority, chatSettings, customRules, effectiveChatConfig, auth };
   }
 
   if (customRules.requirePrefixes.length > 0 && !customRules.requirePrefixes.some(p => cleanBody.startsWith(p))) {
-    return { allowed: true, filtered: true, source: 'custom_policy', reason: 'custom_policy_prefix_mismatch', isOwner, isGroup, isTagged, priority, chatSettings, customRules, auth };
+    return { allowed: true, filtered: true, source: 'custom_policy', reason: 'custom_policy_prefix_mismatch', isOwner, isGroup, isTagged, priority, chatSettings, customRules, effectiveChatConfig, auth };
   }
 
   const lowerBody = cleanBody.toLowerCase();
   if (customRules.blockedKeywords.some(kw => lowerBody.includes(kw.toLowerCase())) || customRules.ignoreRegexes.some(rx => rx.test(cleanBody))) {
-    return { allowed: true, filtered: true, source: 'custom_policy', reason: 'custom_policy_keyword_blocked', isOwner, isGroup, isTagged, priority, chatSettings, customRules, auth };
+    return { allowed: true, filtered: true, source: 'custom_policy', reason: 'custom_policy_keyword_blocked', isOwner, isGroup, isTagged, priority, chatSettings, customRules, effectiveChatConfig, auth };
   }
   if ((customRules.requiredKeywords.length > 0 && !customRules.requiredKeywords.some(kw => lowerBody.includes(kw.toLowerCase())))
     || (customRules.matchRegexes.length > 0 && !customRules.matchRegexes.some(rx => rx.test(cleanBody)))) {
-    return { allowed: true, filtered: true, source: 'custom_policy', reason: 'custom_policy_keyword_missing', isOwner, isGroup, isTagged, priority, chatSettings, customRules, auth };
+    return { allowed: true, filtered: true, source: 'custom_policy', reason: 'custom_policy_keyword_missing', isOwner, isGroup, isTagged, priority, chatSettings, customRules, effectiveChatConfig, auth };
   }
 
   if (customRules.questionsOnly && !isLikelyQuestion(cleanBody)) {
-    return { allowed: true, filtered: true, source: 'custom_policy', reason: 'custom_policy_questions_only', isOwner, isGroup, isTagged, priority, chatSettings, customRules, auth };
+    return { allowed: true, filtered: true, source: 'custom_policy', reason: 'custom_policy_questions_only', isOwner, isGroup, isTagged, priority, chatSettings, customRules, effectiveChatConfig, auth };
   }
 
   return {
@@ -773,6 +1161,7 @@ export function evaluateInboundChatPolicy({
     priority,
     chatSettings,
     customRules,
+    effectiveChatConfig,
     auth,
     ownerPolicyInstruction: false
   };
@@ -836,12 +1225,40 @@ export class ChatSelector {
     this.store = store;
     this.groupActivity = new Map();
     this.processedMessageIds = new Map();
+    this.replyHistoryByChat = new Map();
   }
 
   noteReplySent(chatId) {
     if (!chatId) return;
+    const nowMs = this.now();
     const prev = this.groupActivity.get(chatId) || { lastAmbientCheckAt: 0, skippedSinceCheck: 0 };
-    this.groupActivity.set(chatId, { ...prev, lastAmbientCheckAt: this.now(), skippedSinceCheck: 0 });
+    this.groupActivity.set(chatId, { ...prev, lastAmbientCheckAt: nowMs, skippedSinceCheck: 0 });
+    const cutoff = nowMs - 3_600_000;
+    const list = (this.replyHistoryByChat.get(chatId) || []).filter(ts => ts >= cutoff);
+    list.push(nowMs);
+    this.replyHistoryByChat.set(chatId, list);
+  }
+
+  checkRateLimits(chatId, effectiveChatConfig = null) {
+    if (!chatId || !effectiveChatConfig) return { limited: false, reason: null };
+    const nowMs = this.now();
+    const cutoff = nowMs - 3_600_000;
+    const history = (this.replyHistoryByChat.get(chatId) || []).filter(ts => ts >= cutoff);
+    if (history.length !== (this.replyHistoryByChat.get(chatId) || []).length) {
+      this.replyHistoryByChat.set(chatId, history);
+    }
+    if (effectiveChatConfig.cooldownMs !== null && effectiveChatConfig.cooldownMs !== undefined && effectiveChatConfig.cooldownMs > 0 && history.length > 0) {
+      const lastTs = history[history.length - 1];
+      if (nowMs - lastTs < effectiveChatConfig.cooldownMs) {
+        return { limited: true, reason: 'custom_policy_cooldown' };
+      }
+    }
+    if (effectiveChatConfig.maxRepliesPerHour !== null && effectiveChatConfig.maxRepliesPerHour !== undefined && effectiveChatConfig.maxRepliesPerHour > 0) {
+      if (history.length >= effectiveChatConfig.maxRepliesPerHour) {
+        return { limited: true, reason: 'custom_policy_rate_limit' };
+      }
+    }
+    return { limited: false, reason: null };
   }
 
   noteProcessedMessage(messageId) {
@@ -877,7 +1294,7 @@ export class ChatSelector {
     return true;
   }
 
-  shouldSampleAmbientGroup(chatId, { isMediaOnly = false, mentionedOther = false, groupReadMode = 'adaptive' } = {}) {
+  shouldSampleAmbientGroup(chatId, { isMediaOnly = false, mentionedOther = false, groupReadMode = 'adaptive', ambientSampleRate = null, minAmbientIntervalMs = null } = {}) {
     if (groupReadMode === 'adaptive' || groupReadMode === 'continuous') {
       return { shouldCheck: true, reason: groupReadMode === 'adaptive' ? 'ambient_adaptive' : 'ambient_continuous' };
     }
@@ -885,15 +1302,22 @@ export class ChatSelector {
     if (mentionedOther) return { shouldCheck: false, reason: 'ambient_mentioned_other' };
     if (groupReadMode === 'tagged_only') return { shouldCheck: false, reason: 'ambient_tagged_only' };
 
+    const effectiveSampleRate = (ambientSampleRate !== null && ambientSampleRate !== undefined && Number.isFinite(Number(ambientSampleRate)))
+      ? Math.max(0, Math.min(1, Number(ambientSampleRate)))
+      : this.ambientSampleRate;
+    const effectiveMinIntervalMs = (minAmbientIntervalMs !== null && minAmbientIntervalMs !== undefined && Number.isFinite(Number(minAmbientIntervalMs)))
+      ? Math.max(0, Number(minAmbientIntervalMs))
+      : this.minAmbientIntervalMs;
+
     const currentTime = this.now();
     const prev = this.groupActivity.get(chatId) || { lastAmbientCheckAt: 0, skippedSinceCheck: 0 };
-    if (prev.lastAmbientCheckAt > 0 && currentTime - prev.lastAmbientCheckAt < this.minAmbientIntervalMs) {
+    if (prev.lastAmbientCheckAt > 0 && currentTime - prev.lastAmbientCheckAt < effectiveMinIntervalMs) {
       this.groupActivity.set(chatId, { ...prev, skippedSinceCheck: prev.skippedSinceCheck + 1 });
       return { shouldCheck: false, reason: 'ambient_cooldown' };
     }
 
     const roll = this.random();
-    if (roll >= this.ambientSampleRate) {
+    if (roll >= effectiveSampleRate) {
       this.groupActivity.set(chatId, { ...prev, skippedSinceCheck: prev.skippedSinceCheck + 1 });
       return { shouldCheck: false, reason: 'ambient_random_skip' };
     }
@@ -931,7 +1355,8 @@ export class ChatSelector {
       chatId,
       ownerNumbers,
       policy,
-      chatPriority: chatPriorityRecord
+      chatPriority: chatPriorityRecord,
+      nowMs: this.now()
     });
 
     if (!policyDecision.allowed) {
@@ -977,8 +1402,31 @@ export class ChatSelector {
       };
     }
 
-    const { isGroup, isTagged, priority, chatSettings, auth, effectiveReadMode, ownerPolicyInstruction } = policyDecision;
+    const { isGroup, isTagged, priority, chatSettings, effectiveChatConfig, auth, effectiveReadMode, ownerPolicyInstruction } = policyDecision;
     const isMediaOnly = policyDecision.resolvedMediaOnly;
+
+    if (!ownerPolicyInstruction) {
+      const rateLimit = this.checkRateLimits(chatId, effectiveChatConfig);
+      if (rateLimit.limited) {
+        this.appLogger?.route?.('Inbound throttled by per-chat rate limit before reaching model', {
+          chat: chatId,
+          sender: senderName || senderNumber,
+          reason: rateLimit.reason
+        });
+        return {
+          engage: false,
+          allowed: true,
+          filteredByPolicy: true,
+          policySource: 'custom_policy',
+          isGroup,
+          isTagged,
+          priority,
+          auth,
+          effectiveChatConfig,
+          reason: rateLimit.reason
+        };
+      }
+    }
 
     if (isGroup && message?.meta?.viewOnceUnavailable) {
       this.appLogger?.route?.('Skipped unavailable view-once group stub before screening', { chat: chatId, sender: senderName || senderNumber });
@@ -990,7 +1438,9 @@ export class ChatSelector {
       const sample = this.shouldSampleAmbientGroup(chatId, {
         isMediaOnly,
         mentionedOther: policyDecision.resolvedMentionedOther,
-        groupReadMode: effectiveReadMode
+        groupReadMode: effectiveReadMode,
+        ambientSampleRate: effectiveChatConfig?.ambientSampleRate,
+        minAmbientIntervalMs: effectiveChatConfig?.minAmbientIntervalMs
       });
       if (!sample.shouldCheck) {
         this.appLogger?.route?.('Group message buffered unread by mode rule', { chat: chatId, mode: effectiveReadMode, reason: sample.reason });
@@ -1046,6 +1496,7 @@ export class ChatSelector {
           senderNumber,
           isOwner: auth.isOwner,
           chatSettings,
+          effectiveChatConfig,
           messageId: msgId || '',
           participants,
           transcript,
@@ -1151,17 +1602,20 @@ export class ChatSelector {
       screening?.needsAction
       || screening?.decision === 'act'
     );
-    const shouldEngage = Boolean(screening?.shouldReply || wantsAutonomousAction);
+    const isReactOnlyMode = !ownerPolicyInstruction && effectiveChatConfig?.replyMode === 'react_only';
+    const shouldEngage = isReactOnlyMode ? false : Boolean(screening?.shouldReply || wantsAutonomousAction);
 
     if (!shouldEngage) {
-      const decisionLabel = screening?.invalid
-        ? (screening?.reason === 'screening_error' ? 'screening_error' : 'invalid_parse')
-        : (screening?.decision || (screening?.memoryNote ? 'note_memory' : 'watch'));
+      const decisionLabel = isReactOnlyMode
+        ? 'react_only'
+        : (screening?.invalid
+          ? (screening?.reason === 'screening_error' ? 'screening_error' : 'invalid_parse')
+          : (screening?.decision || (screening?.memoryNote ? 'note_memory' : 'watch')));
       this.appLogger?.route?.(`Model chose not to reply (${decisionLabel})`, {
         chat: chatId,
         sender: senderName || senderNumber,
         priority,
-        reason: screening?.reason || (screening?.invalid ? 'invalid_screening_output' : 'watching'),
+        reason: isReactOnlyMode ? 'custom_policy_react_only' : (screening?.reason || (screening?.invalid ? 'invalid_screening_output' : 'watching')),
         ...(screening?.errorCode ? { errorCode: screening.errorCode } : {}),
         ...(screening?.errorMessage ? { error: screening.errorMessage } : {})
       });
@@ -1172,8 +1626,11 @@ export class ChatSelector {
         isTagged,
         priority,
         auth,
+        effectiveChatConfig,
         screening,
-        reason: screening?.decision === 'ignore' ? 'model_ignored' : 'model_declined'
+        reason: isReactOnlyMode
+          ? 'custom_policy_react_only'
+          : (screening?.decision === 'ignore' ? 'model_ignored' : 'model_declined')
       };
     }
 
@@ -1187,6 +1644,7 @@ export class ChatSelector {
       suggestedAction: typeof screening?.suggestedAction === 'string' ? screening.suggestedAction : '',
       ...(typeof screening?.thought === 'string' && screening.thought.trim() ? { thought: screening.thought.trim().slice(0, 320) } : {}),
       ...(screening?.injectionDetection ? { injectionDetection: screening.injectionDetection } : {}),
+      ...(effectiveChatConfig ? { chatConfig: effectiveChatConfig } : {}),
       reason: typeof screening?.reason === 'string' ? screening.reason : '',
       ...(repliedToSelf ? { inboundQuotedSelf: true, quotedSelfText: String(message?.meta?.quotedText || '').slice(0, 300) } : {})
     };
@@ -1266,7 +1724,8 @@ export class ChatSelector {
       chatId,
       ownerNumbers,
       policy,
-      chatPriority: chatPriorityRecord
+      chatPriority: chatPriorityRecord,
+      nowMs: this.now()
     });
 
     if (!policyDecision.allowed) {
@@ -1299,7 +1758,7 @@ export class ChatSelector {
       return { engage: false, allowed: true, missingModel: true, isGroup: policyDecision.isGroup, auth: policyDecision.auth, reason: 'provider_not_configured' };
     }
 
-    const { isGroup, chatSettings, auth } = policyDecision;
+    const { isGroup, chatSettings, effectiveChatConfig, auth } = policyDecision;
     const recentWhatsAppEvents = compactWhatsAppEvents(store, chatId, 6);
 
     const screening = await agent.screenInboundMessage({
@@ -1310,6 +1769,7 @@ export class ChatSelector {
       senderNumber,
       isOwner: auth.isOwner,
       chatSettings,
+      effectiveChatConfig,
       messageId: eventId || '',
       participants,
       transcript,

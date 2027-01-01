@@ -8,7 +8,7 @@ import { runWithNaturalTyping, runWithNaturalRecording } from '../gateway/anti-b
 import { Store } from './lib/store.mjs';
 import { createLogger } from './lib/logger.mjs';
 import { redact, safeError, newSessionSecret, cookieValue, constantTimeEqual, isAllowedHost } from './lib/security.mjs';
-import { recoverStoredSettings, validateSettings, DEFAULT_PAIRING_SETTINGS, validatePairingSettings, DEFAULT_CHAT_ACCESS, normalizeChannelJid, normalizeGroupJid, validateChatAccess } from './lib/settings.mjs';
+import { recoverStoredSettings, validateSettings, DEFAULT_PAIRING_SETTINGS, validatePairingSettings, DEFAULT_CHAT_ACCESS, applyChatAccessPatch, listChatScenarioPresets, normalizeChannelJid, normalizeGroupJid, validateChatAccess } from './lib/settings.mjs';
 import { SECRET_KEYS, secretStatuses, setSecret, unsetSecret } from './lib/env.mjs';
 import { AgentRuntime, executeTool, explicitlyRequestsVoiceReply } from '../agent/engine.mjs';
 import { TTSProvider } from '../agent/tts.mjs';
@@ -2638,8 +2638,31 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
         store.audit({ action: 'whatsapp.allowlist.update', correlationId, details: { numberCount: numbers.length } });
         return send(res, 200, { numbers, maxNumbers: MAX_ALLOWED_NUMBERS, saved: true });
       }
+      if (isApi && req.method === 'GET' && url.pathname === '/api/whatsapp/access/presets') {
+        return send(res, 200, { presets: listChatScenarioPresets() });
+      }
       if (isApi && req.method === 'GET' && url.pathname === '/api/whatsapp/access') {
         return send(res, 200, { ...chatAccessPolicy(store), ownerCount: (store.getSetting('whatsapp.allowedNumbers') || []).length });
+      }
+      if (isApi && req.method === 'PATCH' && url.pathname === '/api/whatsapp/access') {
+        const patch = await bodyJson(req);
+        const nextPolicy = applyChatAccessPatch(chatAccessPolicy(store), patch);
+        store.setSetting('whatsapp.chatAccess', nextPolicy);
+        store.audit({
+          action: 'whatsapp.chatAccess.patch',
+          correlationId,
+          details: {
+            dmPolicy: nextPolicy.dmPolicy,
+            groupPolicy: nextPolicy.groupPolicy,
+            channelPolicy: nextPolicy.channelPolicy,
+            groupReadMode: nextPolicy.groupReadMode,
+            groupTaggerMode: nextPolicy.groupTagging.mode,
+            overrideCount: Object.keys(nextPolicy.chatOverrides || {}).length,
+            customChatPolicyCount: Object.keys(nextPolicy.customPolicies?.chats || {}).length,
+            nonOwnerTools: nextPolicy.nonOwnerTools
+          }
+        });
+        return send(res, 200, { ...nextPolicy, saved: true });
       }
       if (isApi && req.method === 'PUT' && url.pathname === '/api/whatsapp/access') {
         const submittedPolicy = await bodyJson(req);

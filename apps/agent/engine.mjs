@@ -413,6 +413,7 @@ Rules:
 - If a safety filter blocks an action or makes a request unsafe to execute, rethink a safer alternative or explain briefly to the user why you held off (especially in direct DMs or owner chats) instead of going completely silent.
 - Verify resulting state from actual execution output before giving a final answer.
 - Dual-track discipline: keep logical reasoning, tool choices, facts, and verification 100% objective and unaffected by mood or style—AND keep your core EMMA personality, fitting emotion, and natural Japanese-themed phrasing (unrestricted Japanese words/expressions whenever they fit) alive on every reply, never flattened by technical or logical content.
+- Chatting systems & flexible scenarios (owner-authorized only): inspect presets via GET /api/whatsapp/access/presets and current settings via GET /api/whatsapp/access; apply safe deep-merged updates via PATCH /api/whatsapp/access (never wiping sibling chats). You can pass "target":"<jid>" with "scenario":"owner_private|friends_banter|group_tagged_only|group_quiet_watch|group_react_only|study_work_focus|night_quiet|voice_companion|open_community", fine-tune per-chat "chatOverrides" (any DM/group/LID/channel JID: groupReadMode, groupTagging, replyMode, voiceMode, quoteMode, ambientSampleRate, minAmbientIntervalMs, cooldownMs, maxRepliesPerHour, quietHours, activeHours, activeDays, tone, style, japaneseLevel, maxReplyLength, emotionHint, instructions), or update "customPolicies" (global or chats[jid]; send null or "" to remove a single chat override/policy).
 - Respect workspace confinement and auth/pairing path protections.`;
 }
 
@@ -558,13 +559,39 @@ export function promptForTask(task, context, tools, workspace) {
   const screeningEmotionLine = context?.screeningContext?.emotion
     ? `EMOTIONAL READ (from screening): ${String(context.screeningContext.emotion).trim().slice(0, 60)}\n`
     : '';
+  const activeCfg = (context?.effectiveChatConfig && typeof context.effectiveChatConfig === 'object' ? context.effectiveChatConfig : null)
+    || (context?.chatAccess?.activeChatOverride && typeof context.chatAccess.activeChatOverride === 'object' ? context.chatAccess.activeChatOverride : null);
+  const customGlobal = String(context?.chatAccess?.customPolicies?.global || '').trim();
+  const customChat = String(context?.chatAccess?.customPolicies?.chat || '').trim();
+  const chatConfigLines = [];
+  if (activeCfg) {
+    if (activeCfg.scenario) chatConfigLines.push(`  - Scenario: ${activeCfg.scenario}`);
+    if (activeCfg.replyMode && activeCfg.replyMode !== 'normal') chatConfigLines.push(`  - Reply mode: ${activeCfg.replyMode}${activeCfg.reactOnly ? ' (react with emoji only; avoid text replies)' : ''}`);
+    if (activeCfg.voiceMode && activeCfg.voiceMode !== 'auto') chatConfigLines.push(`  - Voice mode: ${activeCfg.voiceMode}`);
+    if (activeCfg.quoteMode && activeCfg.quoteMode !== 'auto') chatConfigLines.push(`  - Quote mode: ${activeCfg.quoteMode}`);
+    if (activeCfg.tone) chatConfigLines.push(`  - Tone: ${activeCfg.tone}`);
+    if (activeCfg.style) chatConfigLines.push(`  - Style: ${activeCfg.style}`);
+    if (activeCfg.emotionHint) chatConfigLines.push(`  - Emotion hint: ${activeCfg.emotionHint}`);
+    if (activeCfg.japaneseLevel && activeCfg.japaneseLevel !== 'auto') chatConfigLines.push(`  - Japanese level: ${activeCfg.japaneseLevel}`);
+    if (activeCfg.maxReplyLength && activeCfg.maxReplyLength !== 'normal') chatConfigLines.push(`  - Max reply length: ${activeCfg.maxReplyLength}`);
+    if (Array.isArray(activeCfg.instructions) && activeCfg.instructions.length > 0) {
+      chatConfigLines.push(`  - Instructions: ${activeCfg.instructions.join(' | ').slice(0, 500)}`);
+    } else if (typeof activeCfg.instructions === 'string' && activeCfg.instructions.trim()) {
+      chatConfigLines.push(`  - Instructions: ${activeCfg.instructions.trim().slice(0, 500)}`);
+    }
+  }
+  if (customGlobal) chatConfigLines.push(`  - Global custom policy: ${customGlobal.slice(0, 400)}`);
+  if (customChat) chatConfigLines.push(`  - Chat custom policy: ${customChat.slice(0, 400)}`);
+  const activeChatConfigBlock = chatConfigLines.length > 0
+    ? `\nACTIVE CHAT SETTINGS & SCENARIO (follow naturally without breaking logic/accuracy):\n${chatConfigLines.join('\n')}\n`
+    : '';
 
   return `TASK GOAL: ${goal}
 
 WORKSPACE: ${workspace || process.cwd()}
 ACTOR ROLE: ${task?.actorRole || 'unknown'}
 CONVERSATION: ${task?.conversationId || 'local-dashboard'}${triggerLine}
-${resumeLine}${screeningThoughtLine}${screeningEmotionLine}${systemTaskNotes ? `\nLIVE TASK GUIDANCE:\n${systemTaskNotes}\n` : ''}${transcript ? `\nRECENT CHAT:\n${transcript}\n` : ''}${memories ? `\nMEMORIES:\n${memories}\n` : ''}${waDeliveries ? `\nRECENT WHATSAPP DELIVERY STATUS:\n${waDeliveries}\n` : ''}
+${resumeLine}${screeningThoughtLine}${screeningEmotionLine}${activeChatConfigBlock}${systemTaskNotes ? `\nLIVE TASK GUIDANCE:\n${systemTaskNotes}\n` : ''}${transcript ? `\nRECENT CHAT:\n${transcript}\n` : ''}${memories ? `\nMEMORIES:\n${memories}\n` : ''}${waDeliveries ? `\nRECENT WHATSAPP DELIVERY STATUS:\n${waDeliveries}\n` : ''}
 TODO: ${todoSummary.open} open / ${todoSummary.total} total${failedSummary}
 ${safetyRethinkBlock}${savedErrorsBlock ? `\nSAVED ERRORS (fetch full history anytime via GET /api/errors):\n${savedErrorsBlock}\n` : ''}${stepOutcomesBlock ? `\nMID-TASK STEP OUTCOMES (every success & error):\n${stepOutcomesBlock}\n` : ''}
 RECENT EXECUTION RESULTS:
@@ -1120,6 +1147,29 @@ export class AgentRuntime {
     }
 
     try {
+      const rawCfg = (input?.effectiveChatConfig && typeof input.effectiveChatConfig === 'object' ? input.effectiveChatConfig : null)
+        || (input?.chatSettings?.activeChatOverride && typeof input.chatSettings.activeChatOverride === 'object' ? input.chatSettings.activeChatOverride : null);
+      const compactChatConfig = rawCfg ? {
+        ...(rawCfg.scenario ? { scenario: rawCfg.scenario } : {}),
+        ...(rawCfg.replyMode ? { replyMode: rawCfg.replyMode } : {}),
+        ...(rawCfg.reactOnly ? { reactOnly: true } : {}),
+        ...(rawCfg.voiceMode ? { voiceMode: rawCfg.voiceMode } : {}),
+        ...(rawCfg.quoteMode ? { quoteMode: rawCfg.quoteMode } : {}),
+        ...(rawCfg.tone ? { tone: String(rawCfg.tone).slice(0, 160) } : {}),
+        ...(rawCfg.style ? { style: String(rawCfg.style).slice(0, 160) } : {}),
+        ...(rawCfg.emotionHint ? { emotionHint: String(rawCfg.emotionHint).slice(0, 120) } : {}),
+        ...(rawCfg.japaneseLevel ? { japaneseLevel: rawCfg.japaneseLevel } : {}),
+        ...(rawCfg.maxReplyLength ? { maxReplyLength: rawCfg.maxReplyLength } : {}),
+        ...(Array.isArray(rawCfg.instructions) && rawCfg.instructions.length > 0
+          ? { instructions: rawCfg.instructions.slice(0, 6).map(x => String(x).slice(0, 200)) }
+          : (typeof rawCfg.instructions === 'string' && rawCfg.instructions.trim() ? { instructions: [rawCfg.instructions.trim().slice(0, 240)] } : {}))
+      } : null;
+      const customPolicies = input?.chatSettings?.customPolicies && (input.chatSettings.customPolicies.global || input.chatSettings.customPolicies.chat)
+        ? {
+            ...(input.chatSettings.customPolicies.global ? { global: String(input.chatSettings.customPolicies.global).slice(0, 400) } : {}),
+            ...(input.chatSettings.customPolicies.chat ? { chat: String(input.chatSettings.customPolicies.chat).slice(0, 400) } : {})
+          }
+        : null;
       const promptPayload = {
         text: String(input?.text || '').slice(0, 2000),
         incomingText: String(input?.text || '').slice(0, 2000),
@@ -1134,6 +1184,8 @@ export class AgentRuntime {
         repliedToSelf: Boolean(input?.repliedToSelf),
         lastMessageWasSelf: Boolean(input?.lastMessageWasSelf),
         event: input?.inboundEvent?.event || null,
+        ...(compactChatConfig && Object.keys(compactChatConfig).length > 0 ? { chatConfig: compactChatConfig } : {}),
+        ...(customPolicies ? { customPolicies } : {}),
         recentTranscript: Array.isArray(input?.transcript)
           ? input.transcript.slice(-8).map(m => ({ role: m.role || m.senderRole || 'user', content: String(m.content || '').slice(0, 260) }))
           : []
@@ -1141,7 +1193,7 @@ export class AgentRuntime {
       const screeningMessages = [
         {
           role: 'system',
-          content: '## Inbound WhatsApp thinking & triage\nYou are EMMA\'s quick first-read brain for incoming WhatsApp messages. Think naturally about what the sender means, what they are feeling, what context or follow-up matters, and whether Emma should stay quiet ("ignore"/"watch"), react, send a quick casual reply ("reply"), or start her full agent loop ("engage"/"act").\n\nDual-track reasoning (strictly decoupled, working together):\n- Logical track (routing, isTask, needsAction, accuracy, safety): stay 100% objective and sharp. Mood, teasing, or personality NEVER change whether a task routes to tools or stays accurate.\n- Emotional & personality track (reply, speechText, emotion): carry EMMA\'s core sharp, playful, expressive anime-dub heroine personality with natural Japanese-themed flair—free to weave Japanese words, interjections, and honorifics anytime with no restrictions (e.g. eh?, nani, yabai, sugoi, naruhodo, sou da ne, gomen, arigatou, mou, yare yare, majide, ne?, yo, -senpai, etc.). Dry logic NEVER flattens her natural reply into robotic text. Read the room (playful/teasing in banter, warm/gentle when serious or vulnerable, hyped on wins, candid on snags) and set "emotion" to the right emotion for EVERY reply (never sterile or robotic; no stage directions like *laughs*, no "queen"/"bestie", no "uwu").\n\nWhat Emma CAN do (never say she lacks these capabilities):\n- WhatsApp / Baileys: join groups from invite links (`group_join` / `sock.groupAcceptInvite`), inspect invite links (`group_invite_info`), read/send messages, media, reactions, polls, contacts, group info/settings/admin actions, and run custom JS via raw Baileys (`baileys_exec` on live `sock`).\n- System & tools: raw shell, Python, files, web/API, memory, tasks.\n\nThinking guide (no blocking here):\n- Screening is purely for THINKING and routing — not blocking or enforcing permissions.\n- Access is handled later in the agent loop: owners have full access except group admin actions where the owner is not a group admin; non-owner group admins have group admin privileges in their group; other people need owner permission for restricted actions.\n- When someone asks for an action (joining a group, checking a link, running a tool, reading/editing files, etc.), route it straight into the agent loop (`"shouldReply":true,"decision":"engage","isTask":true,"needsAction":true`) so Emma actually runs her tools and reports the real result.\n- Only choose `"reply"` with `"isTask":false` for simple casual chat that needs no tools or follow-through. If a non-owner sends something you choose not to act on in a DM or tagged message, explain briefly in `"reply"` instead of going silent.\n\nReply with ONLY valid JSON:\n{"thought":"1 short sentence of how you read the message","shouldReply":boolean,"decision":"engage"|"act"|"reply"|"watch"|"ignore","isTask":boolean,"needsAction":boolean,"quietAction":boolean,"reply":"string","ack":"string","delivery":"text"|"voice","speechText":"string","emotion":"playful|teasing|warm|hyped|proud|sympathetic|curious|deadpan|flustered|apologetic|calm|...","reactionEmoji":null|"emoji","memoryNote":null|{"key":"...","content":"...","kind":"fact|person|project|lesson|preference"},"reason":"short"}'
+          content: '## Inbound WhatsApp thinking & triage\nYou are EMMA\'s quick first-read brain for incoming WhatsApp messages. Think naturally about what the sender means, what they are feeling, what context or follow-up matters, and whether Emma should stay quiet ("ignore"/"watch"), react, send a quick casual reply ("reply"), or start her full agent loop ("engage"/"act").\n\nDual-track reasoning (strictly decoupled, working together):\n- Logical track (routing, isTask, needsAction, accuracy, safety): stay 100% objective and sharp. Mood, teasing, or personality NEVER change whether a task routes to tools or stays accurate.\n- Emotional & personality track (reply, speechText, emotion): carry EMMA\'s core sharp, playful, expressive anime-dub heroine personality with natural Japanese-themed flair—free to weave Japanese words, interjections, and honorifics anytime with no restrictions (e.g. eh?, nani, yabai, sugoi, naruhodo, sou da ne, gomen, arigatou, mou, yare yare, majide, ne?, yo, -senpai, etc.). Dry logic NEVER flattens her natural reply into robotic text. Read the room (playful/teasing in banter, warm/gentle when serious or vulnerable, hyped on wins, candid on snags) and set "emotion" to the right emotion for EVERY reply (never sterile or robotic; no stage directions like *laughs*, no "queen"/"bestie", no "uwu").\n- Active chat settings: when chatConfig or customPolicies is present, follow it closely—respect voiceMode ("voice"/"prefer_voice" vs "text"), tone, style, emotionHint, japaneseLevel, maxReplyLength, and any freeform instructions. If chatConfig.reactOnly is true, choose a fitting "reactionEmoji" and set "shouldReply":false.\n\nWhat Emma CAN do (never say she lacks these capabilities):\n- WhatsApp / Baileys: join groups from invite links (`group_join` / `sock.groupAcceptInvite`), inspect invite links (`group_invite_info`), read/send messages, media, reactions, polls, contacts, group info/settings/admin actions, and run custom JS via raw Baileys (`baileys_exec` on live `sock`).\n- System & tools: raw shell, Python, files, web/API, memory, tasks.\n\nThinking guide (no blocking here):\n- Screening is purely for THINKING and routing — not blocking or enforcing permissions.\n- Access is handled later in the agent loop: owners have full access except group admin actions where the owner is not a group admin; non-owner group admins have group admin privileges in their group; other people need owner permission for restricted actions.\n- When someone asks for an action (joining a group, checking a link, running a tool, reading/editing files, etc.), route it straight into the agent loop (`"shouldReply":true,"decision":"engage","isTask":true,"needsAction":true`) so Emma actually runs her tools and reports the real result.\n- Only choose `"reply"` with `"isTask":false` for simple casual chat that needs no tools or follow-through. If a non-owner sends something you choose not to act on in a DM or tagged message, explain briefly in `"reply"` instead of going silent.\n\nReply with ONLY valid JSON:\n{"thought":"1 short sentence of how you read the message","shouldReply":boolean,"decision":"engage"|"act"|"reply"|"watch"|"ignore","isTask":boolean,"needsAction":boolean,"quietAction":boolean,"reply":"string","ack":"string","delivery":"text"|"voice","speechText":"string","emotion":"playful|teasing|warm|hyped|proud|sympathetic|curious|deadpan|flustered|apologetic|calm|...","reactionEmoji":null|"emoji","memoryNote":null|{"key":"...","content":"...","kind":"fact|person|project|lesson|preference"},"reason":"short"}'
         },
         { role: 'user', content: JSON.stringify(promptPayload) }
       ];
@@ -1486,6 +1538,7 @@ export class AgentRuntime {
       participants: options.participants || [],
       memories: this.store.memoryContext?.({ actorId: task.actorId, conversationId: task.conversationId, goal: task.goal }) || [],
       chatAccess: scopedChatSettings,
+      effectiveChatConfig: options.chatConfig || scopedChatSettings.activeChatOverride || null,
       transcript: this.store.listConversationMessages?.(task.conversationId, { limit: 20, maxChars: 6000 }) || [],
       episodes: this.store.searchEpisodes?.(task.actorId, task.goal, 8) || [],
       crossChatRecall: null,
