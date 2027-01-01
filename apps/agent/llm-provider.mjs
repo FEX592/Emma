@@ -121,7 +121,7 @@ export class ModelProvider {
       throw err;
     }
 
-    return { text: result.text || '' };
+    return { text: result.text || '', toolCalls: result.toolCalls };
   }
 
   // -------------------------------------------------------------------------
@@ -155,7 +155,8 @@ export class ModelProvider {
       messages,
       temperature: 0.7,
       max_tokens: 4096,
-      stream: false
+      stream: false,
+      ...(tools && tools.length > 0 ? { tools: tools.map(t => ({ type: 'function', function: { name: t.name, description: t.description, parameters: t.arguments || { type: 'object', properties: {} } } })), tool_choice: 'required'} : {})
     });
 
     const controller = new AbortController();
@@ -195,6 +196,7 @@ export class ModelProvider {
       const data = await res.json();
       const choice = data.choices?.[0];
       const text = choice?.message?.content || '';
+      const toolCalls = Array.isArray(choice?.message?.tool_calls) ? choice.message.tool_calls : null;
       const rawUsage = data.usage;
       const usage = rawUsage && typeof rawUsage === 'object'
         ? {
@@ -203,7 +205,7 @@ export class ModelProvider {
             totalTokens: Number(rawUsage.total_tokens) || ((Number(rawUsage.prompt_tokens) || 0) + (Number(rawUsage.completion_tokens) || 0))
           }
         : null;
-      return { text, ...(usage ? { usage } : {}) };
+      return { text, toolCalls, ...(usage ? { usage } : {}) };
     } catch (err) {
       if (err?.code) throw err;
       if (timedOut) {
@@ -247,7 +249,8 @@ export class ModelProvider {
       system: systemPrompt || undefined,
       messages,
       max_tokens: 4096,
-      temperature: 0.7
+      temperature: 0.7,
+      ...(tools && tools.length > 0 ? { tools: tools.map(t => ({ name: t.name, description: t.description, input_schema: t.arguments || { type: 'object', properties: {} } }))} : {})
     });
 
     const controller = new AbortController();
@@ -289,6 +292,13 @@ export class ModelProvider {
       const text = Array.isArray(data.content)
         ? data.content.map(c => c.type === 'text' ? (c.text || '') : '').join('')
         : (data.content || '');
+      const anthropicToolCalls = Array.isArray(data.content)
+        ? data.content.filter(c => c.type === 'tool_use').map(c => ({
+            id: c.id,
+            function: { name: c.name, arguments: JSON.stringify(c.input || {}) },
+            type: 'function'
+          }))
+        : null;
       const rawUsage = data.usage;
       const usage = rawUsage && typeof rawUsage === 'object'
         ? {
@@ -297,7 +307,7 @@ export class ModelProvider {
             totalTokens: (Number(rawUsage.input_tokens) || 0) + (Number(rawUsage.output_tokens) || 0)
           }
         : null;
-      return { text, ...(usage ? { usage } : {}) };
+      return { text, anthropicToolCalls, ...(usage ? { usage } : {}) };
     } catch (err) {
       if (err?.code) throw err;
       if (timedOut) {

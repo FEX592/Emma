@@ -495,7 +495,7 @@ ${savedErrorsBlock ? `\nSAVED ERRORS (fetch full history anytime via GET /api/er
 RECENT EXECUTION RESULTS:
 ${prior}
 
-Respond with ONE JSON intent ("intent":"shell", "intent":"python", or "intent":"baileys") to execute the next step, OR respond with your final plain-text answer when done.`;
+Respond with standard tool calls to execute the next step, OR emit a JSON intent envelope (\`{"intent":"shell","command":"..."}\`) for raw shell/Python/Baileys, OR respond with your final plain-text answer when done.`;
 }
 
 /**
@@ -2178,7 +2178,7 @@ export class AgentRuntime {
         const activeAbortCtrl = _this.taskAbortControllers.get(taskId);
         try {
           _this._setTaskActivityPhase(taskId, { step, phase: 'model', inFlightTools: [] });
-          const modelPromise = completeModelRequest(messages, [], { step });
+          const modelPromise = completeModelRequest(messages, tools || [], { step });
           if (activeAbortCtrl?.signal) {
             if (activeAbortCtrl.signal.aborted) {
               throw activeAbortCtrl.signal.reason || new AgentError('TASK_INTERRUPTED', 'Task interrupted.');
@@ -2206,8 +2206,43 @@ export class AgentRuntime {
         }
         _this._setTaskActivityPhase(taskId, { step, phase: 'idle', inFlightTools: [] });
 
+        // Handle standard tool_call responses from the model provider
+        let modelText = '';
+        let toolCallResults = null;
+        if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+          modelText = typeof raw.text === 'string' ? raw.text : '';
+          if (Array.isArray(raw.toolCalls) && raw.toolCalls.length > 0) {
+            const calls = [];
+            for (const tc of raw.toolCalls) {
+              const fn = tc.function || {};
+              const name = String(fn.name || '').trim();
+              let args = {};
+              try { args = typeof fn.arguments === 'string' ? JSON.parse(fn.arguments) : (fn.arguments || {}); } catch { args = {}; }
+              calls.push({ tool: name, arguments: args, intent: 'Standard tool call: ' + name, directive: tc });
+            }
+            toolCallResults = calls;
+          }
+        } else if (typeof raw === 'string') {
+          modelText = raw;
+        }
+
+        if (toolCallResults && toolCallResults.length > 0) {
+          // Execute each tool call
+          for (const call of toolCallResults) {
+            await executeToolCall({
+              tool: call.tool,
+              arguments: call.cleanArgs || call.arguments || {},
+              intent: call.intent,
+              directive: call.directive
+            }, step, stepId);
+          }
+          const controlAfterTool = await checkControlSignal('after_tool');
+          if (controlAfterTool) return controlAfterTool;
+          continue;
+        }
+
         // Parse plain-text execution intent (raw shell / Python / raw Baileys)
-        const parsed = parseIntent(raw, {
+        const parsed = parseIntent(modelText, {
           task,
           gateway: _this.gateway,
           store: _this.store,
