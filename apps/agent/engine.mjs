@@ -382,9 +382,9 @@ Optional fields: "argv":["node","-v"], "cwd":"subdir", "env":{}, "stdin":"...", 
 Optional fields: "cwd":"subdir", "env":{}, "timeoutMs":120000, "background":true
 
 3. Raw Baileys / WhatsApp on the existing live paired socket (NO pairing/auth/logout/connect/ws/ev lifecycle methods):
-- **Code format (preferred for multi-step or custom WhatsApp bot logic):** write async JS directly against the live sock + gitplog helpers just like coding a WhatsApp bot (use "return ..." for the value you want back):
-{"intent":"baileys","operation":"baileys_exec","code":"const meta = await sock.groupMetadata('123@g.us'); return { subject: meta.subject, count: meta.participants.length };","reasoning":"read group metadata in code format"}
-Pre-bound inside code: sock (safe live socket proxy with anti-ban + outbound guard), baileys, proto, jidNormalizedUser, jidDecode, areJidsSameUser, isJidGroup, isJidBroadcast, isJidNewsletter, getContentType, extractMessageContent, generateWAMessageFromContent, generateWAMessageContent, prepareWAMessageMedia, downloadMediaMessage, delay, Button, Carousel, AIRich, A2UI, MetaA2UI, CFC, helpers (getOwnJid, getOwnNumber, normalizeJid, getCachedGroupMetadata, getStoredMessageContent, availableEvents, socketInfo), ctx (chatJid, senderJid, messageId, quotedMessageId), console (captured in logs), and Buffer.
+- **Code format (preferred for multi-step or custom WhatsApp bot logic):** write async JS directly against the live sock + gitplog helpers just like coding a WhatsApp bot (no import/export or markdown fences; use "return ..." to return compact data — bare single expressions auto-return too):
+{"intent":"baileys","operation":"baileys_exec","code":"const meta = await helpers.getGroupSummary('123@g.us'); return meta;","reasoning":"read compact group summary"}
+Pre-bound inside code: sock (safe live socket proxy with anti-ban + outbound guard + JID check), baileys, proto, jidNormalizedUser, jidDecode, areJidsSameUser, isJidGroup, isJidBroadcast, isJidNewsletter, getContentType, extractMessageContent, generateWAMessageFromContent, generateWAMessageContent, prepareWAMessageMedia, downloadMediaMessage, delay, Button, Carousel, AIRich, A2UI, MetaA2UI, CFC, helpers (getOwnJid, getOwnNumber, normalizeJid, resolveJid, isGroupJid, phoneFromJid, extractMessageText, listGroupsCompact, findGroup, getGroupSummary, sendText, sendReply, react, listCallableMethods, getCachedGroupMetadata, getStoredMessageContent, availableEvents, socketInfo), ctx (chatJid, senderJid, messageId, quotedMessageId, isOwner, isGroup, actorRole), console (captured in logs), and Buffer. On failure, always read the returned logs/hint/suggestions before retrying.
 - **Quick convenience ops (single-step):** list_groups (compact id/subject/size), find_group, group_metadata, group_join (join a WhatsApp group via inviteCode/link — allowed for owners!), group_invite_info (preview a group invite link), contact_lookup, read_chat_history, resolve_jid, socket_info, send_text, raw_send, raw_relay, raw_query, raw_node. Avoid raw groupFetchAllParticipating unless full participant lists are required.
 {"intent":"baileys","operation":"list_groups","reasoning":"list all participating groups compactly"}
 {"intent":"baileys","operation":"group_join","inviteCode":"https://chat.whatsapp.com/...","reasoning":"join the group requested by owner"}
@@ -695,7 +695,8 @@ function normalizeError(error) {
   if (error instanceof AgentError) return error;
   const code = error?.code || 'TOOL_ERROR';
   const message = error?.message || String(error);
-  return new AgentError(code, message, false, { original: String(error) });
+  const existingDetails = error?.details && typeof error.details === 'object' ? error.details : {};
+  return new AgentError(code, message, false, { ...existingDetails, original: String(error) });
 }
 
 export class AgentError extends Error {
@@ -2237,8 +2238,13 @@ export class AgentRuntime {
         const callCommandPreview = (() => {
           if (typeof effectiveArgs?.command === 'string' && effectiveArgs.command.trim()) return redact(effectiveArgs.command).slice(0, 300);
           if (Array.isArray(effectiveArgs?.argv) && effectiveArgs.argv.length > 0) return redact(effectiveArgs.argv.map(String).join(' ')).slice(0, 300);
-          if (typeof effectiveArgs?.code === 'string' && effectiveArgs.code.trim()) return redact(`python3 -c ${effectiveArgs.code}`).slice(0, 300);
-          if (typeof effectiveArgs?.script === 'string' && effectiveArgs.script.trim()) return redact(`python3 -c ${effectiveArgs.script}`).slice(0, 300);
+          const rawCodeStr = typeof effectiveArgs?.code === 'string' && effectiveArgs.code.trim()
+            ? effectiveArgs.code
+            : (typeof effectiveArgs?.script === 'string' && effectiveArgs.script.trim() ? effectiveArgs.script : '');
+          if (rawCodeStr) {
+            const label = call.tool === 'whatsapp_operation' ? 'baileys_exec: ' : 'python3 -c ';
+            return redact(`${label}${rawCodeStr}`).slice(0, 300);
+          }
           return '';
         })();
         const callOpPreview = effectiveArgs?.operation ? redact(String(effectiveArgs.operation)).slice(0, 120) : '';
@@ -2351,7 +2357,10 @@ export class AgentRuntime {
           const succeeded = !explicitFail && !hasNonZeroExit && !isTimedOut;
           const outcomeHint = succeeded ? 'ok' : (isTimedOut ? 'timeout' : (hasNonZeroExit ? 'nonzero_exit' : 'error'));
 
-          if (succeeded) consecutiveToolFailures = 0;
+          if (succeeded) {
+            consecutiveToolFailures = 0;
+            if (call.tool === 'whatsapp_operation' && waOpLower === 'baileys_exec') context._baileysExecFailures = 0;
+          }
           else {
             consecutiveToolFailures += 1;
             totalToolFailures += 1;
@@ -2594,10 +2603,21 @@ export class AgentRuntime {
           if (rawError?.__deferredFailStuck) throw rawError;
           if (error.code === 'AGENT_LOOP_STUCK') failStuck('AGENT_LOOP_STUCK', error.message);
 
+          const errDetails = error?.details && typeof error.details === 'object' ? error.details : {};
+          const errLogs = Array.isArray(errDetails.logs) ? errDetails.logs.slice(-20) : [];
+          const errHint = typeof errDetails.hint === 'string' ? errDetails.hint.trim() : '';
+          const errSuggestions = Array.isArray(errDetails.suggestions) ? errDetails.suggestions.slice(0, 6) : [];
+          const failureClass = classifyExecutionFailure({ tool: call.tool, error });
+          const recoveryHint = errHint || failureClass?.strategy || '';
+
           const failureResult = {
             ok: false,
             code: error.code || 'TOOL_ERROR',
-            message: redact(String(error.message || '')).slice(0, 500)
+            message: redact(String(error.message || '')).slice(0, 500),
+            ...(errLogs.length ? { logs: errLogs } : {}),
+            ...(errHint ? { hint: redact(errHint).slice(0, 400) } : {}),
+            ...(errSuggestions.length ? { suggestions: errSuggestions } : {}),
+            ...(recoveryHint ? { recoveryHint: redact(recoveryHint).slice(0, 400) } : {})
           };
           context.toolResults.push({
             step,
@@ -2628,6 +2648,17 @@ export class AgentRuntime {
             message: error.message,
             step
           });
+          if (call.tool === 'whatsapp_operation' && waOpLower === 'baileys_exec') {
+            context._baileysExecFailures = (context._baileysExecFailures || 0) + 1;
+            const logTail = errLogs.length
+              ? ` Logs: ${errLogs.slice(-4).map(l => `[${l.level}] ${l.message}`).join(' | ').slice(0, 320)}.`
+              : '';
+            const sugTail = errSuggestions.length ? ` Closest sock methods: ${errSuggestions.join(', ')}.` : '';
+            const inspectTail = context._baileysExecFailures >= 2
+              ? ' Multiple baileys_exec failures in a row — inspect node_modules/gitplog/lib/index.d.ts via raw shell (intent:"shell") or call helpers.listCallableMethods() BEFORE writing another snippet.'
+              : '';
+            context._transientRetryHint = `baileys_exec failed [${error.code || 'BAILEYS_CODE_ERROR'}]: ${failureResult.message}.${errHint ? ` Hint: ${errHint}` : ''}${sugTail}${logTail}${inspectTail}`;
+          }
           if (isSafetyFilterFailure(error.code, error.message)) {
             const safetyEntry = {
               step,
@@ -2688,7 +2719,8 @@ export class AgentRuntime {
             ...(callCommandPreview ? { command: callCommandPreview } : {}),
             ...(callOpPreview ? { operation: callOpPreview } : {}),
             errorCode: error.code || 'TOOL_ERROR',
-            summary: failureResult.message.slice(0, 160)
+            summary: failureResult.message.slice(0, 160),
+            ...(errHint ? { hint: redact(errHint).slice(0, 160) } : {})
           };
           context.stepOutcomes.push(errOutcomeRecord);
           try {
@@ -2702,6 +2734,8 @@ export class AgentRuntime {
               details: {
                 ...(callCommandPreview ? { command: callCommandPreview } : {}),
                 ...(callOpPreview ? { operation: callOpPreview } : {}),
+                ...(errLogs.length ? { logsCount: errLogs.length } : {}),
+                ...(errHint ? { hint: redact(errHint).slice(0, 240) } : {}),
                 durationMs
               }
             });
@@ -2720,7 +2754,10 @@ export class AgentRuntime {
               args: effectiveArgs,
               code: error.code,
               message: error.message,
-              recoverable: false
+              ...(errLogs.length ? { logs: errLogs } : {}),
+              ...(errHint ? { hint: redact(errHint).slice(0, 240) } : {}),
+              ...(errSuggestions.length ? { suggestions: errSuggestions } : {}),
+              recoverable: Boolean(failureClass?.retryable)
             }
           });
           _this.store.addTaskTrace?.({

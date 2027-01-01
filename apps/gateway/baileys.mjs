@@ -751,15 +751,71 @@ function inferMediaDescriptor(filePath, requestedType, asDocument = false) {
 }
 export { typingDelayMs };
 
-function sanitizeSocketResult(value, seen = new WeakSet()) {
-  if (value === null || value === undefined || ['string','number','boolean'].includes(typeof value)) return value;
+function sanitizeSocketResult(value, seen = new WeakSet(), depth = 0) {
+  if (value === null || value === undefined || ['string', 'number', 'boolean'].includes(typeof value)) return value;
+  if (typeof value === 'bigint') return value.toString();
   if (Buffer.isBuffer(value) || value instanceof Uint8Array) return { type: 'binary', bytes: value.byteLength };
   if (typeof value === 'function') return '[function]';
   if (typeof value !== 'object') return String(value);
+  if (value instanceof Date) return Number.isNaN(value.getTime()) ? null : value.toISOString();
+  if (value instanceof RegExp) return value.toString();
+  if (value instanceof Error) {
+    return {
+      name: value.name || 'Error',
+      message: value.message || String(value),
+      ...(value.code !== undefined ? { code: value.code } : {})
+    };
+  }
+  if (value.constructor?.name === 'Long' && typeof value.toString === 'function') {
+    return value.toString();
+  }
+  if (depth >= 10) return '[max_depth]';
   if (seen.has(value)) return '[circular]';
   seen.add(value);
-  if (Array.isArray(value)) return value.map(item => sanitizeSocketResult(item, seen));
-  return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, sanitizeSocketResult(item, seen)]));
+  if (value instanceof Map) {
+    const out = {};
+    let count = 0;
+    for (const [k, v] of value.entries()) {
+      if (count >= 200) {
+        out.__truncated = true;
+        out.__remaining = value.size - count;
+        break;
+      }
+      out[String(k)] = sanitizeSocketResult(v, seen, depth + 1);
+      count += 1;
+    }
+    return out;
+  }
+  if (value instanceof Set) {
+    const items = [];
+    let count = 0;
+    for (const item of value.values()) {
+      if (count >= 200) {
+        items.push({ __truncated: true, __remaining: value.size - count });
+        break;
+      }
+      items.push(sanitizeSocketResult(item, seen, depth + 1));
+      count += 1;
+    }
+    return items;
+  }
+  if (Array.isArray(value)) {
+    if (value.length > 500) {
+      return [
+        ...value.slice(0, 500).map(item => sanitizeSocketResult(item, seen, depth + 1)),
+        { __truncated: true, __remaining: value.length - 500 }
+      ];
+    }
+    return value.map(item => sanitizeSocketResult(item, seen, depth + 1));
+  }
+  const entries = Object.entries(value);
+  if (entries.length > 300) {
+    const out = Object.fromEntries(entries.slice(0, 300).map(([key, item]) => [key, sanitizeSocketResult(item, seen, depth + 1)]));
+    out.__truncated = true;
+    out.__remainingKeys = entries.length - 300;
+    return out;
+  }
+  return Object.fromEntries(entries.map(([key, item]) => [key, sanitizeSocketResult(item, seen, depth + 1)]));
 }
 
 export function extractPollCreationData(message) {
@@ -5074,24 +5130,84 @@ export class BaileysAdapter {
   }
 
   async executeBaileysCode(rawCode, { timeoutMs, bypassAntiBan = false, bypassGuard = false, context = {} } = {}) {
-    const source = String(rawCode || '').trim();
+    const stripMarkdownFences = (text) => {
+      const trimmed = String(text || '').trim();
+      const fence = trimmed.match(/^```(?:js|javascript|mjs|cjs|ts|node)?\s*\r?\n([\s\S]*?)\r?\n?```$/i);
+      return fence ? fence[1].trim() : trimmed;
+    };
+    const stripCommentsKeepingStrings = (code) => {
+      let out = '';
+      let i = 0;
+      let quote = null;
+      while (i < code.length) {
+        const ch = code[i];
+        const next = code[i + 1];
+        if (quote) {
+          out += ch;
+          if (ch === '\\' && i + 1 < code.length) {
+            out += next;
+            i += 2;
+            continue;
+          }
+          if (ch === quote) quote = null;
+          i += 1;
+          continue;
+        }
+        if (ch === '"' || ch === "'" || ch === '`') {
+          quote = ch;
+          out += ch;
+          i += 1;
+          continue;
+        }
+        if (ch === '/' && next === '/') {
+          while (i < code.length && code[i] !== '\n') i += 1;
+          continue;
+        }
+        if (ch === '/' && next === '*') {
+          i += 2;
+          while (i < code.length && !(code[i] === '*' && code[i + 1] === '/')) i += 1;
+          i += 2;
+          out += ' ';
+          continue;
+        }
+        out += ch;
+        i += 1;
+      }
+      return out;
+    };
+    const source = stripMarkdownFences(rawCode);
     if (!source) {
       throw Object.assign(new Error('baileys_exec code must be a non-empty JavaScript snippet.'), { code: 'INPUT_INVALID' });
     }
     if (source.length > 32_000) {
       throw Object.assign(new Error('baileys_exec code exceeds the 32,000 character limit.'), { code: 'INPUT_INVALID' });
     }
+    const scanSource = stripCommentsKeepingStrings(source);
+    if (/^\s*(?:import\s+[\s\S]*?\s+from\s+|import\s+['"]|export\s+(?:default|const|let|var|function|async\s+function|class|\{))/m.test(scanSource)) {
+      throw Object.assign(
+        new Error('BAILEYS_CODE_SYNTAX_ERROR: ES import/export statements are not supported inside baileys_exec. Use pre-bound sock, baileys, proto, helpers, and ctx directly.'),
+        {
+          code: 'BAILEYS_CODE_SYNTAX_ERROR',
+          details: {
+            logs: [],
+            durationMs: 0,
+            hint: 'Remove import/export lines and call pre-bound symbols directly (sock, baileys, proto, jidNormalizedUser, helpers, ctx, console, Buffer).'
+          }
+        }
+      );
+    }
     // Static safety checks before compiling code so auth/pairing lifecycle and host internals remain protected.
     const BLOCKED_CODE_PATTERNS = [
       { re: /\b(?:requestPairingCode|fetchQRCode|useMultiFileAuthState|makeWASocket|makeCacheableSignalKeyStore|clearAuthState|deleteSession|saveCreds|refreshWaVersion|pendingPairing|pairingRetries)\b/, code: 'PAIRING_LIFECYCLE_BLOCKED', msg: 'Pairing/connection lifecycle APIs cannot be called from baileys_exec code.' },
-      { re: /\bsock\s*\.\s*(?:ev|ws|authState|creds|keys|logout|end|connect|reconnect|disconnect|shutdown)\b/, code: 'PAIRING_LIFECYCLE_BLOCKED', msg: 'Direct access to sock.ev/ws/auth/lifecycle is blocked. Use manage_whatsapp_modules for event listeners.' },
+      { re: /\bsock\s*(?:\?\.)?\s*\.\s*(?:ev|ws|authState|creds|keys|logout|end|connect|reconnect|disconnect|shutdown)\b/, code: 'PAIRING_LIFECYCLE_BLOCKED', msg: 'Direct access to sock.ev/ws/auth/lifecycle is blocked. Use manage_whatsapp_modules for event listeners.' },
+      { re: /\bsock\s*(?:\?\.)?\s*\[\s*['"`](?:ev|ws|authState|creds|keys|logout|end|connect|reconnect|disconnect|shutdown|requestPairingCode|fetchQRCode)['"`]\s*\]/, code: 'PAIRING_LIFECYCLE_BLOCKED', msg: 'Direct bracket access to sock.ev/ws/auth/lifecycle is blocked. Use manage_whatsapp_modules for event listeners.' },
       { re: /(?:creds\.json|auth\/baileys|\.emma\/auth|\/etc\/shadow|id_rsa)/i, code: 'AUTH_PATH_PROTECTED', msg: 'Accessing protected WhatsApp authentication files is blocked.' },
       { re: /\b(?:child_process|worker_threads|node:fs|node:child_process|node:os|node:net|node:http|node:https|process\.env|process\.exit|process\.kill)\b/, code: 'SAFETY_CODE_BLOCKED', msg: 'Host process/filesystem modules are blocked inside baileys_exec. Use raw shell (intent:"shell") for local OS tasks.' },
       { re: /\b(?:eval\s*\(|new\s+Function\b)/, code: 'SAFETY_CODE_BLOCKED', msg: 'Dynamic eval/Function is blocked inside baileys_exec.' }
     ];
     for (const rule of BLOCKED_CODE_PATTERNS) {
-      if (rule.re.test(source)) {
-        throw Object.assign(new Error(`${rule.code}: ${rule.msg}`), { code: rule.code });
+      if (rule.re.test(scanSource)) {
+        throw Object.assign(new Error(`${rule.code}: ${rule.msg}`), { code: rule.code, details: { logs: [], durationMs: 0, hint: rule.msg } });
       }
     }
 
@@ -5112,12 +5228,133 @@ export class BaileysAdapter {
       }
       return cloned;
     };
+    const ensureConnected = (methodName) => {
+      if (!adapterRef.sock) {
+        throw Object.assign(
+          new Error(`WHATSAPP_NOT_PAIRED: Live WhatsApp socket is disconnected while calling sock.${methodName}.`),
+          { code: 'WHATSAPP_NOT_PAIRED' }
+        );
+      }
+    };
+    const listLiveCallableMethods = (filter = '') => {
+      const sock = adapterRef.sock;
+      if (!sock || (typeof sock !== 'object' && typeof sock !== 'function')) return [];
+      const seenNames = new Set();
+      let cur = sock;
+      while (cur && cur !== Object.prototype) {
+        for (const name of Reflect.ownKeys(cur)) {
+          if (typeof name !== 'string' || name === 'constructor' || name.startsWith('_')) continue;
+          if (isPairingConnectionSocketMethodBlocked(name)) continue;
+          try {
+            if (typeof sock[name] === 'function') seenNames.add(name);
+          } catch {}
+        }
+        cur = Object.getPrototypeOf(cur);
+      }
+      const needle = String(filter || '').trim().toLowerCase();
+      return [...seenNames]
+        .filter(name => !needle || name.toLowerCase().includes(needle))
+        .sort();
+    };
+    const suggestSocketMethods = (missingName) => {
+      const targetLower = String(missingName || '').trim().toLowerCase();
+      if (!targetLower) return [];
+      const methods = listLiveCallableMethods();
+      const scoreMethod = (candidate) => {
+        const c = candidate.toLowerCase();
+        if (c === targetLower) return 100;
+        if (c.includes(targetLower) || targetLower.includes(c)) return 80 - Math.abs(c.length - targetLower.length);
+        let sharedPrefix = 0;
+        while (sharedPrefix < Math.min(c.length, targetLower.length) && c[sharedPrefix] === targetLower[sharedPrefix]) sharedPrefix += 1;
+        // Simple token overlap on camelCase words
+        const tokensA = targetLower.replace(/([a-z])([A-Z])/g, '$1 $2').split(/[^a-z0-9]+/).filter(Boolean);
+        const tokensB = candidate.replace(/([a-z])([A-Z])/g, '$1 $2').toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
+        const overlap = tokensA.filter(t => tokensB.includes(t)).length;
+        return sharedPrefix * 4 + overlap * 12;
+      };
+      return methods
+        .map(name => ({ name, score: scoreMethod(name) }))
+        .filter(entry => entry.score >= 8)
+        .sort((a, b) => b.score - a.score || a.name.localeCompare(b.name))
+        .slice(0, 5)
+        .map(entry => entry.name);
+    };
+    const buildRuntimeHint = (err) => {
+      const msg = String(err?.message || '');
+      const code = String(err?.code || '').toUpperCase();
+      const missingFn = msg.match(/sock\.([a-zA-Z0-9_$]+)\s+is not a function/i) || msg.match(/([a-zA-Z0-9_$]+)\s+is not a function/i);
+      if (missingFn) {
+        const suggestions = suggestSocketMethods(missingFn[1]);
+        const sugText = suggestions.length ? ` Closest live sock methods: ${suggestions.join(', ')}.` : '';
+        return {
+          suggestions,
+          hint: `Method "${missingFn[1]}" is not a function on the live socket.${sugText} Call helpers.listCallableMethods('${missingFn[1].slice(0, 6)}') or inspect node_modules/gitplog/lib/index.d.ts via raw shell.`
+        };
+      }
+      if (code === 'WHATSAPP_JID_INVALID') {
+        return {
+          suggestions: [],
+          hint: 'Use a full JID ending in @s.whatsapp.net, @g.us, @newsletter, @lid, or status@broadcast — or convert a phone number with helpers.resolveJid(input).'
+        };
+      }
+      if (code === 'OUTBOUND_LEAK_BLOCKED') {
+        return {
+          suggestions: [],
+          hint: 'Outbound guard blocked internal/sensitive text or caption. Remove internal tokens/secrets/stack traces before sending.'
+        };
+      }
+      if (code === 'WHATSAPP_OPERATION_TIMEOUT' || /timed? out/i.test(msg)) {
+        return {
+          suggestions: [],
+          hint: 'Operation timed out. Avoid heavy loops or repeated groupFetchAllParticipating() calls; prefer helpers.listGroupsCompact() or smaller batches.'
+        };
+      }
+      if (code === 'WHATSAPP_NOT_PAIRED') {
+        return {
+          suggestions: [],
+          hint: 'WhatsApp socket is not connected right now. Report the disconnected state instead of retrying socket calls.'
+        };
+      }
+      if (/not-authorized|forbidden|\b403\b/i.test(msg)) {
+        return {
+          suggestions: [],
+          hint: 'WhatsApp rejected this action as not authorized (e.g., admin rights required or privacy settings block it).'
+        };
+      }
+      if (/item-not-found|\b404\b/i.test(msg)) {
+        return {
+          suggestions: [],
+          hint: 'WhatsApp returned item-not-found — verify the JID, invite code, or message ID exists.'
+        };
+      }
+      if (/rate-overlimit|\b429\b/i.test(msg)) {
+        return {
+          suggestions: [],
+          hint: 'WhatsApp rate-limited this request. Use cached helpers.listGroupsCompact() / helpers.getCachedGroupMetadata() or pause briefly.'
+        };
+      }
+      const notDef = msg.match(/([a-zA-Z0-9_$]+)\s+is not defined/i);
+      if (notDef) {
+        return {
+          suggestions: [],
+          hint: `"${notDef[1]}" is not available inside baileys_exec. Pre-bound names: sock, baileys, proto, jidNormalizedUser, jidDecode, areJidsSameUser, isJidGroup, isJidBroadcast, isJidNewsletter, getContentType, extractMessageContent, generateWAMessageFromContent, generateWAMessageContent, prepareWAMessageMedia, downloadMediaMessage, delay, Button, Carousel, AIRich, A2UI, MetaA2UI, CFC, helpers, ctx, console, Buffer.`
+        };
+      }
+      if (/Cannot read properties of (?:undefined|null)/i.test(msg)) {
+        return {
+          suggestions: [],
+          hint: 'A lookup returned null/undefined. Use optional chaining (?.) and inspect intermediate values with console.log() or return them directly.'
+        };
+      }
+      return { suggestions: [], hint: '' };
+    };
 
     // Wrap the safe runtime socket proxy so send/relay/query/node keep anti-ban, JID normalization, and outbound leak guards.
     const safeSock = new Proxy(handle.sock, {
       get(target, prop, receiver) {
         if (prop === 'sendMessage') {
           return async (jidArg, contentArg, optionsArg) => {
+            ensureConnected('sendMessage');
             const rawTarget = String(jidArg || '').trim();
             if (!isValidRawJid(rawTarget)) {
               throw Object.assign(new Error('sock.sendMessage requires a valid WhatsApp JID.'), { code: 'WHATSAPP_JID_INVALID' });
@@ -5146,6 +5383,7 @@ export class BaileysAdapter {
         }
         if (prop === 'relayMessage') {
           return async (jidArg, messageArg, optionsArg) => {
+            ensureConnected('relayMessage');
             const rawTarget = String(jidArg || '').trim();
             if (!isValidRawJid(rawTarget)) {
               throw Object.assign(new Error('sock.relayMessage requires a valid WhatsApp JID.'), { code: 'WHATSAPP_JID_INVALID' });
@@ -5172,6 +5410,7 @@ export class BaileysAdapter {
         }
         if (prop === 'query' || prop === 'sendNode') {
           return async (...args) => {
+            ensureConnected(String(prop));
             if (typeof adapterRef.sock?.[prop] !== 'function') {
               throw Object.assign(new Error(`Socket method "${String(prop)}" is not available.`), { code: 'WHATSAPP_OPERATION_UNSUPPORTED' });
             }
@@ -5188,6 +5427,18 @@ export class BaileysAdapter {
               summary: `Executed baileys_exec ${String(prop)}`
             });
             return res;
+          };
+        }
+        if (prop === 'groupMetadata') {
+          return async (jidArg) => {
+            ensureConnected('groupMetadata');
+            const rawTarget = String(jidArg || '').trim();
+            if (!isValidRawJid(rawTarget)) {
+              throw Object.assign(new Error('sock.groupMetadata requires a valid group JID (@g.us).'), { code: 'WHATSAPP_JID_INVALID' });
+            }
+            const meta = await adapterRef.sock.groupMetadata(rawTarget);
+            if (meta && meta.id) adapterRef.rememberGroupMetadata?.(meta);
+            return meta;
           };
         }
         return Reflect.get(target, prop, receiver);
@@ -5235,42 +5486,126 @@ export class BaileysAdapter {
       WAMessageStubType: gitplogLib.WAMessageStubType
     };
 
+    const resolveJidHelper = (input) => {
+      const raw = String(input || '').trim();
+      if (!raw) return null;
+      if (isValidRawJid(raw)) return canonicalPhoneJid(raw) || raw;
+      const digits = raw.replace(/[^\d]/g, '');
+      if (digits.length >= 7 && digits.length <= 15) return `${digits}@s.whatsapp.net`;
+      return handle.normalizeJid?.(raw) || null;
+    };
+
     const helpers = {
       getOwnJid: handle.getOwnJid,
       getOwnNumber: handle.getOwnNumber,
       normalizeJid: handle.normalizeJid,
+      resolveJid: resolveJidHelper,
+      isGroupJid: jid => typeof jid === 'string' && jid.trim().endsWith('@g.us'),
+      phoneFromJid: jid => jidUser(jid) || '',
+      extractMessageText: msg => messageText(msg) || '',
       getCachedGroupMetadata: handle.getCachedGroupMetadata,
       getStoredMessageContent: handle.getStoredMessageContent,
       availableEvents: handle.availableEvents,
-      socketInfo: handle.socketInfo
+      socketInfo: handle.socketInfo,
+      listCallableMethods: (filter = '') => listLiveCallableMethods(filter),
+      listGroupsCompact: async ({ fresh = false } = {}) => {
+        ensureConnected('groupFetchAllParticipating');
+        return adapterRef.fetchGroups({ fresh: Boolean(fresh) });
+      },
+      findGroup: async (query, { fresh = false } = {}) => {
+        ensureConnected('groupFetchAllParticipating');
+        const q = String(query || '').trim();
+        if (!q) return [];
+        const groups = await adapterRef.fetchGroups({ fresh: Boolean(fresh) });
+        if (q.endsWith('@g.us')) return groups.filter(g => g.id === q);
+        const normQ = adapterRef.normalizeName(q);
+        const exact = groups.filter(g => adapterRef.normalizeName(g.subject) === normQ);
+        if (exact.length) return exact;
+        return groups.filter(g => adapterRef.normalizeName(g.subject).includes(normQ));
+      },
+      getGroupSummary: async (jidArg) => {
+        ensureConnected('groupMetadata');
+        const rawTarget = String(jidArg || '').trim();
+        if (!isValidRawJid(rawTarget)) {
+          throw Object.assign(new Error('helpers.getGroupSummary requires a valid group JID (@g.us).'), { code: 'WHATSAPP_JID_INVALID' });
+        }
+        const meta = await adapterRef.sock.groupMetadata(rawTarget);
+        if (meta && meta.id) adapterRef.rememberGroupMetadata?.(meta);
+        const participants = Array.isArray(meta?.participants) ? meta.participants : [];
+        const admins = participants.filter(p => p?.admin === 'admin' || p?.admin === 'superadmin').map(p => p.id);
+        return {
+          id: meta?.id || rawTarget,
+          subject: meta?.subject || '',
+          desc: meta?.desc || '',
+          owner: meta?.owner || null,
+          size: participants.length || Number(meta?.size) || 0,
+          announce: Boolean(meta?.announce),
+          restrict: Boolean(meta?.restrict),
+          ephemeralDuration: meta?.ephemeralDuration || 0,
+          admins
+        };
+      },
+      sendText: (jidArg, text, opts = {}) => safeSock.sendMessage(jidArg, { text: String(text ?? '') }, opts),
+      sendReply: (jidArg, text, quoted, opts = {}) => safeSock.sendMessage(
+        jidArg,
+        { text: String(text ?? '') },
+        { ...(opts && typeof opts === 'object' ? opts : {}), ...(quoted ? { quoted } : {}) }
+      ),
+      react: (jidArg, key, emoji) => safeSock.sendMessage(jidArg, { react: { text: String(emoji ?? ''), key } })
     };
 
     const safeCtx = context && typeof context === 'object' ? {
       chatJid: context.chatJid || null,
       senderJid: context.senderJid || null,
       messageId: context.messageId || null,
-      quotedMessageId: context.quotedMessageId || null
-    } : { chatJid: null, senderJid: null, messageId: null, quotedMessageId: null };
+      quotedMessageId: context.quotedMessageId || null,
+      isOwner: typeof context.isOwner === 'boolean' ? context.isOwner : false,
+      isGroup: typeof context.isGroup === 'boolean' ? context.isGroup : Boolean(typeof context.chatJid === 'string' && context.chatJid.endsWith('@g.us')),
+      actorRole: context.actorRole ? String(context.actorRole) : null
+    } : { chatJid: null, senderJid: null, messageId: null, quotedMessageId: null, isOwner: false, isGroup: false, actorRole: null };
 
     const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
+    const paramNames = [
+      'sock', 'baileys', 'proto', 'jidNormalizedUser', 'jidDecode', 'areJidsSameUser',
+      'isJidGroup', 'isJidBroadcast', 'isJidNewsletter', 'getContentType',
+      'extractMessageContent', 'generateWAMessageFromContent', 'generateWAMessageContent',
+      'prepareWAMessageMedia', 'downloadMediaMessage', 'delay',
+      'Button', 'Carousel', 'AIRich', 'A2UI', 'MetaA2UI', 'CFC',
+      'helpers', 'ctx', 'console', 'Buffer',
+      // Shadow dangerous host globals inside the bot code snippet (eval is blocked statically for strict mode).
+      'process', 'require', 'global', 'globalThis', 'Function'
+    ];
+    const hasExplicitReturn = /\breturn\b/.test(scanSource);
+    const trimmedNoSemi = source.replace(/;\s*$/, '').trim();
+    const looksLikeSingleExpression = !hasExplicitReturn
+      && !trimmedNoSemi.includes(';')
+      && !/^(?:const|let|var|if|for|while|do|switch|try|throw|function|class|async\s+function)\b/.test(trimmedNoSemi);
     let fn;
-    try {
-      fn = new AsyncFunction(
-        'sock', 'baileys', 'proto', 'jidNormalizedUser', 'jidDecode', 'areJidsSameUser',
-        'isJidGroup', 'isJidBroadcast', 'isJidNewsletter', 'getContentType',
-        'extractMessageContent', 'generateWAMessageFromContent', 'generateWAMessageContent',
-        'prepareWAMessageMedia', 'downloadMediaMessage', 'delay',
-        'Button', 'Carousel', 'AIRich', 'A2UI', 'MetaA2UI', 'CFC',
-        'helpers', 'ctx', 'console', 'Buffer',
-        // Shadow dangerous host globals inside the bot code snippet (eval is blocked statically for strict mode).
-        'process', 'require', 'global', 'globalThis', 'Function',
-        `"use strict";\n${source}\n`
-      );
-    } catch (syntaxErr) {
-      throw Object.assign(
-        new Error(`BAILEYS_CODE_SYNTAX_ERROR: ${syntaxErr.message}. Write valid async JS body using sock, baileys, helpers, ctx (use "return ..." to return data).`),
-        { code: 'INPUT_INVALID' }
-      );
+    let compiledBody = `"use strict";\n${source}\n`;
+    if (looksLikeSingleExpression) {
+      try {
+        fn = new AsyncFunction(...paramNames, `"use strict";\nreturn (\n${trimmedNoSemi}\n);\n`);
+        compiledBody = `"use strict";\nreturn (\n${trimmedNoSemi}\n);\n`;
+      } catch {
+        fn = null;
+      }
+    }
+    if (!fn) {
+      try {
+        fn = new AsyncFunction(...paramNames, compiledBody);
+      } catch (syntaxErr) {
+        throw Object.assign(
+          new Error(`BAILEYS_CODE_SYNTAX_ERROR: ${syntaxErr.message}. Write valid async JS body using sock, baileys, helpers, ctx (use "return ..." to return data).`),
+          {
+            code: 'BAILEYS_CODE_SYNTAX_ERROR',
+            details: {
+              logs: [],
+              durationMs: 0,
+              hint: `Syntax error: ${syntaxErr.message}. Provide an async JS function body (no import/export, no markdown fences). Example: const meta = await sock.groupMetadata(ctx.chatJid); return { subject: meta.subject };`
+            }
+          }
+        );
+      }
     }
 
     const effectiveTimeout = Math.max(1000, Math.min(60_000, Number(timeoutMs) || 30_000));
@@ -5290,20 +5625,34 @@ export class BaileysAdapter {
         ),
         effectiveTimeout
       );
+      const durationMs = Date.now() - startedAt;
+      const note = (result === undefined && !hasExplicitReturn && !logs.length)
+        ? 'Snippet returned undefined because there was no "return" statement or console.log output. Use "return <value>;" to return data.'
+        : undefined;
       return {
         ok: true,
         mode: 'baileys_code',
-        durationMs: Date.now() - startedAt,
+        durationMs,
         result: sanitizeSocketResult(result),
-        ...(logs.length ? { logs } : {})
+        ...(logs.length ? { logs } : {}),
+        ...(note ? { note } : {})
       };
     } catch (execErr) {
-      if (execErr?.code && /^(?:PAIRING_LIFECYCLE_BLOCKED|AUTH_PATH_PROTECTED|SAFETY_CODE_BLOCKED|OUTBOUND_LEAK_BLOCKED|WHATSAPP_JID_INVALID|WHATSAPP_OPERATION_TIMEOUT|SOCKET_MUTATION_BLOCKED)$/i.test(execErr.code)) {
+      const durationMs = Date.now() - startedAt;
+      const { hint, suggestions } = buildRuntimeHint(execErr);
+      const extraDetails = {
+        logs,
+        durationMs,
+        ...(hint ? { hint } : {}),
+        ...(suggestions?.length ? { suggestions } : {})
+      };
+      if (execErr?.code && /^(?:PAIRING_LIFECYCLE_BLOCKED|AUTH_PATH_PROTECTED|SAFETY_CODE_BLOCKED|OUTBOUND_LEAK_BLOCKED|WHATSAPP_JID_INVALID|WHATSAPP_OPERATION_TIMEOUT|WHATSAPP_NOT_PAIRED|SOCKET_MUTATION_BLOCKED)$/i.test(execErr.code)) {
+        execErr.details = { ...(execErr.details && typeof execErr.details === 'object' ? execErr.details : {}), ...extraDetails };
         throw execErr;
       }
       throw Object.assign(
         new Error(`BAILEYS_CODE_RUNTIME_ERROR: ${execErr?.message || String(execErr)}`),
-        { code: execErr?.code || 'BAILEYS_CODE_ERROR', details: { logs, durationMs: Date.now() - startedAt } }
+        { code: execErr?.code || 'BAILEYS_CODE_ERROR', details: extraDetails }
       );
     }
   }
@@ -7540,8 +7889,15 @@ export class BaileysAdapter {
     const skipAntiBan = parseBoolFlag(bypassAntiBan, false);
     const skipGuard = parseBoolFlag(bypassGuard, false);
     if (op === 'baileys_exec') {
-      if (typeof code === 'string' && code.trim()) {
-        return this.executeBaileysCode(code, {
+      const effectiveCode = typeof code === 'string' && code.trim()
+        ? code
+        : (typeof rawOpArgs?.script === 'string' && rawOpArgs.script.trim()
+          ? rawOpArgs.script
+          : (typeof rawOpArgs?.js === 'string' && rawOpArgs.js.trim()
+            ? rawOpArgs.js
+            : (typeof rawOpArgs?.javascript === 'string' && rawOpArgs.javascript.trim() ? rawOpArgs.javascript : '')));
+      if (effectiveCode) {
+        return this.executeBaileysCode(effectiveCode, {
           timeoutMs,
           bypassAntiBan: skipAntiBan,
           bypassGuard: skipGuard,

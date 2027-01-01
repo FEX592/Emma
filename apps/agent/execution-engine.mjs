@@ -460,22 +460,49 @@ export async function executeBaileys(args = {}, opts = {}) {
 
   const gwState = typeof gateway.state === 'function' ? gateway.state() : null;
   if (gwState?.state && gwState.state !== 'paired') {
-    const err = new Error(`WHATSAPP_NOT_PAIRED: Live WhatsApp socket is not connected (state="${gwState.state || 'unknown'}). Run diagnose(scope="whatsapp") or report the disconnected state.`);
+    const err = new Error(`WHATSAPP_NOT_PAIRED: Live WhatsApp socket is not connected (state="${gwState.state || 'unknown'}"). Run diagnose(scope="whatsapp") or report the disconnected state.`);
     err.code = 'WHATSAPP_NOT_PAIRED';
     throw err;
   }
 
   const operationArgs = { ...args };
+  const codeCandidate = operationArgs.code ?? operationArgs.script ?? operationArgs.js ?? operationArgs.javascript;
+  if (!String(operationArgs.operation || '').trim() && typeof codeCandidate === 'string' && codeCandidate.trim()) {
+    operationArgs.operation = 'baileys_exec';
+    operationArgs.code = codeCandidate;
+  }
   const op = String(operationArgs.operation || '').trim();
   if (!op) { const _e9 = new Error('WHATSAPP_OP_INVALID: A WhatsApp operation is required.'); _e9.code = 'WHATSAPP_OP_INVALID'; throw _e9; }
-  if (op === 'baileys_exec' && typeof operationArgs.code === 'string' && operationArgs.code.trim()) {
-    operationArgs.context = {
-      chatJid: conversationId || null,
-      senderJid: actorId || null,
-      messageId: opts.triggerMessageId || null,
-      quotedMessageId: opts.quotedMessageId || null,
-      ...(operationArgs.context && typeof operationArgs.context === 'object' ? operationArgs.context : {})
-    };
+  if (op === 'baileys_exec') {
+    if (operationArgs.code === undefined && typeof codeCandidate === 'string' && codeCandidate.trim()) {
+      operationArgs.code = codeCandidate;
+    }
+    if (operationArgs.code !== undefined && operationArgs.code !== null && typeof operationArgs.code !== 'string') {
+      const err = new Error('INPUT_INVALID: baileys_exec "code" must be a JavaScript string.');
+      err.code = 'INPUT_INVALID';
+      throw err;
+    }
+    if (operationArgs.timeoutMs !== undefined) {
+      const parsedTimeout = Number(operationArgs.timeoutMs);
+      if (Number.isFinite(parsedTimeout)) {
+        operationArgs.timeoutMs = Math.max(1000, Math.min(60_000, Math.round(parsedTimeout)));
+      }
+    }
+    if (typeof operationArgs.code === 'string' && operationArgs.code.trim()) {
+      const normalizedRole = actorRole ? String(actorRole).trim() : null;
+      const isOwner = Boolean(normalizedRole && ['owner', 'superadmin', 'admin', 'system'].includes(normalizedRole.toLowerCase()));
+      const isGroup = Boolean(typeof conversationId === 'string' && conversationId.trim().endsWith('@g.us'));
+      operationArgs.context = {
+        chatJid: conversationId || null,
+        senderJid: actorId || null,
+        messageId: opts.triggerMessageId || null,
+        quotedMessageId: opts.quotedMessageId || null,
+        isOwner,
+        isGroup,
+        actorRole: normalizedRole,
+        ...(operationArgs.context && typeof operationArgs.context === 'object' ? operationArgs.context : {})
+      };
+    }
   }
 
   const BLOCKED_PAIRING_METHODS = new Set([
@@ -524,9 +551,29 @@ export async function executeBaileys(args = {}, opts = {}) {
       outcome: result?.ok === false ? 'error' : 'success',
       details: { operation: op, ...(target ? { target: redact(String(target)).slice(0, 120) } : {}), durationMs }
     });
+    if (result && typeof result === 'object' && !Array.isArray(result) && !result.executionReceipt) {
+      return {
+        ...result,
+        executionReceipt: {
+          tool: 'baileys',
+          operation: op,
+          mode: result.mode || op,
+          durationMs,
+          ok: result.ok !== false,
+          hasLogs: Array.isArray(result.logs) && result.logs.length > 0
+        }
+      };
+    }
     return result;
   } catch (err) {
     const durationMs = Date.now() - startedAt;
+    if (err && typeof err === 'object') {
+      err.details = {
+        ...(err.details && typeof err.details === 'object' ? err.details : {}),
+        operation: op,
+        durationMs: Number.isFinite(err?.details?.durationMs) ? err.details.durationMs : durationMs
+      };
+    }
     store?.audit?.({
       action: 'agent.baileys.exec',
       correlationId: taskId,

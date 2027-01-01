@@ -1135,6 +1135,66 @@ export function classifyExecutionFailure({ tool = '', error = null, result = nul
       strategy: 'Compare your arguments against the tool schema (missing required fields, wrong types, or invalid enum/range). Correct the specific fields before retrying; do not resubmit unchanged.'
     };
   }
+  if (code === 'BAILEYS_CODE_SYNTAX_ERROR' || /BAILEYS_CODE_SYNTAX_ERROR/i.test(message)) {
+    return {
+      category: 'BAILEYS_CODE_SYNTAX_ERROR',
+      errorOrigin: 'model',
+      retryable: true,
+      allowIdenticalRetry: false,
+      considerAlternativeRoute: true,
+      strategy: 'Fix the JS syntax in baileys_exec (no ES import/export, no markdown fences). Use pre-bound sock, baileys, proto, helpers, ctx, console, Buffer and return your value.'
+    };
+  }
+  if (code === 'BAILEYS_CODE_ERROR' || /BAILEYS_CODE_RUNTIME_ERROR/i.test(message)) {
+    return {
+      category: 'BAILEYS_CODE_RUNTIME_ERROR',
+      errorOrigin: 'model',
+      retryable: true,
+      allowIdenticalRetry: false,
+      considerAlternativeRoute: true,
+      strategy: 'Read the returned logs/hint/suggestions from the failed baileys_exec call. For missing socket methods, call helpers.listCallableMethods() or inspect node_modules/gitplog/lib/index.d.ts via raw shell before retrying.'
+    };
+  }
+  if (code === 'WHATSAPP_JID_INVALID') {
+    return {
+      category: 'WHATSAPP_JID_INVALID',
+      errorOrigin: 'model',
+      retryable: true,
+      allowIdenticalRetry: false,
+      considerAlternativeRoute: true,
+      strategy: 'Pass a full JID (@s.whatsapp.net, @g.us, @newsletter, @lid, status@broadcast) or normalize a phone number via helpers.resolveJid().'
+    };
+  }
+  if (code === 'WHATSAPP_NOT_PAIRED') {
+    return {
+      category: 'WHATSAPP_NOT_PAIRED',
+      errorOrigin: 'runtime',
+      retryable: false,
+      allowIdenticalRetry: false,
+      considerAlternativeRoute: false,
+      strategy: 'WhatsApp socket is disconnected. Do not retry socket calls; report the disconnected state clearly.'
+    };
+  }
+  if (code === 'OUTBOUND_LEAK_BLOCKED') {
+    return {
+      category: 'OUTBOUND_LEAK_BLOCKED',
+      errorOrigin: 'policy',
+      retryable: true,
+      allowIdenticalRetry: false,
+      considerAlternativeRoute: false,
+      strategy: 'Remove internal tokens, paths, secrets, or stack traces from the outgoing text/caption before retrying.'
+    };
+  }
+  if (code === 'PAIRING_LIFECYCLE_BLOCKED' || code === 'SOCKET_MUTATION_BLOCKED' || code === 'SAFETY_CODE_BLOCKED') {
+    return {
+      category: 'PAIRING_LIFECYCLE_RESTRICTED',
+      errorOrigin: 'policy',
+      retryable: false,
+      allowIdenticalRetry: false,
+      considerAlternativeRoute: true,
+      strategy: 'Do not access sock.ev/ws/auth/lifecycle or host OS modules inside baileys_exec. Use raw shell for OS work and manage_whatsapp_modules for event listeners.'
+    };
+  }
   if (code === 'AUTH_PATH_PROTECTED' || /pairing\/connection operation is restricted|pairing lifecycle/i.test(message)) {
     return {
       category: 'PAIRING_LIFECYCLE_RESTRICTED',
@@ -1165,6 +1225,26 @@ export function classifyExecutionFailure({ tool = '', error = null, result = nul
       strategy: 'Check actor authority, workspace boundaries, or file permissions. Do not repeat the same forbidden action unchanged.'
     };
   }
+  if (/not-authorized|forbidden|\b403\b/i.test(message) && String(tool).toLowerCase().includes('whatsapp')) {
+    return {
+      category: 'WHATSAPP_NOT_AUTHORIZED',
+      errorOrigin: 'external',
+      retryable: false,
+      allowIdenticalRetry: false,
+      considerAlternativeRoute: false,
+      strategy: 'WhatsApp rejected this action (admin rights required or privacy settings block it). Report clearly instead of retrying.'
+    };
+  }
+  if (/item-not-found|\b404\b/i.test(message) && String(tool).toLowerCase().includes('whatsapp')) {
+    return {
+      category: 'WHATSAPP_ITEM_NOT_FOUND',
+      errorOrigin: 'external',
+      retryable: false,
+      allowIdenticalRetry: false,
+      considerAlternativeRoute: true,
+      strategy: 'Verify the JID, group invite code, or message ID exists before trying again.'
+    };
+  }
   if (code === 'WHATSAPP_OPERATION_UNSUPPORTED' || /not exposed on this socket/i.test(message)) {
     return {
       category: 'CAPABILITY_UNSUPPORTED',
@@ -1172,7 +1252,7 @@ export function classifyExecutionFailure({ tool = '', error = null, result = nul
       retryable: true,
       allowIdenticalRetry: false,
       considerAlternativeRoute: true,
-      strategy: 'Call whatsapp_operation(operation="socket_info") to inspect live callable methods and read gitplog lib/index.d.ts for the exact method signature.'
+      strategy: 'Call whatsapp_operation(operation="socket_info") or helpers.listCallableMethods() to inspect live callable methods and read node_modules/gitplog/lib/index.d.ts for the exact method signature.'
     };
   }
   if (code === 'CAPABILITY_UNSUPPORTED') {

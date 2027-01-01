@@ -367,7 +367,12 @@ function normalizeIntent(raw) {
     effectiveIntentType = 'baileys';
   }
   if (!effectiveIntentType && (raw.code !== undefined || rawArgs.code !== undefined)) {
-    effectiveIntentType = 'python';
+    const snippet = String(rawArgs.code ?? raw.code ?? '');
+    if (/\b(?:sock|helpers|baileys)\s*(?:\?\.|[.[]\s*['"`]?)/.test(snippet) || /@(?:g\.us|s\.whatsapp\.net|newsletter|lid|broadcast)\b/i.test(snippet)) {
+      effectiveIntentType = 'baileys';
+    } else {
+      effectiveIntentType = 'python';
+    }
   }
   if (!effectiveIntentType && typeof raw.action === 'string') {
     effectiveIntentType = raw.action.trim().toLowerCase();
@@ -398,9 +403,12 @@ function normalizeIntent(raw) {
     directive.category = 'baileys';
     directive.tool = 'whatsapp_operation';
     const operation = rawArgs.operation ?? raw.operation ?? '';
-    const rawCode = rawArgs.code ?? raw.code;
+    const rawCode = rawArgs.code ?? raw.code ?? rawArgs.script ?? raw.script ?? rawArgs.js ?? raw.js ?? rawArgs.javascript ?? raw.javascript;
     if (operation) directive.operation = String(operation).trim();
     else if (typeof rawCode === 'string' && rawCode.trim()) directive.operation = 'baileys_exec';
+    if (directive.operation === 'baileys_exec' && typeof rawCode === 'string' && rawCode.trim() && directive.code === undefined) {
+      directive.code = rawCode;
+    }
     const socketArgs = rawArgs.socketArgs !== undefined ? rawArgs.socketArgs : raw.socketArgs;
     if (socketArgs !== undefined) directive.socketArgs = socketArgs;
     // Copy all Baileys operation args (including action and reason, which Baileys ops rely on!)
