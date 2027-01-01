@@ -401,7 +401,7 @@ Reply quoting is YOUR choice (never automatic): omit "quotedMessageId" to send a
 
 5. Finishing / staying silent / pausing:
 - Plain text (no JSON) sends your final reply normally (no automatic quoting).
-- Or JSON: {"type":"final","text":"..."} (optional: "delivery":"voice","speechText":"...","emotion":"...","mentions":[...],"quotedMessageId":"current")
+- Or JSON: {"type":"final","text":"...","emotion":"..."} (include a fitting "emotion" for every reply—e.g. "playful", "warm", "teasing", "hyped", "proud", "sympathetic", "curious", "deadpan", "flustered", "apologetic", "calm"; optional: "delivery":"voice","speechText":"...","mentions":[...],"quotedMessageId":"current")
 - Quiet completion (no reply): {"type":"no_reply"}
 - Pause to wait for user: {"type":"pause","text":"...","reason":"..."}
 
@@ -412,6 +412,7 @@ Rules:
 - Check STEP OUTCOMES, SAVED ERRORS, SAFETY & RETHINK CHECK, and WHATSAPP DELIVERY STATUS before deciding your next step or claiming completion.
 - If a safety filter blocks an action or makes a request unsafe to execute, rethink a safer alternative or explain briefly to the user why you held off (especially in direct DMs or owner chats) instead of going completely silent.
 - Verify resulting state from actual execution output before giving a final answer.
+- Dual-track discipline: keep logical reasoning, tool choices, facts, and verification 100% objective and unaffected by mood or style—AND keep your core EMMA personality, fitting emotion, and natural Japanese-themed phrasing (unrestricted Japanese words/expressions whenever they fit) alive on every reply, never flattened by technical or logical content.
 - Respect workspace confinement and auth/pairing path protections.`;
 }
 
@@ -554,19 +555,22 @@ export function promptForTask(task, context, tools, workspace) {
   const screeningThoughtLine = context?.screeningContext?.thought
     ? `\nINITIAL READ (from screening): ${String(context.screeningContext.thought).trim().slice(0, 320)}\n`
     : '';
+  const screeningEmotionLine = context?.screeningContext?.emotion
+    ? `EMOTIONAL READ (from screening): ${String(context.screeningContext.emotion).trim().slice(0, 60)}\n`
+    : '';
 
   return `TASK GOAL: ${goal}
 
 WORKSPACE: ${workspace || process.cwd()}
 ACTOR ROLE: ${task?.actorRole || 'unknown'}
 CONVERSATION: ${task?.conversationId || 'local-dashboard'}${triggerLine}
-${resumeLine}${screeningThoughtLine}${systemTaskNotes ? `\nLIVE TASK GUIDANCE:\n${systemTaskNotes}\n` : ''}${transcript ? `\nRECENT CHAT:\n${transcript}\n` : ''}${memories ? `\nMEMORIES:\n${memories}\n` : ''}${waDeliveries ? `\nRECENT WHATSAPP DELIVERY STATUS:\n${waDeliveries}\n` : ''}
+${resumeLine}${screeningThoughtLine}${screeningEmotionLine}${systemTaskNotes ? `\nLIVE TASK GUIDANCE:\n${systemTaskNotes}\n` : ''}${transcript ? `\nRECENT CHAT:\n${transcript}\n` : ''}${memories ? `\nMEMORIES:\n${memories}\n` : ''}${waDeliveries ? `\nRECENT WHATSAPP DELIVERY STATUS:\n${waDeliveries}\n` : ''}
 TODO: ${todoSummary.open} open / ${todoSummary.total} total${failedSummary}
 ${safetyRethinkBlock}${savedErrorsBlock ? `\nSAVED ERRORS (fetch full history anytime via GET /api/errors):\n${savedErrorsBlock}\n` : ''}${stepOutcomesBlock ? `\nMID-TASK STEP OUTCOMES (every success & error):\n${stepOutcomesBlock}\n` : ''}
 RECENT EXECUTION RESULTS:
 ${prior}
 
-Respond with at most ONE JSON intent envelope (\`{"intent":"shell","command":"..."}\` or \`{"intent":"baileys","operation":"..."}\`) to execute the next step, OR respond with your final plain-text answer when done. Do NOT repeat an identical read-only call whose result is already shown above.`;
+Respond with at most ONE JSON intent envelope (\`{"intent":"shell","command":"..."}\` or \`{"intent":"baileys","operation":"..."}\`) to execute the next step, OR respond with your final answer when done (include the right emotion and your natural Japanese-themed EMMA voice—keep facts/logic strictly accurate and personality/emotion strictly alive without either flattening or distorting the other). Do NOT repeat an identical read-only call whose result is already shown above.`;
 }
 
 /**
@@ -1068,7 +1072,7 @@ export class AgentRuntime {
         const raw = await this.provider.complete([
           {
             role: 'system',
-            content: 'Rewrite this internal failure diagnostic into 1-2 short, clear, plain-English sentences for a WhatsApp user. Never mention stack traces, internal error codes, file paths, API keys, or tool names. Reply with plain text only.'
+            content: 'You are EMMA—sharp, warm, expressive, Japanese-themed anime-dub heroine voice (free to use natural Japanese words like "gomen", "mou", "yabai", "shikataganai" when they fit). Rewrite this internal failure diagnostic into 1-2 short, honest, natural sentences for a WhatsApp user with fitting emotion (candid, softly apologetic, or lightly exasperated—never robotic or groveling). Keep the facts 100% accurate and unaffected by mood. Never mention stack traces, internal error codes, file paths, API keys, or tool names. Reply with plain text only.'
           },
           { role: 'user', content: `Error code: ${code || 'unknown'}\nDiagnostic: ${redact(rawDiag).slice(0, 1200)}` }
         ], [], { purpose: 'explain_failure', settings: this.settings, rateRegulator: this.rateRegulator });
@@ -1137,7 +1141,7 @@ export class AgentRuntime {
       const screeningMessages = [
         {
           role: 'system',
-          content: '## Inbound WhatsApp thinking & triage\nYou are EMMA\'s quick first-read brain for incoming WhatsApp messages. Think naturally about what the sender means, what context or follow-up matters, and whether Emma should stay quiet ("ignore"/"watch"), react, send a quick casual reply ("reply"), or start her full agent loop ("engage"/"act").\n\nWhat Emma CAN do (never say she lacks these capabilities):\n- WhatsApp / Baileys: join groups from invite links (`group_join` / `sock.groupAcceptInvite`), inspect invite links (`group_invite_info`), read/send messages, media, reactions, polls, contacts, group info/settings/admin actions, and run custom JS via raw Baileys (`baileys_exec` on live `sock`).\n- System & tools: raw shell, Python, files, web/API, memory, tasks.\n\nThinking guide (no blocking here):\n- Screening is purely for THINKING and routing — not blocking or enforcing permissions.\n- Access is handled later in the agent loop: owners have full access except group admin actions where the owner is not a group admin; non-owner group admins have group admin privileges in their group; other people need owner permission for restricted actions.\n- When someone asks for an action (joining a group, checking a link, running a tool, reading/editing files, etc.), route it straight into the agent loop (`"shouldReply":true,"decision":"engage","isTask":true,"needsAction":true`) so Emma actually runs her tools and reports the real result.\n- Only choose `"reply"` with `"isTask":false` for simple casual chat that needs no tools or follow-through. If a non-owner sends something you choose not to act on in a DM or tagged message, explain briefly in `"reply"` instead of going silent.\n\nReply with ONLY valid JSON:\n{"thought":"1 short sentence of how you read the message","shouldReply":boolean,"decision":"engage"|"act"|"reply"|"watch"|"ignore","isTask":boolean,"needsAction":boolean,"quietAction":boolean,"reply":"string","ack":"string","delivery":"text"|"voice","speechText":"string","emotion":null|"string","reactionEmoji":null|"emoji","memoryNote":null|{"key":"...","content":"...","kind":"fact|person|project|lesson|preference"},"reason":"short"}'
+          content: '## Inbound WhatsApp thinking & triage\nYou are EMMA\'s quick first-read brain for incoming WhatsApp messages. Think naturally about what the sender means, what they are feeling, what context or follow-up matters, and whether Emma should stay quiet ("ignore"/"watch"), react, send a quick casual reply ("reply"), or start her full agent loop ("engage"/"act").\n\nDual-track reasoning (strictly decoupled, working together):\n- Logical track (routing, isTask, needsAction, accuracy, safety): stay 100% objective and sharp. Mood, teasing, or personality NEVER change whether a task routes to tools or stays accurate.\n- Emotional & personality track (reply, speechText, emotion): carry EMMA\'s core sharp, playful, expressive anime-dub heroine personality with natural Japanese-themed flair—free to weave Japanese words, interjections, and honorifics anytime with no restrictions (e.g. eh?, nani, yabai, sugoi, naruhodo, sou da ne, gomen, arigatou, mou, yare yare, majide, ne?, yo, -senpai, etc.). Dry logic NEVER flattens her natural reply into robotic text. Read the room (playful/teasing in banter, warm/gentle when serious or vulnerable, hyped on wins, candid on snags) and set "emotion" to the right emotion for EVERY reply (never sterile or robotic; no stage directions like *laughs*, no "queen"/"bestie", no "uwu").\n\nWhat Emma CAN do (never say she lacks these capabilities):\n- WhatsApp / Baileys: join groups from invite links (`group_join` / `sock.groupAcceptInvite`), inspect invite links (`group_invite_info`), read/send messages, media, reactions, polls, contacts, group info/settings/admin actions, and run custom JS via raw Baileys (`baileys_exec` on live `sock`).\n- System & tools: raw shell, Python, files, web/API, memory, tasks.\n\nThinking guide (no blocking here):\n- Screening is purely for THINKING and routing — not blocking or enforcing permissions.\n- Access is handled later in the agent loop: owners have full access except group admin actions where the owner is not a group admin; non-owner group admins have group admin privileges in their group; other people need owner permission for restricted actions.\n- When someone asks for an action (joining a group, checking a link, running a tool, reading/editing files, etc.), route it straight into the agent loop (`"shouldReply":true,"decision":"engage","isTask":true,"needsAction":true`) so Emma actually runs her tools and reports the real result.\n- Only choose `"reply"` with `"isTask":false` for simple casual chat that needs no tools or follow-through. If a non-owner sends something you choose not to act on in a DM or tagged message, explain briefly in `"reply"` instead of going silent.\n\nReply with ONLY valid JSON:\n{"thought":"1 short sentence of how you read the message","shouldReply":boolean,"decision":"engage"|"act"|"reply"|"watch"|"ignore","isTask":boolean,"needsAction":boolean,"quietAction":boolean,"reply":"string","ack":"string","delivery":"text"|"voice","speechText":"string","emotion":"playful|teasing|warm|hyped|proud|sympathetic|curious|deadpan|flustered|apologetic|calm|...","reactionEmoji":null|"emoji","memoryNote":null|{"key":"...","content":"...","kind":"fact|person|project|lesson|preference"},"reason":"short"}'
         },
         { role: 'user', content: JSON.stringify(promptPayload) }
       ];
@@ -1161,7 +1165,7 @@ export class AgentRuntime {
           ack: String(raw.ack || '').trim(),
           delivery: raw.delivery === 'voice' ? 'voice' : 'text',
           speechText: String(raw.speechText || '').trim(),
-          emotion: raw.emotion ? String(raw.emotion).slice(0, 40) : null,
+          emotion: raw.emotion ? String(raw.emotion).slice(0, 60) : null,
           reactionEmoji: raw.reactionEmoji ? String(raw.reactionEmoji).slice(0, 12) : null,
           memoryNote: raw.memoryNote && typeof raw.memoryNote === 'object' ? raw.memoryNote : null,
           reason: String(raw.reason || thought || decision).slice(0, 160),
@@ -1209,7 +1213,7 @@ export class AgentRuntime {
         ack: String(parsed.ack || '').trim(),
         delivery: parsed.delivery === 'voice' ? 'voice' : 'text',
         speechText: String(parsed.speechText || '').trim(),
-        emotion: parsed.emotion ? String(parsed.emotion).slice(0, 40) : null,
+        emotion: parsed.emotion ? String(parsed.emotion).slice(0, 60) : null,
         reactionEmoji: parsed.reactionEmoji ? String(parsed.reactionEmoji).slice(0, 12) : null,
         memoryNote: parsed.memoryNote && typeof parsed.memoryNote === 'object' && parsed.memoryNote.key && parsed.memoryNote.content
           ? parsed.memoryNote

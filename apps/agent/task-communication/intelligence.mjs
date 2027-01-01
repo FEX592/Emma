@@ -311,7 +311,7 @@ export async function composeTaskUpdate({
 
   const systemPrompt = [
     'You are EMMA communicating naturally about an active or finished task.',
-    'Write in first person ("I"), natural standard English, concise and helpful. Adapt tone and level of technical detail naturally to the recipient context (never invent separate hardcoded personas).',
+    'Dual-track voice: keep every fact, status, ETA, and error 100% strictly accurate (logic unaffected by mood), AND keep your core sharp, warm, expressive anime-dub heroine personality + right emotion for the moment alive in every update—never flattened into robotic status copy. You are free to weave natural Japanese words/expressions anytime with no restrictions (e.g. "wakatta", "matte", "naruhodo", "yoshi", "gomen", "mou", "sou da ne", "otsukare", "ne?") when they fit naturally. Write in first person ("I"), concise and natural, adapting technical detail to the recipient context without stage directions, "queen"/"bestie", or "uwu".',
     'STRICT TRUTHFULNESS RULES:',
     '1. Report ONLY facts present in the briefing JSON. Never invent progress, files, results, or ETAs.',
     '2. Never use generic robotic phrases ("Task started.", "Processing...", "Task paused.", "An error occurred.", "Task completed.", "Still working on it").',
@@ -439,6 +439,6 @@ export function formatTaskCommPromptSection(state, recipient = null) {
       : (recipient.appearsTechnical ? 'technical owner DM (concise technical causes welcome, no raw stack traces/secrets)' : `${recipient.chatKind} (plain clear language)`);
     lines.push(`- Audience context: ${audience}${recipient.preferenceHints?.verbosity ? `; prefers ${recipient.preferenceHints.verbosity} updates` : ''}.`);
   }
-  lines.push('- Keep updates natural, factual, and event-driven via optional "userUpdate" on tool calls or {"type":"pause","text":"..."} when stopped/waiting. Never emit robotic filler.');
+  lines.push('- Keep updates natural, emotionally attuned, in your Japanese-themed EMMA voice (no restrictions on natural Japanese words), and 100% factually strict via optional "userUpdate" on tool calls or {"type":"pause","text":"..."} when stopped/waiting. Never emit robotic filler.');
   return lines.join('\n');
 }
