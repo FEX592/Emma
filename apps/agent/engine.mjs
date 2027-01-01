@@ -1128,7 +1128,14 @@ export class AgentRuntime {
         injectionDetection,
         invalid: false
       };
-    } catch {
+    } catch (err) {
+      const errorCode = err?.code ? String(err.code).slice(0, 64) : 'SCREENING_ERROR';
+      const errorMessage = redact(err?.message || String(err || 'unknown error')).slice(0, 240);
+      this.logger?.warn?.('MODEL', 'Inbound screening failed', {
+        chat: input?.chatId || undefined,
+        code: errorCode,
+        error: errorMessage
+      });
       return {
         shouldReply: false,
         decision: 'watch',
@@ -1143,6 +1150,8 @@ export class AgentRuntime {
         reactionEmoji: null,
         memoryNote: null,
         reason: 'screening_error',
+        errorCode,
+        errorMessage,
         injectionDetection,
         invalid: true
       };

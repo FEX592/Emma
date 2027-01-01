@@ -1161,13 +1161,15 @@ export class ChatSelector {
 
     if (!shouldEngage) {
       const decisionLabel = screening?.invalid
-        ? 'invalid_parse'
+        ? (screening?.reason === 'screening_error' ? 'screening_error' : 'invalid_parse')
         : (screening?.decision || (screening?.memoryNote ? 'note_memory' : 'watch'));
       this.appLogger?.route?.(`Model chose not to reply (${decisionLabel})`, {
         chat: chatId,
         sender: senderName || senderNumber,
         priority,
-        reason: screening?.reason || (screening?.invalid ? 'invalid_screening_output' : 'watching')
+        reason: screening?.reason || (screening?.invalid ? 'invalid_screening_output' : 'watching'),
+        ...(screening?.errorCode ? { errorCode: screening.errorCode } : {}),
+        ...(screening?.errorMessage ? { error: screening.errorMessage } : {})
       });
       return {
         engage: false,

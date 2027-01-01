@@ -83,20 +83,20 @@ export class ModelProvider {
               provider,
               endpoint,
               model,
-              estInputTokens: estTokens.inputTokens,
-              estOutputTokens: estTokens.outputTokens,
+              estimatedInputTokens: estTokens.inputTokens,
+              estimatedOutputTokens: estTokens.outputTokens,
               taskId,
-              priority: precisionSensitive ? REQUEST_PRIORITY.interactive : REQUEST_PRIORITY.normal,
+              priority: precisionSensitive ? 'interactive' : 'normal',
               timeoutMs: requestTimeoutMs
             });
       }
 
       if (provider === 'anthropic') {
-        result = await this._completeAnthropic({ systemPrompt, userMessages, model, endpoint, requestTimeoutMs, logger, abortSignal, rateRegulator, poolMetadata });
+        result = await this._completeAnthropic({ systemPrompt, userMessages, tools, model, endpoint, requestTimeoutMs, logger, abortSignal, rateRegulator, poolMetadata });
       } else if (provider === 'custom') {
-        result = await this._completeOpenAICompatible({ systemPrompt, userMessages, model, endpoint, requestTimeoutMs, logger, abortSignal, isCustom: true, rateRegulator, poolMetadata });
+        result = await this._completeOpenAICompatible({ systemPrompt, userMessages, tools, model, endpoint, requestTimeoutMs, logger, abortSignal, isCustom: true, rateRegulator, poolMetadata });
       } else {
-        result = await this._completeOpenAICompatible({ systemPrompt, userMessages, model, endpoint, requestTimeoutMs, logger, abortSignal, rateRegulator, poolMetadata });
+        result = await this._completeOpenAICompatible({ systemPrompt, userMessages, tools, model, endpoint, requestTimeoutMs, logger, abortSignal, rateRegulator, poolMetadata });
       }
 
       // Reconcile actual token usage with the regulator
@@ -105,14 +105,14 @@ export class ModelProvider {
         reservation.reconcileUsage(usage);
       }
     } catch (error) {
-      // Release reservation on error
-      if (reservation && typeof reservation.release === 'function') {
-        try { reservation.release(); } catch {}
-      }
       error.taskId = taskId;
       error.step = step;
       error.purpose = purpose;
       throw error;
+    } finally {
+      if (reservation && typeof reservation.release === 'function') {
+        try { reservation.release(); } catch {}
+      }
     }
 
     if (isStopping && isStopping()) {
@@ -127,7 +127,7 @@ export class ModelProvider {
   // -------------------------------------------------------------------------
   // OpenAI-compatible (includes OpenAI official + any custom base URL)
   // -------------------------------------------------------------------------
-  async _completeOpenAICompatible({ systemPrompt, userMessages, model, endpoint, requestTimeoutMs, logger, abortSignal, isCustom = false, rateRegulator, poolMetadata }) {
+  async _completeOpenAICompatible({ systemPrompt, userMessages, tools = [], model, endpoint, requestTimeoutMs, logger, abortSignal, isCustom = false, rateRegulator, poolMetadata }) {
     const apiKey = isCustom ? process.env.CUSTOM_API_KEY : process.env.OPENAI_API_KEY;
     if (!apiKey) {
       const err = new Error(`API key not configured for ${isCustom ? 'custom' : 'openai'} provider`);
@@ -230,7 +230,7 @@ export class ModelProvider {
   // -------------------------------------------------------------------------
   // Anthropic
   // -------------------------------------------------------------------------
-  async _completeAnthropic({ systemPrompt, userMessages, model, endpoint, requestTimeoutMs, logger, abortSignal }) {
+  async _completeAnthropic({ systemPrompt, userMessages, tools = [], model, endpoint, requestTimeoutMs, logger, abortSignal }) {
     const apiKey = process.env.ANTHROPIC_API_KEY;
     if (!apiKey) {
       const err = new Error('API key not configured for anthropic provider');
@@ -307,7 +307,7 @@ export class ModelProvider {
             totalTokens: (Number(rawUsage.input_tokens) || 0) + (Number(rawUsage.output_tokens) || 0)
           }
         : null;
-      return { text, anthropicToolCalls, ...(usage ? { usage } : {}) };
+      return { text, toolCalls: anthropicToolCalls, ...(usage ? { usage } : {}) };
     } catch (err) {
       if (err?.code) throw err;
       if (timedOut) {
