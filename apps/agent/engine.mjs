@@ -415,6 +415,7 @@ Rules:
 - Always use raw shell/Python for filesystem/repo inspection, reading node_modules/gitplog/ line by line, edits, scripting, diagnostics, and tests.
 - Always prefer raw Baileys JS (\`baileys_exec\`) against live \`sock\` after reading the relevant local \`node_modules/gitplog/\` code when unsure — do NOT default to predefined wrapper ops.
 - Check STEP OUTCOMES, SAVED ERRORS, SAFETY & RETHINK CHECK, and WHATSAPP DELIVERY STATUS before deciding your next step or claiming completion.
+- Error recovery rule: no runtime, tool, shell, Baileys, parsing, validation, or policy error should make you give up silently. Every error is returned to you directly so YOU decide what to do next — inspect details/logs, read local source/docs, adjust inputs, choose a safer or alternative path, or stop and explain the blocker honestly to the user.
 - If a safety filter blocks an action or makes a request unsafe to execute, rethink a safer alternative or explain briefly to the user why you held off (especially in direct DMs or owner chats) instead of going completely silent.
 - Verify resulting state from actual execution output before giving a final answer.
 - Dual-track discipline: keep logical reasoning, tool choices, facts, and verification 100% objective and unaffected by mood or style—AND keep your core EMMA personality, fitting emotion, and natural Japanese-themed phrasing (unrestricted Japanese words/expressions whenever they fit) alive on every reply, never flattened by technical or logical content.
@@ -890,10 +891,28 @@ export function isTodoManageTaskCall(tool, args = {}) {
  */
 function normalizeError(error) {
   if (error instanceof AgentError) return error;
-  const code = error?.code || 'TOOL_ERROR';
   const message = error?.message || String(error);
+  let code = error?.code;
+  let retryable = Boolean(error?.retryable);
+  if (!code) {
+    if (error?.output?.statusCode === 429 || /rate[- ]?overlimit/i.test(message)) {
+      code = 'WHATSAPP_RATE_LIMITED';
+      retryable = true;
+    } else if (/connection\s+closed/i.test(message)) {
+      code = 'WHATSAPP_CONNECTION_CLOSED';
+      retryable = true;
+    } else if (error instanceof TypeError) {
+      code = 'INTERNAL_TYPEERROR';
+    } else if (error instanceof RangeError) {
+      code = 'INTERNAL_RANGEERROR';
+    } else if (error instanceof SyntaxError) {
+      code = 'INTERNAL_SYNTAXERROR';
+    } else {
+      code = 'TOOL_ERROR';
+    }
+  }
   const existingDetails = error?.details && typeof error.details === 'object' ? error.details : {};
-  return new AgentError(code, message, false, { ...existingDetails, original: String(error) });
+  return new AgentError(code, message, retryable, { ...existingDetails, original: String(error) });
 }
 
 export class AgentError extends Error {
@@ -2039,8 +2058,13 @@ export class AgentRuntime {
       if (currentPolicy.groupPolicy === 'disabled') throw new AgentError('GROUP_POLICY_CHANGED', 'Group messaging is disabled');
       if (currentPolicy.groupPolicy === 'allowlist' && !currentPolicy.groupJids.includes(groupJid)) throw new AgentError('GROUP_POLICY_CHANGED', 'This group is not on the allowlist');
     };
-    enforceCurrentGroupPolicy();
-    
+    let initialPolicyError = null;
+    try {
+      enforceCurrentGroupPolicy();
+    } catch (policyErr) {
+      initialPolicyError = normalizeError(policyErr);
+    }
+
     // Build taintedContext from actual inbound content scanning, not hardcoded defaults.
     // Preserve per-source provenance so one suspicious source does not poison the whole task.
     let taintedContext = { hasHighRiskUntrusted: false, categories: [], sources: [] };
@@ -2091,16 +2115,6 @@ export class AgentRuntime {
           detectionSummary: detection.detectionSummary
         };
       }
-    }
-
-    if (task.status === 'queued' || !task.startedAt) {
-      try {
-        this.store.updateTask?.(taskId, {
-          status: 'running',
-          ...(task.startedAt ? {} : { startedAt: new Date().toISOString() }),
-          controlSignal: 'none'
-        });
-      } catch {}
     }
 
     if (task.status === 'queued' || !task.startedAt) {
@@ -2174,6 +2188,34 @@ export class AgentRuntime {
       initialSent: options.initialSent || null,
       isTagged: Boolean(options.isTagged),
     };
+    if (initialPolicyError) {
+      const policyMsg = redact(String(initialPolicyError.message || 'Group access policy changed.')).slice(0, 300);
+      context.toolResults.push({
+        step: 0,
+        tool: 'policy_check',
+        args: compactArgs({ conversationId: task.conversationId }),
+        ok: false,
+        status: 'error',
+        result: {
+          ok: false,
+          code: initialPolicyError.code || 'GROUP_POLICY_CHANGED',
+          message: policyMsg,
+          recoveryHint: 'Group access policy changed before task execution. Decide whether to pause/no_reply or safely inform the user without violating owner policy.'
+        }
+      });
+      try {
+        this.store.recordSavedError?.({
+          taskId,
+          conversationId: task.conversationId,
+          step: 0,
+          source: 'policy_check',
+          code: initialPolicyError.code || 'GROUP_POLICY_CHANGED',
+          message: policyMsg
+        });
+        context.savedErrors = this.getSavedErrors({ conversationId: task.conversationId, limit: 20 });
+      } catch {}
+      context._transientRetryHint = `Policy change notice [${initialPolicyError.code || 'GROUP_POLICY_CHANGED'}]: ${policyMsg}. Decide what to do next (e.g., {"type":"no_reply"} if group replies are now disallowed, or explain carefully if permitted).`;
+    }
     if (context.selfIdentity?.state === 'paired' && !context.selfIdentity?.profileFetchedAt && typeof this.gateway?.refreshSelfProfile === 'function') {
       this.gateway.refreshSelfProfile().then(fresh => {
         if (fresh) context.selfIdentity = fresh;
@@ -2259,7 +2301,32 @@ export class AgentRuntime {
       const earlyLoopWarnings = new Set();
       const seenOutcomeHashes = new Set();
       const workspaceFileHashes = new Map();
-      
+      let consecutiveErrorSig = '';
+      let consecutiveIdenticalErrorCount = 0;
+      let lastStepErrorSummary = '';
+
+      const trackErrorForLoopGuard = (sigKey, errSummary = '') => {
+        const cleanSummary = redact(String(errSummary || '')).slice(0, 220);
+        if (cleanSummary) lastStepErrorSummary = cleanSummary;
+        if (sigKey && sigKey === consecutiveErrorSig) {
+          consecutiveIdenticalErrorCount += 1;
+        } else {
+          consecutiveErrorSig = sigKey || '';
+          consecutiveIdenticalErrorCount = 1;
+        }
+        if (consecutiveIdenticalErrorCount >= MAX_IDENTICAL_ERROR_FAILURES) {
+          failStuck(
+            'AGENT_LOOP_STUCK',
+            `Repeated identical error ${consecutiveIdenticalErrorCount} times without progress${lastStepErrorSummary ? `: ${lastStepErrorSummary}` : '.'}`
+          );
+        }
+      };
+
+      const resetIdenticalErrorStreak = () => {
+        consecutiveErrorSig = '';
+        consecutiveIdenticalErrorCount = 0;
+      };
+
       const syncGuardrailState = () => {
         const todoSummary = summarizeTodoList(context.todoList);
         const activeFocus = getActiveTodoFocus(context.todoList);
@@ -2282,10 +2349,12 @@ export class AgentRuntime {
           taskRef: task.ref || taskId.slice(0, 8)
         };
       };
-      
+
       const checkLeashAfterStep = ({ isTodoCall = false, isMetaOnly = false, hadSubstantiveProgress = false, isNovelOutcome = false, step = 0 } = {}) => {
         const todoSummary = summarizeTodoList(context.todoList);
         const activeFocus = getActiveTodoFocus(context.todoList);
+        const errSuffix = lastStepErrorSummary ? ` (last error: ${lastStepErrorSummary})` : '';
+        if (hadSubstantiveProgress) resetIdenticalErrorStreak();
         if (isTodoCall) consecutiveTodoOnlyTurns++;
         else consecutiveTodoOnlyTurns = 0;
         if (isMetaOnly) consecutiveMetaOnlyTurns++;
@@ -2310,33 +2379,34 @@ export class AgentRuntime {
         }
         if (todoSummary.open > 0 && stepsSinceTodoIdleProgress >= MAX_IDLE_STEPS_WITHOUT_TODO_PROGRESS) {
           const focusLabel = activeFocus ? ` [${activeFocus.id}] "${activeFocus.title}"` : '';
-          failStuck('AGENT_LOOP_STUCK', `No TODO item progressed after ${stepsSinceTodoIdleProgress} stagnant steps${focusLabel ? ` (stuck on${focusLabel})` : ''}.`);
+          failStuck('AGENT_LOOP_STUCK', `No TODO item progressed after ${stepsSinceTodoIdleProgress} stagnant steps${focusLabel ? ` (stuck on${focusLabel})` : ''}${errSuffix}.`);
         }
         if (todoSummary.open > 0 && stepsSinceTodoProgress >= MAX_STEPS_WITHOUT_TODO_PROGRESS) {
           const focusLabel = activeFocus ? ` [${activeFocus.id}] "${activeFocus.title}"` : '';
-          failStuck('AGENT_LOOP_STUCK', `No TODO item progressed after ${stepsSinceTodoProgress} consecutive steps${focusLabel ? ` (stuck on${focusLabel})` : ''}.`);
+          failStuck('AGENT_LOOP_STUCK', `No TODO item progressed after ${stepsSinceTodoProgress} consecutive steps${focusLabel ? ` (stuck on${focusLabel})` : ''}${errSuffix}.`);
         }
         if (stepsSinceSubstantiveProgress >= MAX_STEPS_WITHOUT_SUBSTANTIVE_PROGRESS) {
-          failStuck('AGENT_LOOP_STUCK', `No substantive progress occurred after ${stepsSinceSubstantiveProgress} consecutive steps.`);
+          failStuck('AGENT_LOOP_STUCK', `No substantive progress occurred after ${stepsSinceSubstantiveProgress} consecutive steps${errSuffix}.`);
         }
       };
-      
+
       const failStuck = (code, message, extraCheckpoint = {}) => {
         try {
           this.store.checkpointTask?.(taskId, {
             ...checkpointBase,
             stagnationReason: message.slice(0, 240),
-            tokensUsed: taskTokensUsed
+            tokensUsed: taskTokensUsed,
+            ...(extraCheckpoint && typeof extraCheckpoint === 'object' ? extraCheckpoint : {})
           });
         } catch {}
         const err = new AgentError(code, message);
         err.__deferredFailStuck = true;
         throw err;
       };
-      
+
       const fail = (error, { result = null } = {}) => {
         const normalized = normalizeError(error);
-        this.store.failTask(taskId, normalized, { result });
+        try { this.store.failTask(taskId, normalized, { result }); } catch {}
         throw normalized;
       };
 
@@ -2349,10 +2419,136 @@ export class AgentRuntime {
       };
 
       const updateToolCallLedger = (ctx, ledgerId, patch) => {
+        if (!ledgerId) return;
         const ledger = Array.isArray(ctx.outboundLog) ? ctx.outboundLog : [];
         const idx = ledger.findIndex(l => l.id === ledgerId);
         if (idx >= 0) ledger[idx] = { ...ledger[idx], ...patch };
         ctx.outboundLog = ledger;
+      };
+
+      const recordLoopErrorForModel = ({
+        step: errStep,
+        stepId: errStepId,
+        source = 'runtime',
+        tool = 'runtime',
+        code = 'RUNTIME_ERROR',
+        message = 'Execution error occurred.',
+        args = undefined,
+        details = undefined,
+        hint = '',
+        logs = undefined,
+        suggestions = undefined,
+        durationMs = 0,
+        sigKey = null,
+        checkLeash = true
+      } = {}) => {
+        const safeCode = String(code || 'RUNTIME_ERROR').slice(0, 80);
+        const safeMsg = redact(String(message || 'Execution error occurred.')).slice(0, 500);
+        const safeHint = hint ? redact(String(hint)).slice(0, 400) : '';
+        const errResult = {
+          ok: false,
+          code: safeCode,
+          message: safeMsg,
+          ...(Array.isArray(logs) && logs.length ? { logs: logs.slice(-20) } : {}),
+          ...(safeHint ? { hint: safeHint } : {}),
+          ...(Array.isArray(suggestions) && suggestions.length ? { suggestions: suggestions.slice(0, 6) } : {}),
+          ...(details && typeof details === 'object' ? { details } : {}),
+          recoveryHint: safeHint || 'Inspect this error and decide your next step: fix inputs/approach, try an alternative, or inform the user clearly if impossible.'
+        };
+        context.toolResults.push({
+          step: errStep,
+          tool: tool || source || 'runtime',
+          ...(args !== undefined ? { args: compactArgs(args) } : {}),
+          ok: false,
+          status: 'error',
+          ...(Number.isFinite(durationMs) ? { durationMs } : {}),
+          result: errResult
+        });
+        consecutiveToolFailures += 1;
+        totalToolFailures += 1;
+        try {
+          lastFailureDiagnosis = diagnoseFailureAndAdapt({
+            errorCode: safeCode,
+            errorMessage: safeMsg,
+            tool: tool || source || 'runtime',
+            retryCount: Math.max(0, consecutiveToolFailures - 1)
+          });
+        } catch {}
+        try {
+          adaptiveLoop.recordFailedApproach({
+            tool: tool || source || 'runtime',
+            args: args || {},
+            signature: sigKey || `${source}:${safeCode}`,
+            errorCode: safeCode,
+            message: safeMsg,
+            step: errStep
+          });
+        } catch {}
+        try { syncGuardrailState(); } catch {}
+        const outcomeRecord = {
+          step: errStep,
+          tool: tool || source || 'runtime',
+          ok: false,
+          status: 'error',
+          ...(Number.isFinite(durationMs) ? { durationMs } : {}),
+          errorCode: safeCode,
+          summary: safeMsg.slice(0, 160),
+          ...(safeHint ? { hint: safeHint.slice(0, 160) } : {})
+        };
+        context.stepOutcomes.push(outcomeRecord);
+        try {
+          context.taskMemory = recordTaskMemoryProcess(context.taskMemory, {
+            step: errStep,
+            stepId: errStepId,
+            tool: tool || source || 'runtime',
+            args: args || {},
+            error: { code: safeCode, message: safeMsg },
+            durationMs: Number.isFinite(durationMs) ? durationMs : 0,
+            now: new Date().toISOString(),
+            redactFn: redact
+          });
+          _this.store.updateTask?.(taskId, { taskMemory: context.taskMemory });
+        } catch {}
+        try {
+          _this.store.recordSavedError?.({
+            taskId,
+            conversationId: task.conversationId,
+            step: errStep,
+            source,
+            code: safeCode,
+            message: safeMsg,
+            ...(details && typeof details === 'object' ? { details } : {})
+          });
+          context.savedErrors = _this.getSavedErrors({ conversationId: task.conversationId, limit: 20 });
+        } catch {}
+        try {
+          _this.store.addTaskTrace?.({
+            taskId,
+            stepId: errStepId,
+            event: 'tool.error',
+            details: { step: errStep, source, tool: tool || source, code: safeCode, message: safeMsg, ...(safeHint ? { hint: safeHint } : {}) }
+          });
+          _this.store.addTaskTrace?.({
+            taskId,
+            stepId: errStepId,
+            event: 'step.outcome',
+            details: outcomeRecord
+          });
+        } catch {}
+        try {
+          _this.store.addTaskMessage?.({
+            taskId,
+            role: 'tool',
+            content: `[step ${errStep}] ${tool || source} -> error (${safeCode}): ${safeMsg}`
+          });
+        } catch {}
+        context._transientRetryHint = `Error on step ${errStep} (${tool || source}) [${safeCode}]: ${safeMsg}.${safeHint ? ` Hint: ${safeHint}` : ''} Decide what to do next: fix your inputs/code, inspect files/logs, try an alternative approach, or stop and explain the blocker clearly to the user if unrecoverable.`;
+        const errFingerprint = sigKey || `${source}|${tool}|${safeCode}|${safeMsg.slice(0, 120)}`;
+        trackErrorForLoopGuard(errFingerprint, `${safeCode}: ${safeMsg}`);
+        if (checkLeash) {
+          checkLeashAfterStep({ isTodoCall: false, isMetaOnly: false, hadSubstantiveProgress: false, isNovelOutcome: false, step: errStep });
+        }
+        return errResult;
       };
 
       const completeSilently = async (text, resultType = 'final') => {
@@ -2368,156 +2564,171 @@ export class AgentRuntime {
       };
 
       const executeToolCall = async (call, step, stepId) => {
-        enforceCurrentGroupPolicy();
-        const signature = semanticSignatureForCall(call.tool, call.arguments);
-        const isTodoCall = isTodoManageTaskCall(call.tool, call.arguments);
-        const isMetaCall = call.tool === 'manage_todo' || call.tool === 'todo' || call.tool === 'plan_review' || call.tool === 'plan';
-        repeated = signature === lastSignature ? repeated + 1 : 1; lastSignature = signature;
-        const totalForSig = (signatureCounts.get(signature) || 0) + 1;
-        signatureCounts.set(signature, totalForSig);
-        if (repeated >= MAX_POLLING_REPEATS || totalForSig >= MAX_POLLING_REPEATS) {
-          failStuck('AGENT_LOOP_STUCK', `The same ${call.tool} call was repeated ${Math.max(repeated, totalForSig)} times without finishing.`);
-        }
-        recentSignatures.push(signature);
-        if (recentSignatures.length > 24) recentSignatures.shift();
-        const checkOscillationWindow = (history) => {
-          for (const period of [2, 3]) {
-            if (history.length >= period * 3) {
-              const tail = history.slice(-period * 3);
-              let matches = true;
-              for (let i = 0; i < period; i += 1) {
-                if (tail[i] !== tail[i + period] || tail[i] !== tail[i + period * 2]) {
-                  matches = false;
-                  break;
-                }
-              }
-              if (matches) return { status: 'break', period };
-            }
-          }
-          return { status: 'ok' };
-        };
-        const osc = recordAndCheckOscillation(signature);
-        const loopOsc = osc.status === 'break' ? osc : checkOscillationWindow(recentSignatures);
-        if (loopOsc.status === 'break') {
-          failStuck('AGENT_LOOP_STUCK', `Detected a repeating ${loopOsc.period}-step tool oscillation loop without progress.`);
-        }
-        syncGuardrailState();
-        const effectiveArgs = call.tool === 'whatsapp_operation' ? { ...call.arguments } : call.arguments;
-        const waOpLower = call.tool === 'whatsapp_operation' ? String(effectiveArgs.operation || '').trim().toLowerCase() : '';
-        const isWaSendOp = call.tool === 'whatsapp_operation' && (() => {
-          const sendOps = new Set([
-            'send_text', 'send_media', 'send_file', 'send_voice', 'send_poll', 'send_sticker',
-            'send_text_channel_attributed', 'send_location', 'send_contact', 'send_contacts',
-            'send_album', 'send_buttons', 'send_interactive', 'forward_message', 'reply_message',
-            'reply', 'quote', 'respond', 'raw_send', 'raw_relay', 'sendmessage', 'relaymessage'
-          ]);
-          if (sendOps.has(waOpLower)) return true;
-          if (waOpLower === 'interact_message' && ['reply', 'quote', 'respond'].includes(String(effectiveArgs.action || '').trim().toLowerCase())) return true;
-          return false;
-        })();
-        const waTargetChat = (() => {
-          if (effectiveArgs.jid || effectiveArgs.target || effectiveArgs.targetJid || effectiveArgs.chatId) {
-            return String(effectiveArgs.jid || effectiveArgs.target || effectiveArgs.targetJid || effectiveArgs.chatId);
-          }
-          if (['sendmessage', 'relaymessage'].includes(waOpLower) && Array.isArray(effectiveArgs.socketArgs) && typeof effectiveArgs.socketArgs[0] === 'string') {
-            return effectiveArgs.socketArgs[0];
-          }
-          return task.conversationId;
-        })();
-        const waTextPreview = (() => {
-          if (effectiveArgs.text || effectiveArgs.caption) return String(effectiveArgs.text || effectiveArgs.caption);
-          if (waOpLower === 'raw_send' && effectiveArgs.content && typeof effectiveArgs.content === 'object') {
-            return String(effectiveArgs.content.text || effectiveArgs.content.caption || '');
-          }
-          if (waOpLower === 'sendmessage' && Array.isArray(effectiveArgs.socketArgs) && effectiveArgs.socketArgs[1] && typeof effectiveArgs.socketArgs[1] === 'object') {
-            return String(effectiveArgs.socketArgs[1].text || effectiveArgs.socketArgs[1].caption || '');
-          }
-          return '';
-        })();
-        if (call.tool === 'whatsapp_operation') {
-          if (isWaSendOp && !effectiveArgs.jid && !['sendmessage', 'relaymessage'].includes(waOpLower) && typeof task.conversationId === 'string' && task.conversationId.includes('@')) {
-            effectiveArgs.jid = task.conversationId;
-          }
-          // Normalize quote aliases (replyTo / reply_to / quoted)
-          if (effectiveArgs.quotedMessageId === undefined) {
-            if (effectiveArgs.replyTo !== undefined) effectiveArgs.quotedMessageId = effectiveArgs.replyTo;
-            else if (effectiveArgs.reply_to !== undefined) effectiveArgs.quotedMessageId = effectiveArgs.reply_to;
-            else if (effectiveArgs.quoted !== undefined && (typeof effectiveArgs.quoted === 'string' || effectiveArgs.quoted === false || effectiveArgs.quoted === null)) {
-              effectiveArgs.quotedMessageId = effectiveArgs.quoted;
-            }
-          }
-          const explicitNoQuote = effectiveArgs.noQuote === true
-            || effectiveArgs.quote === false
-            || effectiveArgs.quotedMessageId === false
-            || effectiveArgs.quotedMessageId === null
-            || (typeof effectiveArgs.quotedMessageId === 'string' && effectiveArgs.quotedMessageId.trim().toLowerCase() === 'none');
-          if (explicitNoQuote) {
-            delete effectiveArgs.quotedMessageId;
-            delete effectiveArgs.replyTo;
-            delete effectiveArgs.reply_to;
-            delete effectiveArgs.quoted;
-          } else if (typeof effectiveArgs.quotedMessageId === 'string') {
-            const qAlias = effectiveArgs.quotedMessageId.trim().toLowerCase();
-            if (['previous', 'last_sent', 'self_last'].includes(qAlias)) {
-              if (context.lastSentMessageId) {
-                effectiveArgs.quotedMessageId = context.lastSentMessageId;
-                effectiveArgs.fromMe = true;
-              } else {
-                delete effectiveArgs.quotedMessageId;
-              }
-            } else if (['current', 'latest', 'self', 'trigger'].includes(qAlias)) {
-              if (context.triggerMessageId) {
-                effectiveArgs.quotedMessageId = context.triggerMessageId;
-                effectiveArgs.fromMe = false;
-              } else {
-                delete effectiveArgs.quotedMessageId;
-              }
-            }
-          }
-          // Do NOT automatically quote — the model chooses explicitly via quotedMessageId/replyTo.
-        }
-        const callArgHint = compactToolCallArgHint(call.tool, effectiveArgs);
-        const callCommandPreview = (() => {
-          if (typeof effectiveArgs?.command === 'string' && effectiveArgs.command.trim()) return redact(effectiveArgs.command).slice(0, 300);
-          if (Array.isArray(effectiveArgs?.argv) && effectiveArgs.argv.length > 0) return redact(effectiveArgs.argv.map(String).join(' ')).slice(0, 300);
-          const rawCodeStr = typeof effectiveArgs?.code === 'string' && effectiveArgs.code.trim()
-            ? effectiveArgs.code
-            : (typeof effectiveArgs?.script === 'string' && effectiveArgs.script.trim() ? effectiveArgs.script : '');
-          if (rawCodeStr) {
-            const label = call.tool === 'whatsapp_operation' ? 'baileys_exec: ' : 'python3 -c ';
-            return redact(`${label}${rawCodeStr}`).slice(0, 300);
-          }
-          return '';
-        })();
-        const callOpPreview = effectiveArgs?.operation ? redact(String(effectiveArgs.operation)).slice(0, 120) : '';
+        const safeTool = String(call?.tool || 'unknown_tool');
+        let effectiveArgs = safeTool === 'whatsapp_operation' && call?.arguments && typeof call.arguments === 'object'
+          ? { ...call.arguments }
+          : (call?.arguments && typeof call.arguments === 'object' ? call.arguments : {});
+        let signature = `${safeTool}:unparsed`;
+        let isTodoCall = false;
+        let isMetaCall = false;
+        let isWaSendOp = false;
+        let waOpLower = '';
+        let waTargetChat = task.conversationId;
+        let waTextPreview = '';
+        let callArgHint = `${safeTool}()`;
+        let callCommandPreview = '';
+        let callOpPreview = '';
+        let ledgerId = null;
         const callStartedAt = Date.now();
-        const ledgerId = recordToolCallLedger(context, {
-          step,
-          batchId: null,
-          batchSize: 1,
-          tool: call.tool,
-          argHint: callArgHint,
-          status: 'running'
-        });
-        _this._setTaskActivityPhase(taskId, { step, phase: isWaSendOp ? 'outbound' : 'tool', inFlightTools: [callArgHint] });
-        try {
-          _this.store.addTaskTrace?.({
-            taskId,
-            stepId,
-            event: 'tool.call',
-            details: {
-              step,
-              tool: call.tool,
-              ...(callCommandPreview ? { command: callCommandPreview } : {}),
-              ...(callOpPreview ? { operation: callOpPreview } : {}),
-              ...(effectiveArgs?.cwd ? { cwd: redact(String(effectiveArgs.cwd)).slice(0, 160) } : {}),
-              ...(call.intent ? { reasoning: redact(String(call.intent)).slice(0, 200) } : {})
-            }
-          });
-        } catch {}
 
         try {
-          if (call.directive) {
+          enforceCurrentGroupPolicy();
+          signature = semanticSignatureForCall(safeTool, effectiveArgs);
+          isTodoCall = isTodoManageTaskCall(safeTool, effectiveArgs);
+          isMetaCall = safeTool === 'manage_todo' || safeTool === 'todo' || safeTool === 'plan_review' || safeTool === 'plan';
+          repeated = signature === lastSignature ? repeated + 1 : 1; lastSignature = signature;
+          const totalForSig = (signatureCounts.get(signature) || 0) + 1;
+          signatureCounts.set(signature, totalForSig);
+          if (repeated >= MAX_POLLING_REPEATS || totalForSig >= MAX_POLLING_REPEATS) {
+            failStuck('AGENT_LOOP_STUCK', `The same ${safeTool} call was repeated ${Math.max(repeated, totalForSig)} times without finishing.`);
+          }
+          recentSignatures.push(signature);
+          if (recentSignatures.length > 24) recentSignatures.shift();
+          const checkOscillationWindow = (history) => {
+            for (const period of [2, 3]) {
+              if (history.length >= period * 3) {
+                const tail = history.slice(-period * 3);
+                let matches = true;
+                for (let i = 0; i < period; i += 1) {
+                  if (tail[i] !== tail[i + period] || tail[i] !== tail[i + period * 2]) {
+                    matches = false;
+                    break;
+                  }
+                }
+                if (matches) return { status: 'break', period };
+              }
+            }
+            return { status: 'ok' };
+          };
+          const osc = recordAndCheckOscillation(signature);
+          const loopOsc = osc.status === 'break' ? osc : checkOscillationWindow(recentSignatures);
+          if (loopOsc.status === 'break') {
+            failStuck('AGENT_LOOP_STUCK', `Detected a repeating ${loopOsc.period}-step tool oscillation loop without progress.`);
+          }
+          syncGuardrailState();
+          waOpLower = safeTool === 'whatsapp_operation' ? String(effectiveArgs.operation || '').trim().toLowerCase() : '';
+          isWaSendOp = safeTool === 'whatsapp_operation' && (() => {
+            const sendOps = new Set([
+              'send_text', 'send_media', 'send_file', 'send_voice', 'send_poll', 'send_sticker',
+              'send_text_channel_attributed', 'send_location', 'send_contact', 'send_contacts',
+              'send_album', 'send_buttons', 'send_interactive', 'forward_message', 'reply_message',
+              'reply', 'quote', 'respond', 'raw_send', 'raw_relay', 'sendmessage', 'relaymessage'
+            ]);
+            if (sendOps.has(waOpLower)) return true;
+            if (waOpLower === 'interact_message' && ['reply', 'quote', 'respond'].includes(String(effectiveArgs.action || '').trim().toLowerCase())) return true;
+            return false;
+          })();
+          waTargetChat = (() => {
+            if (effectiveArgs.jid || effectiveArgs.target || effectiveArgs.targetJid || effectiveArgs.chatId) {
+              return String(effectiveArgs.jid || effectiveArgs.target || effectiveArgs.targetJid || effectiveArgs.chatId);
+            }
+            if (['sendmessage', 'relaymessage'].includes(waOpLower) && Array.isArray(effectiveArgs.socketArgs) && typeof effectiveArgs.socketArgs[0] === 'string') {
+              return effectiveArgs.socketArgs[0];
+            }
+            return task.conversationId;
+          })();
+          waTextPreview = (() => {
+            if (effectiveArgs.text || effectiveArgs.caption) return String(effectiveArgs.text || effectiveArgs.caption);
+            if (waOpLower === 'raw_send' && effectiveArgs.content && typeof effectiveArgs.content === 'object') {
+              return String(effectiveArgs.content.text || effectiveArgs.content.caption || '');
+            }
+            if (waOpLower === 'sendmessage' && Array.isArray(effectiveArgs.socketArgs) && effectiveArgs.socketArgs[1] && typeof effectiveArgs.socketArgs[1] === 'object') {
+              return String(effectiveArgs.socketArgs[1].text || effectiveArgs.socketArgs[1].caption || '');
+            }
+            return '';
+          })();
+          if (safeTool === 'whatsapp_operation') {
+            if (isWaSendOp && !effectiveArgs.jid && !['sendmessage', 'relaymessage'].includes(waOpLower) && typeof task.conversationId === 'string' && task.conversationId.includes('@')) {
+              effectiveArgs.jid = task.conversationId;
+            }
+            // Normalize quote aliases (replyTo / reply_to / quoted)
+            if (effectiveArgs.quotedMessageId === undefined) {
+              if (effectiveArgs.replyTo !== undefined) effectiveArgs.quotedMessageId = effectiveArgs.replyTo;
+              else if (effectiveArgs.reply_to !== undefined) effectiveArgs.quotedMessageId = effectiveArgs.reply_to;
+              else if (effectiveArgs.quoted !== undefined && (typeof effectiveArgs.quoted === 'string' || effectiveArgs.quoted === false || effectiveArgs.quoted === null)) {
+                effectiveArgs.quotedMessageId = effectiveArgs.quoted;
+              }
+            }
+            const explicitNoQuote = effectiveArgs.noQuote === true
+              || effectiveArgs.quote === false
+              || effectiveArgs.quotedMessageId === false
+              || effectiveArgs.quotedMessageId === null
+              || (typeof effectiveArgs.quotedMessageId === 'string' && effectiveArgs.quotedMessageId.trim().toLowerCase() === 'none');
+            if (explicitNoQuote) {
+              delete effectiveArgs.quotedMessageId;
+              delete effectiveArgs.replyTo;
+              delete effectiveArgs.reply_to;
+              delete effectiveArgs.quoted;
+            } else if (typeof effectiveArgs.quotedMessageId === 'string') {
+              const qAlias = effectiveArgs.quotedMessageId.trim().toLowerCase();
+              if (['previous', 'last_sent', 'self_last'].includes(qAlias)) {
+                if (context.lastSentMessageId) {
+                  effectiveArgs.quotedMessageId = context.lastSentMessageId;
+                  effectiveArgs.fromMe = true;
+                } else {
+                  delete effectiveArgs.quotedMessageId;
+                }
+              } else if (['current', 'latest', 'self', 'trigger'].includes(qAlias)) {
+                if (context.triggerMessageId) {
+                  effectiveArgs.quotedMessageId = context.triggerMessageId;
+                  effectiveArgs.fromMe = false;
+                } else {
+                  delete effectiveArgs.quotedMessageId;
+                }
+              }
+            }
+            // Do NOT automatically quote — the model chooses explicitly via quotedMessageId/replyTo.
+          }
+          callArgHint = compactToolCallArgHint(safeTool, effectiveArgs);
+          callCommandPreview = (() => {
+            if (typeof effectiveArgs?.command === 'string' && effectiveArgs.command.trim()) return redact(effectiveArgs.command).slice(0, 300);
+            if (Array.isArray(effectiveArgs?.argv) && effectiveArgs.argv.length > 0) return redact(effectiveArgs.argv.map(String).join(' ')).slice(0, 300);
+            const rawCodeStr = typeof effectiveArgs?.code === 'string' && effectiveArgs.code.trim()
+              ? effectiveArgs.code
+              : (typeof effectiveArgs?.script === 'string' && effectiveArgs.script.trim() ? effectiveArgs.script : '');
+            if (rawCodeStr) {
+              const label = safeTool === 'whatsapp_operation' ? 'baileys_exec: ' : 'python3 -c ';
+              return redact(`${label}${rawCodeStr}`).slice(0, 300);
+            }
+            return '';
+          })();
+          callOpPreview = effectiveArgs?.operation ? redact(String(effectiveArgs.operation)).slice(0, 120) : '';
+          ledgerId = recordToolCallLedger(context, {
+            step,
+            batchId: null,
+            batchSize: 1,
+            tool: safeTool,
+            argHint: callArgHint,
+            status: 'running'
+          });
+          _this._setTaskActivityPhase(taskId, { step, phase: isWaSendOp ? 'outbound' : 'tool', inFlightTools: [callArgHint] });
+          try {
+            _this.store.addTaskTrace?.({
+              taskId,
+              stepId,
+              event: 'tool.call',
+              details: {
+                step,
+                tool: safeTool,
+                ...(callCommandPreview ? { command: callCommandPreview } : {}),
+                ...(callOpPreview ? { operation: callOpPreview } : {}),
+                ...(effectiveArgs?.cwd ? { cwd: redact(String(effectiveArgs.cwd)).slice(0, 160) } : {}),
+                ...(call?.intent ? { reasoning: redact(String(call.intent)).slice(0, 200) } : {})
+              }
+            });
+          } catch {}
+
+          if (call?.directive) {
             const validation = await validateIntent(call.directive, {
               gateway: _this.gateway,
               store: _this.store,
@@ -2624,7 +2835,7 @@ export class AgentRuntime {
               stream: 'stdout',
               taskId: String(taskId || 'task').slice(0, 12),
               baseDir: _this.home ? join(_this.home, 'spill') : null
-            });
+            }).catch(() => null);
             const groupMap = waOpLower === 'groupfetchallparticipating' && isObj
               ? (result.result && typeof result.result === 'object' && !Array.isArray(result.result) ? result.result : result)
               : null;
@@ -2827,14 +3038,23 @@ export class AgentRuntime {
             _this.store.addTaskMessage?.({ taskId, role: 'tool', content: msgLine });
           } catch {}
 
-          _this._recordTaskActivityTool(taskId, { step, tool: call.tool, argHint: callArgHint, status: succeeded ? 'ok' : 'error', outcomeHint });
-          updateToolCallLedger(context, ledgerId, { status: succeeded ? 'ok' : 'error', code: '', outcomeHint });
+          _this._recordTaskActivityTool(taskId, { step, tool: safeTool, argHint: callArgHint, status: succeeded ? 'ok' : 'error', outcomeHint });
+          updateToolCallLedger(context, ledgerId, { status: succeeded ? 'ok' : 'error', code: stepErrCode || '', outcomeHint });
 
-          if (succeeded && totalForSig >= 2) {
+          if (!succeeded && !context._transientRetryHint) {
+            const errPreview = redact(String(stepErrMsg || `Step failed (${outcomeHint})`)).slice(0, 320);
+            context._transientRetryHint = `Execution failed on step ${step} (${safeTool}) [${stepErrCode || outcomeHint}]: ${errPreview}. Inspect stderr/logs/result above and decide what to do next (fix arguments/command, inspect source, try another approach, or notify the user clearly if unrecoverable).`;
+          } else if (succeeded && totalForSig >= 2) {
             const repeatHint = waOpLower === 'groupfetchallparticipating'
               ? `Note: "groupFetchAllParticipating" has already been called ${totalForSig} times with the exact same arguments and returns a huge payload that gets truncated. Project it compactly inside raw baileys_exec: \`const groups = await sock.groupFetchAllParticipating(); return Object.values(groups).map(g => ({ id: g.id, subject: g.subject, size: g.participants?.length || 0 }));\`, or answer directly from the data already retrieved.`
-              : `Note: This exact ${call.tool} call (${callArgHint}) has already succeeded ${totalForSig} times. Do not repeat it again — use the existing output to take the next step or finish.`;
+              : `Note: This exact ${safeTool} call (${callArgHint}) has already succeeded ${totalForSig} times. Do not repeat it again — use the existing output to take the next step or finish.`;
             context._transientRetryHint = repeatHint;
+          }
+
+          if (!succeeded) {
+            trackErrorForLoopGuard(`${signature}|${stepErrCode || outcomeHint}`, `${stepErrCode || outcomeHint}: ${stepErrMsg}`);
+          } else if (!cacheValid) {
+            resetIdenticalErrorStreak();
           }
 
           checkLeashAfterStep({ isTodoCall, isMetaOnly: isMetaCall, hadSubstantiveProgress: succeeded && !cacheValid && totalForSig < 2, isNovelOutcome: succeeded && !cacheValid && totalForSig < 2, step });
@@ -2842,16 +3062,21 @@ export class AgentRuntime {
           return { executed: true, ok: succeeded, rethought: false };
         } catch (rawError) {
           const durationMs = Date.now() - callStartedAt;
-          _this._setTaskActivityPhase(taskId, { step, phase: 'after_tool', inFlightTools: [] });
+          try { _this._setTaskActivityPhase(taskId, { step, phase: 'after_tool', inFlightTools: [] }); } catch {}
           const error = normalizeError(rawError);
           if (rawError?.__deferredFailStuck) throw rawError;
           if (error.code === 'AGENT_LOOP_STUCK') failStuck('AGENT_LOOP_STUCK', error.message);
+          const haltedByControl = _this.stopping
+            || _this._isTaskHalted(taskId)
+            || Boolean(_this.taskAbortControllers.get(taskId)?.signal?.aborted);
+          if (error.code === 'TASK_INTERRUPTED' && haltedByControl) throw error;
 
           const errDetails = error?.details && typeof error.details === 'object' ? error.details : {};
           const errLogs = Array.isArray(errDetails.logs) ? errDetails.logs.slice(-20) : [];
           const errHint = typeof errDetails.hint === 'string' ? errDetails.hint.trim() : '';
           const errSuggestions = Array.isArray(errDetails.suggestions) ? errDetails.suggestions.slice(0, 6) : [];
-          const failureClass = classifyExecutionFailure({ tool: call.tool, error });
+          let failureClass = null;
+          try { failureClass = classifyExecutionFailure({ tool: safeTool, error }); } catch {}
           const recoveryHint = errHint || failureClass?.strategy || '';
 
           const failureResult = {
@@ -2865,7 +3090,7 @@ export class AgentRuntime {
           };
           context.toolResults.push({
             step,
-            tool: call.tool,
+            tool: safeTool,
             args: compactArgs(effectiveArgs),
             ok: false,
             status: 'error',
@@ -2873,26 +3098,30 @@ export class AgentRuntime {
             result: failureResult
           });
 
-          updateToolCallLedger(context, ledgerId, { status: 'error', code: error.code || 'TOOL_ERROR', outcomeHint: 'error' });
+          try { updateToolCallLedger(context, ledgerId, { status: 'error', code: error.code || 'TOOL_ERROR', outcomeHint: 'error' }); } catch {}
 
           consecutiveToolFailures += 1;
           totalToolFailures += 1;
-          lastFailureDiagnosis = diagnoseFailureAndAdapt({
-            errorCode: error.code,
-            errorMessage: error.message,
-            tool: call.tool,
-            retryCount: Math.max(0, consecutiveToolFailures - 1)
-          });
+          try {
+            lastFailureDiagnosis = diagnoseFailureAndAdapt({
+              errorCode: error.code,
+              errorMessage: error.message,
+              tool: safeTool,
+              retryCount: Math.max(0, consecutiveToolFailures - 1)
+            });
+          } catch {}
 
-          adaptiveLoop.recordFailedApproach({
-            tool: call.tool,
-            args: effectiveArgs,
-            signature,
-            errorCode: error.code,
-            message: error.message,
-            step
-          });
-          if (call.tool === 'whatsapp_operation' && waOpLower === 'baileys_exec') {
+          try {
+            adaptiveLoop.recordFailedApproach({
+              tool: safeTool,
+              args: effectiveArgs,
+              signature,
+              errorCode: error.code,
+              message: error.message,
+              step
+            });
+          } catch {}
+          if (safeTool === 'whatsapp_operation' && waOpLower === 'baileys_exec') {
             context._baileysExecFailures = (context._baileysExecFailures || 0) + 1;
             const logTail = errLogs.length
               ? ` Logs: ${errLogs.slice(-4).map(l => `[${l.level}] ${l.message}`).join(' | ').slice(0, 320)}.`
@@ -2907,45 +3136,53 @@ export class AgentRuntime {
             const safetyEntry = {
               step,
               source: 'safety_filter',
-              tool: call.tool,
+              tool: safeTool,
               code: error.code || 'ACCESS_DENIED',
               reason: redact(String(error.message || 'Blocked by safety filter.')).slice(0, 220),
               adaptation: 'Rethink a safer alternative or explain clearly to the user why this action was blocked instead of retrying verbatim or going quiet.'
             };
             context.rethinkHistory.push(safetyEntry);
-            context._transientRetryHint = `Safety filter rethink (step ${step}): ${call.tool} was blocked [${safetyEntry.code}] — ${safetyEntry.reason}. Do NOT retry the same blocked action verbatim; choose a safer alternative, ask the owner to confirm explicitly, or tell the user clearly why you cannot do it.`;
-            _this.store.addTaskTrace?.({
-              taskId,
-              stepId,
-              event: 'safety.rethink',
-              details: safetyEntry
-            });
+            context._transientRetryHint = `Safety filter rethink (step ${step}): ${safeTool} was blocked [${safetyEntry.code}] — ${safetyEntry.reason}. Do NOT retry the same blocked action verbatim; choose a safer alternative, ask the owner to confirm explicitly, or tell the user clearly why you cannot do it.`;
+            try {
+              _this.store.addTaskTrace?.({
+                taskId,
+                stepId,
+                event: 'safety.rethink',
+                details: safetyEntry
+              });
+            } catch {}
           }
-          syncGuardrailState();
+          if (!context._transientRetryHint) {
+            const recTail = recoveryHint ? ` Hint: ${redact(recoveryHint).slice(0, 240)}` : '';
+            context._transientRetryHint = `Error on step ${step} (${safeTool}) [${error.code || 'TOOL_ERROR'}]: ${failureResult.message}.${recTail} Decide what to do next: fix inputs/approach, try an alternative, or stop and explain cleanly to the user if unrecoverable.`;
+          }
+          try { syncGuardrailState(); } catch {}
           if (isWaSendOp) {
-            _this.recordWaDeliveryOutcome({
-              taskId,
-              conversationId: task.conversationId,
-              chatId: waTargetChat,
-              kind: effectiveArgs.operation || 'send',
-              ok: false,
-              quotedMessageId: effectiveArgs.quotedMessageId || null,
-              textPreview: waTextPreview,
-              errorCode: error.code || 'WA_SEND_FAILED',
-              reason: error.message || 'WhatsApp send failed',
-              step,
-              stepId,
-              durationMs,
-              recordMemory: false,
-              recordSavedError: false
-            });
-            context.waDeliveryFeedback = _this.getRecentWaDeliveries(task.conversationId);
+            try {
+              _this.recordWaDeliveryOutcome({
+                taskId,
+                conversationId: task.conversationId,
+                chatId: waTargetChat,
+                kind: effectiveArgs.operation || 'send',
+                ok: false,
+                quotedMessageId: effectiveArgs.quotedMessageId || null,
+                textPreview: waTextPreview,
+                errorCode: error.code || 'WA_SEND_FAILED',
+                reason: error.message || 'WhatsApp send failed',
+                step,
+                stepId,
+                durationMs,
+                recordMemory: false,
+                recordSavedError: false
+              });
+              context.waDeliveryFeedback = _this.getRecentWaDeliveries(task.conversationId);
+            } catch {}
           }
           try {
             context.taskMemory = recordTaskMemoryProcess(context.taskMemory, {
               step,
               stepId,
-              tool: call.tool,
+              tool: safeTool,
               args: effectiveArgs,
               error,
               durationMs,
@@ -2956,7 +3193,7 @@ export class AgentRuntime {
           } catch {}
           const errOutcomeRecord = {
             step,
-            tool: call.tool,
+            tool: safeTool,
             ok: false,
             status: 'error',
             durationMs,
@@ -2972,7 +3209,7 @@ export class AgentRuntime {
               taskId,
               conversationId: task.conversationId,
               step,
-              source: isWaSendOp ? 'whatsapp.delivery' : call.tool,
+              source: isWaSendOp ? 'whatsapp.delivery' : safeTool,
               code: error.code || 'TOOL_ERROR',
               message: error.message || 'Tool execution error',
               details: {
@@ -2985,47 +3222,94 @@ export class AgentRuntime {
             });
             context.savedErrors = _this.getSavedErrors({ conversationId: task.conversationId, limit: 20 });
           } catch {}
-          _this.store.addTaskTrace?.({
-            taskId,
-            stepId,
-            event: 'tool.error',
-            details: {
-              step,
-              tool: call.tool,
-              ...(callCommandPreview ? { command: callCommandPreview } : {}),
-              ...(callOpPreview ? { operation: callOpPreview } : {}),
-              durationMs,
-              args: effectiveArgs,
-              code: error.code,
-              message: error.message,
-              ...(errLogs.length ? { logs: errLogs } : {}),
-              ...(errHint ? { hint: redact(errHint).slice(0, 240) } : {}),
-              ...(errSuggestions.length ? { suggestions: errSuggestions } : {}),
-              recoverable: Boolean(failureClass?.retryable)
-            }
-          });
-          _this.store.addTaskTrace?.({
-            taskId,
-            stepId,
-            event: 'step.outcome',
-            details: errOutcomeRecord
-          });
+          try {
+            _this.store.addTaskTrace?.({
+              taskId,
+              stepId,
+              event: 'tool.error',
+              details: {
+                step,
+                tool: safeTool,
+                ...(callCommandPreview ? { command: callCommandPreview } : {}),
+                ...(callOpPreview ? { operation: callOpPreview } : {}),
+                durationMs,
+                args: effectiveArgs,
+                code: error.code,
+                message: error.message,
+                ...(errLogs.length ? { logs: errLogs } : {}),
+                ...(errHint ? { hint: redact(errHint).slice(0, 240) } : {}),
+                ...(errSuggestions.length ? { suggestions: errSuggestions } : {}),
+                recoverable: Boolean(failureClass?.retryable)
+              }
+            });
+            _this.store.addTaskTrace?.({
+              taskId,
+              stepId,
+              event: 'step.outcome',
+              details: errOutcomeRecord
+            });
+          } catch {}
           try {
             const cmdLabel = callCommandPreview || callOpPreview || callArgHint;
             _this.store.addTaskMessage?.({
               taskId,
               role: 'tool',
-              content: `[step ${step}] ${call.tool} ${cmdLabel} -> error (${error.code || 'TOOL_ERROR'}, ${durationMs}ms): ${failureResult.message}`
+              content: `[step ${step}] ${safeTool} ${cmdLabel} -> error (${error.code || 'TOOL_ERROR'}, ${durationMs}ms): ${failureResult.message}`
             });
           } catch {}
 
+          trackErrorForLoopGuard(`${signature}|${error.code || 'TOOL_ERROR'}`, `${error.code || 'TOOL_ERROR'}: ${failureResult.message}`);
           checkLeashAfterStep({ isTodoCall, isMetaOnly: isMetaCall, hadSubstantiveProgress: false, isNovelOutcome: false, step });
           return { executed: false, ok: false, rethought: false };
         }
       };
 
       const completeWithRecoveryRetry = async (provider, requestMessages, reqTools, options = {}) => {
-        return provider.complete(requestMessages, reqTools, options);
+        const isTransientProviderError = (err) => {
+          if (!err) return false;
+          const code = String(err.code || '').toUpperCase();
+          if (['PROVIDER_NOT_CONFIGURED', 'PROVIDER_API_KEY_MISSING', 'PROVIDER_ENDPOINT_MISSING', 'PROVIDER_AUTH_FAILED', 'PROVIDER_INVALID_KEY', 'TASK_INTERRUPTED', 'AGENT_LOOP_STUCK'].includes(code)) {
+            return false;
+          }
+          if (err.retryable === true) return true;
+          if (['PROVIDER_TRANSIENT', 'PROVIDER_TIMEOUT', 'PROVIDER_RATE_LIMIT', 'PROVIDER_UNREACHABLE', 'ECONNRESET', 'ETIMEDOUT', 'EAI_AGAIN', 'ENOTFOUND', 'UND_ERR_CONNECT_TIMEOUT'].includes(code)) {
+            return true;
+          }
+          const msg = String(err.message || '');
+          return /(?:http\s*(?:429|500|502|503|504)|rate[- ]?limit|too many requests|temporar|overloaded|timed?\s*out|econnreset|socket hang up|try again)/i.test(msg);
+        };
+        const maxRetryAttempts = 2;
+        let lastErr = null;
+        for (let attempt = 0; attempt <= maxRetryAttempts; attempt += 1) {
+          if (options.isStopping?.() || options.abortSignal?.aborted) {
+            throw options.abortSignal?.reason || new AgentError('TASK_INTERRUPTED', 'Task interrupted.');
+          }
+          try {
+            return await provider.complete(requestMessages, reqTools, options);
+          } catch (err) {
+            lastErr = err;
+            if (attempt >= maxRetryAttempts || !isTransientProviderError(err)) {
+              throw err;
+            }
+            const delayMs = attempt === 0 ? 30 : 90;
+            await new Promise((resolve, reject) => {
+              const timer = setTimeout(resolve, delayMs);
+              if (options.abortSignal) {
+                const onAbort = () => {
+                  clearTimeout(timer);
+                  reject(options.abortSignal.reason || new AgentError('TASK_INTERRUPTED', 'Task interrupted.'));
+                };
+                if (options.abortSignal.aborted) {
+                  clearTimeout(timer);
+                  reject(options.abortSignal.reason || new AgentError('TASK_INTERRUPTED', 'Task interrupted.'));
+                  return;
+                }
+                options.abortSignal.addEventListener('abort', onAbort, { once: true });
+              }
+            });
+          }
+        }
+        throw lastErr;
       };
 
       const completeModelRequest = async (requestMessages, requestTools, { step, purpose = 'task', requestOptions = null } = {}) => {
@@ -3084,206 +3368,369 @@ export class AgentRuntime {
         if (step > stepCeiling) failStuck('AGENT_LOOP_STUCK', `EMMA exceeded ${stepCeiling} steps without finishing.`);
 
         const stepId = randomUUID();
-        _this.store.addTaskTrace?.({ taskId, stepId, event: 'model.request', details: { step } });
-
-        // Check direct quick action
-        if (context.screeningContext?.directQuickAction && !context.directQuickActionResult) {
-          const command = String(context.screeningContext.directQuickAction.command || '').trim();
-          if (!command.startsWith('/')) throw fail(new AgentError('QUICK_ACTION_COMMAND_INVALID', 'Invalid quick-action command.'));
-          const outcome = await executeToolCall({ tool: 'quick_action', arguments: { command, params: context.screeningContext.directQuickAction.params || {} } }, step, stepId);
-          context.directQuickActionResult = outcome?.rethought ? { ok: false, message: 'Blocked by safety policy.' } : context.toolResults.at(-1)?.result || { ok: false, message: 'No action result.' };
-          continue;
-        }
-
-        // Refresh task messages so live steer/redirect notes injected via controlTask reach the model immediately
         try {
-          const freshMsgs = _this.store.listTaskMessages?.(taskId);
-          if (Array.isArray(freshMsgs)) context.messages = freshMsgs;
-        } catch {}
+          _this.store.addTaskTrace?.({ taskId, stepId, event: 'model.request', details: { step } });
 
-        // Refresh live self identity snapshot before prompting the model
-        const liveSelfIdentity = extractSelfIdentity(_this.gateway);
-        if (liveSelfIdentity) context.selfIdentity = liveSelfIdentity;
-
-        // Request model reasoning (NO tool calling — plain text / JSON intent envelope)
-        const messages = [
-          { role: 'system', content: `${runtimeSystemPrompt(_this.workspace, tools, _this.hardware, _this.sandbox, _this.resources, _this.repoRoot)}\n\n${gatewayConnectionPrompt(_this.gateway, context?.chatAccess?.allowedNumbers || [])}` },
-          { role: 'user', content: promptForTask(task, context, tools, _this.workspace) }
-        ];
-        if (context._transientRetryHint) {
-          messages.push({ role: 'system', content: context._transientRetryHint });
-          context._transientRetryHint = '';
-        }
-        const transientReqOpts = context._nextRequestOptions || null;
-        context._nextRequestOptions = null;
-
-        if (!_this.provider) {
-          throw fail(new AgentError('PROVIDER_NOT_CONFIGURED', 'No AI provider is configured. Add an API key in the EMMA dashboard (Runtime Settings → Provider).'));
-        }
-        let raw;
-        const activeAbortCtrl = _this.taskAbortControllers.get(taskId);
-        try {
-          _this._setTaskActivityPhase(taskId, { step, phase: 'model', inFlightTools: [] });
-          const modelPromise = completeModelRequest(messages, tools || [], { step, requestOptions: transientReqOpts });
-          if (activeAbortCtrl?.signal) {
-            if (activeAbortCtrl.signal.aborted) {
-              throw activeAbortCtrl.signal.reason || new AgentError('TASK_INTERRUPTED', 'Task interrupted.');
-            }
-            let onAbort;
-            const abortPromise = new Promise((_, reject) => {
-              onAbort = () => reject(activeAbortCtrl.signal.reason || new AgentError('TASK_INTERRUPTED', 'Task interrupted.'));
-              activeAbortCtrl.signal.addEventListener('abort', onAbort, { once: true });
-            });
-            try {
-              raw = await Promise.race([modelPromise, abortPromise]);
-            } finally {
-              activeAbortCtrl.signal.removeEventListener('abort', onAbort);
-              modelPromise.catch(() => {});
-            }
-          } else {
-            raw = await modelPromise;
-          }
-        } catch (error) {
-          _this._setTaskActivityPhase(taskId, { step, phase: 'idle', inFlightTools: [] });
-          const controlAfterAbort = await checkControlSignal('model_interrupted');
-          if (controlAfterAbort) return controlAfterAbort;
-          if (error?.__deferredFailStuck) throw error;
-          throw fail(error);
-        }
-        _this._setTaskActivityPhase(taskId, { step, phase: 'idle', inFlightTools: [] });
-
-        // Handle standard tool_call responses from the model provider
-        let modelText = '';
-        let toolCallResults = null;
-        let rawFinishReason = null;
-        let rawHasReasoning = false;
-        let rawRefusal = null;
-        if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
-          modelText = typeof raw.text === 'string' ? raw.text : '';
-          rawFinishReason = typeof raw.finishReason === 'string' ? raw.finishReason : null;
-          rawHasReasoning = Boolean(raw.hasReasoning);
-          rawRefusal = typeof raw.refusal === 'string' ? raw.refusal : null;
-          if (Array.isArray(raw.toolCalls) && raw.toolCalls.length > 0) {
-            const calls = [];
-            for (const tc of raw.toolCalls) {
-              const fn = tc.function || {};
-              const name = String(fn.name || '').trim();
-              let args = {};
-              try { args = typeof fn.arguments === 'string' ? JSON.parse(fn.arguments) : (fn.arguments || {}); } catch { args = {}; }
-              calls.push({ tool: name, arguments: args, intent: 'Standard tool call: ' + name, directive: tc });
-            }
-            toolCallResults = calls;
-          }
-        } else if (typeof raw === 'string') {
-          modelText = raw;
-        }
-
-        if (toolCallResults && toolCallResults.length > 0) {
-          // Execute each tool call
-          for (const call of toolCallResults) {
-            await executeToolCall({
-              tool: call.tool,
-              arguments: call.cleanArgs || call.arguments || {},
-              intent: call.intent,
-              directive: call.directive
-            }, step, stepId);
-          }
-          const controlAfterTool = await checkControlSignal('after_tool');
-          if (controlAfterTool) return controlAfterTool;
-          continue;
-        }
-
-        // Parse plain-text execution intent (raw shell / Python / raw Baileys)
-        const parsed = parseIntent(modelText, {
-          task,
-          gateway: _this.gateway,
-          store: _this.store,
-          actorId: task.actorId,
-          actorRole: task.actorRole,
-          conversationId: task.conversationId,
-          taskProvenance: context.taskProvenance,
-          taintedContext: context.taintedContext,
-          taskId
-        });
-
-        if (parsed.type === 'no_reply') {
-          return await completeSilently('', 'no_reply');
-        }
-        if (parsed.type === 'pause') {
-          const pauseText = String(parsed.text || 'Paused and waiting for your input.');
-          _this.store.updateTask?.(taskId, {
-            status: 'paused',
-            taskState: TASK_STATES.AWAITING_USER_INPUT || 'awaiting_user_input',
-            result: pauseText,
-            resultType: 'pause',
-            pauseReason: parsed.reason || 'model_decision',
-            checkpoint: { ...checkpointBase, pausedAtPhase: 'model_decision', pausedAt: new Date().toISOString() }
-          });
-          recordCommLifecycle(TASK_COMM_EVENTS.TASK_PAUSED, pauseText.slice(0, 160), 'paused');
-          const pausedTask = _this.store.getTask?.(taskId);
-          return pausedTask ? { ...pausedTask, paused: true, finalText: pauseText } : { id: taskId, status: 'paused', executed: false, paused: true, finalText: pauseText };
-        }
-        if (parsed.type === 'final' || parsed.type === 'clarification') {
-          const replyText = String(parsed.text || '').trim();
-          if (!replyText) {
-            context.emptyModelReplies = (context.emptyModelReplies || 0) + 1;
-            const emptyDetail = [
-              `attempt=${context.emptyModelReplies}`,
-              rawFinishReason ? `finishReason=${rawFinishReason}` : null,
-              rawHasReasoning ? 'hasReasoning=true' : null,
-              rawRefusal ? `refusal=${rawRefusal.slice(0, 80)}` : null
-            ].filter(Boolean).join(' ');
-            _this.logger?.warn?.('MODEL', 'Model returned empty response', {
-              taskId: taskId.slice(0, 8),
-              step,
-              attempt: context.emptyModelReplies,
-              ...(rawFinishReason ? { finishReason: rawFinishReason } : {}),
-              ...(rawHasReasoning ? { hasReasoning: true } : {}),
-              ...(rawRefusal ? { refusal: rawRefusal.slice(0, 120) } : {})
-            });
-            try {
-              _this.store.recordSavedError?.({
-                taskId,
-                conversationId: task.conversationId,
+          // Check direct quick action (never kill the task on invalid quick-action command — feed error to model)
+          if (context.screeningContext?.directQuickAction && !context.directQuickActionResult) {
+            const command = String(context.screeningContext.directQuickAction.command || '').trim();
+            if (!command.startsWith('/')) {
+              context.directQuickActionResult = recordLoopErrorForModel({
                 step,
-                source: 'model',
-                code: 'MODEL_EMPTY_RESPONSE',
-                message: `Model returned an empty response on step ${step} (${emptyDetail}).`
+                stepId,
+                source: 'quick_action',
+                tool: 'quick_action',
+                code: 'QUICK_ACTION_COMMAND_INVALID',
+                message: 'The configured quick-action command is invalid (must start with "/").',
+                args: { command },
+                hint: 'Quick action could not run because the command is malformed. Handle the user request directly or tell the user clearly.'
               });
-              context.savedErrors = _this.getSavedErrors({ conversationId: task.conversationId, limit: 20 });
-            } catch {}
-            if (context.emptyModelReplies <= 2) {
-              if (rawFinishReason === 'length' || rawHasReasoning) {
-                context._nextRequestOptions = { maxTokens: context.emptyModelReplies === 1 ? 8192 : 16384 };
-                context._transientRetryHint = 'Your previous reply was empty because you ran out of output tokens or spent them on hidden reasoning. Respond IMMEDIATELY with a very short plain-text final answer or a single small JSON intent object.';
-              } else {
-                context._transientRetryHint = 'Your previous reply was empty. Do NOT return an empty message or empty {"type":"final","text":""}. Respond now with a concise plain-text final answer or one valid JSON intent object.';
-              }
               continue;
             }
-            throw fail(new AgentError('MODEL_EMPTY_RESPONSE', `Model returned empty responses repeatedly (${emptyDetail}).`));
+            const outcome = await executeToolCall({ tool: 'quick_action', arguments: { command, params: context.screeningContext.directQuickAction.params || {} } }, step, stepId);
+            context.directQuickActionResult = outcome?.rethought ? { ok: false, message: 'Blocked by safety policy.' } : context.toolResults.at(-1)?.result || { ok: false, message: 'No action result.' };
+            continue;
           }
-          if (parsed.replyOptions) {
-            _this.taskReplyOptions.set(taskId, parsed.replyOptions);
-            if (Array.isArray(parsed.replyOptions.mentions)) {
-              _this.taskMentions.set(taskId, parsed.replyOptions.mentions);
+
+          // Refresh task messages so live steer/redirect notes injected via controlTask reach the model immediately
+          try {
+            const freshMsgs = _this.store.listTaskMessages?.(taskId);
+            if (Array.isArray(freshMsgs)) context.messages = freshMsgs;
+          } catch {}
+
+          // Refresh live self identity snapshot before prompting the model
+          const liveSelfIdentity = extractSelfIdentity(_this.gateway);
+          if (liveSelfIdentity) context.selfIdentity = liveSelfIdentity;
+
+          // Request model reasoning (with resilient prompt assembly fallback so formatting errors cannot kill the task)
+          let systemContent;
+          let userContent;
+          try {
+            systemContent = `${runtimeSystemPrompt(_this.workspace, tools, _this.hardware, _this.sandbox, _this.resources, _this.repoRoot)}\n\n${gatewayConnectionPrompt(_this.gateway, context?.chatAccess?.allowedNumbers || [])}`;
+            userContent = promptForTask(task, context, tools, _this.workspace);
+          } catch (promptErr) {
+            const normPromptErr = normalizeError(promptErr);
+            recordLoopErrorForModel({
+              step,
+              stepId,
+              source: 'prompt_builder',
+              tool: 'prompt_builder',
+              code: normPromptErr.code || 'PROMPT_BUILD_ERROR',
+              message: normPromptErr.message || 'Prompt construction failed.',
+              checkLeash: false
+            });
+            systemContent = 'You are EMMA. An internal prompt formatting error occurred; review the goal and saved error below and decide what to do next (emit one JSON intent envelope or reply clearly to the user).';
+            userContent = `TASK GOAL: ${String(task?.goal || '(no goal)')}\nLAST ERROR: ${normPromptErr.code}: ${redact(String(normPromptErr.message || '')).slice(0, 400)}`;
+          }
+          const messages = [
+            { role: 'system', content: systemContent },
+            { role: 'user', content: userContent }
+          ];
+          if (context._transientRetryHint) {
+            messages.push({ role: 'system', content: context._transientRetryHint });
+            context._transientRetryHint = '';
+          }
+          const transientReqOpts = context._nextRequestOptions || null;
+          context._nextRequestOptions = null;
+
+          if (!_this.provider) {
+            throw fail(new AgentError('PROVIDER_NOT_CONFIGURED', 'No AI provider is configured. Add an API key in the EMMA dashboard (Runtime Settings → Provider).'));
+          }
+          let raw;
+          const activeAbortCtrl = _this.taskAbortControllers.get(taskId);
+          try {
+            _this._setTaskActivityPhase(taskId, { step, phase: 'model', inFlightTools: [] });
+            const modelPromise = completeModelRequest(messages, tools || [], { step, requestOptions: transientReqOpts });
+            if (activeAbortCtrl?.signal) {
+              if (activeAbortCtrl.signal.aborted) {
+                throw activeAbortCtrl.signal.reason || new AgentError('TASK_INTERRUPTED', 'Task interrupted.');
+              }
+              let onAbort;
+              const abortPromise = new Promise((_, reject) => {
+                onAbort = () => reject(activeAbortCtrl.signal.reason || new AgentError('TASK_INTERRUPTED', 'Task interrupted.'));
+                activeAbortCtrl.signal.addEventListener('abort', onAbort, { once: true });
+              });
+              try {
+                raw = await Promise.race([modelPromise, abortPromise]);
+              } finally {
+                activeAbortCtrl.signal.removeEventListener('abort', onAbort);
+                modelPromise.catch(() => {});
+              }
+            } else {
+              raw = await modelPromise;
+            }
+          } catch (error) {
+            _this._setTaskActivityPhase(taskId, { step, phase: 'idle', inFlightTools: [] });
+            const controlAfterAbort = await checkControlSignal('model_interrupted');
+            if (controlAfterAbort) return controlAfterAbort;
+            if (error?.__deferredFailStuck || error?.code === 'AGENT_LOOP_STUCK') throw error;
+            const haltedByControl = _this.stopping
+              || _this._isTaskHalted(taskId)
+              || Boolean(activeAbortCtrl?.signal?.aborted);
+            const normProviderErr = normalizeError(error);
+            if (normProviderErr.code === 'TASK_INTERRUPTED' && haltedByControl) {
+              throw fail(normProviderErr);
+            }
+            if (['PROVIDER_NOT_CONFIGURED', 'PROVIDER_API_KEY_MISSING', 'PROVIDER_ENDPOINT_MISSING', 'PROVIDER_AUTH_FAILED', 'PROVIDER_INVALID_KEY'].includes(normProviderErr.code)) {
+              normProviderErr.__fromModelRequest = true;
+              normProviderErr.__fatalProviderError = true;
+              throw fail(normProviderErr);
+            }
+            const errMsgStr = String(normProviderErr.message || '');
+            const recoverableModelError = (
+              step > 1
+              || context.toolResults.length > 0
+              || /(?:context|token|too long|length|payload|max_tokens|413|image|part|timeout|transient|rate|overloaded|50[0234])/i.test(errMsgStr)
+            );
+            context._providerRecoveryAttempts = (context._providerRecoveryAttempts || 0) + 1;
+            if (recoverableModelError && context._providerRecoveryAttempts <= 2) {
+              if (context.toolResults.length > 3) {
+                context.toolResults = context.toolResults.slice(-3).map(entry => {
+                  const s = typeof entry.result === 'string' ? entry.result : JSON.stringify(entry.result || '');
+                  return s.length > 1500 ? { ...entry, result: `${s.slice(0, 1500)}...[compacted]` } : entry;
+                });
+              }
+              recordLoopErrorForModel({
+                step,
+                stepId,
+                source: 'model_provider',
+                tool: 'model_provider',
+                code: normProviderErr.code || 'PROVIDER_ERROR',
+                message: errMsgStr || 'Model request failed.',
+                hint: 'The previous model call failed (context was compacted if oversized). Decide how to proceed or reply concisely to the user.',
+                sigKey: `provider|${normProviderErr.code || 'PROVIDER_ERROR'}`
+              });
+              continue;
+            }
+            normProviderErr.__fromModelRequest = true;
+            normProviderErr.__fatalProviderError = true;
+            throw fail(normProviderErr);
+          }
+          _this._setTaskActivityPhase(taskId, { step, phase: 'idle', inFlightTools: [] });
+
+          // Handle standard tool_call responses from the model provider
+          let modelText = '';
+          let toolCallResults = null;
+          let toolArgsParseErrors = [];
+          let rawFinishReason = null;
+          let rawHasReasoning = false;
+          let rawRefusal = null;
+          if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+            modelText = typeof raw.text === 'string' ? raw.text : '';
+            rawFinishReason = typeof raw.finishReason === 'string' ? raw.finishReason : null;
+            rawHasReasoning = Boolean(raw.hasReasoning);
+            rawRefusal = typeof raw.refusal === 'string' ? raw.refusal : null;
+            if (Array.isArray(raw.toolCalls) && raw.toolCalls.length > 0) {
+              const calls = [];
+              for (const tc of raw.toolCalls) {
+                const fn = tc.function || {};
+                const name = String(fn.name || '').trim();
+                let args = {};
+                let parseFailed = false;
+                if (typeof fn.arguments === 'string') {
+                  const trimmedArgs = fn.arguments.trim();
+                  if (trimmedArgs) {
+                    try {
+                      args = JSON.parse(trimmedArgs);
+                    } catch (jsonErr) {
+                      const loose = parseLooseJson(trimmedArgs);
+                      if (loose && typeof loose === 'object' && !Array.isArray(loose)) {
+                        args = loose;
+                      } else {
+                        parseFailed = true;
+                        toolArgsParseErrors.push({
+                          tool: name || 'unknown_tool',
+                          error: jsonErr?.message || 'Malformed JSON arguments',
+                          rawPreview: trimmedArgs.slice(0, 240)
+                        });
+                      }
+                    }
+                  }
+                } else if (fn.arguments && typeof fn.arguments === 'object') {
+                  args = fn.arguments;
+                }
+                if (!parseFailed) {
+                  calls.push({ tool: name, arguments: args, intent: 'Standard tool call: ' + name, directive: tc });
+                }
+              }
+              if (calls.length > 0) toolCallResults = calls;
+            }
+          } else if (typeof raw === 'string') {
+            modelText = raw;
+          }
+
+          if (toolArgsParseErrors.length > 0) {
+            for (const pErr of toolArgsParseErrors) {
+              recordLoopErrorForModel({
+                step,
+                stepId,
+                source: 'tool_args_parser',
+                tool: pErr.tool,
+                code: 'TOOL_ARGS_PARSE_ERROR',
+                message: `Malformed JSON arguments for ${pErr.tool}: ${pErr.error}`,
+                details: { rawPreview: pErr.rawPreview },
+                hint: 'Output valid JSON arguments without trailing characters or unescaped quotes.'
+              });
+            }
+            if (!toolCallResults || toolCallResults.length === 0) {
+              continue;
             }
           }
+
+          if (toolCallResults && toolCallResults.length > 0) {
+            // Execute each tool call
+            for (const call of toolCallResults) {
+              await executeToolCall({
+                tool: call.tool,
+                arguments: call.cleanArgs || call.arguments || {},
+                intent: call.intent,
+                directive: call.directive
+              }, step, stepId);
+            }
+            const controlAfterTool = await checkControlSignal('after_tool');
+            if (controlAfterTool) return controlAfterTool;
+            continue;
+          }
+
+          // Parse plain-text execution intent (raw shell / Python / raw Baileys)
+          const parsed = parseIntent(modelText, {
+            task,
+            gateway: _this.gateway,
+            store: _this.store,
+            actorId: task.actorId,
+            actorRole: task.actorRole,
+            conversationId: task.conversationId,
+            taskProvenance: context.taskProvenance,
+            taintedContext: context.taintedContext,
+            taskId
+          });
+
+          if (parsed.type === 'parse_error') {
+            recordLoopErrorForModel({
+              step,
+              stepId,
+              source: 'intent_parser',
+              tool: 'intent_parser',
+              code: parsed.errorCode || 'INTENT_JSON_PARSE_ERROR',
+              message: parsed.errorMessage || 'Malformed JSON intent envelope could not be parsed.',
+              details: parsed.rawPreview ? { rawPreview: parsed.rawPreview } : undefined,
+              hint: 'Your JSON envelope was malformed or truncated. Return ONE valid single-line JSON intent object or a plain-text final reply.'
+            });
+            continue;
+          }
+
+          if (parsed.type === 'no_reply') {
+            return await completeSilently('', 'no_reply');
+          }
+          if (parsed.type === 'pause') {
+            const pauseText = String(parsed.text || 'Paused and waiting for your input.');
+            _this.store.updateTask?.(taskId, {
+              status: 'paused',
+              taskState: TASK_STATES.AWAITING_USER_INPUT || 'awaiting_user_input',
+              result: pauseText,
+              resultType: 'pause',
+              pauseReason: parsed.reason || 'model_decision',
+              checkpoint: { ...checkpointBase, pausedAtPhase: 'model_decision', pausedAt: new Date().toISOString() }
+            });
+            recordCommLifecycle(TASK_COMM_EVENTS.TASK_PAUSED, pauseText.slice(0, 160), 'paused');
+            const pausedTask = _this.store.getTask?.(taskId);
+            return pausedTask ? { ...pausedTask, paused: true, finalText: pauseText } : { id: taskId, status: 'paused', executed: false, paused: true, finalText: pauseText };
+          }
+          if (parsed.type === 'final' || parsed.type === 'clarification') {
+            const replyText = String(parsed.text || '').trim();
+            if (!replyText) {
+              context.emptyModelReplies = (context.emptyModelReplies || 0) + 1;
+              const emptyDetail = [
+                `attempt=${context.emptyModelReplies}`,
+                rawFinishReason ? `finishReason=${rawFinishReason}` : null,
+                rawHasReasoning ? 'hasReasoning=true' : null,
+                rawRefusal ? `refusal=${rawRefusal.slice(0, 80)}` : null
+              ].filter(Boolean).join(' ');
+              _this.logger?.warn?.('MODEL', 'Model returned empty response', {
+                taskId: taskId.slice(0, 8),
+                step,
+                attempt: context.emptyModelReplies,
+                ...(rawFinishReason ? { finishReason: rawFinishReason } : {}),
+                ...(rawHasReasoning ? { hasReasoning: true } : {}),
+                ...(rawRefusal ? { refusal: rawRefusal.slice(0, 120) } : {})
+              });
+              try {
+                _this.store.recordSavedError?.({
+                  taskId,
+                  conversationId: task.conversationId,
+                  step,
+                  source: 'model',
+                  code: 'MODEL_EMPTY_RESPONSE',
+                  message: `Model returned an empty response on step ${step} (${emptyDetail}).`
+                });
+                context.savedErrors = _this.getSavedErrors({ conversationId: task.conversationId, limit: 20 });
+              } catch {}
+              if (context.emptyModelReplies <= 2) {
+                if (rawFinishReason === 'length' || rawHasReasoning) {
+                  context._nextRequestOptions = { maxTokens: context.emptyModelReplies === 1 ? 8192 : 16384 };
+                  context._transientRetryHint = 'Your previous reply was empty because you ran out of output tokens or spent them on hidden reasoning. Respond IMMEDIATELY with a very short plain-text final answer or a single small JSON intent object.';
+                } else {
+                  context._transientRetryHint = 'Your previous reply was empty. Do NOT return an empty message or empty {"type":"final","text":""}. Respond now with a concise plain-text final answer or one valid JSON intent object.';
+                }
+                continue;
+              }
+              throw fail(new AgentError('MODEL_EMPTY_RESPONSE', `Model returned empty responses repeatedly (${emptyDetail}).`));
+            }
+            if (parsed.replyOptions) {
+              _this.taskReplyOptions.set(taskId, parsed.replyOptions);
+              if (Array.isArray(parsed.replyOptions.mentions)) {
+                _this.taskMentions.set(taskId, parsed.replyOptions.mentions);
+              }
+            }
+            return await completeSilently(parsed.text || '', 'final');
+          }
+          if (parsed.type === 'execution' && parsed.intent?.tool) {
+            await executeToolCall({
+              tool: parsed.intent.tool,
+              arguments: parsed.intent.cleanArgs || {},
+              intent: parsed.intent.reasoning,
+              directive: parsed.intent
+            }, step, stepId);
+            const controlAfterTool = await checkControlSignal('after_tool');
+            if (controlAfterTool) return controlAfterTool;
+            continue;
+          }
+
           return await completeSilently(parsed.text || '', 'final');
-        }
-        if (parsed.type === 'execution' && parsed.intent?.tool) {
-          await executeToolCall({
-            tool: parsed.intent.tool,
-            arguments: parsed.intent.cleanArgs || {},
-            intent: parsed.intent.reasoning,
-            directive: parsed.intent
-          }, step, stepId);
-          const controlAfterTool = await checkControlSignal('after_tool');
-          if (controlAfterTool) return controlAfterTool;
+        } catch (stepErr) {
+          const normStepErr = normalizeError(stepErr);
+          const haltedByControl = _this.stopping
+            || _this._isTaskHalted(taskId)
+            || Boolean(_this.taskAbortControllers.get(taskId)?.signal?.aborted);
+          if (
+            stepErr?.__deferredFailStuck
+            || normStepErr.code === 'AGENT_LOOP_STUCK'
+            || (normStepErr.code === 'MODEL_EMPTY_RESPONSE' && (context.emptyModelReplies || 0) > 2)
+          ) {
+            throw stepErr;
+          }
+          if (normStepErr.code === 'TASK_INTERRUPTED' && haltedByControl) {
+            throw fail(normStepErr);
+          }
+          if (
+            ['PROVIDER_NOT_CONFIGURED', 'PROVIDER_API_KEY_MISSING', 'PROVIDER_ENDPOINT_MISSING'].includes(normStepErr.code)
+            || (stepErr?.__fromModelRequest && stepErr?.__fatalProviderError)
+          ) {
+            throw fail(normStepErr);
+          }
+          recordLoopErrorForModel({
+            step,
+            stepId,
+            source: 'runtime',
+            tool: 'runtime',
+            code: normStepErr.code || 'RUNTIME_ERROR',
+            message: normStepErr.message || String(stepErr),
+            details: normStepErr.details,
+            sigKey: `step|${normStepErr.code || 'RUNTIME_ERROR'}|${String(normStepErr.message || '').slice(0, 100)}`,
+            checkLeash: true
+          });
           continue;
         }
-
-        return await completeSilently(parsed.text || '', 'final');
       }
     };
 

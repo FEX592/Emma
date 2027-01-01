@@ -326,6 +326,24 @@ export function parseIntent(raw, ctx = {}) {
     return classifyNonExecutionEnvelope(jsonIntent, text.replace(jsonIntent.raw, '').trim() || text);
   }
 
+  // Detect malformed/truncated JSON intent envelopes so broken JSON is sent back to the model as a parse error
+  // rather than terminating the task and sending raw JSON syntax to the user.
+  const trimmed = text.trim();
+  const looksLikeIntentAttempt = (
+    (trimmed.startsWith('{') && /"(?:intent|tool|operation|command|code|socketArgs|type)"\s*:/.test(trimmed))
+    || /```(?:json)\s*\{[\s\S]*"(?:intent|tool|operation|command|code|socketArgs|type)"\s*:/i.test(trimmed)
+  );
+  if (looksLikeIntentAttempt) {
+    return {
+      type: 'parse_error',
+      intent: null,
+      text: '',
+      errorCode: 'INTENT_JSON_PARSE_ERROR',
+      errorMessage: 'Malformed or truncated JSON intent envelope could not be parsed. Fix escaping/quotes/braces and output a single valid JSON envelope or a plain-text reply.',
+      rawPreview: trimmed.slice(0, 320)
+    };
+  }
+
   // Otherwise it's plain text / final answer
   return { type: 'final', intent: null, text };
 }
