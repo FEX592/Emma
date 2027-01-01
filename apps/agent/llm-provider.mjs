@@ -21,17 +21,20 @@ function maskKey(key) {
   return key.slice(0, 4) + '•'.repeat(Math.max(0, key.length - 8)) + key.slice(-4);
 }
 
-const REASONING_MODEL_RE = /(?:^|\/|-)(?:o1|o3|o4|gpt-5)(?:$|-|\.|_)|deepseek-r1|qwq|reasoner|thinking/i;
+const REASONING_MODEL_RE = /(?:^|\/|-)(?:o1|o3|o4|gpt-5|gpt-oss|nemotron|r1)(?:$|-|\.|_)|deepseek-r1|qwq|reasoner|thinking|kimi-k2|glm-[45]\./i;
 const STRICT_OPENAI_REASONING_RE = /(?:^|\/)(?:o1|o3|o4|gpt-5)(?:$|-|\.)/i;
 
-export function isReasoningModel(model = '') {
-  return REASONING_MODEL_RE.test(String(model || '').trim());
+export function isReasoningModel(model = '', learnedModels = null) {
+  const m = String(model || '').trim();
+  if (!m) return false;
+  if (learnedModels && learnedModels.has(m.toLowerCase())) return true;
+  return REASONING_MODEL_RE.test(m);
 }
 
-export function buildRequestProfile({ purpose = 'task', model = '', requestOptions = {} } = {}) {
+export function buildRequestProfile({ purpose = 'task', model = '', requestOptions = {}, learnedReasoningModels = null } = {}) {
   const opts = requestOptions && typeof requestOptions === 'object' ? requestOptions : {};
   const p = String(purpose || 'task').toLowerCase();
-  const reasoning = isReasoningModel(model);
+  const reasoning = isReasoningModel(model, learnedReasoningModels);
   const strictReasoning = STRICT_OPENAI_REASONING_RE.test(String(model || '').trim());
 
   let maxTokens = reasoning ? 8192 : 4096;
@@ -39,11 +42,11 @@ export function buildRequestProfile({ purpose = 'task', model = '', requestOptio
   let jsonMode = false;
 
   if (p === 'screening' || p === 'triage' || p === 'classify') {
-    maxTokens = reasoning ? 1536 : 512;
+    maxTokens = reasoning ? 2048 : 512;
     temperature = 0.1;
     jsonMode = true;
   } else if (p === 'notification' || p === 'summary' || p === 'review' || p === 'comm') {
-    maxTokens = reasoning ? 2048 : 1024;
+    maxTokens = reasoning ? 2560 : 1024;
     temperature = 0.3;
     jsonMode = p === 'notification' || p === 'comm';
   }
@@ -74,6 +77,7 @@ export class ModelProvider {
     this.logger = logger;
     this.requiresEnvCredentials = true;
     this._aborted = new Map();
+    this._reasoningModels = new Set();
   }
 
   setSettings(settings) {
@@ -116,7 +120,7 @@ export class ModelProvider {
     const poolMetadata = {};
     let estTokens = { inputTokens: 0, outputTokens: 4096, totalTokens: 4096 };
 
-    const profile = buildRequestProfile({ purpose, model, requestOptions });
+    const profile = buildRequestProfile({ purpose, model, requestOptions, learnedReasoningModels: this._reasoningModels });
 
     try {
       // Admission control via ApiTrafficRegulator
@@ -288,30 +292,71 @@ export class ModelProvider {
         throw err;
       }
 
-      const data = await res.json();
-      const choice = data.choices?.[0];
-      const msg = choice?.message;
-      const rawContent = msg?.content;
-      const text = typeof rawContent === 'string'
-        ? rawContent
-        : Array.isArray(rawContent)
-          ? rawContent.map(part => (typeof part === 'string' ? part : (part?.type === 'text' && typeof part.text === 'string' ? part.text : ''))).join('')
-          : '';
-      const toolCalls = Array.isArray(msg?.tool_calls) ? msg.tool_calls : null;
-      const finishReason = typeof choice?.finish_reason === 'string' ? choice.finish_reason : null;
-      const hasReasoning = Boolean(
-        (typeof msg?.reasoning_content === 'string' && msg.reasoning_content.trim())
-        || (typeof msg?.reasoning === 'string' && msg.reasoning.trim())
-      );
-      const refusal = typeof msg?.refusal === 'string' && msg.refusal.trim() ? msg.refusal.trim().slice(0, 240) : null;
-      const rawUsage = data.usage;
-      const usage = rawUsage && typeof rawUsage === 'object'
-        ? {
-            inputTokens: Number(rawUsage.prompt_tokens) || 0,
-            outputTokens: Number(rawUsage.completion_tokens) || 0,
-            totalTokens: Number(rawUsage.total_tokens) || ((Number(rawUsage.prompt_tokens) || 0) + (Number(rawUsage.completion_tokens) || 0))
-          }
-        : null;
+      const extractChoice = (data) => {
+        const choice = data.choices?.[0];
+        const msg = choice?.message;
+        const rawContent = msg?.content;
+        const text = typeof rawContent === 'string'
+          ? rawContent
+          : Array.isArray(rawContent)
+            ? rawContent.map(part => (typeof part === 'string' ? part : (part?.type === 'text' && typeof part.text === 'string' ? part.text : ''))).join('')
+            : '';
+        const toolCalls = Array.isArray(msg?.tool_calls) ? msg.tool_calls : null;
+        const finishReason = typeof choice?.finish_reason === 'string' ? choice.finish_reason : null;
+        const hasReasoning = Boolean(
+          (typeof msg?.reasoning_content === 'string' && msg.reasoning_content.trim())
+          || (typeof msg?.reasoning === 'string' && msg.reasoning.trim())
+        );
+        const refusal = typeof msg?.refusal === 'string' && msg.refusal.trim() ? msg.refusal.trim().slice(0, 240) : null;
+        const rawUsage = data.usage;
+        const usage = rawUsage && typeof rawUsage === 'object'
+          ? {
+              inputTokens: Number(rawUsage.prompt_tokens) || 0,
+              outputTokens: Number(rawUsage.completion_tokens) || 0,
+              totalTokens: Number(rawUsage.total_tokens) || ((Number(rawUsage.prompt_tokens) || 0) + (Number(rawUsage.completion_tokens) || 0))
+            }
+          : null;
+        return { text, toolCalls, finishReason, hasReasoning, refusal, usage };
+      };
+
+      let parsed = extractChoice(await res.json());
+      if (parsed.hasReasoning && model) {
+        this._reasoningModels?.add(String(model).trim().toLowerCase());
+      }
+
+      // If a reasoning/unknown model hit length while thinking on a short JSON call, retry once with a larger budget
+      const isShortStructuredPurpose = ['screening', 'triage', 'classify', 'notification', 'comm'].includes(activeProfile.purpose);
+      if (
+        isShortStructuredPurpose
+        && !parsed.text.trim()
+        && (!parsed.toolCalls || parsed.toolCalls.length === 0)
+        && (parsed.finishReason === 'length' || parsed.hasReasoning)
+      ) {
+        const nextMaxTokens = Math.min(8192, Math.max(2048, activeProfile.maxTokens * 4));
+        const retryMessages = [
+          ...messages,
+          { role: 'system', content: 'Keep internal reasoning minimal and output ONLY the final JSON object immediately.' }
+        ];
+        const retryPayload = {
+          ...payload,
+          messages: retryMessages,
+          ...(activeProfile.useMaxCompletionTokens
+            ? { max_completion_tokens: nextMaxTokens }
+            : { max_tokens: nextMaxTokens })
+        };
+        logger?.warn?.('MODEL', 'Retrying empty reasoning response with larger token budget', {
+          model,
+          purpose: activeProfile.purpose,
+          previousMaxTokens: activeProfile.maxTokens,
+          nextMaxTokens
+        });
+        const retryRes = await postOnce(retryPayload);
+        if (retryRes.ok) {
+          parsed = extractChoice(await retryRes.json());
+        }
+      }
+
+      const { text, toolCalls, finishReason, hasReasoning, refusal, usage } = parsed;
       if (!text.trim() && (!toolCalls || toolCalls.length === 0)) {
         logger?.warn?.('MODEL', 'Provider returned empty content', {
           model,
