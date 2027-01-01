@@ -45,7 +45,8 @@ const state = {
   resourceSkills: [],
   resourceRepos: [],
   resourceDirectories: [],
-  securityReport: null
+  securityReport: null,
+  baileysLib: { installed: false, files: [], currentPath: '', startLine: 1, endLine: 250, totalLines: 0 }
 };
 
 function say(message, error = false) {
@@ -1348,12 +1349,137 @@ $('#resources-cleanup-btn')?.addEventListener('click', () => withAction(async ()
   say(`Cleaned ${out.removed || 0} expired cache entries`);
 }));
 
-$('#refresh-button').addEventListener('click', () => Promise.all([refreshStatus(), refreshSessions(), refreshAllowlist(), refreshSettings(), refreshSecrets(), refreshActivity(), refreshUpdateStatus(), refreshSandbox(), refreshResources()]));
+function renderBaileysLibrary() {
+  const lib = state.baileysLib;
+  const pill = $('#baileys-lib-pkg-pill');
+  if (pill) {
+    pill.textContent = lib.installed
+      ? `${lib.name || 'gitplog'} v${lib.version || '?'} · ${lib.totalFiles || 0} files`
+      : 'Not installed';
+  }
+  const bindingsEl = $('#awareness-bindings');
+  if (bindingsEl && lib.toolsAwareness?.rawBaileys?.bindings) {
+    bindingsEl.textContent = lib.toolsAwareness.rawBaileys.bindings.slice(0, 12).join(', ') + (lib.toolsAwareness.rawBaileys.bindings.length > 12 ? ', …' : '');
+  }
+  const boundaryEl = $('#awareness-boundary');
+  if (boundaryEl && lib.toolsAwareness?.rawBaileys?.boundary) {
+    boundaryEl.textContent = lib.toolsAwareness.rawBaileys.boundary;
+  }
+  const listEl = $('#baileys-lib-file-list');
+  if (!listEl) return;
+  listEl.replaceChildren();
+  const files = Array.isArray(lib.files) ? lib.files : [];
+  if (!files.length) {
+    const empty = document.createElement('div');
+    empty.className = 'empty-state compact';
+    empty.textContent = lib.installed ? 'No matching files found.' : 'Installed Baileys library not found.';
+    listEl.appendChild(empty);
+    return;
+  }
+  for (const file of files) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'baileys-lib-file-item';
+    btn.setAttribute('role', 'listitem');
+    if (file.path === lib.currentPath) btn.classList.add('active');
+    const nameSpan = document.createElement('span');
+    nameSpan.className = 'baileys-lib-file-name';
+    nameSpan.textContent = file.path;
+    const sizeSpan = document.createElement('span');
+    sizeSpan.className = 'baileys-lib-file-size tabular';
+    sizeSpan.textContent = file.size >= 1024 ? `${(file.size / 1024).toFixed(1)}k` : `${file.size}B`;
+    btn.appendChild(nameSpan);
+    btn.appendChild(sizeSpan);
+    btn.addEventListener('click', () => openBaileysLibraryFile(file.path, 1));
+    listEl.appendChild(btn);
+  }
+}
+
+async function refreshBaileysLibrary({ query = '' } = {}) {
+  try {
+    const q = query || $('#baileys-lib-search')?.value?.trim() || '';
+    const qs = q ? `?q=${encodeURIComponent(q)}&limit=400` : '?limit=400';
+    const data = await api(`/api/baileys/library${qs}`);
+    state.baileysLib = {
+      ...state.baileysLib,
+      installed: Boolean(data.installed),
+      name: data.name || null,
+      version: data.version || null,
+      totalFiles: Number(data.totalFiles || 0),
+      files: Array.isArray(data.files) ? data.files : [],
+      toolsAwareness: data.toolsAwareness || null
+    };
+    renderBaileysLibrary();
+    if (!state.baileysLib.currentPath && state.baileysLib.installed) {
+      const preferred = state.baileysLib.files.find(f => f.path === 'lib/index.d.ts') || state.baileysLib.files.find(f => f.path === 'lib/index.js') || state.baileysLib.files[0];
+      if (preferred) openBaileysLibraryFile(preferred.path, 1);
+    }
+  } catch (err) {
+    const pill = $('#baileys-lib-pkg-pill');
+    if (pill) pill.textContent = 'Unavailable';
+    const codeEl = $('#baileys-lib-code');
+    if (codeEl) codeEl.textContent = `Could not load Baileys library: ${err.message}`;
+  }
+}
+
+async function openBaileysLibraryFile(relPath, startLine = 1) {
+  const safeStart = Math.max(1, Number(startLine) || 1);
+  const endLine = safeStart + 249;
+  try {
+    const data = await api(`/api/baileys/library/file?path=${encodeURIComponent(relPath)}&startLine=${safeStart}&endLine=${endLine}`);
+    state.baileysLib.currentPath = data.path;
+    state.baileysLib.startLine = data.startLine;
+    state.baileysLib.endLine = data.endLine;
+    state.baileysLib.totalLines = data.totalLines;
+    const pathEl = $('#baileys-lib-current-path');
+    if (pathEl) pathEl.textContent = `node_modules/${data.packageName}/${data.path}`;
+    const lineInfo = $('#baileys-lib-line-info');
+    if (lineInfo) lineInfo.textContent = `Lines ${data.startLine}–${data.endLine} / ${data.totalLines}`;
+    const codeEl = $('#baileys-lib-code');
+    if (codeEl) codeEl.textContent = data.content || '(empty file)';
+    const prevBtn = $('#baileys-lib-prev');
+    if (prevBtn) prevBtn.disabled = data.startLine <= 1;
+    const nextBtn = $('#baileys-lib-next');
+    if (nextBtn) nextBtn.disabled = data.endLine >= data.totalLines;
+    const copyBtn = $('#baileys-lib-copy');
+    if (copyBtn) copyBtn.disabled = false;
+    renderBaileysLibrary();
+  } catch (err) {
+    say(err.message, true);
+  }
+}
+
+$('#baileys-lib-filter-form')?.addEventListener('submit', event => {
+  event.preventDefault();
+  refreshBaileysLibrary({ query: $('#baileys-lib-search')?.value?.trim() || '' });
+});
+$('#baileys-lib-refresh')?.addEventListener('click', () => refreshBaileysLibrary());
+$('#baileys-lib-prev')?.addEventListener('click', () => {
+  if (!state.baileysLib.currentPath) return;
+  openBaileysLibraryFile(state.baileysLib.currentPath, Math.max(1, state.baileysLib.startLine - 250));
+});
+$('#baileys-lib-next')?.addEventListener('click', () => {
+  if (!state.baileysLib.currentPath) return;
+  openBaileysLibraryFile(state.baileysLib.currentPath, state.baileysLib.endLine + 1);
+});
+$('#baileys-lib-copy')?.addEventListener('click', async () => {
+  const pkg = state.baileysLib.name || 'gitplog';
+  const rel = state.baileysLib.currentPath;
+  if (!rel) return;
+  try {
+    await navigator.clipboard.writeText(`node_modules/${pkg}/${rel}`);
+    say('Path copied');
+  } catch {
+    say('Could not copy path', true);
+  }
+});
+
+$('#refresh-button').addEventListener('click', () => Promise.all([refreshStatus(), refreshSessions(), refreshAllowlist(), refreshSettings(), refreshSecrets(), refreshActivity(), refreshUpdateStatus(), refreshSandbox(), refreshResources(), refreshBaileysLibrary()]));
 $('#activity-refresh').addEventListener('click', refreshActivity);
 $('#current-time').textContent = new Date().toLocaleDateString(undefined, { weekday: 'short', month: 'short', day: 'numeric' });
 
 navigateTo(routeFromHash(), { updateHash: !location.hash });
-await Promise.all([refreshStatus(), refreshSessions(), refreshAllowlist(), refreshSettings(), refreshSecrets(), refreshActivity(), refreshUpdateStatus(), refreshSandbox(), refreshResources()]);
+await Promise.all([refreshStatus(), refreshSessions(), refreshAllowlist(), refreshSettings(), refreshSecrets(), refreshActivity(), refreshUpdateStatus(), refreshSandbox(), refreshResources(), refreshBaileysLibrary()]);
 
 let sseOpen = false;
 const refreshCoalesce = new Map();

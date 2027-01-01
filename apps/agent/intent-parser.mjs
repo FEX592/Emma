@@ -398,7 +398,9 @@ function normalizeIntent(raw) {
     directive.category = 'baileys';
     directive.tool = 'whatsapp_operation';
     const operation = rawArgs.operation ?? raw.operation ?? '';
+    const rawCode = rawArgs.code ?? raw.code;
     if (operation) directive.operation = String(operation).trim();
+    else if (typeof rawCode === 'string' && rawCode.trim()) directive.operation = 'baileys_exec';
     const socketArgs = rawArgs.socketArgs !== undefined ? rawArgs.socketArgs : raw.socketArgs;
     if (socketArgs !== undefined) directive.socketArgs = socketArgs;
     // Copy all Baileys operation args (including action and reason, which Baileys ops rely on!)

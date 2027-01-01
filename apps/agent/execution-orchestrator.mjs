@@ -1,9 +1,9 @@
 import { spawn, execFile as cbExecFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { openSync, closeSync, existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
+import { openSync, closeSync, existsSync, lstatSync, readFileSync, readdirSync, statSync } from 'node:fs';
 import { mkdir, readFile, stat, writeFile, chmod } from 'node:fs/promises';
 import os from 'node:os';
-import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path';
+import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { promisify } from 'node:util';
 import { redact, sanitizeChildEnv } from '../server/lib/security.mjs';
 import { PAIRING_CONNECTION_BLOCKED_SOCKET_METHODS } from './outbound-guard.mjs';
@@ -456,6 +456,144 @@ export function inspectInstalledBaileysPackage(repoRoot = process.cwd()) {
     }
   }
   return { installed: false, name: null, packageRoot: null, docs: [], libModules: [] };
+}
+
+function assertNoSymlinkInside(target, base) {
+  const rel = relative(base, target);
+  if (!rel || rel.startsWith('..') || isAbsolute(rel)) return;
+  let cursor = base;
+  for (const seg of rel.split(sep).filter(Boolean)) {
+    cursor = join(cursor, seg);
+    const st = lstatSync(cursor);
+    if (st.isSymbolicLink()) {
+      const err = new Error('BAILEYS_LIBRARY_SYMLINK_DENIED: Symlinked paths are not allowed.');
+      err.code = 'WORKSPACE_SYMLINK_DENIED';
+      throw err;
+    }
+  }
+}
+
+export function listInstalledBaileysFiles(repoRoot = process.cwd(), { query = '', limit = 400 } = {}) {
+  const pkg = inspectInstalledBaileysPackage(repoRoot);
+  if (!pkg.installed || !pkg.packageRoot) {
+    return { installed: false, name: null, version: null, totalFiles: 0, truncated: false, files: [] };
+  }
+  const base = resolve(pkg.packageRoot);
+  const q = String(query || '').trim().toLowerCase();
+  const maxFiles = Math.max(1, Math.min(1000, Number(limit) || 400));
+  const files = [];
+  let totalFiles = 0;
+  let truncated = false;
+
+  const walk = (dir, prefix) => {
+    let entries = [];
+    try {
+      entries = readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      if (entry.name.startsWith('.') || entry.name === 'node_modules') continue;
+      const fullPath = join(dir, entry.name);
+      let st;
+      try { st = lstatSync(fullPath); } catch { continue; }
+      if (st.isSymbolicLink()) continue;
+      const relPath = prefix ? `${prefix}/${entry.name}` : entry.name;
+      if (st.isDirectory()) {
+        walk(fullPath, relPath);
+      } else if (st.isFile()) {
+        totalFiles += 1;
+        if (q && !relPath.toLowerCase().includes(q)) continue;
+        if (files.length >= maxFiles) {
+          truncated = true;
+          continue;
+        }
+        files.push({
+          path: relPath,
+          size: st.size,
+          ext: extname(entry.name).toLowerCase()
+        });
+      }
+    }
+  };
+
+  walk(base, '');
+  return {
+    installed: true,
+    name: pkg.name,
+    version: pkg.version,
+    main: pkg.main,
+    types: pkg.types,
+    totalFiles,
+    truncated,
+    files
+  };
+}
+
+export function readInstalledBaileysFile(relPath, repoRoot = process.cwd(), { startLine = 1, endLine = 250 } = {}) {
+  const pkg = inspectInstalledBaileysPackage(repoRoot);
+  if (!pkg.installed || !pkg.packageRoot) {
+    const err = new Error('BAILEYS_LIBRARY_NOT_FOUND: No installed gitplog/Baileys package was found.');
+    err.code = 'RESOURCE_NOT_FOUND';
+    throw err;
+  }
+  const requested = String(relPath || '').trim().replace(/^\/+/, '');
+  if (!requested || requested.includes('\0')) {
+    const err = new Error('INPUT_INVALID: A valid relative file path inside the Baileys package is required.');
+    err.code = 'INPUT_INVALID';
+    throw err;
+  }
+  const base = resolve(pkg.packageRoot);
+  const target = resolve(base, requested);
+  if (target !== base && !target.startsWith(base + sep)) {
+    const err = new Error('RESOURCE_PATH_ESCAPE: Requested file is outside the installed Baileys package.');
+    err.code = 'RESOURCE_PATH_ESCAPE';
+    throw err;
+  }
+  let st;
+  try {
+    assertNoSymlinkInside(target, base);
+    st = lstatSync(target);
+  } catch (fsErr) {
+    if (fsErr?.code === 'WORKSPACE_SYMLINK_DENIED') throw fsErr;
+    const err = new Error(`RESOURCE_NOT_FOUND: "${requested}" was not found in ${pkg.name}.`);
+    err.code = 'RESOURCE_NOT_FOUND';
+    throw err;
+  }
+  if (!st.isFile()) {
+    const err = new Error(`INPUT_INVALID: "${requested}" is not a file.`);
+    err.code = 'INPUT_INVALID';
+    throw err;
+  }
+  const maxBytes = 2 * 1024 * 1024;
+  if (st.size > maxBytes) {
+    const err = new Error(`INPUT_INVALID: "${requested}" exceeds the 2 MB viewer limit (${st.size} bytes).`);
+    err.code = 'INPUT_INVALID';
+    throw err;
+  }
+  const buf = readFileSync(target);
+  if (buf.subarray(0, 4096).includes(0)) {
+    const err = new Error(`INPUT_INVALID: "${requested}" appears to be a binary file and cannot be displayed as text.`);
+    err.code = 'INPUT_INVALID';
+    throw err;
+  }
+  const lines = buf.toString('utf8').split(/\r?\n/);
+  const totalLines = lines.length;
+  const safeStart = Math.max(1, Math.min(totalLines || 1, Number.parseInt(String(startLine), 10) || 1));
+  const rawEnd = Number.parseInt(String(endLine), 10);
+  const safeEnd = Math.max(safeStart, Math.min(totalLines || 1, Number.isFinite(rawEnd) ? rawEnd : safeStart + 249));
+  const content = totalLines === 0 ? '' : lines.slice(safeStart - 1, Math.min(safeEnd, safeStart + 599)).join('\n');
+  return {
+    packageName: pkg.name,
+    version: pkg.version,
+    path: relative(base, target).split(sep).join('/'),
+    size: st.size,
+    startLine: safeStart,
+    endLine: Math.min(totalLines, Math.min(safeEnd, safeStart + 599)),
+    totalLines,
+    truncated: Math.min(safeEnd, safeStart + 599) < totalLines,
+    content
+  };
 }
 
 function findExecutableOnPath(cmd, pathEnv = process.env.PATH || '') {

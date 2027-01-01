@@ -253,6 +253,47 @@
               <p class="side-note"><span class="tiny-dot amber"></span><span>The browser never receives auth state or raw socket data.</span></p>
             </aside>
           </div>
+
+          <article class="panel baileys-lib-panel" aria-labelledby="baileys-lib-heading">
+            <div class="panel-top">
+              <div>
+                <div class="eyebrow">Installed WhatsApp library &amp; tools awareness</div>
+                <h2 id="baileys-lib-heading">Raw Baileys library viewer</h2>
+              </div>
+              <span class="state-pill" id="baileys-lib-pkg-pill">Loading…</span>
+            </div>
+
+            <dl class="detail-list compact baileys-awareness-strip">
+              <div><dt>Raw shell</dt><dd id="awareness-shell">command · argv · background · python3</dd></div>
+              <div><dt>Raw Baileys mode</dt><dd id="awareness-baileys-mode"><code>baileys_exec</code> with JS <code>code</code> on live <code>sock</code></dd></div>
+              <div><dt>Pre-bound helpers</dt><dd id="awareness-bindings">Loading…</dd></div>
+              <div><dt>Safety boundary</dt><dd id="awareness-boundary">Auth/pairing files, <code>ev</code>, <code>ws</code>, and host OS escapes stay blocked</dd></div>
+            </dl>
+
+            <form id="baileys-lib-filter-form" class="baileys-lib-toolbar">
+              <input id="baileys-lib-search" class="activity-search" type="search" placeholder="Filter files (e.g. index.d.ts, Socket/groups, Builders)…" aria-label="Filter Baileys library files">
+              <button class="button secondary small" type="submit">Filter</button>
+              <button class="button secondary small" id="baileys-lib-refresh" type="button">↻ Refresh</button>
+            </form>
+
+            <div class="baileys-lib-grid">
+              <div class="baileys-lib-files" id="baileys-lib-file-list" role="list" aria-label="Baileys library files">
+                <div class="empty-state compact">Loading library files…</div>
+              </div>
+              <div class="baileys-lib-viewer">
+                <div class="baileys-lib-viewer-head">
+                  <code id="baileys-lib-current-path">Select a file to read</code>
+                  <div class="action-row">
+                    <span id="baileys-lib-line-info" class="tabular">—</span>
+                    <button class="button secondary small" id="baileys-lib-prev" type="button" disabled>← Prev</button>
+                    <button class="button secondary small" id="baileys-lib-next" type="button" disabled>Next →</button>
+                    <button class="button secondary small" id="baileys-lib-copy" type="button" disabled>Copy path</button>
+                  </div>
+                </div>
+                <pre class="baileys-lib-code" id="baileys-lib-code">Choose any file on the left (such as lib/index.d.ts or lib/Socket/groups.js) to inspect EMMA's raw installed Baileys library read-only.</pre>
+              </div>
+            </div>
+          </article>
         </section>
 
         <!-- PAGE: SESSIONS -->

@@ -460,6 +460,15 @@ export async function executeBaileys(args = {}, opts = {}) {
   const operationArgs = { ...args };
   const op = String(operationArgs.operation || '').trim();
   if (!op) { const _e9 = new Error('WHATSAPP_OP_INVALID: A WhatsApp operation is required.'); _e9.code = 'WHATSAPP_OP_INVALID'; throw _e9; }
+  if (op === 'baileys_exec' && typeof operationArgs.code === 'string' && operationArgs.code.trim()) {
+    operationArgs.context = {
+      chatJid: conversationId || null,
+      senderJid: actorId || null,
+      messageId: opts.triggerMessageId || null,
+      quotedMessageId: opts.quotedMessageId || null,
+      ...(operationArgs.context && typeof operationArgs.context === 'object' ? operationArgs.context : {})
+    };
+  }
 
   const BLOCKED_PAIRING_METHODS = new Set([
     'requestPairingCode','fetchQRCode','logout','end','connect','reconnect','disconnect',

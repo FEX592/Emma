@@ -5,7 +5,8 @@ import { mkdir, chmod, rm, readFile, writeFile, stat, readdir } from 'node:fs/pr
 import { basename, extname, resolve, join } from 'node:path';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
-import makeWASocket, {
+import makeWASocket, * as gitplogLib from 'gitplog';
+const {
   Browsers,
   DEFAULT_CACHE_TTLS,
   DisconnectReason,
@@ -24,7 +25,7 @@ import makeWASocket, {
   fetchLatestBaileysVersion,
   fetchLatestWaWebVersion,
   generateWAMessageContent
-} from 'gitplog';
+} = gitplogLib;
 import QRCode from 'qrcode';
 import {
   GATEWAY_CONVENIENCE_OPERATIONS,
@@ -5054,8 +5055,257 @@ export class BaileysAdapter {
         mutatingMethods
       },
       blockedPairingLifecycleMethods: [...PAIRING_CONNECTION_BLOCKED_SOCKET_METHODS].sort(),
+      codeFormat: {
+        supported: true,
+        operation: 'baileys_exec',
+        parameter: 'code',
+        bindings: [
+          'sock', 'baileys', 'proto', 'jidNormalizedUser', 'jidDecode', 'areJidsSameUser',
+          'isJidGroup', 'isJidBroadcast', 'isJidNewsletter', 'getContentType',
+          'extractMessageContent', 'generateWAMessageFromContent', 'generateWAMessageContent',
+          'prepareWAMessageMedia', 'downloadMediaMessage', 'delay',
+          'Button', 'Carousel', 'AIRich', 'A2UI', 'MetaA2UI', 'CFC',
+          'helpers', 'ctx', 'console', 'Buffer'
+        ],
+        libraryDocs: pkg.installed ? { name: pkg.name, version: pkg.version, root: pkg.packageRoot, types: pkg.types } : null
+      },
       eventBoundary: 'All inbound Baileys events stream through the universal event runtime (manage_whatsapp_modules). Create executable JS/MJS modules with ctx.on(eventName, handler) and direct ctx.sock access; pairing/auth lifecycle stays owned by BaileysAdapter.'
     };
+  }
+
+  async executeBaileysCode(rawCode, { timeoutMs, bypassAntiBan = false, bypassGuard = false, context = {} } = {}) {
+    const source = String(rawCode || '').trim();
+    if (!source) {
+      throw Object.assign(new Error('baileys_exec code must be a non-empty JavaScript snippet.'), { code: 'INPUT_INVALID' });
+    }
+    if (source.length > 32_000) {
+      throw Object.assign(new Error('baileys_exec code exceeds the 32,000 character limit.'), { code: 'INPUT_INVALID' });
+    }
+    // Static safety checks before compiling code so auth/pairing lifecycle and host internals remain protected.
+    const BLOCKED_CODE_PATTERNS = [
+      { re: /\b(?:requestPairingCode|fetchQRCode|useMultiFileAuthState|makeWASocket|makeCacheableSignalKeyStore|clearAuthState|deleteSession|saveCreds|refreshWaVersion|pendingPairing|pairingRetries)\b/, code: 'PAIRING_LIFECYCLE_BLOCKED', msg: 'Pairing/connection lifecycle APIs cannot be called from baileys_exec code.' },
+      { re: /\bsock\s*\.\s*(?:ev|ws|authState|creds|keys|logout|end|connect|reconnect|disconnect|shutdown)\b/, code: 'PAIRING_LIFECYCLE_BLOCKED', msg: 'Direct access to sock.ev/ws/auth/lifecycle is blocked. Use manage_whatsapp_modules for event listeners.' },
+      { re: /(?:creds\.json|auth\/baileys|\.emma\/auth|\/etc\/shadow|id_rsa)/i, code: 'AUTH_PATH_PROTECTED', msg: 'Accessing protected WhatsApp authentication files is blocked.' },
+      { re: /\b(?:child_process|worker_threads|node:fs|node:child_process|node:os|node:net|node:http|node:https|process\.env|process\.exit|process\.kill)\b/, code: 'SAFETY_CODE_BLOCKED', msg: 'Host process/filesystem modules are blocked inside baileys_exec. Use raw shell (intent:"shell") for local OS tasks.' },
+      { re: /\b(?:eval\s*\(|new\s+Function\b)/, code: 'SAFETY_CODE_BLOCKED', msg: 'Dynamic eval/Function is blocked inside baileys_exec.' }
+    ];
+    for (const rule of BLOCKED_CODE_PATTERNS) {
+      if (rule.re.test(source)) {
+        throw Object.assign(new Error(`${rule.code}: ${rule.msg}`), { code: rule.code });
+      }
+    }
+
+    const handle = this.getRuntimeHandle();
+    const adapterRef = this;
+    const isValidRawJid = raw => typeof raw === 'string' && /^[^\s@]+@(?:[a-z0-9-]+(?:\.[a-z0-9-]+)+|lid|broadcast|newsletter|hosted|bot|interop|call)$/i.test(raw.trim());
+    const guardMessageObj = (contentObj) => {
+      if (bypassGuard || !contentObj || typeof contentObj !== 'object') return contentObj;
+      const cloned = { ...contentObj };
+      for (const field of ['text', 'caption']) {
+        if (typeof cloned[field] === 'string' && cloned[field]) {
+          const guarded = guardOutboundText(cloned[field]);
+          if (!guarded.ok) {
+            throw Object.assign(new Error(`Blocked outbound internal/leaked content (${guarded.reason}).`), { code: 'OUTBOUND_LEAK_BLOCKED', details: { reason: guarded.reason } });
+          }
+          cloned[field] = guarded.text;
+        }
+      }
+      return cloned;
+    };
+
+    // Wrap the safe runtime socket proxy so send/relay/query/node keep anti-ban, JID normalization, and outbound leak guards.
+    const safeSock = new Proxy(handle.sock, {
+      get(target, prop, receiver) {
+        if (prop === 'sendMessage') {
+          return async (jidArg, contentArg, optionsArg) => {
+            const rawTarget = String(jidArg || '').trim();
+            if (!isValidRawJid(rawTarget)) {
+              throw Object.assign(new Error('sock.sendMessage requires a valid WhatsApp JID.'), { code: 'WHATSAPP_JID_INVALID' });
+            }
+            const targetChat = canonicalPhoneJid(rawTarget) || rawTarget;
+            const guardedContent = guardMessageObj(contentArg);
+            const invoke = () => (optionsArg !== undefined
+              ? adapterRef.sock.sendMessage(targetChat, guardedContent, optionsArg)
+              : adapterRef.sock.sendMessage(targetChat, guardedContent));
+            const sent = bypassAntiBan
+              ? await invoke()
+              : await adapterRef.antiBan.schedule({ chatId: targetChat, kind: 'message', text: typeof guardedContent?.text === 'string' ? guardedContent.text : '' }, invoke);
+            if (sent?.key?.id) adapterRef.rememberMessageKey({ ...sent.key, fromMe: true }, sent, targetChat);
+            adapterRef.emitOutboundEvent({
+              event: 'outbound.baileys_exec',
+              socketEvent: 'messages.upsert',
+              protocolType: 'baileys_exec.sendMessage',
+              operation: 'baileys_exec',
+              action: 'sendMessage',
+              chatId: targetChat,
+              messageId: sent?.key?.id || null,
+              summary: `Executed baileys_exec sendMessage to ${targetChat}`
+            });
+            return sent;
+          };
+        }
+        if (prop === 'relayMessage') {
+          return async (jidArg, messageArg, optionsArg) => {
+            const rawTarget = String(jidArg || '').trim();
+            if (!isValidRawJid(rawTarget)) {
+              throw Object.assign(new Error('sock.relayMessage requires a valid WhatsApp JID.'), { code: 'WHATSAPP_JID_INVALID' });
+            }
+            const targetChat = canonicalPhoneJid(rawTarget) || rawTarget;
+            const invoke = () => (optionsArg !== undefined
+              ? adapterRef.sock.relayMessage(targetChat, messageArg, optionsArg)
+              : adapterRef.sock.relayMessage(targetChat, messageArg));
+            const relayed = bypassAntiBan
+              ? await invoke()
+              : await adapterRef.antiBan.schedule({ chatId: targetChat, kind: 'message', text: '' }, invoke);
+            adapterRef.emitOutboundEvent({
+              event: 'outbound.baileys_exec',
+              socketEvent: 'messages.upsert',
+              protocolType: 'baileys_exec.relayMessage',
+              operation: 'baileys_exec',
+              action: 'relayMessage',
+              chatId: targetChat,
+              messageId: typeof relayed === 'string' ? relayed : (relayed?.key?.id || null),
+              summary: `Executed baileys_exec relayMessage to ${targetChat}`
+            });
+            return relayed;
+          };
+        }
+        if (prop === 'query' || prop === 'sendNode') {
+          return async (...args) => {
+            if (typeof adapterRef.sock?.[prop] !== 'function') {
+              throw Object.assign(new Error(`Socket method "${String(prop)}" is not available.`), { code: 'WHATSAPP_OPERATION_UNSUPPORTED' });
+            }
+            const invoke = () => adapterRef.sock[prop](...args);
+            const res = bypassAntiBan
+              ? await invoke()
+              : await adapterRef.antiBan.schedule({ chatId: '_global', kind: 'control' }, invoke);
+            adapterRef.emitOutboundEvent({
+              event: 'outbound.baileys_exec',
+              socketEvent: prop === 'query' ? 'iq.query' : 'node.send',
+              protocolType: `baileys_exec.${String(prop)}`,
+              operation: 'baileys_exec',
+              action: String(prop),
+              summary: `Executed baileys_exec ${String(prop)}`
+            });
+            return res;
+          };
+        }
+        return Reflect.get(target, prop, receiver);
+      }
+    });
+
+    const logs = [];
+    const pushLog = (level, items) => {
+      if (logs.length >= 60) return;
+      const line = items.map(item => {
+        if (typeof item === 'string') return item;
+        try { return JSON.stringify(sanitizeSocketResult(item)); } catch { return String(item); }
+      }).join(' ').slice(0, 800);
+      logs.push({ level, message: line });
+    };
+    const sandboxConsole = {
+      log: (...a) => pushLog('log', a),
+      info: (...a) => pushLog('info', a),
+      warn: (...a) => pushLog('warn', a),
+      error: (...a) => pushLog('error', a),
+      debug: (...a) => pushLog('debug', a)
+    };
+
+    const baileysHelpers = {
+      proto: gitplogLib.proto,
+      jidNormalizedUser: gitplogLib.jidNormalizedUser,
+      jidDecode: gitplogLib.jidDecode,
+      areJidsSameUser: gitplogLib.areJidsSameUser,
+      isJidGroup: gitplogLib.isJidGroup,
+      isJidBroadcast: gitplogLib.isJidBroadcast,
+      isJidNewsletter: gitplogLib.isJidNewsletter,
+      getContentType: gitplogLib.getContentType,
+      extractMessageContent: gitplogLib.extractMessageContent,
+      generateWAMessageFromContent: gitplogLib.generateWAMessageFromContent,
+      generateWAMessageContent: gitplogLib.generateWAMessageContent,
+      prepareWAMessageMedia: gitplogLib.prepareWAMessageMedia,
+      downloadMediaMessage: gitplogLib.downloadMediaMessage,
+      delay: gitplogLib.delay,
+      Button: gitplogLib.Button,
+      Carousel: gitplogLib.Carousel,
+      AIRich: gitplogLib.AIRich,
+      A2UI: gitplogLib.A2UI,
+      MetaA2UI: gitplogLib.MetaA2UI,
+      CFC: gitplogLib.CFC,
+      WAMessageStubType: gitplogLib.WAMessageStubType
+    };
+
+    const helpers = {
+      getOwnJid: handle.getOwnJid,
+      getOwnNumber: handle.getOwnNumber,
+      normalizeJid: handle.normalizeJid,
+      getCachedGroupMetadata: handle.getCachedGroupMetadata,
+      getStoredMessageContent: handle.getStoredMessageContent,
+      availableEvents: handle.availableEvents,
+      socketInfo: handle.socketInfo
+    };
+
+    const safeCtx = context && typeof context === 'object' ? {
+      chatJid: context.chatJid || null,
+      senderJid: context.senderJid || null,
+      messageId: context.messageId || null,
+      quotedMessageId: context.quotedMessageId || null
+    } : { chatJid: null, senderJid: null, messageId: null, quotedMessageId: null };
+
+    const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
+    let fn;
+    try {
+      fn = new AsyncFunction(
+        'sock', 'baileys', 'proto', 'jidNormalizedUser', 'jidDecode', 'areJidsSameUser',
+        'isJidGroup', 'isJidBroadcast', 'isJidNewsletter', 'getContentType',
+        'extractMessageContent', 'generateWAMessageFromContent', 'generateWAMessageContent',
+        'prepareWAMessageMedia', 'downloadMediaMessage', 'delay',
+        'Button', 'Carousel', 'AIRich', 'A2UI', 'MetaA2UI', 'CFC',
+        'helpers', 'ctx', 'console', 'Buffer',
+        // Shadow dangerous host globals inside the bot code snippet (eval is blocked statically for strict mode).
+        'process', 'require', 'global', 'globalThis', 'Function',
+        `"use strict";\n${source}\n`
+      );
+    } catch (syntaxErr) {
+      throw Object.assign(
+        new Error(`BAILEYS_CODE_SYNTAX_ERROR: ${syntaxErr.message}. Write valid async JS body using sock, baileys, helpers, ctx (use "return ..." to return data).`),
+        { code: 'INPUT_INVALID' }
+      );
+    }
+
+    const effectiveTimeout = Math.max(1000, Math.min(60_000, Number(timeoutMs) || 30_000));
+    const startedAt = Date.now();
+    try {
+      const result = await withOperationTimeout(
+        () => fn(
+          safeSock, baileysHelpers, baileysHelpers.proto, baileysHelpers.jidNormalizedUser,
+          baileysHelpers.jidDecode, baileysHelpers.areJidsSameUser, baileysHelpers.isJidGroup,
+          baileysHelpers.isJidBroadcast, baileysHelpers.isJidNewsletter, baileysHelpers.getContentType,
+          baileysHelpers.extractMessageContent, baileysHelpers.generateWAMessageFromContent,
+          baileysHelpers.generateWAMessageContent, baileysHelpers.prepareWAMessageMedia,
+          baileysHelpers.downloadMediaMessage, baileysHelpers.delay, baileysHelpers.Button,
+          baileysHelpers.Carousel, baileysHelpers.AIRich, baileysHelpers.A2UI,
+          baileysHelpers.MetaA2UI, baileysHelpers.CFC, helpers, safeCtx, sandboxConsole, Buffer,
+          undefined, undefined, undefined, undefined, undefined
+        ),
+        effectiveTimeout
+      );
+      return {
+        ok: true,
+        mode: 'baileys_code',
+        durationMs: Date.now() - startedAt,
+        result: sanitizeSocketResult(result),
+        ...(logs.length ? { logs } : {})
+      };
+    } catch (execErr) {
+      if (execErr?.code && /^(?:PAIRING_LIFECYCLE_BLOCKED|AUTH_PATH_PROTECTED|SAFETY_CODE_BLOCKED|OUTBOUND_LEAK_BLOCKED|WHATSAPP_JID_INVALID|WHATSAPP_OPERATION_TIMEOUT|SOCKET_MUTATION_BLOCKED)$/i.test(execErr.code)) {
+        throw execErr;
+      }
+      throw Object.assign(
+        new Error(`BAILEYS_CODE_RUNTIME_ERROR: ${execErr?.message || String(execErr)}`),
+        { code: execErr?.code || 'BAILEYS_CODE_ERROR', details: { logs, durationMs: Date.now() - startedAt } }
+      );
+    }
   }
 
   resolveSocketCallable(op) {
@@ -7278,6 +7528,14 @@ export class BaileysAdapter {
     const skipAntiBan = parseBoolFlag(bypassAntiBan, false);
     const skipGuard = parseBoolFlag(bypassGuard, false);
     if (op === 'baileys_exec') {
+      if (typeof code === 'string' && code.trim()) {
+        return this.executeBaileysCode(code, {
+          timeoutMs,
+          bypassAntiBan: skipAntiBan,
+          bypassGuard: skipGuard,
+          context: rawOpArgs?.context
+        });
+      }
       const targetMethod = String(action || rawOpArgs?.method || rawOpArgs?.op || '').trim();
       if (targetMethod && targetMethod.toLowerCase() !== 'baileys_exec') {
         if (isPairingConnectionSocketMethodBlocked(targetMethod)) {

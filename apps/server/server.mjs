@@ -26,6 +26,7 @@ import { createReplyBreaker } from './lib/reply-breaker.mjs';
 import { ApiTrafficRegulator } from './lib/api-rate-regulator.mjs';
 import { createSandboxManager } from '../sandbox/manager.mjs';
 import { createResourceManager } from '../resources/manager.mjs';
+import { inspectInstalledBaileysPackage, listInstalledBaileysFiles, readInstalledBaileysFile } from '../agent/execution-orchestrator.mjs';
 
 const TYPES = { '.html':'text/html; charset=utf-8','.css':'text/css; charset=utf-8','.js':'text/javascript; charset=utf-8','.json':'application/json; charset=utf-8','.svg':'image/svg+xml' };
 const MAX_BODY = 16 * 1024;
@@ -3111,6 +3112,51 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
       }
       if (isApi && req.method === 'POST' && url.pathname === '/api/resources/cleanup') {
         return send(res, 200, await resources.cleanupCache());
+      }
+      if (isApi && req.method === 'GET' && url.pathname === '/api/baileys/library') {
+        const query = url.searchParams.get('q') || url.searchParams.get('query') || '';
+        const limit = Number(url.searchParams.get('limit') || 400);
+        const listing = listInstalledBaileysFiles(repoRoot, { query, limit });
+        const pkg = inspectInstalledBaileysPackage(repoRoot);
+        return send(res, 200, {
+          ...listing,
+          docs: pkg.docs || [],
+          libModules: pkg.libModules || [],
+          toolsAwareness: {
+            rawShell: {
+              enabled: true,
+              modes: ['command', 'argv (shell: false)', 'background', 'run_python'],
+              boundary: 'Authorized workspace/repo; auth paths protected.'
+            },
+            rawBaileys: {
+              enabled: true,
+              codeFormatOperation: 'baileys_exec',
+              codeFormatParam: 'code',
+              convenienceOps: ['list_groups', 'find_group', 'group_metadata', 'contact_lookup', 'read_chat_history', 'resolve_jid', 'socket_info', 'send_text', 'raw_send', 'raw_relay', 'raw_query', 'raw_node'],
+              bindings: [
+                'sock', 'baileys', 'proto', 'jidNormalizedUser', 'jidDecode', 'areJidsSameUser',
+                'isJidGroup', 'isJidBroadcast', 'isJidNewsletter', 'getContentType',
+                'extractMessageContent', 'generateWAMessageFromContent', 'generateWAMessageContent',
+                'prepareWAMessageMedia', 'downloadMediaMessage', 'delay',
+                'Button', 'Carousel', 'AIRich', 'A2UI', 'MetaA2UI', 'CFC',
+                'helpers', 'ctx', 'console', 'Buffer'
+              ],
+              boundary: 'Live single socket only; pairing/auth lifecycle (ev, ws, creds, logout, connect) strictly blocked.'
+            },
+            libraryReadAccess: {
+              enabled: listing.installed,
+              packageName: listing.name,
+              version: listing.version,
+              totalFiles: listing.totalFiles
+            }
+          }
+        });
+      }
+      if (isApi && req.method === 'GET' && url.pathname === '/api/baileys/library/file') {
+        const relPath = url.searchParams.get('path') || '';
+        const startLine = Number(url.searchParams.get('startLine') || 1);
+        const endLine = Number(url.searchParams.get('endLine') || (startLine + 249));
+        return send(res, 200, readInstalledBaileysFile(relPath, repoRoot, { startLine, endLine }));
       }
       if (isApi) return send(res, 404, { error: { code: 'NOT_FOUND', summary: 'API route not found.' } });
 
