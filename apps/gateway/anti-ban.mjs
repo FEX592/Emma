@@ -679,6 +679,7 @@ export class WhatsAppAntiBanRegulator {
         this.chatQueues.delete(queueKey);
       }
     });
+    settledChain.catch(() => {});
     this.chatQueues.set(queueKey, settledChain);
 
     return runPerChat;

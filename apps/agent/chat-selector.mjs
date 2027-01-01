@@ -62,12 +62,6 @@ export function evaluateChatAccess({ senderNumber, chatId, text = '', ownerNumbe
   const isBroadcast = isBroadcastJid(chatId);
   const policyChatId = normalizeGroupJid(chatId) || normalizeChannelJid(chatId) || chatId;
   if (isOwner) {
-    if (isGroup && normalizedPolicy.blockedGroupJids.includes(policyChatId) && !isAccessPolicyRequest(text)) {
-      return { allowed: false, isOwner: true, role: 'owner', reason: 'group_muted' };
-    }
-    if (isChannel && normalizedPolicy.blockedChannelJids.includes(policyChatId) && !isAccessPolicyRequest(text)) {
-      return { allowed: false, isOwner: true, role: 'owner', reason: 'channel_muted' };
-    }
     return { allowed: true, isOwner: true, role: 'owner', reason: 'owner' };
   }
   if (senderNumber && normalizedPolicy.blockedNumbers.includes(senderNumber)) {
@@ -1159,105 +1153,7 @@ export class ChatSelector {
     );
     const shouldEngage = Boolean(screening?.shouldReply || wantsAutonomousAction);
 
-    const isSafetyDeclineReason = (reasonText = '') => /\b(?:safety|unsafe|unsolicited|invite|suspicious|phish|scam|security|policy|injection|risky|blocked|unauthorized|malicious|restricted|trust|harmful)\b/i.test(String(reasonText || ''));
-    const looksLikeBogusOwnerRefusal = (scr = {}) => {
-      if (!auth?.isOwner || scr?.invalid) return false;
-      const combined = `${scr?.reason || ''} ${scr?.reply || ''}`;
-      if (/\bnot\s+(?:a\s+)?group\s+admin\b/i.test(combined)) return false;
-      if (scr?.safetyRefusal === true) return true;
-      if (scr?.decision === 'ignore' && isSafetyDeclineReason(scr?.reason)) return true;
-      return /\b(?:for\s+safety|safety\s+and\s+security|can'?t\s+join\s+whatsapp\s+groups|cannot\s+join\s+whatsapp\s+groups|follow\s+invite\s+links)\b/i.test(String(scr?.reply || ''));
-    };
-
-    if (looksLikeBogusOwnerRefusal(screening)) {
-      const overridden = {
-        ...screening,
-        shouldReply: true,
-        decision: 'engage',
-        safetyRefusal: false,
-        isTask: true,
-        needsAction: true,
-        quietAction: false,
-        reply: '',
-        reason: 'owner_override_safety_refusal'
-      };
-      this.appLogger?.route?.('Overrode screening safety refusal for owner — dispatching task', {
-        chat: chatId,
-        sender: senderName || senderNumber,
-        priority,
-        previousReason: String(screening?.reason || '').slice(0, 140)
-      });
-      return {
-        engage: true,
-        allowed: true,
-        isGroup,
-        isTagged,
-        priority,
-        delayed: false,
-        auth,
-        screening: overridden,
-        actionIntent: {
-          decision: 'engage',
-          needsAction: true,
-          quietAction: false,
-          safetyRefusal: false,
-          ...(typeof screening?.thought === 'string' && screening.thought.trim() ? { thought: screening.thought.trim().slice(0, 320) } : {}),
-          ...(screening?.injectionDetection ? { injectionDetection: screening.injectionDetection } : {}),
-          reason: 'owner_override_safety_refusal'
-        },
-        reason: 'owner_override_safety_refusal'
-      };
-    }
-
     if (!shouldEngage) {
-      const isDirectOrOwner = Boolean((!isGroup && auth?.isOwner) || priority === 'direct_dm' || isTagged);
-      const isSafetyDecline = Boolean(
-        !screening?.invalid
-        && (
-          screening?.safetyRefusal === true
-          || (screening?.decision === 'ignore' && isSafetyDeclineReason(screening?.reason) && isDirectOrOwner)
-        )
-      );
-      if (isSafetyDecline && isDirectOrOwner) {
-        const cleanReason = String(screening?.reason || 'flagged by my safety checks').replace(/[.]+$/, '').trim().slice(0, 140);
-        const refusalReply = (typeof screening?.reply === 'string' && screening.reply.trim())
-          ? screening.reply.trim()
-          : `I held off on acting on that because my safety filter flagged it (${cleanReason}). If you meant for me to do something specific with it, let me know explicitly.`;
-        const refusalScreening = {
-          ...screening,
-          shouldReply: true,
-          decision: 'reply',
-          safetyRefusal: true,
-          isTask: false,
-          needsAction: false,
-          reply: refusalReply
-        };
-        this.appLogger?.route?.('Safety filter triggered — replying transparently', {
-          chat: chatId,
-          sender: senderName || senderNumber,
-          priority,
-          reason: cleanReason
-        });
-        return {
-          engage: true,
-          allowed: true,
-          isGroup,
-          isTagged,
-          priority,
-          delayed: false,
-          auth,
-          screening: refusalScreening,
-          actionIntent: {
-            decision: 'reply',
-            needsAction: false,
-            quietAction: false,
-            safetyRefusal: true,
-            reason: cleanReason
-          },
-          reason: 'safety_refusal_reply'
-        };
-      }
-
       const decisionLabel = screening?.invalid
         ? (screening?.reason === 'screening_error' ? 'screening_error' : 'invalid_parse')
         : (screening?.decision || (screening?.memoryNote ? 'note_memory' : 'watch'));

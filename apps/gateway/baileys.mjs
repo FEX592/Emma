@@ -6197,7 +6197,19 @@ export class BaileysAdapter {
     if (op === 'group_join') {
       const cleanCode = parseInviteCode(inviteCode ?? code ?? link ?? query ?? text);
       if (!cleanCode) throw Object.assign(new Error('Provide a valid WhatsApp group invite code or link.'), { code: 'WHATSAPP_INVITE_CODE_REQUIRED' });
-      const joinedJid = await this.antiBan.schedule({ chatId: '_global', kind: 'control' }, async () => this.sock.groupAcceptInvite(cleanCode));
+      let joinedJid;
+      try {
+        joinedJid = await this.antiBan.schedule({ chatId: '_global', kind: 'control' }, async () => this.sock.groupAcceptInvite(cleanCode));
+      } catch (err) {
+        const msg = String(err?.message || err || '');
+        if (/not[- ]?authorized/i.test(msg)) {
+          throw Object.assign(
+            new Error(`WhatsApp returned not-authorized when trying to accept invite "${cleanCode}". Emma does support joining groups, so this usually means the invite link was reset/revoked, the group restricts joins, this account was previously removed, or it requires admin approval.`),
+            { code: 'WHATSAPP_GROUP_JOIN_NOT_AUTHORIZED', cause: err }
+          );
+        }
+        throw err;
+      }
       this.emitOutboundEvent({ event: 'outbound.group_update', socketEvent: 'groups.upsert', protocolType: 'groupAcceptInvite', operation: 'group_join', action: 'join', chatId: typeof joinedJid === 'string' ? joinedJid : null, summary: `Joined group via invite code ${cleanCode}` });
       return { joined: true, jid: joinedJid, code: cleanCode };
     }
