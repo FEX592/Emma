@@ -916,7 +916,7 @@ const ACTIVE_AUTH_DIR_OWNERS = new Map();
 
 export class BaileysAdapter {
   constructor({ home, onMessage = null, onEvent = null, onState = null, onHistorySync = null, getHistorySyncAnchors = null, historySync = undefined, historySyncProcessor = undefined, logger = undefined, appLogger = null, socketFactory = makeWASocket, authStateLoader = useMultiFileAuthState, mediaDownloader = undefined, versionFetcher = fetchLatestWaWebVersion, antiBan = undefined, browser = undefined, browserProfile = undefined } = {}) {
-    this.kind = 'baileys'; this.liveIntegration = true; this.home = resolve(home); this.authDir = resolve(this.home, 'auth', 'baileys'); this.mediaDir = resolve(this.home, 'media', 'inbound'); this.onMessage = onMessage; this.onEvent = onEvent; this.onState = onState; this.onHistorySync = onHistorySync; this.getHistorySyncAnchors = getHistorySyncAnchors; this.historySyncProcessor = typeof historySyncProcessor === 'function' ? historySyncProcessor : null; this.appLogger = appLogger; this.logger = createSafeLogger(logger || appLogger?.asBaileysLogger?.()); this.socketFactory = socketFactory; this.versionFetcher = versionFetcher; this.waVersion = null; this.versionRefreshPromise = null; this.lastVersionCheckAt = 0; this.browserOverridden = browser !== undefined; this.browserProfile = browserProfile || (String(process.env.EMMA_WA_BROWSER || 'android').trim().toLowerCase() === 'ubuntu' ? 'desktop' : 'android'); this.browser = browser || browserForProfile(this.browserProfile); this.authStateLoader = authStateLoader; this.customMediaDownloader = typeof mediaDownloader === 'function' ? mediaDownloader : null; this.mediaDownloader = this.customMediaDownloader || downloadMediaMessage; this.sock = null; this.authState = null; this.saveCreds = null; this.pendingCredSaves = new Set(); this.status = 'unpaired'; this.lastErrorCode = null; this.pendingPairing = null; this.connecting = null; this.reconnectTimer = null; this.reconnectAttempt = 0; this.pairingRetries = 0; this.pendingIdentitySwitch = false; this.identitySwitchAttempts = 0; this.hasConnectedOnce = false; this.preferIPv4 = process.env.EMMA_WA_FORCE_IPV4 === '1' || process.env.EMMA_WA_FORCE_IPV4 === 'true'; this.lidToPhone = new Map(); this.phoneToLid = new Map(); this.jidNames = new Map(); this.groupParticipants = new Map(); this.groupMetadataCache = new Map(); this.recentMessages = new Map(); this.pollVotes = new Map(); this.sentMessageIds = new Set(); this.readMessageIds = new Set(); this.recentEventKeys = new Map(); this.connectionWaiters = new Set(); this.rawEventListeners = new Set(); this.observedEventNames = new Set(ALL_WHATSAPP_INBOUND_EVENTS); this.stopped = false;
+    this.kind = 'baileys'; this.liveIntegration = true; this.home = resolve(home); this.authDir = resolve(this.home, 'auth', 'baileys'); this.mediaDir = resolve(this.home, 'media', 'inbound'); this.onMessage = onMessage; this.onEvent = onEvent; this.onState = onState; this.onHistorySync = onHistorySync; this.getHistorySyncAnchors = getHistorySyncAnchors; this.historySyncProcessor = typeof historySyncProcessor === 'function' ? historySyncProcessor : null; this.appLogger = appLogger; this.logger = createSafeLogger(logger || appLogger?.asBaileysLogger?.()); this.socketFactory = socketFactory; this.versionFetcher = versionFetcher; this.waVersion = null; this.versionRefreshPromise = null; this.lastVersionCheckAt = 0; this.browserOverridden = browser !== undefined; this.browserProfile = browserProfile || (String(process.env.EMMA_WA_BROWSER || 'android').trim().toLowerCase() === 'ubuntu' ? 'desktop' : 'android'); this.browser = browser || browserForProfile(this.browserProfile); this.authStateLoader = authStateLoader; this.customMediaDownloader = typeof mediaDownloader === 'function' ? mediaDownloader : null; this.mediaDownloader = this.customMediaDownloader || downloadMediaMessage; this.sock = null; this.authState = null; this.saveCreds = null; this.pendingCredSaves = new Set(); this.status = 'unpaired'; this.lastErrorCode = null; this.pendingPairing = null; this.connecting = null; this.reconnectTimer = null; this.reconnectAttempt = 0; this.pairingRetries = 0; this.pendingIdentitySwitch = false; this.identitySwitchAttempts = 0; this.hasConnectedOnce = false; this.preferIPv4 = process.env.EMMA_WA_FORCE_IPV4 === '1' || process.env.EMMA_WA_FORCE_IPV4 === 'true'; this.lidToPhone = new Map(); this.phoneToLid = new Map(); this.jidNames = new Map(); this.groupParticipants = new Map(); this.groupMetadataCache = new Map(); this.recentMessages = new Map(); this.pollVotes = new Map(); this.sentMessageIds = new Set(); this.readMessageIds = new Set(); this.recentEventKeys = new Map(); this.connectionWaiters = new Set(); this.rawEventListeners = new Set(); this.observedEventNames = new Set(ALL_WHATSAPP_INBOUND_EVENTS); this.selfProfileCache = { bio: null, bioSetAt: null, profilePicUrl: null, businessProfile: null, verifiedName: null, fetchedAt: null }; this._selfProfilePromise = null; this.stopped = false;
     this.antiBan = antiBan instanceof WhatsAppAntiBanRegulator
       ? antiBan
       : new WhatsAppAntiBanRegulator({ logger: appLogger, ...(antiBan && typeof antiBan === 'object' ? antiBan : {}) });
@@ -1383,7 +1383,91 @@ export class BaileysAdapter {
     const botLid = rawLid ? identityJid(rawLid) : null;
     const rawName = this.sock?.user?.name || this.authState?.creds?.me?.name || null;
     const botName = typeof rawName === 'string' && rawName.trim() ? rawName.trim() : null;
-    return { botJid, botNumber, botLid, botName };
+    const rawVerified = this.sock?.user?.verifiedName || this.selfProfileCache?.verifiedName || null;
+    const verifiedName = typeof rawVerified === 'string' && rawVerified.trim() ? rawVerified.trim() : null;
+    const profile = this.selfProfileCache || {};
+    return {
+      botJid,
+      botNumber,
+      phone: botNumber ? `+${botNumber}` : null,
+      botLid,
+      botName,
+      verifiedName,
+      bio: profile.bio || null,
+      bioSetAt: profile.bioSetAt || null,
+      profilePicUrl: profile.profilePicUrl || null,
+      hasProfilePic: Boolean(profile.profilePicUrl),
+      businessProfile: profile.businessProfile || null,
+      browserProfile: this.browserProfile || null,
+      state: this.status || 'unpaired',
+      registered: Boolean(this.authState?.creds?.registered),
+      profileFetchedAt: profile.fetchedAt || null
+    };
+  }
+
+  async refreshSelfProfile({ force = false, maxAgeMs = 300_000 } = {}) {
+    const id = this.selfIdentity();
+    if (!this.sock || this.status !== 'paired' || !id.botJid) return id;
+    const lastFetched = this.selfProfileCache?.fetchedAt ? Date.parse(this.selfProfileCache.fetchedAt) : 0;
+    if (!force && lastFetched && (Date.now() - lastFetched) < maxAgeMs) return id;
+    if (this._selfProfilePromise) {
+      await this._selfProfilePromise.catch(() => {});
+      return this.selfIdentity();
+    }
+    this._selfProfilePromise = (async () => {
+      const next = { ...this.selfProfileCache };
+      // 1. Bio / About status
+      if (typeof this.sock?.fetchStatus === 'function') {
+        try {
+          const statusRes = await this.sock.fetchStatus(id.botJid);
+          const entry = Array.isArray(statusRes) ? statusRes[0] : statusRes;
+          const rawBio = entry?.status?.status ?? entry?.status ?? entry?.text ?? null;
+          if (typeof rawBio === 'string') {
+            next.bio = rawBio.trim() || null;
+          }
+          const rawSetAt = entry?.setAt ?? entry?.status?.setAt ?? null;
+          if (rawSetAt) {
+            next.bioSetAt = rawSetAt instanceof Date ? rawSetAt.toISOString() : String(rawSetAt);
+          }
+        } catch {}
+      }
+      // 2. Profile picture URL (try full image, fallback to preview)
+      if (typeof this.sock?.profilePictureUrl === 'function') {
+        let picUrl = null;
+        try {
+          picUrl = await this.sock.profilePictureUrl(id.botJid, 'image');
+        } catch {
+          try {
+            picUrl = await this.sock.profilePictureUrl(id.botJid, 'preview');
+          } catch {}
+        }
+        next.profilePicUrl = typeof picUrl === 'string' && picUrl.trim() ? picUrl.trim() : null;
+      }
+      // 3. Business profile (optional, silently skipped for standard accounts)
+      if (typeof this.sock?.getBusinessProfile === 'function') {
+        try {
+          const bp = await this.sock.getBusinessProfile(id.botJid);
+          if (bp && typeof bp === 'object') {
+            const compact = {
+              ...(bp.description ? { description: String(bp.description).slice(0, 300) } : {}),
+              ...(bp.category ? { category: String(bp.category).slice(0, 100) } : {}),
+              ...(bp.email ? { email: String(bp.email).slice(0, 120) } : {}),
+              ...(Array.isArray(bp.website) && bp.website.length ? { website: bp.website.slice(0, 3).map(String) } : {}),
+              ...(bp.address ? { address: String(bp.address).slice(0, 200) } : {})
+            };
+            next.businessProfile = Object.keys(compact).length ? compact : null;
+          }
+        } catch {}
+      }
+      next.fetchedAt = new Date().toISOString();
+      this.selfProfileCache = next;
+    })();
+    try {
+      await this._selfProfilePromise;
+    } finally {
+      this._selfProfilePromise = null;
+    }
+    return this.selfIdentity();
   }
 
   diagnosticSnapshot() {
@@ -3877,6 +3961,8 @@ export class BaileysAdapter {
         const id = adapterRef.sock?.user?.id || '';
         return id ? String(id).split('@')[0].split(':')[0].replace(/\D/g, '') : null;
       },
+      getOwnIdentity: () => adapterRef.selfIdentity(),
+      refreshSelfProfile: opts => adapterRef.refreshSelfProfile(opts),
       normalizeJid: (jid, fallback = null) => adapterRef.normalizeJid?.(jid, fallback) || jid || fallback || null,
       getCachedGroupMetadata: jid => adapterRef.getCachedGroupMetadata?.(jid) || null,
       getStoredMessageContent: key => adapterRef.getStoredMessageContent?.(key) || null,
@@ -3936,6 +4022,7 @@ export class BaileysAdapter {
 
       this.appLogger?.gateway?.('WhatsApp gateway connected', { adapter: this.kind, state: 'paired', reconnect: wasReconnect });
       this.settleConnectionWaiters(null, this.state());
+      this.refreshSelfProfile().catch(() => {});
       if (wasReconnect && this.historySyncConfig.enabled) {
         this.runLightweightHistorySync({ trigger: reconnectTrigger }).catch(() => {});
       }
@@ -5288,13 +5375,13 @@ export class BaileysAdapter {
         const sugText = suggestions.length ? ` Closest live sock methods: ${suggestions.join(', ')}.` : '';
         return {
           suggestions,
-          hint: `Method "${missingFn[1]}" is not a function on the live socket.${sugText} Call helpers.listCallableMethods('${missingFn[1].slice(0, 6)}') or inspect node_modules/gitplog/lib/index.d.ts via raw shell.`
+          hint: `Method "${missingFn[1]}" is not a function on the live socket.${sugText} Call helpers.listCallableMethods('${missingFn[1].slice(0, 6)}') or read node_modules/gitplog/lib/index.d.ts and lib/Socket/* via raw shell.`
         };
       }
       if (code === 'WHATSAPP_JID_INVALID') {
         return {
           suggestions: [],
-          hint: 'Use a full JID ending in @s.whatsapp.net, @g.us, @newsletter, @lid, or status@broadcast — or convert a phone number with helpers.resolveJid(input).'
+          hint: 'Use a full JID ending in @s.whatsapp.net, @g.us, @newsletter, @lid, or status@broadcast — format digits as `<digits>@s.whatsapp.net` or call jidNormalizedUser(jid).'
         };
       }
       if (code === 'OUTBOUND_LEAK_BLOCKED') {
@@ -5306,7 +5393,7 @@ export class BaileysAdapter {
       if (code === 'WHATSAPP_OPERATION_TIMEOUT' || /timed? out/i.test(msg)) {
         return {
           suggestions: [],
-          hint: 'Operation timed out. Avoid heavy loops or repeated groupFetchAllParticipating() calls; prefer helpers.listGroupsCompact() or smaller batches.'
+          hint: 'Operation timed out. Project sock.groupFetchAllParticipating() to compact fields (id/subject/size) or inspect node_modules/gitplog/lib/Socket/ for smaller raw calls.'
         };
       }
       if (code === 'WHATSAPP_NOT_PAIRED') {
@@ -5330,7 +5417,7 @@ export class BaileysAdapter {
       if (/rate-overlimit|\b429\b/i.test(msg)) {
         return {
           suggestions: [],
-          hint: 'WhatsApp rate-limited this request. Use cached helpers.listGroupsCompact() / helpers.getCachedGroupMetadata() or pause briefly.'
+          hint: 'WhatsApp rate-limited this request. Reuse helpers.getCachedGroupMetadata() or pause briefly before calling raw sock methods again.'
         };
       }
       const notDef = msg.match(/([a-zA-Z0-9_$]+)\s+is not defined/i);
@@ -5498,6 +5585,8 @@ export class BaileysAdapter {
     const helpers = {
       getOwnJid: handle.getOwnJid,
       getOwnNumber: handle.getOwnNumber,
+      getOwnIdentity: handle.getOwnIdentity,
+      refreshSelfProfile: handle.refreshSelfProfile,
       normalizeJid: handle.normalizeJid,
       resolveJid: resolveJidHelper,
       isGroupJid: jid => typeof jid === 'string' && jid.trim().endsWith('@g.us'),
@@ -5554,6 +5643,7 @@ export class BaileysAdapter {
       react: (jidArg, key, emoji) => safeSock.sendMessage(jidArg, { react: { text: String(emoji ?? ''), key } })
     };
 
+    const selfIdentity = handle.getOwnIdentity();
     const safeCtx = context && typeof context === 'object' ? {
       chatJid: context.chatJid || null,
       senderJid: context.senderJid || null,
@@ -5561,8 +5651,9 @@ export class BaileysAdapter {
       quotedMessageId: context.quotedMessageId || null,
       isOwner: typeof context.isOwner === 'boolean' ? context.isOwner : false,
       isGroup: typeof context.isGroup === 'boolean' ? context.isGroup : Boolean(typeof context.chatJid === 'string' && context.chatJid.endsWith('@g.us')),
-      actorRole: context.actorRole ? String(context.actorRole) : null
-    } : { chatJid: null, senderJid: null, messageId: null, quotedMessageId: null, isOwner: false, isGroup: false, actorRole: null };
+      actorRole: context.actorRole ? String(context.actorRole) : null,
+      self: selfIdentity
+    } : { chatJid: null, senderJid: null, messageId: null, quotedMessageId: null, isOwner: false, isGroup: false, actorRole: null, self: selfIdentity };
 
     const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
     const paramNames = [

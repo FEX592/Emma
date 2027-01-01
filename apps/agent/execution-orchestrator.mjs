@@ -1152,7 +1152,7 @@ export function classifyExecutionFailure({ tool = '', error = null, result = nul
       retryable: true,
       allowIdenticalRetry: false,
       considerAlternativeRoute: true,
-      strategy: 'Read the returned logs/hint/suggestions from the failed baileys_exec call. For missing socket methods, call helpers.listCallableMethods() or inspect node_modules/gitplog/lib/index.d.ts via raw shell before retrying.'
+      strategy: 'Read the returned logs/hint/suggestions from the failed baileys_exec call, then inspect the local Baileys source in node_modules/gitplog/lib/index.d.ts or lib/Socket/* via raw shell before retrying raw sock code.'
     };
   }
   if (code === 'WHATSAPP_JID_INVALID') {
@@ -1162,7 +1162,7 @@ export function classifyExecutionFailure({ tool = '', error = null, result = nul
       retryable: true,
       allowIdenticalRetry: false,
       considerAlternativeRoute: true,
-      strategy: 'Pass a full JID (@s.whatsapp.net, @g.us, @newsletter, @lid, status@broadcast) or normalize a phone number via helpers.resolveJid().'
+      strategy: 'Pass a full JID (@s.whatsapp.net, @g.us, @newsletter, @lid, status@broadcast); normalize digits to `<digits>@s.whatsapp.net` or use jidNormalizedUser(jid).'
     };
   }
   if (code === 'WHATSAPP_NOT_PAIRED') {

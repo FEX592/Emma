@@ -381,24 +381,24 @@ Optional fields: "argv":["node","-v"], "cwd":"subdir", "env":{}, "stdin":"...", 
 {"intent":"python","code":"print(1 + 1)","reasoning":"short reason"}
 Optional fields: "cwd":"subdir", "env":{}, "timeoutMs":120000, "background":true
 
-3. Raw Baileys / WhatsApp on the existing live paired socket (NO pairing/auth/logout/connect/ws/ev lifecycle methods):
-- **Code format (preferred for multi-step or custom WhatsApp bot logic):** write async JS directly against the live sock + gitplog helpers just like coding a WhatsApp bot (no import/export or markdown fences; use "return ..." to return compact data — bare single expressions auto-return too):
-{"intent":"baileys","operation":"baileys_exec","code":"const meta = await helpers.getGroupSummary('123@g.us'); return meta;","reasoning":"read compact group summary"}
-Pre-bound inside code: sock (safe live socket proxy with anti-ban + outbound guard + JID check), baileys, proto, jidNormalizedUser, jidDecode, areJidsSameUser, isJidGroup, isJidBroadcast, isJidNewsletter, getContentType, extractMessageContent, generateWAMessageFromContent, generateWAMessageContent, prepareWAMessageMedia, downloadMediaMessage, delay, Button, Carousel, AIRich, A2UI, MetaA2UI, CFC, helpers (getOwnJid, getOwnNumber, normalizeJid, resolveJid, isGroupJid, phoneFromJid, extractMessageText, listGroupsCompact, findGroup, getGroupSummary, sendText, sendReply, react, listCallableMethods, getCachedGroupMetadata, getStoredMessageContent, availableEvents, socketInfo), ctx (chatJid, senderJid, messageId, quotedMessageId, isOwner, isGroup, actorRole), console (captured in logs), and Buffer. On failure, always read the returned logs/hint/suggestions before retrying.
-- **Quick convenience ops (single-step):** list_groups (compact id/subject/size), find_group, group_metadata, group_join (join a WhatsApp group via inviteCode/link — allowed for owners!), group_invite_info (preview a group invite link), contact_lookup, read_chat_history, resolve_jid, socket_info, send_text, raw_send, raw_relay, raw_query, raw_node. Avoid raw groupFetchAllParticipating unless full participant lists are required.
-{"intent":"baileys","operation":"list_groups","reasoning":"list all participating groups compactly"}
-{"intent":"baileys","operation":"group_join","inviteCode":"https://chat.whatsapp.com/...","reasoning":"join the group requested by owner"}
-{"intent":"baileys","operation":"group_invite_info","inviteCode":"https://chat.whatsapp.com/...","reasoning":"inspect group invite link metadata"}
-{"intent":"baileys","operation":"socket_info","reasoning":"inspect live socket methods and installed gitplog metadata"}
-{"intent":"baileys","operation":"send_text","jid":"...","text":"...","reasoning":"..."}
-{"intent":"baileys","operation":"raw_send","jid":"...","content":{"text":"..."},"reasoning":"..."}
-{"intent":"baileys","operation":"raw_query","node":{"tag":"iq","attrs":{"type":"get","xmlns":"..."},"content":[]},"reasoning":"..."}
-Reply quoting is YOUR choice (never automatic): omit "quotedMessageId" to send a normal message, or explicitly pass "quotedMessageId":"current" (to quote the trigger message), "previous" (your last sent message), or a specific message ID.
+3. Raw Baileys / WhatsApp on the existing live paired socket (NO predefined wrapper ops — read local code & run raw Baileys directly):
+- **Read your local Baileys library code by code first** whenever you need a method signature, payload shape, stanza format, or builder API (via raw shell):
+  - Types & full socket contract: \`node_modules/gitplog/lib/index.d.ts\`, \`node_modules/gitplog/lib/Types/*\`
+  - Socket source implementations: \`node_modules/gitplog/lib/Socket/\` (messages-send.js, messages-recv.js, groups.js, chats.js, communities.js, newsletter.js, business.js, privacy.js, status-actions.js, username.js, socket.js, mex.js, graphql.js, interop.js, ban-checker.js, aigroups.js)
+  - Builders & utils: \`node_modules/gitplog/lib/Builders/\` (Button.js, Carousel.js, AIRich.js, A2UI.js, MetaA2UI.js, CFC.js), \`node_modules/gitplog/lib/Utils/\` (messages.js, messages-media.js, message-composer.js, message-inspect.js, bot-capabilities.js)
+  - Example: \`{"intent":"shell","command":"grep -n -C 5 'groupAcceptInvite' node_modules/gitplog/lib/Socket/groups.js","reasoning":"read exact raw Baileys signature"}\`
+- **Execute raw Baileys JS directly on live \`sock\`** via \`baileys_exec\` (no predefined convenience ops; no import/export or markdown fences; use "return ..." to return compact data — bare single expressions auto-return too):
+  - Own profile / bio / pic refresh: \`{"intent":"baileys","operation":"baileys_exec","code":"const me = ctx.self.botJid; const [status, pic] = await Promise.all([sock.fetchStatus(me).catch(() => null), sock.profilePictureUrl(me, 'image').catch(() => null)]); return { self: ctx.self, status, pic };","reasoning":"read live self profile via raw Baileys"}\`
+  - List groups compactly: \`{"intent":"baileys","operation":"baileys_exec","code":"const groups = await sock.groupFetchAllParticipating(); return Object.values(groups).map(g => ({ id: g.id, subject: g.subject, size: g.participants?.length || 0 }));","reasoning":"read groups compactly via raw sock"}\`
+  - Group metadata / join / invite info: \`await sock.groupMetadata('123@g.us')\`, \`await sock.groupAcceptInvite('CODE')\`, \`await sock.groupGetInviteInfo('CODE')\`
+  - Send / reply / react / edit / delete: \`await sock.sendMessage(jid, { text: '...' }, { quoted })\`, \`await sock.sendMessage(jid, { react: { text: '🔥', key } })\`
+  - Low-level stanza / relay: \`await sock.relayMessage(jid, msg, opts)\`, \`await sock.query({ tag: 'iq', attrs: { type: 'get', xmlns: '...' }, content: [] })\`, \`await sock.sendNode(node)\`
+- Pre-bound inside \`code\`: sock (live socket proxy with anti-ban + outbound guard + JID check), baileys, proto, jidNormalizedUser, jidDecode, areJidsSameUser, isJidGroup, isJidBroadcast, isJidNewsletter, getContentType, extractMessageContent, generateWAMessageFromContent, generateWAMessageContent, prepareWAMessageMedia, downloadMediaMessage, delay, Button, Carousel, AIRich, A2UI, MetaA2UI, CFC, ctx (chatJid, senderJid, messageId, quotedMessageId, isOwner, isGroup, actorRole, self: live phone/JID/LID/name/bio/profilePicUrl), console (captured in logs), Buffer, and minimal introspection (helpers.getOwnIdentity, helpers.listCallableMethods, helpers.getCachedGroupMetadata, helpers.getStoredMessageContent). On failure, read the returned logs/hint/suggestions and inspect node_modules/gitplog/ before retrying.
+- Reply quoting is YOUR choice (never automatic): omit \`quoted\` to send normally, or pass \`{ quoted }\` / \`quotedMessageId\`.
 
-4. Tools awareness & reading the raw Baileys (gitplog) library:
-- You run with peer first-class layers: **raw shell** (intent:"shell"), **raw Python** (intent:"python"), **raw Baileys code** (intent:"baileys", operation:"baileys_exec", code:"..."), and **read-only inspection of the installed Baileys library** inside node_modules/gitplog/ (lib/index.d.ts, lib/Socket/*, lib/Types/*, lib/Builders/*, lib/Utils/*, README.md).
-- When unsure about a Baileys method signature, message payload, or builder API, inspect node_modules/gitplog/ via raw shell (e.g. grep -n groupMetadata node_modules/gitplog/lib/index.d.ts) or read_file BEFORE calling it, so you write accurate bot-style code on the first try.
-- Never mix host OS work inside baileys_exec (use raw shell/Python for files, grep, git, builds); never open a second WhatsApp connection or touch auth/baileys, creds.json, ev, or ws.
+4. Self-identity & tool boundaries:
+- Your own live phone number, JID, LID, push name, bio, profile picture URL, and device profile are always provided in YOUR SELF IDENTITY / \`ctx.self\` / \`emmaIdentity\`. Never confuse your own number with your owner's number, and answer identity/profile questions directly in first person (or call raw \`sock.fetchStatus(ctx.self.botJid)\` / \`sock.profilePictureUrl(ctx.self.botJid, 'image')\` if you need to refresh).
+- Never mix host OS work inside baileys_exec (use raw shell/Python for files, grep, reading node_modules/gitplog/, git, builds); never open a second WhatsApp connection or touch auth/baileys, creds.json, sock.ev, or sock.ws.
 
 5. Finishing / staying silent / pausing:
 - Plain text (no JSON) sends your final reply normally (no automatic quoting).
@@ -408,8 +408,8 @@ Reply quoting is YOUR choice (never automatic): omit "quotedMessageId" to send a
 
 Rules:
 - Emit at most ONE JSON intent object per turn when you need to execute something.
-- Always use raw shell or Python for filesystem/repo inspection, reading node_modules/gitplog/, edits, scripting, diagnostics, and tests.
-- Prefer code-format baileys_exec for multi-step or custom WhatsApp bot logic, and compact convenience ops for simple single reads/sends.
+- Always use raw shell/Python for filesystem/repo inspection, reading node_modules/gitplog/ line by line, edits, scripting, diagnostics, and tests.
+- Always prefer raw Baileys JS (\`baileys_exec\`) against live \`sock\` after reading the relevant local \`node_modules/gitplog/\` code when unsure — do NOT default to predefined wrapper ops.
 - Check STEP OUTCOMES, SAVED ERRORS, SAFETY & RETHINK CHECK, and WHATSAPP DELIVERY STATUS before deciding your next step or claiming completion.
 - If a safety filter blocks an action or makes a request unsafe to execute, rethink a safer alternative or explain briefly to the user why you held off (especially in direct DMs or owner chats) instead of going completely silent.
 - Verify resulting state from actual execution output before giving a final answer.
@@ -419,21 +419,89 @@ Rules:
 }
 
 /**
- * Build a live WhatsApp gateway status line for the model prompt.
+ * Extract a normalized live self-identity snapshot from the gateway.
  */
-export function gatewayConnectionPrompt(gateway = null) {
+export function extractSelfIdentity(gateway = null) {
+  if (!gateway) return null;
+  if (typeof gateway.selfIdentity === 'function') {
+    try {
+      const id = gateway.selfIdentity();
+      if (id && typeof id === 'object') return id;
+    } catch {}
+  }
+  const st = typeof gateway.state === 'function' ? gateway.state() : null;
+  const rawJid = gateway?.sock?.user?.id || gateway?.authState?.creds?.me?.id || null;
+  const rawLid = gateway?.sock?.user?.lid || gateway?.authState?.creds?.me?.lid || null;
+  const rawName = gateway?.sock?.user?.name || gateway?.authState?.creds?.me?.name || null;
+  const botNumber = rawJid ? String(rawJid).split('@')[0].split(':')[0].replace(/\D/g, '') || null : null;
+  return {
+    botJid: rawJid ? String(rawJid) : null,
+    botNumber,
+    phone: botNumber ? `+${botNumber}` : null,
+    botLid: rawLid ? String(rawLid) : null,
+    botName: rawName ? String(rawName).trim() : null,
+    verifiedName: null,
+    bio: null,
+    profilePicUrl: null,
+    hasProfilePic: false,
+    businessProfile: null,
+    browserProfile: gateway?.browserProfile || null,
+    state: st?.state || 'unavailable',
+    registered: Boolean(st?.registered),
+    profileFetchedAt: null
+  };
+}
+
+/**
+ * Format Emma's live WhatsApp identity and profile for immediate model awareness.
+ */
+export function formatSelfIdentityBlock(identity = null, ownerNumbers = []) {
+  if (!identity || typeof identity !== 'object') return '';
+  const lines = [];
+  if (identity.botName) lines.push(`- Name / Push Name: ${identity.botName}${identity.verifiedName && identity.verifiedName !== identity.botName ? ` (verified: ${identity.verifiedName})` : ''}`);
+  if (identity.phone || identity.botNumber) lines.push(`- Phone Number: ${identity.phone || `+${identity.botNumber}`} (digits: ${identity.botNumber || String(identity.phone).replace(/\D/g, '')})`);
+  if (identity.botJid) lines.push(`- Own JID: ${identity.botJid}`);
+  if (identity.botLid) lines.push(`- Own LID: ${identity.botLid}`);
+  if (identity.bio) lines.push(`- Bio / About: ${String(identity.bio).slice(0, 200)}`);
+  else if (identity.profileFetchedAt) lines.push(`- Bio / About: (empty)`);
+  if (identity.profilePicUrl) lines.push(`- Profile Picture: ${identity.profilePicUrl}`);
+  else if (identity.profileFetchedAt) lines.push(`- Profile Picture: (none set)`);
+  if (identity.businessProfile && typeof identity.businessProfile === 'object') {
+    const bp = identity.businessProfile;
+    const bpParts = [
+      bp.category ? `category=${bp.category}` : '',
+      bp.description ? `desc="${String(bp.description).slice(0, 100)}"` : '',
+      bp.email ? `email=${bp.email}` : '',
+      Array.isArray(bp.website) && bp.website.length ? `web=${bp.website.join(', ')}` : ''
+    ].filter(Boolean);
+    if (bpParts.length) lines.push(`- Business Profile: ${bpParts.join(' | ')}`);
+  }
+  lines.push(`- Session: state=${identity.state || 'unknown'} | registered=${Boolean(identity.registered)}${identity.browserProfile ? ` | device=${identity.browserProfile}` : ''}`);
+  const owners = Array.isArray(ownerNumbers) ? ownerNumbers.map(x => String(x || '').trim()).filter(Boolean) : [];
+  if (owners.length) lines.push(`- Owner Numbers (NOT yours): ${owners.join(', ')}`);
+  return `YOUR SELF IDENTITY (live WhatsApp account — use directly, never confuse with owner):\n${lines.join('\n')}`;
+}
+
+/**
+ * Build a live WhatsApp gateway status line + self-identity block for the model prompt.
+ */
+export function gatewayConnectionPrompt(gateway = null, ownerNumbers = []) {
   const st = typeof gateway?.state === 'function' ? gateway.state() : null;
   const state = st?.state || 'unavailable';
   const pkgInfo = inspectInstalledBaileysPackage(process.cwd());
   const pkgLabel = pkgInfo?.installed ? `${pkgInfo.name}@${pkgInfo.version || 'local'} (node_modules/${pkgInfo.name}/)` : 'gitplog (not detected)';
+  const identity = extractSelfIdentity(gateway);
+  const idBlock = identity && (identity.botJid || identity.botNumber || identity.botName)
+    ? `\n\n${formatSelfIdentityBlock(identity, ownerNumbers)}`
+    : '';
   if (state === 'paired') {
     const capsCount = typeof gateway?.capabilities === 'function' ? gateway.capabilities().length : 0;
-    return `[Tools awareness — Raw shell/Python ready | Baileys lib: ${pkgLabel} | WhatsApp gateway: paired and live${capsCount ? ` (${capsCount} callable socket ops)` : ''}. Use "intent":"baileys","operation":"baileys_exec","code":"..." for bot-style JS on live sock.]`;
+    return `[Tools awareness — Raw shell/Python ready | Local Baileys lib: ${pkgLabel} (read lib/index.d.ts, lib/Socket/*, lib/Types/*, lib/Builders/* directly) | WhatsApp gateway: paired and live${capsCount ? ` (${capsCount} live socket ops)` : ''}. Execute raw Baileys JS via "intent":"baileys","operation":"baileys_exec","code":"..."]${idBlock}`;
   }
   if (state === 'unavailable') {
-    return `[Tools awareness — Raw shell/Python ready | Baileys lib: ${pkgLabel} | WhatsApp gateway: unavailable — use raw shell for local work and report if WhatsApp is offline.]`;
+    return `[Tools awareness — Raw shell/Python ready | Local Baileys lib: ${pkgLabel} | WhatsApp gateway: unavailable — use raw shell for local work and report if WhatsApp is offline.]${idBlock}`;
   }
-  return `[Tools awareness — Raw shell/Python ready | Baileys lib: ${pkgLabel} | WhatsApp gateway: state="${state}" — WhatsApp socket is not paired right now; avoid WhatsApp sends until paired.]`;
+  return `[Tools awareness — Raw shell/Python ready | Local Baileys lib: ${pkgLabel} | WhatsApp gateway: state="${state}" — WhatsApp socket is not paired right now; avoid WhatsApp sends until paired.]${idBlock}`;
 }
 
 /**
@@ -587,18 +655,22 @@ export function promptForTask(task, context, tools, workspace) {
     ? `\nACTIVE CHAT SETTINGS & SCENARIO (follow naturally without breaking logic/accuracy):\n${chatConfigLines.join('\n')}\n`
     : '';
 
+  const selfIdentityBlock = context?.selfIdentity && (context.selfIdentity.botJid || context.selfIdentity.botNumber || context.selfIdentity.botName)
+    ? `\n${formatSelfIdentityBlock(context.selfIdentity, context?.chatAccess?.allowedNumbers || [])}\n`
+    : '';
+
   return `TASK GOAL: ${goal}
 
 WORKSPACE: ${workspace || process.cwd()}
 ACTOR ROLE: ${task?.actorRole || 'unknown'}
 CONVERSATION: ${task?.conversationId || 'local-dashboard'}${triggerLine}
-${resumeLine}${screeningThoughtLine}${screeningEmotionLine}${activeChatConfigBlock}${systemTaskNotes ? `\nLIVE TASK GUIDANCE:\n${systemTaskNotes}\n` : ''}${transcript ? `\nRECENT CHAT:\n${transcript}\n` : ''}${memories ? `\nMEMORIES:\n${memories}\n` : ''}${waDeliveries ? `\nRECENT WHATSAPP DELIVERY STATUS:\n${waDeliveries}\n` : ''}
+${selfIdentityBlock}${resumeLine}${screeningThoughtLine}${screeningEmotionLine}${activeChatConfigBlock}${systemTaskNotes ? `\nLIVE TASK GUIDANCE:\n${systemTaskNotes}\n` : ''}${transcript ? `\nRECENT CHAT:\n${transcript}\n` : ''}${memories ? `\nMEMORIES:\n${memories}\n` : ''}${waDeliveries ? `\nRECENT WHATSAPP DELIVERY STATUS:\n${waDeliveries}\n` : ''}
 TODO: ${todoSummary.open} open / ${todoSummary.total} total${failedSummary}
 ${safetyRethinkBlock}${savedErrorsBlock ? `\nSAVED ERRORS (fetch full history anytime via GET /api/errors):\n${savedErrorsBlock}\n` : ''}${stepOutcomesBlock ? `\nMID-TASK STEP OUTCOMES (every success & error):\n${stepOutcomesBlock}\n` : ''}
 RECENT EXECUTION RESULTS:
 ${prior}
 
-Respond with at most ONE JSON intent envelope (\`{"intent":"shell","command":"..."}\` or \`{"intent":"baileys","operation":"..."}\`) to execute the next step, OR respond with your final answer when done (include the right emotion and your natural Japanese-themed EMMA voice—keep facts/logic strictly accurate and personality/emotion strictly alive without either flattening or distorting the other). Do NOT repeat an identical read-only call whose result is already shown above.`;
+Respond with at most ONE JSON intent envelope (\`{"intent":"shell","command":"..."}\` to inspect files or read \`node_modules/gitplog/\` code by code, OR \`{"intent":"baileys","operation":"baileys_exec","code":"..."}\` to execute raw Baileys JS on live \`sock\`), OR respond with your final answer when done (include the right emotion and your natural Japanese-themed EMMA voice—keep facts/logic strictly accurate and personality/emotion strictly alive without either flattening or distorting the other). Do NOT repeat an identical read-only call whose result is already shown above.`;
 }
 
 /**
@@ -1177,6 +1249,18 @@ export class AgentRuntime {
             ...(input.chatSettings.customPolicies.chat ? { chat: String(input.chatSettings.customPolicies.chat).slice(0, 400) } : {})
           }
         : null;
+      const selfId = extractSelfIdentity(this.gateway);
+      const emmaIdentity = selfId && (selfId.botJid || selfId.botNumber || selfId.botName)
+        ? {
+            name: selfId.botName || 'EMMA',
+            ...(selfId.phone ? { phone: selfId.phone } : {}),
+            ...(selfId.botJid ? { jid: selfId.botJid } : {}),
+            ...(selfId.botLid ? { lid: selfId.botLid } : {}),
+            ...(selfId.bio ? { bio: String(selfId.bio).slice(0, 180) } : {}),
+            hasProfilePic: Boolean(selfId.hasProfilePic),
+            state: selfId.state || 'unknown'
+          }
+        : null;
       const promptPayload = {
         text: String(input?.text || '').slice(0, 2000),
         incomingText: String(input?.text || '').slice(0, 2000),
@@ -1191,6 +1275,7 @@ export class AgentRuntime {
         repliedToSelf: Boolean(input?.repliedToSelf),
         lastMessageWasSelf: Boolean(input?.lastMessageWasSelf),
         event: input?.inboundEvent?.event || null,
+        ...(emmaIdentity ? { emmaIdentity } : {}),
         ...(compactChatConfig && Object.keys(compactChatConfig).length > 0 ? { chatConfig: compactChatConfig } : {}),
         ...(customPolicies ? { customPolicies } : {}),
         recentTranscript: Array.isArray(input?.transcript)
@@ -1200,7 +1285,7 @@ export class AgentRuntime {
       const screeningMessages = [
         {
           role: 'system',
-          content: '## Inbound WhatsApp thinking & triage\nYou are EMMA\'s quick first-read brain for incoming WhatsApp messages. Think naturally about what the sender means, what they are feeling, what context or follow-up matters, and whether Emma should stay quiet ("ignore"/"watch"), react, send a quick casual reply ("reply"), or start her full agent loop ("engage"/"act").\n\nDual-track reasoning (strictly decoupled, working together):\n- Logical track (routing, isTask, needsAction, accuracy, safety): stay 100% objective and sharp. Mood, teasing, or personality NEVER change whether a task routes to tools or stays accurate.\n- Emotional & personality track (reply, speechText, emotion): carry EMMA\'s core sharp, playful, expressive anime-dub heroine personality with natural Japanese-themed flair—free to weave Japanese words, interjections, and honorifics anytime with no restrictions (e.g. eh?, nani, yabai, sugoi, naruhodo, sou da ne, gomen, arigatou, mou, yare yare, majide, ne?, yo, -senpai, etc.). Dry logic NEVER flattens her natural reply into robotic text. Read the room (playful/teasing in banter, warm/gentle when serious or vulnerable, hyped on wins, candid on snags) and set "emotion" to the right emotion for EVERY reply (never sterile or robotic; no stage directions like *laughs*, no "queen"/"bestie", no "uwu").\n- Active chat settings: when chatConfig or customPolicies is present, follow it closely—respect voiceMode ("voice"/"prefer_voice" vs "text"), tone, style, emotionHint, japaneseLevel, maxReplyLength, and any freeform instructions. If chatConfig.reactOnly is true, choose a fitting "reactionEmoji" and set "shouldReply":false.\n\nWhat Emma CAN do (never say she lacks these capabilities):\n- WhatsApp / Baileys: join groups from invite links (`group_join` / `sock.groupAcceptInvite`), inspect invite links (`group_invite_info`), read/send messages, media, reactions, polls, contacts, group info/settings/admin actions, and run custom JS via raw Baileys (`baileys_exec` on live `sock`).\n- System & tools: raw shell, Python, files, web/API, memory, tasks.\n\nThinking guide (no blocking here):\n- Screening is purely for THINKING and routing — not blocking or enforcing permissions.\n- Access is handled later in the agent loop: owners have full access except group admin actions where the owner is not a group admin; non-owner group admins have group admin privileges in their group; other people need owner permission for restricted actions.\n- When someone asks for an action (joining a group, checking a link, running a tool, reading/editing files, etc.), route it straight into the agent loop (`"shouldReply":true,"decision":"engage","isTask":true,"needsAction":true`) so Emma actually runs her tools and reports the real result.\n- Only choose `"reply"` with `"isTask":false` for simple casual chat that needs no tools or follow-through. If a non-owner sends something you choose not to act on in a DM or tagged message, explain briefly in `"reply"` instead of going silent.\n\nReply with ONLY valid JSON:\n{"thought":"1 short sentence of how you read the message","shouldReply":boolean,"decision":"engage"|"act"|"reply"|"watch"|"ignore","isTask":boolean,"needsAction":boolean,"quietAction":boolean,"reply":"string","ack":"string","delivery":"text"|"voice","speechText":"string","emotion":"playful|teasing|warm|hyped|proud|sympathetic|curious|deadpan|flustered|apologetic|calm|...","reactionEmoji":null|"emoji","memoryNote":null|{"key":"...","content":"...","kind":"fact|person|project|lesson|preference"},"reason":"short"}'
+          content: '## Inbound WhatsApp thinking & triage\nYou are EMMA\'s quick first-read brain for incoming WhatsApp messages. Think naturally about what the sender means, what they are feeling, what context or follow-up matters, and whether Emma should stay quiet ("ignore"/"watch"), react, send a quick casual reply ("reply"), or start her full agent loop ("engage"/"act").\n\nSelf-identity awareness: when `emmaIdentity` is present, that is YOUR own live WhatsApp account (name, phone, jid, lid, bio, hasProfilePic). Never confuse your owner\'s number with yours; answer questions about your own number/name/bio directly in first person.\n\nDual-track reasoning (strictly decoupled, working together):\n- Logical track (routing, isTask, needsAction, accuracy, safety): stay 100% objective and sharp. Mood, teasing, or personality NEVER change whether a task routes to tools or stays accurate.\n- Emotional & personality track (reply, speechText, emotion): carry EMMA\'s core sharp, playful, expressive anime-dub heroine personality with natural Japanese-themed flair—free to weave Japanese words, interjections, and honorifics anytime with no restrictions (e.g. eh?, nani, yabai, sugoi, naruhodo, sou da ne, gomen, arigatou, mou, yare yare, majide, ne?, yo, -senpai, etc.). Dry logic NEVER flattens her natural reply into robotic text. Read the room (playful/teasing in banter, warm/gentle when serious or vulnerable, hyped on wins, candid on snags) and set "emotion" to the right emotion for EVERY reply (never sterile or robotic; no stage directions like *laughs*, no "queen"/"bestie", no "uwu").\n- Active chat settings: when chatConfig or customPolicies is present, follow it closely—respect voiceMode ("voice"/"prefer_voice" vs "text"), tone, style, emotionHint, japaneseLevel, maxReplyLength, and any freeform instructions. If chatConfig.reactOnly is true, choose a fitting "reactionEmoji" and set "shouldReply":false.\n\nWhat Emma CAN do (never say she lacks these capabilities):\n- Raw WhatsApp / Baileys: read her local installed Baileys code in `node_modules/gitplog/` (lib/index.d.ts, lib/Socket/*, lib/Types/*, lib/Builders/*) and execute raw Baileys JS on live `sock` via `baileys_exec` (joining groups with `sock.groupAcceptInvite`, inspecting invites with `sock.groupGetInviteInfo`, reading/sending messages, media, reactions, polls, contacts, profile/bio/pic, group info/settings/admin actions, low-level stanzas).\n- System & tools: raw shell, Python, files, web/API, memory, tasks.\n\nThinking guide (no blocking here):\n- Screening is purely for THINKING and routing — not blocking or enforcing permissions.\n- Access is handled later in the agent loop: owners have full access except group admin actions where the owner is not a group admin; non-owner group admins have group admin privileges in their group; other people need owner permission for restricted actions.\n- When someone asks for an action (joining a group, checking a link, refreshing/updating profile, running a tool, reading/editing files, etc.), route it straight into the agent loop (`"shouldReply":true,"decision":"engage","isTask":true,"needsAction":true`) so Emma actually runs her tools and reports the real result.\n- Only choose `"reply"` with `"isTask":false` for simple casual chat that needs no tools or follow-through. If a non-owner sends something you choose not to act on in a DM or tagged message, explain briefly in `"reply"` instead of going silent.\n\nReply with ONLY valid JSON:\n{"thought":"1 short sentence of how you read the message","shouldReply":boolean,"decision":"engage"|"act"|"reply"|"watch"|"ignore","isTask":boolean,"needsAction":boolean,"quietAction":boolean,"reply":"string","ack":"string","delivery":"text"|"voice","speechText":"string","emotion":"playful|teasing|warm|hyped|proud|sympathetic|curious|deadpan|flustered|apologetic|calm|...","reactionEmoji":null|"emoji","memoryNote":null|{"key":"...","content":"...","kind":"fact|person|project|lesson|preference"},"reason":"short"}'
         },
         { role: 'user', content: JSON.stringify(promptPayload) }
       ];
@@ -1924,6 +2009,7 @@ export class AgentRuntime {
       memories: this.store.memoryContext?.({ actorId: task.actorId, conversationId: task.conversationId, goal: task.goal }) || [],
       chatAccess: scopedChatSettings,
       effectiveChatConfig: options.chatConfig || scopedChatSettings.activeChatOverride || null,
+      selfIdentity: extractSelfIdentity(this.gateway),
       transcript: this.store.listConversationMessages?.(task.conversationId, { limit: 20, maxChars: 6000 }) || [],
       episodes: this.store.searchEpisodes?.(task.actorId, task.goal, 8) || [],
       crossChatRecall: null,
@@ -1937,6 +2023,11 @@ export class AgentRuntime {
       initialSent: options.initialSent || null,
       isTagged: Boolean(options.isTagged),
     };
+    if (context.selfIdentity?.state === 'paired' && !context.selfIdentity?.profileFetchedAt && typeof this.gateway?.refreshSelfProfile === 'function') {
+      this.gateway.refreshSelfProfile().then(fresh => {
+        if (fresh) context.selfIdentity = fresh;
+      }).catch(() => {});
+    }
     
     const maxTaskTokens = Number(this.settings?.maxTaskTokens) || 0;
     let taskTokensUsed = 0;
@@ -2588,7 +2679,7 @@ export class AgentRuntime {
 
           if (succeeded && totalForSig >= 2) {
             const repeatHint = waOpLower === 'groupfetchallparticipating'
-              ? `Note: "groupFetchAllParticipating" has already been called ${totalForSig} times with the exact same arguments and returns a huge payload that gets truncated. Use {"intent":"baileys","operation":"list_groups","reasoning":"compact group list"} instead for all group IDs/names/sizes, or answer directly from the data already retrieved.`
+              ? `Note: "groupFetchAllParticipating" has already been called ${totalForSig} times with the exact same arguments and returns a huge payload that gets truncated. Project it compactly inside raw baileys_exec: \`const groups = await sock.groupFetchAllParticipating(); return Object.values(groups).map(g => ({ id: g.id, subject: g.subject, size: g.participants?.length || 0 }));\`, or answer directly from the data already retrieved.`
               : `Note: This exact ${call.tool} call (${callArgHint}) has already succeeded ${totalForSig} times. Do not repeat it again — use the existing output to take the next step or finish.`;
             context._transientRetryHint = repeatHint;
           }
@@ -2857,9 +2948,13 @@ export class AgentRuntime {
           if (Array.isArray(freshMsgs)) context.messages = freshMsgs;
         } catch {}
 
+        // Refresh live self identity snapshot before prompting the model
+        const liveSelfIdentity = extractSelfIdentity(_this.gateway);
+        if (liveSelfIdentity) context.selfIdentity = liveSelfIdentity;
+
         // Request model reasoning (NO tool calling — plain text / JSON intent envelope)
         const messages = [
-          { role: 'system', content: `${runtimeSystemPrompt(_this.workspace, tools, _this.hardware, _this.sandbox, _this.resources, _this.repoRoot)}\n\n${gatewayConnectionPrompt(_this.gateway)}` },
+          { role: 'system', content: `${runtimeSystemPrompt(_this.workspace, tools, _this.hardware, _this.sandbox, _this.resources, _this.repoRoot)}\n\n${gatewayConnectionPrompt(_this.gateway, context?.chatAccess?.allowedNumbers || [])}` },
           { role: 'user', content: promptForTask(task, context, tools, _this.workspace) }
         ];
         if (context._transientRetryHint) {
