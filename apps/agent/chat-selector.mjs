@@ -1190,6 +1190,20 @@ function compactWhatsAppEvents(store, chatId, limit = 6) {
 
 export function describeInboundMessageEvent(message, isGroup) {
   const meta = message?.meta || {};
+  const rawContacts = Array.isArray(meta.mentionedContacts) ? meta.mentionedContacts.slice(0, 20) : [];
+  const mentionedContacts = rawContacts
+    .filter(c => c && typeof c === 'object')
+    .map(c => ({
+      name: typeof c.name === 'string' ? c.name.replace(/[\r\n]+/g, ' ').trim().slice(0, 80) : '',
+      jid: c.originalJid || c.jid || null,
+      pnJid: c.pnJid || null,
+      lidJid: c.lidJid || null,
+      phoneNumber: c.phoneNumber || null,
+      idType: c.idType || null,
+      status: c.status || (c.phoneNumber ? 'resolved' : 'unresolved'),
+      isHosted: Boolean(c.isHosted),
+      isDeviceSpecific: Boolean(c.isDeviceSpecific)
+    }));
   return {
     direction: 'inbound',
     event: 'messages.upsert',
@@ -1203,6 +1217,14 @@ export function describeInboundMessageEvent(message, isGroup) {
     viewOnceUnavailable: Boolean(meta.viewOnceUnavailable),
     quotedMessageId: meta.quotedMessageId || null,
     mentionedSelf: Boolean(meta.mentionedSelf),
+    mentionedOther: Boolean(meta.mentionedOther),
+    mentionedAll: Boolean(meta.mentionedAll),
+    mentionedJids: Array.isArray(meta.mentionedJids) ? meta.mentionedJids.slice(0, 30) : [],
+    mentionedContacts,
+    rawRemoteJid: meta.rawRemoteJid || null,
+    rawParticipant: meta.rawParticipant || null,
+    senderIdentity: meta.senderIdentity || null,
+    chatIdentity: meta.chatIdentity || null,
     chatType: isGroup ? 'group' : 'dm',
     messageId: message?.messageId || null
   };
@@ -1510,7 +1532,16 @@ export class ChatSelector {
           lastMessageWasSelf,
           inboundEvent: resolvedInboundMessageEvent,
           recentWhatsAppEvents,
-          injectionDetection: inboundInjection
+          injectionDetection: inboundInjection,
+          rawRemoteJid: message?.meta?.rawRemoteJid || null,
+          rawParticipant: message?.meta?.rawParticipant || null,
+          senderIdentity: message?.meta?.senderIdentity || null,
+          chatIdentity: message?.meta?.chatIdentity || null,
+          mentionedSelf: Boolean(message?.meta?.mentionedSelf),
+          mentionedOther: Boolean(message?.meta?.mentionedOther),
+          mentionedAll: Boolean(message?.meta?.mentionedAll),
+          mentionedJids: Array.isArray(message?.meta?.mentionedJids) ? message.meta.mentionedJids.slice(0, 30) : [],
+          mentionedContacts: resolvedInboundMessageEvent?.mentionedContacts || []
         })
       : {
           shouldReply: true,

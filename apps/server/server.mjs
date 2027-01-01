@@ -1135,6 +1135,16 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
         actorId,
         actorRole: auth.role,
         identityResolution: senderIdentity || message?.meta?.senderIdentity || null,
+        chatIdentity: message?.meta?.chatIdentity || null,
+        rawRemoteJid: message?.meta?.rawRemoteJid || null,
+        rawParticipant: message?.meta?.rawParticipant || null,
+        mentions: {
+          mentionedSelf: Boolean(message?.meta?.mentionedSelf),
+          mentionedOther: Boolean(message?.meta?.mentionedOther),
+          mentionedAll: Boolean(message?.meta?.mentionedAll),
+          mentionedJids: Array.isArray(message?.meta?.mentionedJids) ? message.meta.mentionedJids.slice(0, 30) : [],
+          mentionedContacts: inboundMessageEvent?.mentionedContacts || []
+        },
         conversationId: message.chatId,
         participants,
         attachments: message?.meta?.attachments || [],

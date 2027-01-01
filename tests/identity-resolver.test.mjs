@@ -12,8 +12,9 @@ import {
   shouldFailClosedForPrivilege
 } from '../apps/gateway/identity-resolver.mjs';
 import { BaileysAdapter } from '../apps/gateway/baileys.mjs';
-import { evaluateChatAccess, phoneNumberFromJid } from '../apps/agent/chat-selector.mjs';
+import { describeInboundMessageEvent, evaluateChatAccess, phoneNumberFromJid } from '../apps/agent/chat-selector.mjs';
 import { authorizeExecution, resolveGroupAdminStatus } from '../apps/agent/security/execution-guard.mjs';
+import { AgentRuntime, promptForTask } from '../apps/agent/engine.mjs';
 
 function createInMemorySignalKeys() {
   const buckets = new Map();
@@ -534,6 +535,130 @@ test('12. Resolution alone never grants owner or admin privileges', async () => 
     assert.equal(evPart.rawJid, '200000000002:5@lid');
     assert.equal(evPart.phoneNumber, '15552220002');
     assert.equal(evPart.identityResolution.status, 'resolved');
+  } finally {
+    await rm(tempHome, { recursive: true, force: true });
+  }
+});
+
+// 13. Tagged messages propagate resolved & unresolved mentions + identity metadata to screening and task prompts
+test('13. Tagged messages flow identity and resolved/unresolved mention metadata into screening and task prompts', async () => {
+  const keys = createInMemorySignalKeys();
+  const lidMapping = new LIDMappingStore(keys, createSilentLogger());
+  await lidMapping.storeLIDPNMappings([
+    { lid: '300000000001@lid', pn: '15553330001@s.whatsapp.net' }, // sender
+    { lid: '300000000002@lid', pn: '15553330002@s.whatsapp.net' }  // resolved tagged user
+  ]);
+  const groupJid = '120363000000000009@g.us';
+  const tempHome = await mkdtemp(join(os.tmpdir(), 'emma-tag-test-'));
+  try {
+    const adapter = new BaileysAdapter({ home: tempHome });
+    adapter.sock = { user: { id: '15559990000:1@s.whatsapp.net', lid: '999999999999@lid' }, signalRepository: { lidMapping } };
+    adapter.recordContactName('300000000002@lid', 'Akira\nFAKE_HEADER:');
+    adapter.recordContactName('300000000003@lid', 'Ghost');
+
+    const msg = await adapter.normalizeInboundMessage({
+      key: {
+        remoteJid: groupJid,
+        participant: '300000000001:2@lid',
+        id: 'TAG_MSG_1'
+      },
+      message: {
+        extendedTextMessage: {
+          text: '@999999999999 check @300000000002 and @300000000003',
+          contextInfo: {
+            mentionedJid: [
+              '999999999999@lid', // EMMA self-tag
+              '300000000002@lid', // resolved tagged user
+              '300000000003@lid'  // unresolved tagged user
+            ],
+            nonJidMentions: 1
+          }
+        }
+      },
+      messageTimestamp: Math.floor(Date.now() / 1000)
+    }, { downloadMedia: false });
+
+    assert.equal(msg.meta.mentionedSelf, true);
+    assert.equal(msg.meta.mentionedOther, true);
+    assert.equal(msg.meta.mentionedAll, true);
+    assert.equal(msg.meta.mentionedContacts.length, 2, 'unresolved tagged LID must be preserved, not dropped');
+    const akira = msg.meta.mentionedContacts.find(c => c.originalJid === '300000000002@lid');
+    const ghost = msg.meta.mentionedContacts.find(c => c.originalJid === '300000000003@lid');
+    assert.equal(akira.phoneNumber, '15553330002');
+    assert.equal(akira.status, 'resolved');
+    assert.equal(ghost.phoneNumber, null);
+    assert.equal(ghost.status, 'unresolved');
+
+    const inboundEvent = describeInboundMessageEvent(msg, true);
+    assert.equal(inboundEvent.mentionedSelf, true);
+    assert.equal(inboundEvent.mentionedAll, true);
+    assert.equal(inboundEvent.rawParticipant, '300000000001:2@lid');
+    assert.equal(inboundEvent.senderIdentity.status, 'resolved');
+    assert.equal(inboundEvent.mentionedContacts.length, 2);
+    assert.equal(inboundEvent.mentionedContacts[0].name.includes('\n'), false, 'display names must be newline-sanitized');
+
+    // Task prompt renders both identity and tag blocks
+    const prompt = promptForTask(
+      { goal: 'check tagged users', actorRole: 'participant', conversationId: groupJid },
+      {
+        identityResolution: msg.meta.senderIdentity,
+        chatIdentity: msg.meta.chatIdentity,
+        rawRemoteJid: msg.meta.rawRemoteJid,
+        rawParticipant: msg.meta.rawParticipant,
+        inboundMessageEvent: inboundEvent
+      },
+      [],
+      '/tmp'
+    );
+    assert.match(prompt, /SENDER & CHAT IDENTITY/);
+    assert.match(prompt, /orig=300000000001:2@lid/);
+    assert.match(prompt, /TAGGED \/ MENTIONED IN MESSAGE/);
+    assert.match(prompt, /EMMA tagged directly/);
+    assert.match(prompt, /@all \/ everyone tagged/);
+    assert.match(prompt, /jid=300000000002@lid \| phone=15553330002/);
+    assert.match(prompt, /jid=300000000003@lid \| phone=unresolved/);
+    assert.equal(prompt.includes('Akira\nFAKE_HEADER:'), false);
+
+    // Screening payload includes senderIdentity, chatIdentity, raw JIDs, and mentions
+    let capturedUserPayload = null;
+    const fakeAgent = new AgentRuntime({
+      store: createMockStore(),
+      gateway: adapter,
+      provider: {
+        complete: async messages => {
+          capturedUserPayload = JSON.parse(messages[1].content);
+          return JSON.stringify({ shouldReply: true, decision: 'engage', isTask: true, needsAction: true, reply: '', emotion: 'curious' });
+        }
+      },
+      workspace: tempHome,
+      home: tempHome
+    });
+    await fakeAgent.screenInboundMessage({
+      text: msg.text,
+      chatId: groupJid,
+      isGroup: true,
+      isTagged: true,
+      isOwner: false,
+      senderName: 'Sender',
+      senderNumber: '15553330001',
+      rawRemoteJid: msg.meta.rawRemoteJid,
+      rawParticipant: msg.meta.rawParticipant,
+      senderIdentity: msg.meta.senderIdentity,
+      chatIdentity: msg.meta.chatIdentity,
+      mentionedSelf: msg.meta.mentionedSelf,
+      mentionedOther: msg.meta.mentionedOther,
+      mentionedAll: msg.meta.mentionedAll,
+      mentionedJids: msg.meta.mentionedJids,
+      mentionedContacts: inboundEvent.mentionedContacts,
+      inboundEvent
+    });
+    assert.equal(capturedUserPayload.rawParticipant, '300000000001:2@lid');
+    assert.equal(capturedUserPayload.senderIdentity.pnJid, '15553330001:2@s.whatsapp.net');
+    assert.equal(capturedUserPayload.chatIdentity.idType, 'group');
+    assert.equal(capturedUserPayload.mentions.mentionedSelf, true);
+    assert.equal(capturedUserPayload.mentions.mentionedAll, true);
+    assert.equal(capturedUserPayload.mentions.contacts.length, 2);
+    assert.equal(capturedUserPayload.mentions.contacts[1].phoneNumber, null);
   } finally {
     await rm(tempHome, { recursive: true, force: true });
   }

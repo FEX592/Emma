@@ -4626,11 +4626,12 @@ export class BaileysAdapter {
     }
 
     const contextInfo = extractContextInfo(unwrapped);
-    const mentionedJids = Array.isArray(contextInfo?.mentionedJid) ? contextInfo.mentionedJid : [];
-    if (allowRemoteLookup && jid.endsWith('@g.us') && !botLid && mentionedJids.some(item => typeof item === 'string' && item.endsWith('@lid'))) {
-      if (!this.getCachedGroupMetadata(jid) && this.sock?.groupMetadata) {
+    const mentionedJids = Array.isArray(contextInfo?.mentionedJid) ? contextInfo.mentionedJid.filter(j => typeof j === 'string' && j.trim()) : [];
+    const targetGroupJid = jid.endsWith('@g.us') ? jid : null;
+    if (allowRemoteLookup && targetGroupJid && !botLid && mentionedJids.some(isLidLikeJid)) {
+      if (!this.getCachedGroupMetadata(targetGroupJid) && this.sock?.groupMetadata) {
         try {
-          const meta = await this.sock.groupMetadata(jid);
+          const meta = await this.sock.groupMetadata(targetGroupJid);
           if (meta) this.rememberGroupMetadata(meta);
         } catch {}
       }
@@ -4638,29 +4639,70 @@ export class BaileysAdapter {
         botLid = botLid || jidUser(this.phoneToLid.get(`${botUser}@s.whatsapp.net`) || '');
       }
     }
-    if (allowRemoteLookup && botUser && mentionedJids.some(item => typeof item === 'string' && item.endsWith('@lid') && !this.lidToPhone.has(identityJid(item)))) {
+
+    const boundedMentions = mentionedJids.slice(0, 30);
+    const mentionResolutionMap = boundedMentions.length
+      ? await this.identityResolver.resolveMany(boundedMentions, { allowLookup: true })
+      : new Map();
+    if (allowRemoteLookup && targetGroupJid && boundedMentions.length) {
       await Promise.allSettled(
-        mentionedJids
-          .filter(item => typeof item === 'string' && item.endsWith('@lid') && !this.lidToPhone.has(identityJid(item)))
+        boundedMentions
+          .filter(item => {
+            if (!isLidLikeJid(item)) return false;
+            const res = mentionResolutionMap.get(item);
+            return !res || (res.status !== 'resolved' && !this.lidToPhone.has(identityJid(item)));
+          })
           .slice(0, 10)
-          .map(item => this.resolvePhoneJid(item, { groupJid: jid.endsWith('@g.us') ? jid : null }))
+          .map(async item => {
+            const resolved = await this.resolvePhoneJid(item, { groupJid: targetGroupJid });
+            const resolvedPn = canonicalPhoneJid(resolved);
+            if (resolvedPn) {
+              const info = classifyJid(item);
+              mentionResolutionMap.set(item, {
+                originalJid: item,
+                resolvedJid: resolvedPn,
+                idType: info.idType,
+                resolvedIdType: classifyJid(resolvedPn).idType,
+                pnJid: resolvedPn,
+                lidJid: item,
+                user: info.user,
+                device: info.device,
+                server: info.server,
+                domainType: info.domainType,
+                isHosted: info.isHosted,
+                isDeviceSpecific: info.isDeviceSpecific,
+                status: 'resolved',
+                source: 'group_metadata',
+                error: null
+              });
+            }
+          })
       );
-      botLid = botLid || jidUser(this.phoneToLid.get(`${botUser}@s.whatsapp.net`) || '');
+      if (botUser) {
+        botLid = botLid || jidUser(this.phoneToLid.get(`${botUser}@s.whatsapp.net`) || '');
+      }
     }
 
     const isSelfMention = item => {
-      const normalizedItem = identityJid(item);
-      const u = jidUser(item);
-      if (!u && !normalizedItem) return false;
-      if ((botUser && u === botUser) || (botLid && u === botLid)) return true;
-      if (normalizedItem && botUser) {
+      const info = classifyJid(item);
+      if (!info.valid) return false;
+      const normalizedItem = info.canonicalJid;
+      if (isPnLikeType(info.idType) && botUser && info.user === botUser) return true;
+      if (isLidLikeType(info.idType) && botLid && info.user === botLid) return true;
+      const resolved = mentionResolutionMap.get(item);
+      if (resolved?.status === 'resolved' && resolved.pnJid && botUser) {
+        const pnInfo = classifyJid(resolved.pnJid);
+        if (pnInfo.valid && isPnLikeType(pnInfo.idType) && pnInfo.user === botUser) return true;
+      }
+      if (isLidLikeType(info.idType) && normalizedItem && botUser) {
         const mappedPhone = canonicalPhoneJid(this.lidToPhone.get(normalizedItem));
-        if (mappedPhone && jidUser(mappedPhone) === botUser) return true;
+        const mappedInfo = classifyJid(mappedPhone);
+        if (mappedInfo.valid && isPnLikeType(mappedInfo.idType) && mappedInfo.user === botUser) return true;
       }
       return false;
     };
-    const mentionedSelf = mentionedJids.some(isSelfMention);
-    const mentionedOther = mentionedJids.some(item => !isSelfMention(item));
+    const mentionedSelf = boundedMentions.some(isSelfMention);
+    const mentionedOther = boundedMentions.some(item => !isSelfMention(item));
     const mentionedAll = Boolean(contextInfo?.nonJidMentions);
 
     const quotedMessageId = contextInfo?.stanzaId || '';
@@ -4688,28 +4730,84 @@ export class BaileysAdapter {
     }
 
     const mentionsAndQuotedTask = async () => {
-      if (text && mentionedJids.length) {
-        if (allowRemoteLookup && jid.endsWith('@g.us')) await this.fetchGroupParticipants(jid);
-        for (const mJid of mentionedJids) {
+      if (text && boundedMentions.length) {
+        if (allowRemoteLookup && targetGroupJid) await this.fetchGroupParticipants(targetGroupJid);
+        for (const mJid of boundedMentions) {
           const u = jidUser(mJid);
           if (!u) continue;
-          const label = isSelfMention(mJid) ? 'EMMA' : this.lookupName(mJid);
+          const res = mentionResolutionMap.get(mJid);
+          const label = isSelfMention(mJid)
+            ? 'EMMA'
+            : (this.lookupName(mJid) || (res?.pnJid ? this.lookupName(res.pnJid) : '') || (res?.lidJid ? this.lookupName(res.lidJid) : ''));
           if (label) {
             text = text.replace(new RegExp(`@${escapeRegex(u)}\\b`, 'g'), `@${label}`);
           }
         }
       }
       const resolvedContacts = await Promise.all(
-        mentionedJids.slice(0, 30).map(async mentionedJid => {
+        boundedMentions.map(async mentionedJid => {
           if (isSelfMention(mentionedJid)) return null;
-          const phoneNumber = allowRemoteLookup
-            ? await this.resolvePhoneNumber(mentionedJid, { groupJid: jid.endsWith('@g.us') ? jid : null })
-            : (canonicalPhoneJid(this.lidToPhone.get(identityJid(mentionedJid)) || mentionedJid) ? jidUser(canonicalPhoneJid(this.lidToPhone.get(identityJid(mentionedJid)) || mentionedJid)) : null);
-          if (!phoneNumber) return null;
+          const info = classifyJid(mentionedJid);
+          let resolution = mentionResolutionMap.get(mentionedJid) || null;
+          let phoneNumber = getTrustedPhoneNumber(resolution);
+          if (!phoneNumber && isLidLikeType(info.idType) && allowRemoteLookup) {
+            const fallbackPn = canonicalPhoneJid(await this.resolvePhoneJid(mentionedJid, { groupJid: targetGroupJid }));
+            if (fallbackPn) {
+              phoneNumber = getTrustedPhoneNumber(fallbackPn);
+              resolution = {
+                ...(resolution || {}),
+                originalJid: mentionedJid,
+                resolvedJid: fallbackPn,
+                idType: info.idType,
+                resolvedIdType: classifyJid(fallbackPn).idType,
+                pnJid: fallbackPn,
+                lidJid: mentionedJid,
+                status: 'resolved',
+                source: 'fallback',
+                error: null
+              };
+            }
+          }
+          if (!phoneNumber && isLidLikeType(info.idType) && info.canonicalJid) {
+            const cachedPn = canonicalPhoneJid(this.lidToPhone.get(info.canonicalJid) || '');
+            if (cachedPn) {
+              phoneNumber = getTrustedPhoneNumber(cachedPn);
+              resolution = {
+                ...(resolution || {}),
+                originalJid: mentionedJid,
+                resolvedJid: cachedPn,
+                idType: info.idType,
+                resolvedIdType: classifyJid(cachedPn).idType,
+                pnJid: cachedPn,
+                lidJid: mentionedJid,
+                status: 'resolved',
+                source: 'cache',
+                error: null
+              };
+            }
+          }
+          if (!phoneNumber && isPnLikeType(info.idType)) {
+            phoneNumber = getTrustedPhoneNumber(mentionedJid);
+          }
+          const pnJid = resolution?.pnJid || (phoneNumber ? (info.isHosted ? `${phoneNumber}@hosted` : `${phoneNumber}@s.whatsapp.net`) : null);
+          const lidJid = resolution?.lidJid || (isLidLikeType(info.idType) ? mentionedJid : null);
+          const displayName = this.lookupName(mentionedJid)
+            || (pnJid ? this.lookupName(pnJid) : '')
+            || (lidJid ? this.lookupName(lidJid) : '')
+            || '';
           return {
-            name: this.lookupName(mentionedJid) || this.lookupName(`${phoneNumber}@s.whatsapp.net`) || '',
-            phoneNumber,
-            user: jidUser(mentionedJid) || ''
+            name: displayName,
+            jid: mentionedJid,
+            originalJid: mentionedJid,
+            resolvedJid: resolution?.resolvedJid || pnJid || null,
+            pnJid,
+            lidJid,
+            phoneNumber: phoneNumber || null,
+            idType: resolution?.idType || info.idType,
+            status: resolution?.status || (phoneNumber ? 'resolved' : (info.valid ? 'unresolved' : 'invalid')),
+            isHosted: Boolean(info.isHosted),
+            isDeviceSpecific: Boolean(info.isDeviceSpecific),
+            user: info.user || jidUser(mentionedJid) || ''
           };
         })
       );
