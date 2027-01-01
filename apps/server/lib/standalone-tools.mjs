@@ -21,6 +21,7 @@ import {
   normalizeToolKeyName
 } from '../../agent/outbound-guard.mjs';
 import { isBlockedPairingOp, SAFE_DIRECT_TRIGGER_TOOLS } from '../../agent/fast-dispatch.mjs';
+import { runMemoryQuery } from '../../agent/memory-query.mjs';
 import { authorizeExecution, validateMemoryWrite } from '../../agent/security/execution-guard.mjs';
 import {
   runQuickAction,
@@ -47,13 +48,15 @@ import { UpdateError, coerceBool, isValidGitRef } from './updater.mjs';
 
 export const SAFE_STANDALONE_TRIGGER_TOOLS = new Set([
   ...SAFE_DIRECT_TRIGGER_TOOLS,
-  'search_memory'
+  'search_memory',
+  'query_memory'
 ]);
 
 export const STANDALONE_OWNER_TOOLS = new Set([
   'whatsapp_operation',
   'save_memory',
   'search_memory',
+  'query_memory',
   'delete_memory',
   'manage_sticker_packs',
   'quick_action',
@@ -72,6 +75,7 @@ export const STANDALONE_NON_OWNER_FULL_TOOLS = new Set([
   'whatsapp_operation',
   'save_memory',
   'search_memory',
+  'query_memory',
   'delete_memory',
   'manage_sticker_packs',
   'quick_action',
@@ -87,6 +91,7 @@ export const STANDALONE_NON_OWNER_FULL_TOOLS = new Set([
 export const STANDALONE_NON_OWNER_CHAT_TOOLS = new Set([
   'save_memory',
   'search_memory',
+  'query_memory',
   'delete_memory',
   'quick_action'
 ]);
@@ -878,9 +883,9 @@ function normalizeStandaloneToolArgs(toolName, rawArgs) {
     }
   } else if (toolName === 'read_file') {
     return normalizeStandaloneReadFileArgs(args);
-  } else if (toolName === 'save_memory' || toolName === 'search_memory' || toolName === 'delete_memory') {
-    deleteStandaloneNullKeys(args, ['scope', 'kind', 'about', 'query', 'importance', 'pinned', 'keywords', 'includeMessages', 'includeEpisodes', 'includeTriggers', 'limit']);
-    if (toolName === 'search_memory') {
+  } else if (toolName === 'save_memory' || toolName === 'search_memory' || toolName === 'query_memory' || toolName === 'delete_memory') {
+    deleteStandaloneNullKeys(args, ['scope', 'kind', 'about', 'query', 'request', 'importance', 'pinned', 'keywords', 'includeMessages', 'includeEpisodes', 'includeLessons', 'includeTriggers', 'limit', 'candidateLimit', 'modelSelect']);
+    if (toolName === 'search_memory' || toolName === 'query_memory') {
       if (typeof args.keywords === 'string' && args.keywords.trim()) {
         args.keywords = args.keywords.split(/[,;\n]+/).map(k => k.trim()).filter(Boolean).slice(0, 12);
       }
@@ -888,10 +893,16 @@ function normalizeStandaloneToolArgs(toolName, rawArgs) {
         const lim = coerceStandaloneLineInt(args.limit);
         if (lim !== undefined) args.limit = lim;
       }
+      if (args.candidateLimit !== undefined) {
+        const clim = coerceStandaloneLineInt(args.candidateLimit);
+        if (clim !== undefined) args.candidateLimit = clim;
+      }
       if (typeof args.scope === 'string') args.scope = args.scope.trim().toLowerCase();
       if (args.includeMessages !== undefined) args.includeMessages = coerceBool(args.includeMessages, true);
       if (args.includeEpisodes !== undefined) args.includeEpisodes = coerceBool(args.includeEpisodes, true);
+      if (args.includeLessons !== undefined) args.includeLessons = coerceBool(args.includeLessons, true);
       if (args.includeTriggers !== undefined) args.includeTriggers = coerceBool(args.includeTriggers, true);
+      if (args.modelSelect !== undefined) args.modelSelect = coerceBool(args.modelSelect, false);
     }
     if (toolName === 'save_memory') {
       if ((args.content === undefined || args.content === null) && typeof args.value === 'string') args.content = args.value;
@@ -1448,7 +1459,7 @@ export async function executeStandaloneBotTool(name, rawArgs = {}, ctx = {}) {
     throw makeStandaloneError('CAPABILITY_UNSUPPORTED', `Trigger tool "${cleanName}" is not allowed in standalone execution.`);
   }
   const allowedTools = standaloneAllowedToolsForRole(actorRole, { nonOwnerTools });
-  if (!allowedTools.has(cleanName)) {
+  if (cleanName !== 'query_memory' && !allowedTools.has(cleanName)) {
     throw makeStandaloneError('ACCESS_DENIED', `Tool "${cleanName}" is not allowed for role ${actorRole}.`, { tool: cleanName, actorRole });
   }
   const standaloneAuth = authorizeExecution({
@@ -1482,6 +1493,7 @@ export async function executeStandaloneBotTool(name, rawArgs = {}, ctx = {}) {
     if (scope === 'global' && !['owner', 'local-owner'].includes(actorRole)) {
       throw makeStandaloneError('ACCESS_DENIED', 'Only configured owners can save global shared memories.');
     }
+    const resolvedMemorySource = ctx.memorySource || (triggerMode ? 'trigger' : 'quick_action');
     const memCheck = validateMemoryWrite({
       key,
       content,
@@ -1490,7 +1502,7 @@ export async function executeStandaloneBotTool(name, rawArgs = {}, ctx = {}) {
       importance: args.importance,
       pinned: Boolean(args.pinned),
       actorRole: actorRole || 'external',
-      source: triggerMode ? 'trigger' : 'quick_action',
+      source: resolvedMemorySource,
       store,
       taskId,
       actorId: actorId || 'local-owner'
@@ -1502,7 +1514,7 @@ export async function executeStandaloneBotTool(name, rawArgs = {}, ctx = {}) {
       kind: memCheck.kind,
       importance: memCheck.importance,
       pinned: memCheck.pinned,
-      source: triggerMode ? 'trigger' : 'quick_action',
+      source: resolvedMemorySource,
       scope: memCheck.scope,
       conversationId,
       trustLevel: memCheck.trustLevel,
@@ -1582,6 +1594,33 @@ export async function executeStandaloneBotTool(name, rawArgs = {}, ctx = {}) {
       if (recalled.triggers.length) out.triggers = recalled.triggers;
     }
     return out;
+  }
+
+  if (cleanName === 'query_memory') {
+    const isGroupChat = typeof conversationId === 'string' && conversationId.endsWith('@g.us');
+    return runMemoryQuery({
+      store,
+      provider: ctx.provider || null,
+      settings: settings || {},
+      rateRegulator: ctx.rateRegulator || null,
+      request: args.request || ctx.taskGoal || args.query || '',
+      query: args.query || args.request || ctx.taskGoal || '',
+      keywords: args.keywords || [],
+      actorId: actorId || 'local-owner',
+      actorRole: actorRole || 'external',
+      senderName: ctx.senderName || '',
+      conversationId,
+      isGroup: isGroupChat,
+      scope: args.scope || null,
+      kind: args.kind || null,
+      about: args.about || null,
+      limit: Number.isInteger(args.limit) ? Math.max(1, Math.min(20, args.limit)) : 8,
+      candidateLimit: Number.isInteger(args.candidateLimit) ? Math.max(5, Math.min(100, args.candidateLimit)) : 45,
+      includeMessages: args.includeMessages !== undefined ? Boolean(args.includeMessages) : true,
+      includeEpisodes: args.includeEpisodes !== undefined ? Boolean(args.includeEpisodes) : true,
+      includeLessons: args.includeLessons !== undefined ? Boolean(args.includeLessons) : true,
+      useModelSelector: Boolean(args.modelSelect === true || ctx.useModelMemorySelector === true)
+    });
   }
 
   if (cleanName === 'delete_memory') {

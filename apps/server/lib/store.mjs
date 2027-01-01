@@ -36,8 +36,20 @@ import {
   VALID_TASK_STATES,
   deriveTaskState
 } from '../../agent/loop-intervention.mjs';
+import {
+  structureMemories
+} from '../../agent/memory-context.mjs';
 
-const STOP_WORDS = new Set(['the','and','for','with','that','this','from','into','then','please','emma','about','what','when','where','how','can','could','would','should','have','has','was','are','you','your','why','did','does','not','but','all','any','get','got','just','also']);
+const STOP_WORDS = new Set([
+  'the','and','for','with','that','this','from','into','then','please','emma','about',
+  'what','when','where','how','can','could','would','should','have','has','had','was',
+  'were','are','you','your','why','did','does','not','but','all','any','get','got',
+  'just','also','there','their','they','them','been','being','will','more','some',
+  'than','here','very','much','even','still','well','good','sure','yeah','okay',
+  'hello','hey','hi','pls','thx','thanks','tell','know','need','want','think',
+  'check','look','find','help','make','give','take','really','actually','maybe',
+  'thing','things','something','anything','everything'
+]);
 // Light stemming so "groups"/"grouped"/"grouping" all match "group".
 function stem(term) {
   let value = term;
@@ -73,8 +85,28 @@ function escapeLike(str) {
 }
 function relevance(text, terms) {
   if (!terms.length) return 0;
-  const value = text.toLowerCase();
-  return terms.reduce((score, term) => score + (value.includes(term) ? Math.min(5, 1 + term.length / 8) : 0), 0);
+  const value = String(text || '').toLowerCase();
+  if (!value) return 0;
+  const stemmedTokens = [...new Set((value.match(/[\p{L}\p{N}]{2,}/gu) || []).map(stem))];
+  const stemmedSet = new Set(stemmedTokens);
+  let matched = 0;
+  let score = 0;
+  for (const term of terms) {
+    if (stemmedSet.has(term)) {
+      matched += 1;
+      score += Math.min(6, 2 + term.length / 6);
+    } else if (value.includes(term)) {
+      matched += 1;
+      score += Math.min(4, 1 + term.length / 8);
+    } else if (term.length >= 5 && stemmedTokens.some(tok => tok.length >= 5 && term.startsWith(tok))) {
+      matched += 1;
+      score += 1.25;
+    }
+  }
+  if (matched > 0 && terms.length > 1) {
+    score += (matched / terms.length) * 1.5;
+  }
+  return score;
 }
 function normalizeText(text) { return String(text || '').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim(); }
 function recencyBonus(iso) { const days = Math.max(0, (Date.now() - (Date.parse(iso) || 0)) / 86_400_000); return Math.pow(0.5, days / 30); }
@@ -2200,20 +2232,35 @@ export class Store {
   deleteMemorySync(actorId, key, opts = {}) { return this.deleteMemory(actorId, key, opts); }
   memoryContextSync(actorIdOrOpts, maybeGoal = '') { return this.memoryContext(actorIdOrOpts, maybeGoal); }
   memoryRowsSync(actorId, conversationId = null, opts = {}) { return this.memoryRows(actorId, conversationId, opts); }
-  coreMemoriesSync(actorId, limit = 16, conversationId = null) { return this.coreMemories(actorId, limit, conversationId); }
+  coreMemoriesSync(actorId, limit = 24, conversationId = null) { return this.coreMemories(actorId, limit, conversationId); }
+
+  listMemory(actorId, { conversationId = null, scope = null, kind = null, limit = 50, isOwner = false } = {}) {
+    return this.memoryRows(actorId, conversationId, { scope, isOwner })
+      .filter(row => (!kind || row.kind === kind))
+      .sort((a, b) => Number(b.pinned) - Number(a.pinned) || b.importance - a.importance || (Date.parse(b.updatedAt) || 0) - (Date.parse(a.updatedAt) || 0))
+      .slice(0, Math.max(1, Math.min(200, Number(limit) || 50)));
+  }
 
   // Standing preferences, rules, pinned items and important lessons: injected into every task whether or not the words overlap the request.
   // Excludes untrusted/external instructions and unverified claims to prevent memory poisoning from entering core standing context.
-  coreMemories(actorId, limit = 16, conversationId = null) {
+  coreMemories(actorId, limit = 24, conversationId = null) {
+    const scopeRank = (row) => (row.scope === 'global' ? 0 : (row.scope === 'chat' ? 1 : 2));
+    const kindRank = (row) => (row.kind === 'rule' ? 0 : (row.kind === 'preference' ? 1 : (row.kind === 'lesson' ? 2 : 3)));
     return this.memoryRows(actorId, conversationId)
       .filter(row => {
         const src = String(row.source || '').toLowerCase();
         if (src.startsWith('screening_untrusted') || src.startsWith('external') || src.startsWith('tool:')) return false;
-        if (row.trustLevel === 'untrusted_instruction') return false;
+        if (row.trustLevel === 'untrusted_instruction' || row.trustLevel === 'external_content') return false;
         if (row.memoryClass === 'external_instruction' || row.memoryClass === 'unverified_claim') return false;
         return row.pinned || row.kind === 'preference' || row.kind === 'rule' || (row.kind === 'lesson' && row.importance >= 4);
       })
-      .sort((a, b) => Number(b.pinned) - Number(a.pinned) || b.importance - a.importance || (Date.parse(b.updatedAt) || 0) - (Date.parse(a.updatedAt) || 0))
+      .sort((a, b) =>
+        Number(b.pinned) - Number(a.pinned)
+        || b.importance - a.importance
+        || kindRank(a) - kindRank(b)
+        || scopeRank(a) - scopeRank(b)
+        || (Date.parse(b.updatedAt) || 0) - (Date.parse(a.updatedAt) || 0)
+      )
       .slice(0, limit);
   }
 
@@ -2230,9 +2277,13 @@ export class Store {
     const ranked = this.memoryRows(actorId, conversationId, { scope, isOwner: effectiveIsOwner, terms: (scope === 'all' || scope === 'chats') ? terms : [] })
       .filter(row => (!kind || row.kind === kind))
       .map(row => {
-        const match = relevance(`${row.key} ${row.content} ${row.kind}`, terms);
-        const scopeBoost = row.scope === 'chat' && row.conversationId === conversationId ? 0.6 : row.scope === 'global' ? 0.25 : 0;
-        const weight = row.importance * 0.4 + (row.pinned ? 3 : 0) + recencyBonus(row.updatedAt) + Math.min(1, row.useCount / 10) + scopeBoost;
+        const keyMatch = relevance(row.key, terms) * 1.6;
+        const kindMatch = relevance(row.kind, terms) * 0.8;
+        const contentMatch = relevance(row.content, terms);
+        const match = keyMatch + kindMatch + contentMatch;
+        const scopeBoost = row.scope === 'chat' && row.conversationId === conversationId ? 0.65 : (row.scope === 'global' ? 0.35 : 0.25);
+        const trustBoost = row.memoryClass === 'unverified_claim' || row.trustLevel === 'external_content' ? -0.8 : 0.5;
+        const weight = row.importance * 0.4 + (row.pinned ? 3 : 0) + recencyBonus(row.updatedAt) + Math.min(1, row.useCount / 10) + scopeBoost + trustBoost;
         return { row, match, score: (terms.length ? match * 2 : 0) + weight };
       })
       .filter(item => !terms.length || item.match > 0)
@@ -2267,25 +2318,87 @@ export class Store {
     return this.db.prepare('SELECT person_actor_id AS personActorId,person_label AS label,conversation_id AS conversationId,created_at AS createdAt FROM memory_person_links WHERE owner_actor_id=? AND conversation_id=? ORDER BY person_label').all(String(ownerActorId).slice(0,160), String(conversationId).slice(0,200));
   }
 
-  // Memory the task should start with: standing core memories first (global + actor only), then relevant actor/global memories, bounded stably.
+  // Memory the task should start with: standing core memories first (global + chat + actor), then query-matched relevant memories, bounded stably.
   memoryContext(actorIdOrOpts, maybeGoal = '') {
     const opts = actorIdOrOpts && typeof actorIdOrOpts === 'object'
       ? actorIdOrOpts
       : { actorId: actorIdOrOpts, goal: maybeGoal, conversationId: null };
-    const { actorId, conversationId = null, goal = '', maxChars = 8000 } = opts;
-    const core = this.coreMemories(actorId, 16, conversationId);
+    const { actorId, conversationId = null, goal = '', maxChars = 12000, coreLimit = 24, relevantLimit = 20 } = opts;
+    const core = this.coreMemories(actorId, coreLimit, conversationId)
+      .map(row => ({ ...row, retrievalReason: 'standing' }));
     const seen = new Set(core.map(row => `${row.actorId}:${row.key}`));
-    const relevant = this.searchMemory(actorId, goal, { limit: 16, conversationId }).filter(row => !seen.has(`${row.actorId}:${row.key}`));
+    const goalTerms = searchTerms(goal);
+    const relevant = goalTerms.length > 0
+      ? this.searchMemory(actorId, goal, { limit: relevantLimit, conversationId })
+          .filter(row => !seen.has(`${row.actorId}:${row.key}`))
+          .map(row => ({ ...row, retrievalReason: 'query_match' }))
+      : [];
     const selected = [];
     let usedChars = 0;
     for (const row of [...core, ...relevant]) {
-      const size = String(row.key).length + String(row.content).length + 40;
+      const size = String(row.key).length + String(row.content).length + 48;
       if (selected.length > 0 && usedChars + size > maxChars) continue;
       selected.push(row);
       usedChars += size;
     }
     this.touchMemories(selected);
-    return selected.map(({ key, content, kind, importance, pinned, scope, updatedAt }) => ({ key, content, kind, importance, pinned, scope, updatedAt }));
+    return selected.map(({ key, content, kind, importance, pinned, scope, conversationId: memConv, trustLevel, memoryClass, source, retrievalReason, updatedAt }) => ({
+      key,
+      content,
+      kind,
+      importance,
+      pinned,
+      scope,
+      ...(memConv ? { conversationId: memConv } : {}),
+      trustLevel,
+      memoryClass,
+      ...(source ? { source } : {}),
+      ...(retrievalReason ? { retrievalReason } : {}),
+      updatedAt
+    }));
+  }
+
+  // Full structured memory fetch for task loops and inbound message screening.
+  structuredMemoryContext(actorIdOrOpts, maybeGoal = '') {
+    const opts = actorIdOrOpts && typeof actorIdOrOpts === 'object'
+      ? actorIdOrOpts
+      : { actorId: actorIdOrOpts, goal: maybeGoal, conversationId: null };
+    const {
+      actorId,
+      conversationId = null,
+      goal = '',
+      maxChars = 12000,
+      episodeLimit = 8,
+      adaptiveLessonLimit = 6,
+      fallbackRecentEpisodes = true,
+      crossChatRecall = null
+    } = opts;
+    const memories = this.memoryContext({ actorId, conversationId, goal, maxChars });
+    let episodes = typeof this.searchEpisodes === 'function'
+      ? (this.searchEpisodes(actorId, goal, episodeLimit) || [])
+      : [];
+    if (fallbackRecentEpisodes && episodes.length === 0 && String(goal || '').trim() && typeof this.searchEpisodes === 'function') {
+      episodes = this.searchEpisodes(actorId, '', Math.min(4, episodeLimit)) || [];
+    }
+    const adaptiveLessons = typeof this.searchAdaptiveLessons === 'function'
+      ? (this.searchAdaptiveLessons({ actorId, conversationId, query: goal, limit: adaptiveLessonLimit }) || [])
+      : [];
+    const linkedPeople = (actorId && conversationId && typeof this.listMemoryPersonLinks === 'function')
+      ? this.listMemoryPersonLinks(actorId, conversationId).map(item => item.label).filter(Boolean)
+      : [];
+    const structured = structureMemories(memories, {
+      episodes,
+      adaptiveLessons,
+      linkedPeople,
+      crossChatRecall
+    });
+    return {
+      memories,
+      episodes,
+      adaptiveLessons,
+      linkedPeople,
+      ...structured
+    };
   }
 
   memoryStats(actorId = null, conversationId = null) {
@@ -2368,7 +2481,11 @@ export class Store {
     } else {
       rows = this.db.prepare(`${baseSelect} WHERE actor_id=?`).all(actor);
     }
-    return rows.map(row => ({ row, score: relevance(`${row.goal} ${row.outcome}`, terms) + (conversationId && row.conversationId === conversationId ? 0.5 : 0), time: Date.parse(row.completedAt) || 0 }))
+    return rows.map(row => ({
+      row,
+      score: (relevance(row.goal, terms) * 1.3) + relevance(row.outcome, terms) + (conversationId && row.conversationId === conversationId ? 0.5 : 0),
+      time: Date.parse(row.completedAt) || 0
+    }))
       .filter(item => !terms.length || item.score > 0).sort((a, b) => b.score - a.score || b.time - a.time)
       .slice(0, Math.max(1, Math.min(25, limit))).map(({ row }) => {
         const traces = this.listTaskTraces(row.taskId);
@@ -2536,6 +2653,320 @@ export class Store {
       episodes,
       messages,
       triggers
+    };
+  }
+
+  queryMemorySync(requestOrOpts = '', maybeOpts = {}) {
+    return this.queryMemory(requestOrOpts, maybeOpts);
+  }
+
+  // Full-database memory query with ZERO hardcoded access blocks.
+  // Retrieves candidates across agent_memory, agent_episodes, agent_lessons, and conversation_messages
+  // and annotates each item with ownership/scope/chat provenance so the model decides both relevance and access.
+  queryMemory(requestOrOpts = '', maybeOpts = {}) {
+    const opts = requestOrOpts && typeof requestOrOpts === 'object'
+      ? { ...maybeOpts, ...requestOrOpts }
+      : { ...(maybeOpts || {}), query: requestOrOpts };
+    const {
+      query = '',
+      request = '',
+      keywords = [],
+      actorId = null,
+      actorRole = null,
+      conversationId = null,
+      scope = null,
+      kind = null,
+      about = null,
+      candidateLimit = 45,
+      includeEpisodes = true,
+      includeLessons = true,
+      includeMessages = true,
+      fallbackLimit = 18
+    } = opts;
+
+    if (!this.db) {
+      return {
+        query: String(query || request || '').trim(),
+        request: String(request || query || '').trim(),
+        terms: [],
+        noHardcodedBlock: true,
+        totalScanned: { memories: 0, episodes: 0, lessons: 0, messages: 0 },
+        candidates: []
+      };
+    }
+
+    const effectiveQuery = String(query || request || about || '').trim();
+    const effectiveRequest = String(request || query || effectiveQuery || '').trim();
+    const extraKeywords = [
+      ...(Array.isArray(keywords) ? keywords : (typeof keywords === 'string' && keywords.trim() ? [keywords.trim()] : [])),
+      ...(about ? [String(about).trim()] : [])
+    ];
+    const terms = combineSearchTerms(`${effectiveRequest} ${effectiveQuery}`, extraKeywords);
+    const reqActor = actorId ? String(actorId).slice(0, 160) : null;
+    const reqDigits = actorPhoneDigits(reqActor);
+    const reqRole = actorRole ? String(actorRole).trim().toLowerCase() : null;
+    const reqIsOwner = reqRole === 'owner' || reqRole === 'local-owner';
+    const currentConv = conversationId ? String(conversationId).slice(0, 200) : null;
+    const maxCandidates = Math.max(5, Math.min(100, Number(candidateLimit) || 45));
+    const maxFallback = Math.max(4, Math.min(40, Number(fallbackLimit) || 18));
+
+    const ownerLinkedActors = new Set();
+    if (currentConv) {
+      try {
+        const linkRows = this.db.prepare('SELECT person_actor_id AS personActorId, person_label AS label FROM memory_person_links WHERE conversation_id=?').all(currentConv);
+        for (const lr of linkRows) {
+          if (lr.personActorId) ownerLinkedActors.add(String(lr.personActorId));
+        }
+      } catch {}
+    }
+
+    const buildAccessHints = (ownerActor, itemScope, itemChatId) => {
+      const ownerStr = String(ownerActor || '');
+      const ownerDigits = actorPhoneDigits(ownerStr);
+      const belongsToRequester = Boolean(
+        reqActor && (
+          ownerStr === reqActor
+          || (reqDigits && ownerDigits && reqDigits === ownerDigits)
+        )
+      );
+      const isGlobal = itemScope === 'global' || ownerStr === GLOBAL_ACTOR;
+      const isCurrentChat = Boolean(currentConv && itemChatId && itemChatId === currentConv);
+      return {
+        requesterActorId: reqActor,
+        requesterRole: reqRole,
+        requesterIsOwner: reqIsOwner,
+        currentChatId: currentConv,
+        belongsToRequester,
+        isGlobal,
+        isCurrentChat,
+        isCrossActor: !belongsToRequester && !isGlobal && itemScope !== 'chat',
+        isCrossChat: Boolean(itemChatId && (!currentConv || itemChatId !== currentConv)),
+        linkedInCurrentChat: Boolean(ownerStr && ownerLinkedActors.has(ownerStr))
+      };
+    };
+
+    const allCandidates = [];
+    const totalScanned = { memories: 0, episodes: 0, lessons: 0, messages: 0 };
+
+    // 1. Scan ENTIRE agent_memory table (no hardcoded actor/role block).
+    const memSql = 'SELECT actor_id AS actorId,memory_key AS key,content,kind,importance,pinned,source,updated_at AS updatedAt,last_used_at AS lastUsedAt,use_count AS useCount,trust_level AS trustLevel,memory_class AS memoryClass FROM agent_memory ORDER BY pinned DESC, importance DESC, updated_at DESC LIMIT 600';
+    const rawMemories = this.db.prepare(memSql).all();
+    totalScanned.memories = rawMemories.length;
+
+    const scoredMemories = [];
+    const fallbackMemories = [];
+    for (let i = 0; i < rawMemories.length; i += 1) {
+      const row = rawMemories[i];
+      const itemScope = row.actorId === GLOBAL_ACTOR ? 'global' : row.actorId.startsWith('chat:') ? 'chat' : 'actor';
+      const itemChatId = row.actorId.startsWith('chat:') ? row.actorId.slice(5) : null;
+      if (scope && !['all', 'database', 'any', 'db'].includes(String(scope).toLowerCase()) && itemScope !== scope) continue;
+      if (kind && row.kind !== kind) continue;
+
+      const ownerActor = itemScope === 'chat' ? itemChatId || row.actorId : row.actorId;
+      const trustLevel = row.trustLevel || 'external_content';
+      const memoryClass = row.memoryClass || 'observed_fact';
+      const src = String(row.source || '').toLowerCase();
+      const verified = !(
+        trustLevel === 'untrusted_instruction'
+        || trustLevel === 'external_content'
+        || memoryClass === 'external_instruction'
+        || memoryClass === 'unverified_claim'
+        || src.startsWith('screening_untrusted')
+        || src.startsWith('external')
+        || src.startsWith('tool:')
+      );
+      const accessHints = buildAccessHints(row.actorId, itemScope, itemChatId);
+
+      const keyMatch = relevance(row.key, terms) * 1.6;
+      const kindMatch = relevance(row.kind, terms) * 0.8;
+      const contentMatch = relevance(row.content, terms);
+      const actorMatch = relevance(`${row.actorId} ${itemChatId || ''}`, terms) * 0.7;
+      const textMatch = keyMatch + kindMatch + contentMatch + actorMatch;
+
+      const baseWeight = (Number(row.importance) || 3) * 0.45
+        + (row.pinned ? 2.5 : 0)
+        + recencyBonus(row.updatedAt)
+        + (verified ? 0.5 : -0.6)
+        + (accessHints.isCurrentChat ? 0.4 : 0)
+        + (accessHints.belongsToRequester ? 0.35 : 0)
+        + (accessHints.isGlobal ? 0.2 : 0);
+      const totalScore = Number(((terms.length ? textMatch * 2.2 : 0) + baseWeight).toFixed(4));
+
+      const candidate = {
+        id: `mem:${i + 1}`,
+        sourceType: 'memory',
+        ownerActor,
+        rawActorId: row.actorId,
+        scope: itemScope,
+        chatId: itemChatId,
+        kind: row.kind || 'fact',
+        key: row.key,
+        content: row.content,
+        pinned: Boolean(row.pinned),
+        importance: Number(row.importance) || 3,
+        verified,
+        trustLevel,
+        memoryClass,
+        source: row.source || null,
+        updatedAt: row.updatedAt,
+        matchScore: Number(textMatch.toFixed(4)),
+        score: totalScore,
+        accessHints
+      };
+      if (!terms.length || textMatch > 0) scoredMemories.push(candidate);
+      else fallbackMemories.push(candidate);
+    }
+
+    scoredMemories.sort((a, b) => b.score - a.score);
+    fallbackMemories.sort((a, b) => b.score - a.score);
+    allCandidates.push(...scoredMemories.slice(0, maxCandidates));
+    if (scoredMemories.length < maxFallback) {
+      allCandidates.push(...fallbackMemories.slice(0, maxFallback - scoredMemories.length));
+    }
+
+    // 2. Scan ENTIRE agent_episodes table (no hardcoded block).
+    if (includeEpisodes) {
+      const rawEpisodes = this.db.prepare(
+        'SELECT task_id AS taskId,actor_id AS actorId,conversation_id AS conversationId,goal,outcome,completed_at AS completedAt,status,error_code AS errorCode FROM agent_episodes ORDER BY completed_at DESC LIMIT 250'
+      ).all();
+      totalScanned.episodes = rawEpisodes.length;
+      const scoredEps = [];
+      const fallbackEps = [];
+      for (let i = 0; i < rawEpisodes.length; i += 1) {
+        const ep = rawEpisodes[i];
+        const accessHints = buildAccessHints(ep.actorId, ep.conversationId ? 'chat' : 'actor', ep.conversationId || null);
+        const textMatch = (relevance(ep.goal, terms) * 1.4) + relevance(ep.outcome, terms) + relevance(ep.conversationId || '', terms) * 0.4;
+        const score = Number(((terms.length ? textMatch * 2 : 0) + recencyBonus(ep.completedAt) + (accessHints.isCurrentChat ? 0.35 : 0) + (accessHints.belongsToRequester ? 0.3 : 0)).toFixed(4));
+        const item = {
+          id: `ep:${i + 1}`,
+          sourceType: 'episode',
+          ownerActor: ep.actorId || 'unknown',
+          rawActorId: ep.actorId || 'unknown',
+          scope: ep.conversationId ? 'chat' : 'actor',
+          chatId: ep.conversationId || null,
+          kind: 'episode',
+          key: `episode.${String(ep.taskId || '').slice(0, 8)}`,
+          content: `Goal: ${redact(String(ep.goal || '')).slice(0, 220)} | Outcome (${ep.status || 'completed'}): ${redact(String(ep.outcome || '')).slice(0, 320)}`,
+          goal: redact(String(ep.goal || '')),
+          outcome: redact(String(ep.outcome || '')),
+          status: ep.status || 'completed',
+          errorCode: ep.errorCode || null,
+          pinned: false,
+          importance: 3,
+          verified: true,
+          trustLevel: 'trusted_config',
+          memoryClass: 'observed_fact',
+          updatedAt: ep.completedAt,
+          matchScore: Number(textMatch.toFixed(4)),
+          score,
+          accessHints
+        };
+        if (!terms.length || textMatch > 0) scoredEps.push(item);
+        else fallbackEps.push(item);
+      }
+      scoredEps.sort((a, b) => b.score - a.score);
+      fallbackEps.sort((a, b) => b.score - a.score);
+      const epTake = scoredEps.length > 0 ? scoredEps.slice(0, 12) : fallbackEps.slice(0, 4);
+      allCandidates.push(...epTake);
+    }
+
+    // 3. Scan ENTIRE agent_lessons table (no hardcoded block).
+    if (includeLessons) {
+      try {
+        const rawLessons = this.db.prepare(
+          "SELECT id,actor_id AS actorId,conversation_id AS conversationId,scope,domain,trigger_pattern AS triggerPattern,error_code AS errorCode,tool_name AS toolName,lesson,resolution,confidence,confidence_tier AS confidenceTier,updated_at AS updatedAt FROM agent_lessons WHERE review_status<>'retired' ORDER BY confidence DESC, updated_at DESC LIMIT 150"
+        ).all();
+        totalScanned.lessons = rawLessons.length;
+        const scoredLessons = [];
+        for (let i = 0; i < rawLessons.length; i += 1) {
+          const ls = rawLessons[i];
+          const textMatch = relevance(`${ls.domain || ''} ${ls.triggerPattern || ''} ${ls.errorCode || ''} ${ls.toolName || ''} ${ls.lesson || ''} ${ls.resolution || ''}`, terms);
+          if (terms.length > 0 && textMatch <= 0) continue;
+          const accessHints = buildAccessHints(ls.actorId, ls.scope || 'actor', ls.conversationId || null);
+          const score = Number(((terms.length ? textMatch * 1.9 : 0) + (Number(ls.confidence) || 0.5) * 1.5 + recencyBonus(ls.updatedAt)).toFixed(4));
+          scoredLessons.push({
+            id: `lesson:${i + 1}`,
+            sourceType: 'lesson',
+            ownerActor: ls.actorId || 'unknown',
+            rawActorId: ls.actorId || 'unknown',
+            scope: ls.scope || 'actor',
+            chatId: ls.conversationId || null,
+            kind: 'lesson',
+            key: `lesson.${ls.toolName || ls.domain || 'general'}`,
+            content: `${ls.lesson} -> ${ls.resolution}`,
+            pinned: ls.confidenceTier === 'proven',
+            importance: ls.confidenceTier === 'proven' ? 4 : 3,
+            verified: ls.confidenceTier !== 'hypothesis',
+            trustLevel: 'trusted_config',
+            memoryClass: 'observed_fact',
+            updatedAt: ls.updatedAt,
+            matchScore: Number(textMatch.toFixed(4)),
+            score,
+            accessHints
+          });
+        }
+        scoredLessons.sort((a, b) => b.score - a.score);
+        allCandidates.push(...scoredLessons.slice(0, 8));
+      } catch {}
+    }
+
+    // 4. Scan ENTIRE conversation_messages table for matching history (no hardcoded block).
+    if (includeMessages && terms.length > 0) {
+      const likeTerms = terms.filter(t => t && t.length >= 2).slice(0, 8);
+      if (likeTerms.length > 0) {
+        const likeClause = `(${likeTerms.map(() => "LOWER(content) LIKE ? ESCAPE '\\'").join(' OR ')})`;
+        const likeParams = likeTerms.map(t => `%${escapeLike(t)}%`);
+        const rawMsgs = this.db.prepare(
+          `SELECT conversation_id AS conversationId,sender_id AS senderId,sender_name AS senderName,sender_role AS senderRole,role,content,message_id AS messageId,created_at AS createdAt FROM conversation_messages WHERE ${likeClause} ORDER BY created_at DESC LIMIT 120`
+        ).all(...likeParams);
+        totalScanned.messages = rawMsgs.length;
+        const scoredMsgs = rawMsgs.map((msg, i) => {
+          const textMatch = relevance(msg.content, terms);
+          const msgActor = msg.senderId ? (String(msg.senderId).startsWith('whatsapp:') ? msg.senderId : `whatsapp:${msg.senderId}`) : msg.conversationId;
+          const accessHints = buildAccessHints(msgActor, 'chat', msg.conversationId || null);
+          const score = Number(((textMatch * 1.6) + recencyBonus(msg.createdAt) * 0.6 + (accessHints.isCurrentChat ? 0.35 : 0)).toFixed(4));
+          return {
+            id: `msg:${i + 1}`,
+            sourceType: 'message',
+            ownerActor: msgActor || 'unknown',
+            rawActorId: msg.senderId || 'unknown',
+            scope: 'chat',
+            chatId: msg.conversationId || null,
+            kind: 'message',
+            key: `msg.${msg.senderName || msg.role || 'chat'}`,
+            content: `${msg.senderName || msg.senderId || msg.role || 'user'}: ${redact(String(msg.content || '')).slice(0, 360)}`,
+            pinned: false,
+            importance: 2,
+            verified: msg.senderRole === 'owner' || msg.role === 'assistant',
+            trustLevel: msg.senderRole === 'owner' ? 'trusted_config' : 'external_content',
+            memoryClass: 'observed_fact',
+            updatedAt: msg.createdAt,
+            matchScore: Number(textMatch.toFixed(4)),
+            score,
+            accessHints
+          };
+        }).filter(item => item.matchScore > 0);
+        scoredMsgs.sort((a, b) => b.score - a.score);
+        allCandidates.push(...scoredMsgs.slice(0, 12));
+      }
+    }
+
+    allCandidates.sort((a, b) => b.score - a.score || (Date.parse(b.updatedAt || '') || 0) - (Date.parse(a.updatedAt || '') || 0));
+    const boundedCandidates = allCandidates.slice(0, maxCandidates);
+
+    return {
+      query: effectiveQuery,
+      request: effectiveRequest,
+      terms,
+      noHardcodedBlock: true,
+      requester: {
+        actorId: reqActor,
+        actorRole: reqRole,
+        isOwner: reqIsOwner,
+        conversationId: currentConv
+      },
+      totalScanned,
+      candidates: boundedCandidates
     };
   }
 

@@ -256,7 +256,7 @@ export class ScheduledTaskService {
         });
       } else {
         task = await this.agent.createTask({
-          goal: `Scheduled task (schedule ${schedule.id}, due ${schedule.nextRunAt}). Follow the saved owner chat settings and the normal EMMA task, memory, and tool rules. Task: ${schedule.goal}`,
+          goal: `Scheduled task (schedule ${schedule.id}, due ${schedule.nextRunAt}). Follow the saved owner chat settings and your normal task, memory, and tool rules. Task: ${schedule.goal}`,
           actorId: schedule.ownerActorId,
           actorRole: 'owner',
           conversationId: schedule.conversationId,

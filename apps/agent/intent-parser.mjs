@@ -33,8 +33,9 @@ const BAILEYS_INTENTS = new Set(['baileys', 'whatsapp', 'socket', 'raw_baileys',
 const FILE_INTENTS = new Set(['file', 'read_file', 'write_file', 'list_files']);
 const SKILL_INTENTS = new Set(['skill', 'load_skill']);
 const QUICK_ACTION_INTENTS = new Set(['quick_action', 'quickaction']);
+const MEMORY_INTENTS = new Set(['memory', 'save_memory', 'search_memory', 'query_memory', 'memory_query', 'delete_memory', 'search_episodes', 'recall', 'remember', 'forget']);
 
-const EXECUTABLE_CATEGORIES = new Set(['shell', 'python', 'baileys', 'file', 'skill', 'quick_action']);
+const EXECUTABLE_CATEGORIES = new Set(['shell', 'python', 'baileys', 'file', 'skill', 'quick_action', 'memory']);
 
 function copyDefined(target, source, keys) {
   for (const key of keys) {
@@ -63,6 +64,7 @@ function isIntentEnvelopeObject(parsed) {
       || SHELL_INTENTS.has(t)
       || PYTHON_INTENTS.has(t)
       || BAILEYS_INTENTS.has(t)
+      || MEMORY_INTENTS.has(t)
     ) {
       return true;
     }
@@ -372,6 +374,7 @@ function normalizeIntent(raw) {
       || FILE_INTENTS.has(lowerType)
       || SKILL_INTENTS.has(lowerType)
       || QUICK_ACTION_INTENTS.has(lowerType)
+      || MEMORY_INTENTS.has(lowerType)
       || NON_EXECUTION_TYPES.has(lowerType)
     ) {
       effectiveIntentType = lowerType;
@@ -459,6 +462,34 @@ function normalizeIntent(raw) {
     directive.tool = 'quick_action';
     directive.command = rawArgs.command ?? rawArgs.slug ?? raw.command ?? raw.slug ?? '';
     directive.params = (rawArgs.params && typeof rawArgs.params === 'object') ? rawArgs.params : (raw.params && typeof raw.params === 'object' ? raw.params : {});
+  } else if (MEMORY_INTENTS.has(effectiveIntentType)) {
+    directive.category = 'memory';
+    const rawAction = String(rawArgs.action ?? raw.action ?? rawArgs.op ?? raw.op ?? '').trim().toLowerCase();
+    if (effectiveIntentType === 'save_memory' || effectiveIntentType === 'remember' || ['save', 'set', 'write', 'store', 'remember', 'upsert'].includes(rawAction)) {
+      directive.tool = 'save_memory';
+      copyDefined(directive, raw, ['key', 'content', 'value', 'text', 'kind', 'scope', 'importance', 'pinned']);
+      copyDefined(directive, rawArgs, ['key', 'content', 'value', 'text', 'kind', 'scope', 'importance', 'pinned']);
+    } else if (effectiveIntentType === 'delete_memory' || effectiveIntentType === 'forget' || ['delete', 'remove', 'forget', 'del'].includes(rawAction)) {
+      directive.tool = 'delete_memory';
+      copyDefined(directive, raw, ['key', 'scope']);
+      copyDefined(directive, rawArgs, ['key', 'scope']);
+    } else if (effectiveIntentType === 'search_episodes' || ['episodes', 'episode', 'history', 'past'].includes(rawAction)) {
+      directive.tool = 'search_episodes';
+      copyDefined(directive, raw, ['query', 'keywords', 'scope', 'limit']);
+      copyDefined(directive, rawArgs, ['query', 'keywords', 'scope', 'limit']);
+    } else if (
+      effectiveIntentType === 'query_memory'
+      || effectiveIntentType === 'memory_query'
+      || ['query', 'query_memory', 'memory_query', 'pick', 'select', 'lookup', 'db', 'database'].includes(rawAction)
+    ) {
+      directive.tool = 'query_memory';
+      copyDefined(directive, raw, ['query', 'request', 'keywords', 'scope', 'kind', 'about', 'limit', 'candidateLimit', 'includeMessages', 'includeEpisodes', 'includeLessons', 'modelSelect']);
+      copyDefined(directive, rawArgs, ['query', 'request', 'keywords', 'scope', 'kind', 'about', 'limit', 'candidateLimit', 'includeMessages', 'includeEpisodes', 'includeLessons', 'modelSelect']);
+    } else {
+      directive.tool = 'search_memory';
+      copyDefined(directive, raw, ['query', 'keywords', 'scope', 'kind', 'about', 'limit', 'includeMessages', 'includeEpisodes', 'includeTriggers']);
+      copyDefined(directive, rawArgs, ['query', 'keywords', 'scope', 'kind', 'about', 'limit', 'includeMessages', 'includeEpisodes', 'includeTriggers']);
+    }
   } else if (['final', 'answer', 'reply', 'text', 'no_reply', 'noreply', 'skip'].includes(effectiveIntentType)) {
     directive.category = 'final';
     directive.text = raw.text || raw.reasoning || '';
@@ -497,6 +528,18 @@ function normalizeIntent(raw) {
     copyDefined(cleanArgs, directive, ['skill']);
   } else if (directive.tool === 'quick_action') {
     copyDefined(cleanArgs, directive, ['command', 'params']);
+  } else if (directive.category === 'memory') {
+    if (directive.tool === 'save_memory') {
+      copyDefined(cleanArgs, directive, ['key', 'content', 'value', 'text', 'kind', 'scope', 'importance', 'pinned']);
+    } else if (directive.tool === 'delete_memory') {
+      copyDefined(cleanArgs, directive, ['key', 'scope']);
+    } else if (directive.tool === 'search_episodes') {
+      copyDefined(cleanArgs, directive, ['query', 'keywords', 'scope', 'limit']);
+    } else if (directive.tool === 'query_memory') {
+      copyDefined(cleanArgs, directive, ['query', 'request', 'keywords', 'scope', 'kind', 'about', 'limit', 'candidateLimit', 'includeMessages', 'includeEpisodes', 'includeLessons', 'modelSelect']);
+    } else {
+      copyDefined(cleanArgs, directive, ['query', 'keywords', 'scope', 'kind', 'about', 'limit', 'includeMessages', 'includeEpisodes', 'includeTriggers']);
+    }
   }
   directive.cleanArgs = cleanArgs;
 
@@ -560,6 +603,16 @@ export async function validateIntent(directive, ctx = {}) {
     const auth = authorizeExecution({
       tool: op === 'write_file' ? 'write_file' : (op === 'list_files' ? 'list_files' : 'read_file'),
       args: directive.cleanArgs || directive,
+      ...authBase
+    });
+    if (!auth.allowed) return { allowed: false, code: auth.code || 'ACCESS_DENIED', reason: auth.reason };
+    return { allowed: true, directive };
+  }
+
+  if (directive.category === 'memory') {
+    const auth = authorizeExecution({
+      tool: directive.tool || 'search_memory',
+      args: directive.cleanArgs || {},
       ...authBase
     });
     if (!auth.allowed) return { allowed: false, code: auth.code || 'ACCESS_DENIED', reason: auth.reason };

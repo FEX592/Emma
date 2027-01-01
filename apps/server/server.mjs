@@ -2957,6 +2957,32 @@ export async function createApp({ home, agentRoot = null, repoRoot = resolve('.'
         const qLimit = Number(url.searchParams.get('limit') || 50);
         return send(res, 200, { errors: store.listSavedErrors({ taskId: qTaskId, conversationId: qConvId, limit: qLimit }) });
       }
+      if (isApi && req.method === 'POST' && url.pathname === '/api/memory/query') {
+        const body = await bodyJson(req);
+        const query = typeof body?.query === 'string' ? body.query : '';
+        const request = typeof body?.request === 'string' ? body.request : query;
+        const keywords = Array.isArray(body?.keywords) ? body.keywords.slice(0, 12).map(k => String(k)) : [];
+        const result = await agent.queryMemory({
+          request,
+          query,
+          keywords,
+          actorId: typeof body?.actorId === 'string' && body.actorId.trim() ? body.actorId.trim() : 'local-owner',
+          actorRole: typeof body?.actorRole === 'string' && body.actorRole.trim() ? body.actorRole.trim() : 'owner',
+          senderName: typeof body?.senderName === 'string' ? body.senderName : '',
+          conversationId: typeof body?.conversationId === 'string' ? body.conversationId : null,
+          isGroup: Boolean(body?.isGroup),
+          scope: typeof body?.scope === 'string' ? body.scope : null,
+          kind: typeof body?.kind === 'string' ? body.kind : null,
+          about: typeof body?.about === 'string' ? body.about : null,
+          limit: Number.isInteger(body?.limit) ? Math.max(1, Math.min(20, body.limit)) : 8,
+          candidateLimit: Number.isInteger(body?.candidateLimit) ? Math.max(5, Math.min(100, body.candidateLimit)) : 45,
+          includeMessages: body?.includeMessages !== false,
+          includeEpisodes: body?.includeEpisodes !== false,
+          includeLessons: body?.includeLessons !== false,
+          useModelSelector: body?.useModelSelector !== false
+        });
+        return send(res, 200, result);
+      }
       if (isApi && req.method === 'GET' && url.pathname === '/api/system/update') {
         const status = await updater.getStatus();
         return send(res, 200, { ...status, lastCompletedRestart: store.getSetting('system.lastCompletedRestart') || null });

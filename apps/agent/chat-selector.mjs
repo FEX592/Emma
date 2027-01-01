@@ -1508,8 +1508,30 @@ export class ChatSelector {
         categories: inboundInjection.categories
       });
     }
+    const screeningActorId = `whatsapp:${senderNumber || message?.senderJid || chatId}`;
+    let screeningStructuredMemory = null;
+    try {
+      if (typeof store?.structuredMemoryContext === 'function') {
+        screeningStructuredMemory = store.structuredMemoryContext({
+          actorId: screeningActorId,
+          conversationId: chatId,
+          goal: message?.text || '',
+          maxChars: 3200,
+          episodeLimit: 4,
+          adaptiveLessonLimit: 4,
+          fallbackRecentEpisodes: true
+        });
+      } else if (typeof store?.memoryContext === 'function') {
+        screeningStructuredMemory = {
+          memories: store.memoryContext({ actorId: screeningActorId, conversationId: chatId, goal: message?.text || '', maxChars: 3200 }) || [],
+          episodes: typeof store?.searchEpisodes === 'function' ? (store.searchEpisodes(screeningActorId, message?.text || '', 4) || []) : [],
+          linkedPeople: typeof store?.listMemoryPersonLinks === 'function' ? store.listMemoryPersonLinks(screeningActorId, chatId).map(l => l.label).filter(Boolean) : []
+        };
+      }
+    } catch {}
     let screening = typeof agent?.screenInboundMessage === 'function'
       ? await agent.screenInboundMessage({
+          actorId: screeningActorId,
           text: message?.text || '',
           transcriptContent,
           chatId,
@@ -1533,6 +1555,12 @@ export class ChatSelector {
           inboundEvent: resolvedInboundMessageEvent,
           recentWhatsAppEvents,
           injectionDetection: inboundInjection,
+          ...(screeningStructuredMemory ? {
+            memories: screeningStructuredMemory.memories,
+            episodes: screeningStructuredMemory.episodes,
+            linkedPeople: screeningStructuredMemory.linkedPeople,
+            structuredMemory: screeningStructuredMemory
+          } : {}),
           rawRemoteJid: message?.meta?.rawRemoteJid || null,
           rawParticipant: message?.meta?.rawParticipant || null,
           senderIdentity: message?.meta?.senderIdentity || null,
@@ -1796,7 +1824,23 @@ export class ChatSelector {
     const { isGroup, chatSettings, effectiveChatConfig, auth } = policyDecision;
     const recentWhatsAppEvents = compactWhatsAppEvents(store, chatId, 6);
 
+    const eventActorId = `whatsapp:${senderNumber || event?.senderJid || chatId}`;
+    let eventStructuredMemory = null;
+    try {
+      if (typeof store?.structuredMemoryContext === 'function') {
+        eventStructuredMemory = store.structuredMemoryContext({
+          actorId: eventActorId,
+          conversationId: chatId,
+          goal: event.summary || event.event || '',
+          maxChars: 2400,
+          episodeLimit: 3,
+          adaptiveLessonLimit: 3,
+          fallbackRecentEpisodes: false
+        });
+      }
+    } catch {}
     const screening = await agent.screenInboundMessage({
+      actorId: eventActorId,
       text: event.summary || `${event.event}${event.action ? ` (${event.action})` : ''}`,
       chatId,
       isGroup,
@@ -1813,7 +1857,13 @@ export class ChatSelector {
       isTagged: false,
       priority: 'whatsapp_event',
       inboundEvent: event,
-      recentWhatsAppEvents
+      recentWhatsAppEvents,
+      ...(eventStructuredMemory ? {
+        memories: eventStructuredMemory.memories,
+        episodes: eventStructuredMemory.episodes,
+        linkedPeople: eventStructuredMemory.linkedPeople,
+        structuredMemory: eventStructuredMemory
+      } : {})
     });
 
     if (screening?.reactionEmoji && event?.data?.messageId && agent?.gateway?.executeOperation && chatId) {

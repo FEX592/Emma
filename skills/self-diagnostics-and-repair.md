@@ -27,7 +27,7 @@ Use when a task failed, a tool returned an error, WhatsApp seems disconnected, o
 | `PROVIDER_*` / `TTS_*` | Model or speech provider problem | Inspect `diagnose(scope="provider", probe=true)` and report exact missing key/endpoint cleanly |
 | `TASK_INTERRUPTED` | Process restarted mid-task | `repair` → `close_stuck_tasks` / `recover_inbound_queue` and offer to redo cleanly |
 | `AGENT_LOOP_STUCK` | Same call repeated | Change approach; ask for the missing detail only if it truly cannot be looked up |
-| `INTERNAL_*` / `TOOL_ERROR` / `MODULE_SYNTAX_ERROR` | Bug in EMMA | Go to step 3 |
+| `INTERNAL_*` / `TOOL_ERROR` / `MODULE_SYNTAX_ERROR` | Internal runtime bug | Go to step 3 |
 
 ## 3. Repair code or configuration
 1. Reproduce with the smallest command that shows the error (`diagnose(scope="logs")` / `diagnose(scope="self_test")`).
@@ -41,8 +41,8 @@ Use when a task failed, a tool returned an error, WhatsApp seems disconnected, o
 Tell the person what failed, why, what you changed or tried, and whether it is verified. Never claim a fix without tool evidence. Never answer “what failed?” by asking them what failed.
 
 ## 5. Self-update and clean restart on command
-When an **owner** asks you to check for updates, pull updates, or restart EMMA:
+When an **owner** asks you to check for updates, pull updates, or restart yourself:
 1. Call `manage_system_update(action="check")` or `manage_system_update(action="update")` (or run `/update-restart` via `quick_action`).
-2. `manage_system_update` validates the repository, runs `git pull --ff-only` and `pnpm install` while EMMA is still online (so any error is reported cleanly without dropping offline), saves a pending-restart notice in SQLite, and spawns a detached supervisor that waits for the old process PID to exit before running `pnpm install && ./run.sh`.
-3. Send a concise reply confirming the update/restart is underway; EMMA will automatically log completion and notify the requesting WhatsApp chat once back online.
+2. `manage_system_update` validates the repository, runs `git pull --ff-only` and `pnpm install` while you stay online (so any error is reported cleanly without dropping offline), saves a pending-restart notice in SQLite, and spawns a detached supervisor that waits for the old process PID to exit before running `pnpm install && ./run.sh`.
+3. Send a concise reply confirming the update/restart is underway; the runtime will automatically log completion and notify the requesting WhatsApp chat once back online.
 

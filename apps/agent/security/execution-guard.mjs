@@ -481,7 +481,7 @@ export function inferChannelForTool(toolName, args = {}) {
   const name = String(toolName || '').toLowerCase();
   if (name === 'run_command' || name === 'run_python') return INPUT_CHANNELS.TERMINAL_OUTPUT;
   if (name === 'load_skill') return INPUT_CHANNELS.SKILL_PLUGIN;
-  if (name === 'search_memory' || name === 'search_episodes') return INPUT_CHANNELS.MEMORY_RETRIEVAL;
+  if (name === 'search_memory' || name === 'search_episodes' || name === 'query_memory') return INPUT_CHANNELS.MEMORY_RETRIEVAL;
   if (name === 'read_file' || name === 'list_files') {
     const p = String(args?.path || '').toLowerCase();
     if (/\.(?:png|jpe?g|webp|gif|bmp|tiff?)$/.test(p)) return INPUT_CHANNELS.IMAGE_OCR;
@@ -636,6 +636,17 @@ export function authorizeExecution({
     || (toolName === 'whatsapp_operation' && PRIVILEGED_WHATSAPP_OPS.has(waOp))
     || (toolName === 'save_memory' && args?.scope === 'global');
   const effectiveIdentity = identityResolution || senderIdentity || null;
+
+  // 0. Full-database memory query has NO hardcoded block; the model evaluates access and relevance.
+  if (toolName === 'query_memory') {
+    return {
+      allowed: true,
+      code: null,
+      reason: null,
+      authorityLevel: isOwner ? 'owner' : (role || 'member'),
+      trustRank: taskProvenance ? getTrustRank(taskProvenance.trustLevel) : TRUST_RANK[TRUST_LEVELS.AUTHORIZED_USER_REQUEST]
+    };
+  }
 
   // 1. Fail-closed check: privileged operations require an explicit verified role.
   if (isPrivilegedTool && !role) {

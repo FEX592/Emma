@@ -374,7 +374,7 @@ export function evaluateMentionAllEligibility({
       nativeMentionAllSupported: true,
       reason: resolvedAdmin === false
         ? `This group has ${effectiveSize} members (over ${MENTION_ALL_MEMBER_LIMIT}); only group admins can use native @all.`
-        : `This group has ${effectiveSize} members (over ${MENTION_ALL_MEMBER_LIMIT}) and EMMA's admin status could not be confirmed.`
+        : `This group has ${effectiveSize} members (over ${MENTION_ALL_MEMBER_LIMIT}) and my group admin status could not be confirmed.`
     };
   }
   return {
@@ -386,7 +386,7 @@ export function evaluateMentionAllEligibility({
     nativeMentionAllSupported: true,
     reason: effectiveSize <= MENTION_ALL_MEMBER_LIMIT
       ? `Native @all allowed (group size ${effectiveSize} <= ${MENTION_ALL_MEMBER_LIMIT}).`
-      : `Native @all allowed (group size ${effectiveSize} > ${MENTION_ALL_MEMBER_LIMIT} and EMMA is admin).`
+      : `Native @all allowed (group size ${effectiveSize} > ${MENTION_ALL_MEMBER_LIMIT} and I am admin).`
   };
 }
 

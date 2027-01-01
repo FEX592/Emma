@@ -613,7 +613,7 @@ test('13. Tagged messages flow identity and resolved/unresolved mention metadata
     assert.match(prompt, /SENDER & CHAT IDENTITY/);
     assert.match(prompt, /orig=300000000001:2@lid/);
     assert.match(prompt, /TAGGED \/ MENTIONED IN MESSAGE/);
-    assert.match(prompt, /EMMA tagged directly/);
+    assert.match(prompt, /I was tagged directly \(self\)/);
     assert.match(prompt, /@all \/ everyone tagged/);
     assert.match(prompt, /jid=300000000002@lid \| phone=15553330002/);
     assert.match(prompt, /jid=300000000003@lid \| phone=unresolved/);
