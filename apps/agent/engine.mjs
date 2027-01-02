@@ -499,7 +499,7 @@ Optional fields: "cwd":"subdir", "env":{}, "timeoutMs":120000, "background":true
 - Never mix host OS work inside baileys_exec (use raw shell/Python for files, grep, reading node_modules/gitplog/, git, builds); never open a second WhatsApp connection or touch auth/baileys, creds.json, sock.ev, or sock.ws.
 
 6. Finishing / staying silent / pausing:
-- Plain text (no JSON) sends your final reply normally (no automatic quoting).
+- Plain text (no JSON) IMMEDIATELY ENDS the task and sends your final reply (no automatic quoting) — NEVER send a plain-text status or promise like "I'll start by inspecting..." or "Let me check..." without an intent JSON envelope.
 - Or JSON: {"type":"final","text":"...","emotion":"..."} (include a fitting "emotion" for every reply—e.g. "playful", "warm", "teasing", "hyped", "proud", "sympathetic", "curious", "deadpan", "flustered", "apologetic", "calm"; optional: "delivery":"voice","speechText":"...","mentions":[...],"quotedMessageId":"current")
 - Quiet completion (no reply): {"type":"no_reply"}
 - Pause to wait for user: {"type":"pause","text":"...","reason":"..."}
@@ -897,7 +897,7 @@ ${safetyRethinkBlock}${savedErrorsBlock ? `\nSAVED ERRORS (fetch full history an
 RECENT EXECUTION RESULTS:
 ${prior}
 
-Respond with at most ONE JSON intent envelope (\`{"intent":"shell","command":"..."}\` to inspect files or read \`node_modules/gitplog/\` code by code, \`{"intent":"baileys","operation":"baileys_exec","code":"..."}\` to execute raw Baileys JS on live \`sock\`, OR \`{"intent":"memory","action":"query|search|save|episodes|delete",...}\` to query across the full database or update memory & past episodes), OR respond with your final answer when done. Guessing is NOT allowed—always confirm whatever you think or do against real observed evidence, refer to MEMORY CONTEXT when needed, think/reason strictly in first person ("I"/"my"/"me"), and keep facts accurate with natural emotion and Japanese-themed voice. Do NOT repeat an identical read-only call whose result is already shown above.`;
+Respond with at most ONE JSON intent envelope (\`{"intent":"shell","command":"..."}\` to inspect files or read \`node_modules/gitplog/\` code by code, \`{"intent":"baileys","operation":"baileys_exec","code":"..."}\` to execute raw Baileys JS on live \`sock\`, OR \`{"intent":"memory","action":"query|search|save|episodes|delete",...}\` to query across the full database or update memory & past episodes), OR respond with your final answer when done. Never send a plain-text status/promise like "I'll start by inspecting..." or "Let me check..."—plain text ends the task immediately; emit the JSON intent right now instead. Guessing is NOT allowed—always confirm whatever you think or do against real observed evidence, refer to MEMORY CONTEXT when needed, think/reason strictly in first person ("I"/"my"/"me"), and keep facts accurate with natural emotion and Japanese-themed voice. Do NOT repeat an identical read-only call whose result is already shown above.`;
 }
 
 /**
@@ -955,6 +955,36 @@ export function semanticSignatureForCall(tool, args = {}) {
 export function recordAndCheckOscillation(signature) {
   // Simple stateless detector: no break by default. The engine tracks repeats itself.
   return { status: 'ok' };
+}
+
+const ACTION_NARRATION_OPENER_RE = /^(?:(?:okay|ok|alright|got it|sure|understood|first|now|next|then|hold on|one sec(?:ond)?|one moment|just a sec(?:ond)?|matte|wakatta|sou da ne|ryoukai)[,!.—–:\s-]+)*/i;
+const ACTION_NARRATION_VERBS = '(?:inspect|check|look\\s+(?:at|into|up|through|over)|read|search|scan|grep|find|list|explore|examine|review|audit|verify|confirm|open|fetch|pull|load|run|execute|test|debug|trace|diagnose|investigate|dig\\s+into|query|browse|parse|measure|profile|analyze|analyse)';
+const ACTION_NARRATION_GERUNDS = '(?:inspecting|checking|looking\\s+(?:at|into|up|through|over)|reading|searching|scanning|grepping|finding|listing|exploring|examining|reviewing|auditing|verifying|confirming|opening|fetching|pulling|loading|running|executing|testing|debugging|tracing|diagnosing|investigating|digging\\s+into|querying|browsing|parsing|measuring|profiling|analyzing|analysing)';
+const IMMEDIATE_ACTION_PROMISE_RE = new RegExp(
+  `(?:\\b(?:i(?:'ll|\\s+will|\\s+am\\s+going\\s+to|'m\\s+going\\s+to|'m\\s+gonna|\\s+gonna))\\s+(?:(?:start|begin)\\s+by\\s+${ACTION_NARRATION_GERUNDS}|(?:first|now|next|go\\s+ahead\\s+and|quickly|quickly\\s+go\\s+and|just)\\s+${ACTION_NARRATION_VERBS}|${ACTION_NARRATION_VERBS})\\b`
+  + `|\\blet\\s+(?:me|'s|us)\\s+(?:(?:start|begin)\\s+by\\s+${ACTION_NARRATION_GERUNDS}|(?:first|now|next|go\\s+ahead\\s+and|quickly|just)\\s+${ACTION_NARRATION_VERBS}|${ACTION_NARRATION_VERBS})\\b`
+  + `|\\bi(?:'m|\\s+am)\\s+(?:(?:starting|beginning)\\s+by\\s+|now\\s+|just\\s+|first\\s+)?${ACTION_NARRATION_GERUNDS}\\b`
+  + `|^(?:starting|beginning)\\s+by\\s+${ACTION_NARRATION_GERUNDS}\\b)`,
+  'i'
+);
+const FINAL_DELIVERABLE_OR_BLOCKER_RE = /\b(?:done|finished|completed|here(?:'s|\s+is|\s+are)|i\s+(?:found|checked|inspected|read|updated|created|fixed|added|removed|built|confirmed|verified|failed)|couldn't|cannot|can't|unable|blocked|no\s+access|permission\s+denied|(?:is|are|was|were)\s+missing|not\s+configured|offline|unavailable|hit\s+an\s+error|failed\s+to)\b/i;
+
+/**
+ * Detect short single-paragraph plain-text replies that only announce an
+ * immediate next tool/inspection step without delivering an answer or asking a question.
+ */
+export function looksLikeUnfinishedActionNarration(text) {
+  const clean = String(text || '').trim();
+  if (!clean) return false;
+  if (clean.length > 420) return false;
+  if (clean.includes('```')) return false;
+  const nonEmptyLines = clean.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
+  if (nonEmptyLines.length >= 3) return false;
+  if (clean.endsWith('?')) return false;
+  if (FINAL_DELIVERABLE_OR_BLOCKER_RE.test(clean)) return false;
+  const stripped = clean.replace(ACTION_NARRATION_OPENER_RE, '').trim();
+  if (!stripped) return false;
+  return IMMEDIATE_ACTION_PROMISE_RE.test(stripped);
 }
 
 /**
@@ -3781,6 +3811,7 @@ export class AgentRuntime {
                 directive: call.directive
               }, step, stepId);
             }
+            context.prematureNarrationRetries = 0;
             const controlAfterTool = await checkControlSignal('after_tool');
             if (controlAfterTool) return controlAfterTool;
             continue;
@@ -3870,6 +3901,25 @@ export class AgentRuntime {
               }
               throw fail(new AgentError('MODEL_EMPTY_RESPONSE', `Model returned empty responses repeatedly (${emptyDetail}).`));
             }
+            if (parsed.type === 'final' && looksLikeUnfinishedActionNarration(replyText)) {
+              context.prematureNarrationRetries = (context.prematureNarrationRetries || 0) + 1;
+              if (context.prematureNarrationRetries <= 2) {
+                _this.logger?.warn?.('MODEL', 'Blocked premature action-narration final reply; nudging model to emit execution intent', {
+                  taskId: taskId.slice(0, 8),
+                  step,
+                  attempt: context.prematureNarrationRetries,
+                  preview: replyText.slice(0, 140)
+                });
+                _this.store.addTaskTrace?.({
+                  taskId,
+                  stepId,
+                  event: 'model.premature_narration_blocked',
+                  details: { step, attempt: context.prematureNarrationRetries, preview: replyText.slice(0, 180) }
+                });
+                context._transientRetryHint = `You just wrote a status/promise message saying what you are about to do ("${replyText.slice(0, 180)}") WITHOUT emitting an execution intent envelope. Plain text finishes and stops the task immediately—you did NOT run any action. Do NOT narrate first; emit ONE valid JSON intent envelope RIGHT NOW to perform that step (e.g. {"intent":"shell","command":"...","reasoning":"..."} or {"intent":"memory","action":"query","query":"..."}). Only return plain text or {"type":"final",...} after you have completed the work or hit a real blocker you cannot resolve.`;
+                continue;
+              }
+            }
             if (parsed.replyOptions) {
               _this.taskReplyOptions.set(taskId, parsed.replyOptions);
               if (Array.isArray(parsed.replyOptions.mentions)) {
@@ -3879,6 +3929,7 @@ export class AgentRuntime {
             return await completeSilently(parsed.text || '', 'final');
           }
           if (parsed.type === 'execution' && parsed.intent?.tool) {
+            context.prematureNarrationRetries = 0;
             await executeToolCall({
               tool: parsed.intent.tool,
               arguments: parsed.intent.cleanArgs || {},

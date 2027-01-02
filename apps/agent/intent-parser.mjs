@@ -334,6 +334,7 @@ export function parseIntent(raw, ctx = {}) {
   const looksLikeIntentAttempt = (
     (trimmed.startsWith('{') && /"(?:intent|tool|operation|command|code|socketArgs|type)"\s*:/.test(trimmed))
     || /```(?:json)\s*\{[\s\S]*"(?:intent|tool|operation|command|code|socketArgs|type)"\s*:/i.test(trimmed)
+    || /\{\s*"(?:intent|tool)"\s*:\s*"(?:shell|run_command|command|bash|sh|python|run_python|py|baileys|whatsapp|socket|raw_baileys|whatsapp_operation|file|read_file|write_file|list_files|skill|load_skill|quick_action|quickaction|memory|save_memory|search_memory|query_memory|memory_query|delete_memory|search_episodes)"/i.test(trimmed)
   );
   if (looksLikeIntentAttempt) {
     return {

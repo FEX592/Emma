@@ -8,7 +8,8 @@ import {
   AgentRuntime,
   runtimeSystemPrompt,
   semanticSignatureForCall,
-  promptForTask
+  promptForTask,
+  looksLikeUnfinishedActionNarration
 } from '../apps/agent/engine.mjs';
 import { ModelProvider } from '../apps/agent/llm-provider.mjs';
 import { parseIntent } from '../apps/agent/intent-parser.mjs';
@@ -256,6 +257,93 @@ test('engine deduplicates failed WA send records, tracks raw_send, omits unresol
     const longRes = 'A'.repeat(5000);
     const p = promptForTask({ goal: 'g', actorRole: 'owner' }, { toolResults: [{ step: 1, tool: 'run_command', args: '', result: longRes }] }, [], env.workspace);
     assert.ok(p.includes(longRes));
+  } finally {
+    env.cleanup();
+  }
+});
+
+test('AgentRuntime nudges premature action-narration replies instead of stopping, and parseIntent catches unfenced broken envelopes', async () => {
+  // True positives (should keep the task running)
+  assert.equal(looksLikeUnfinishedActionNarration("I'll start by inspecting the workspace structure and the event runtime skill so I can build the antilink module properly against real code, not guesses."), true);
+  assert.equal(looksLikeUnfinishedActionNarration("Let me check why that failed."), true);
+  assert.equal(looksLikeUnfinishedActionNarration("Okay, I'm going to read the logs now."), true);
+  assert.equal(looksLikeUnfinishedActionNarration("I'm inspecting the repo first."), true);
+
+  // False-positive guards (legitimate final replies)
+  assert.equal(looksLikeUnfinishedActionNarration("Done — I inspected the workspace and built the antilink module."), false);
+  assert.equal(looksLikeUnfinishedActionNarration("I can't inspect the repo right now — permission denied."), false);
+  assert.equal(looksLikeUnfinishedActionNarration("Do you want me to start by inspecting the workspace?"), false);
+  assert.equal(looksLikeUnfinishedActionNarration("I'll remember that preference for next time."), false);
+  assert.equal(looksLikeUnfinishedActionNarration("Here's the design:\n- Rule 1\n- Rule 2\nI'll inspect edge cases later if needed."), false);
+
+  // Unfenced truncated JSON intent after prose must return parse_error, not final
+  const broken = parseIntent('I will check the directory {"intent":"shell","command":"ls -la');
+  assert.equal(broken.type, 'parse_error');
+
+  // End-to-end runtime recovery when model narrates step 1 instead of emitting JSON intent
+  const env = makeTempEnv();
+  try {
+    await env.store.open();
+    const gateway = { state: () => ({ state: 'unpaired' }), capabilities: () => [] };
+    let callIdx = 0;
+    const seenMessages = [];
+    const runtime = new AgentRuntime({
+      store: env.store,
+      workspace: env.workspace,
+      gateway,
+      provider: {
+        complete: async (messages) => {
+          seenMessages.push(messages);
+          callIdx += 1;
+          if (callIdx === 1) {
+            return {
+              text: "I'll start by inspecting the workspace structure and the event runtime skill so I can build the antilink module properly against real code, not guesses."
+            };
+          }
+          if (callIdx === 2) {
+            return {
+              text: JSON.stringify({ intent: 'shell', command: 'echo antilink-checked', reasoning: 'inspect workspace' })
+            };
+          }
+          return { text: 'Checked the workspace and verified the antilink module structure.' };
+        }
+      }
+    });
+    const task = await runtime.createTask({
+      goal: 'I need you to design an antilink module',
+      actorId: 'owner',
+      actorRole: 'owner',
+      conversationId: 'local-dashboard'
+    });
+    await runtime.running.get(task.id);
+    const stored = env.store.getTask(task.id);
+    assert.equal(callIdx, 3);
+    assert.equal(stored.status, 'completed');
+    assert.equal(stored.result, 'Checked the workspace and verified the antilink module structure.');
+    assert.match(seenMessages[1].at(-1).content, /WITHOUT emitting an execution intent envelope/i);
+
+    // Hard cap: repeated narration eventually exits after 2 retries instead of looping forever
+    let capCalls = 0;
+    const runtimeCap = new AgentRuntime({
+      store: env.store,
+      workspace: env.workspace,
+      gateway,
+      provider: {
+        complete: async () => {
+          capCalls += 1;
+          return { text: "I'll start by checking the workspace right now." };
+        }
+      }
+    });
+    const capTask = await runtimeCap.createTask({
+      goal: 'cap check',
+      actorId: 'owner',
+      actorRole: 'owner',
+      conversationId: 'local-dashboard'
+    });
+    await runtimeCap.running.get(capTask.id);
+    assert.equal(capCalls, 3);
+    assert.equal(env.store.getTask(capTask.id).status, 'completed');
   } finally {
     env.cleanup();
   }
